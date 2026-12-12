@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn fg_to_float64(ctx: *mut JsContext, out: *mut f64, value: u64) -> i32;
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
+    fn fg_rust_magic(ctx: *mut JsContext, value: u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
@@ -168,6 +169,7 @@ pub(crate) enum HostPrim {
     Bool(bool),
     Num(f64),
     Str(String),
+    Fun(u16),
 }
 
 pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPrim, vm::Fail> {
@@ -204,6 +206,8 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
             return Err(vm::Fail::Unsupported);
         }
         HostPrim::Num(number)
+    } else if fg_rust_magic(ctx, value) >= 0 {
+        HostPrim::Fun(fg_rust_magic(ctx, value) as u16)
     } else if fg_is_string(value) != 0 {
         let mut len = 0;
         let ptr = JS_ToCStringLen2(ctx, &mut len, value, 0);
@@ -305,7 +309,7 @@ pub unsafe extern "C" fn fg_rust_fun(
     let mut args = Vec::new();
     let count = argc.max(0) as usize;
     for index in 0..count {
-        match js_arg(&mut (*session).machine, ctx, *argv.add(index)) {
+        match js_arg(&mut (*session).machine, ctx, *argv.add(index), &args) {
             Ok(value) => args.push(value),
             Err(()) => {
                 let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
@@ -330,6 +334,7 @@ unsafe fn js_arg(
     machine: &mut vm::Machine,
     ctx: *mut JsContext,
     value: u64,
+    roots: &[vm::Value],
 ) -> Result<vm::Value, ()> {
     if fg_is_undefined(value) != 0 {
         return Ok(vm::Value::Undef);
@@ -349,7 +354,7 @@ unsafe fn js_arg(
     }
     if fg_is_string(value) != 0 {
         let text = js_to_string(ctx, value);
-        return machine.alloc_text(text, &[]).map_err(|_| ());
+        return machine.alloc_text(text, roots).map_err(|_| ());
     }
     Err(())
 }

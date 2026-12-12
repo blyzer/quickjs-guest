@@ -41,6 +41,7 @@ pub struct Machine {
     bindings: Vec<Binding>,
     functions: Vec<compile::Function>,
     frames: Vec<Frame>,
+    live_consts: Vec<Value>,
     budget: Budget,
 }
 
@@ -51,6 +52,7 @@ impl Machine {
             bindings: Vec::new(),
             functions: Vec::new(),
             frames: Vec::new(),
+            live_consts: Vec::new(),
             budget: Budget {
                 steps: 0,
                 limit: 50_000_000,
@@ -123,9 +125,9 @@ impl Machine {
                 return EvalResult::Unsupported;
             }
         };
-        let roots = self.root_values(&[]);
-        self.heap.gc(&roots);
         self.keep_vars(executed.bindings);
+        let roots = self.root_values(&[value]);
+        self.heap.gc(&roots);
         SWEPT.fetch_add(self.heap.swept.saturating_sub(before), Ordering::Relaxed);
         EVALS.fetch_add(1, Ordering::Relaxed);
         EvalResult::Done(rendered)
@@ -179,6 +181,7 @@ impl Machine {
         for func in &self.functions {
             roots.extend_from_slice(&func.consts);
         }
+        roots.extend_from_slice(&self.live_consts);
         roots
     }
 

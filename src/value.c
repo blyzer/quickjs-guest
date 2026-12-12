@@ -29,7 +29,21 @@ int fg_to_float64(JSContext *ctx, double *out, JSValue v) { return JS_ToFloat64(
 extern JSValue fg_rust_fun(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic);
 
 JSValue fg_bind_rust_fun(JSContext *ctx, const char *name, int length, int magic) {
-    return JS_NewCFunctionMagic(ctx, fg_rust_fun, name, length, JS_CFUNC_generic_magic, magic);
+    JSValue fun = JS_NewCFunctionMagic(ctx, fg_rust_fun, name, length, JS_CFUNC_generic_magic, magic);
+    JS_SetPropertyStr(ctx, fun, "\x01qg", JS_NewInt32(ctx, magic));
+    return fun;
+}
+
+int fg_rust_magic(JSContext *ctx, JSValue value) {
+    JSValue mark;
+    int32_t magic = -1;
+    if (!JS_IsFunction(ctx, value))
+        return -1;
+    mark = JS_GetPropertyStr(ctx, value, "\x01qg");
+    if (JS_IsNumber(mark))
+        JS_ToInt32(ctx, &magic, mark);
+    JS_FreeValue(ctx, mark);
+    return magic;
 }
 
 JSValue fg_throw_type(JSContext *ctx, const char *msg) {

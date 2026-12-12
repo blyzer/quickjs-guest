@@ -290,6 +290,28 @@ if (run('function join(a) { return a + "x"; } var keep = "stay"; var i = 0; whil
 if (run("function step(n) { return n + 1; } var j = 0; while (j < 300000) j = step(j); j") !== "300000") {
   throw new Error("shared instruction budget");
 }
+if (run('"a" + "b" + "c"') !== '"abc"' || runC('"a" + "b" + "c"') !== '"abc"') {
+  throw new Error("script constants were collected");
+}
+const saved = finish('var saved = "a" + "b"; saved', wasm.qg_eval);
+if (saved.status !== 1 || saved.body !== '"ab"' || run("saved") !== '"ab"') {
+  throw new Error(`saved string ${saved.status} ${saved.body} then ${run("saved")}`);
+}
+const joinDef = finish("function join2(a, b) { return a + b; }", wasm.qg_eval);
+const joined = finish('globalThis.join2("abc", "def")', wasm.qg_eval_c);
+if (joinDef.status !== 1 || joined.status !== 1 || joined.body !== '"abcdef"') {
+  throw new Error(`joined arguments ${joined.status} ${joined.body}`);
+}
+const callDef = finish("function f() { return 1; } function g() { return f(); }", wasm.qg_eval);
+const fromJs = finish("globalThis.g()", wasm.qg_eval_c);
+if (callDef.status !== 1 || run("g()") !== "1" || fromJs.status !== 1 || fromJs.body !== "1") {
+  throw new Error(`session call ${fromJs.status} ${fromJs.body}`);
+}
+const readDef = finish("var n = 3; function readN() { return n; }", wasm.qg_eval);
+const readJs = finish("n = 8; globalThis.readN()", wasm.qg_eval_c);
+if (readDef.status !== 1 || readJs.status !== 1 || readJs.body !== "8") {
+  throw new Error(`reassignment ${readJs.status} ${readJs.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

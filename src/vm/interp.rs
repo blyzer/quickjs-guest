@@ -18,12 +18,14 @@ pub struct Executed {
 pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed {
     machine.budget.steps = 0;
     machine.budget.effects = false;
+    machine.live_consts = program.consts.clone();
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings: program.slots.clone(),
     });
     let index = machine.frames.len() - 1;
     let value = drive(machine, Source::Script(program), index, session, false);
+    machine.live_consts.clear();
     let frame = machine.frames.pop().expect("script frame");
     Executed {
         value,
@@ -338,15 +340,37 @@ fn load_global(
             return Ok(value);
         }
     }
-    match unsafe { crate::lookup_global(session, name) }? {
-        crate::HostPrim::Undef => Ok(Value::Undef),
-        crate::HostPrim::Null => Ok(Value::Null),
-        crate::HostPrim::Bool(value) => Ok(Value::Bool(value)),
-        crate::HostPrim::Num(value) => Ok(Value::Num(value)),
-        crate::HostPrim::Str(text) => machine
+    match unsafe { crate::lookup_global(session, name) } {
+        Ok(crate::HostPrim::Undef) => Ok(Value::Undef),
+        Ok(crate::HostPrim::Null) => Ok(Value::Null),
+        Ok(crate::HostPrim::Bool(value)) => Ok(Value::Bool(value)),
+        Ok(crate::HostPrim::Num(value)) => Ok(Value::Num(value)),
+        Ok(crate::HostPrim::Str(text)) => machine
             .alloc_text(text, &[])
             .map_err(|_| Fail::Error("out of memory".to_string())),
+        Ok(crate::HostPrim::Fun(id)) => {
+            if machine.functions.get(id as usize).is_some() {
+                Ok(Value::Fun(id))
+            } else {
+                Err(Fail::Unsupported)
+            }
+        }
+        Err(Fail::Unsupported) => match session_var(machine, name) {
+            Some(Value::Host(kind)) => Ok(Value::Host(kind)),
+            _ => Err(Fail::Unsupported),
+        },
+        Err(error) => Err(error),
     }
+}
+
+fn session_var(machine: &Machine, name: &str) -> Option<Value> {
+    machine
+        .bindings
+        .iter()
+        .find(|binding| {
+            binding.name == name && binding.kind == Kind::Var && binding.init && !binding.opaque
+        })
+        .map(|binding| binding.value)
 }
 
 fn var_here(machine: &Machine, index: usize, name: &str) -> Result<Option<Value>, Fail> {
