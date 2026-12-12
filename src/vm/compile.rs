@@ -5,7 +5,7 @@
 //! name that was never declared is a `ReferenceError`.
 
 use super::parse::{Bin, Expr, Stmt};
-use super::value::{Binding, Heap, Kind, Value};
+use super::value::{Binding, Cell, Heap, Kind, Value};
 use super::Fail;
 
 pub struct Compiled {
@@ -13,11 +13,14 @@ pub struct Compiled {
     pub consts: Vec<Value>,
     pub slots: Vec<Binding>,
     pub names: Vec<String>,
+    pub cells: Vec<Cell>,
 }
 
+#[derive(Clone, Copy)]
 enum Place {
     Slot(usize),
     Global(u16),
+    Cell(u16),
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +54,12 @@ pub enum Op {
     CallThis(u16),
     Get(u16),
     Set(u16),
+    LoadCell(u16),
+    StoreCell(u16),
+    LooseEq,
+    LooseNe,
+    NewObject,
+    InitProp(u16),
     Return,
 }
 
@@ -78,6 +87,9 @@ struct Compiler<'a> {
     in_function: bool,
     lexical_names: Vec<String>,
     extra: Vec<Value>,
+    captures: Vec<(String, u16)>,
+    cell_base: usize,
+    pending_cells: Vec<Cell>,
 }
 
 pub fn compile(
@@ -85,6 +97,7 @@ pub fn compile(
     heap: &mut Heap,
     existing: &[Binding],
     store: &mut Vec<Function>,
+    cell_base: usize,
 ) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -97,6 +110,9 @@ pub fn compile(
         in_function: false,
         lexical_names: Vec::new(),
         extra: Vec::new(),
+        captures: Vec::new(),
+        cell_base,
+        pending_cells: Vec::new(),
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
@@ -105,6 +121,7 @@ pub fn compile(
         compiler.hoist(stmt)?;
     }
     let lexical = compiler.predeclare(stmts)?;
+    compiler.assign_cells(stmts);
     for slot in lexical {
         compiler.code.push(Op::Uninit(slot as u16));
     }
@@ -121,6 +138,7 @@ pub fn compile(
         consts: compiler.consts,
         slots: compiler.slots,
         names: compiler.names,
+        cells: compiler.pending_cells,
     })
 }
 
@@ -181,7 +199,7 @@ impl<'a> Compiler<'a> {
                     } else {
                         self.emit_const(Value::Undef);
                     }
-                    self.code.push(Op::Store(slot as u16));
+                    self.emit_store_slot(slot);
                     self.code.push(Op::Pop);
                     if keep {
                         self.emit_const(Value::Undef);
@@ -304,10 +322,10 @@ impl<'a> Compiler<'a> {
             Expr::Bool(value) => self.emit_const(Value::Bool(*value)),
             Expr::Null => self.emit_const(Value::Null),
             Expr::Undef => self.emit_const(Value::Undef),
-            Expr::Ident(name) => match self.locate(name)? {
-                Place::Slot(slot) => self.code.push(Op::Load(slot as u16)),
-                Place::Global(id) => self.code.push(Op::LoadGlobal(id)),
-            },
+            Expr::Ident(name) => {
+                let place = self.locate(name)?;
+                self.emit_load(place);
+            }
             Expr::Neg(inner) => {
                 self.expression(inner)?;
                 self.code.push(Op::Neg);
@@ -338,38 +356,44 @@ impl<'a> Compiler<'a> {
                 self.expression(right)?;
                 self.code.push(op.opcode());
             }
-            Expr::Assign(name, right) => match self.locate(name)? {
-                Place::Slot(slot) => {
-                    self.expression(right)?;
-                    self.code.push(Op::Store(slot as u16));
-                }
-                Place::Global(id) => {
-                    self.expression(right)?;
-                    self.code.push(Op::StoreGlobal(id));
-                }
-            },
+            Expr::Assign(name, right) => {
+                let place = self.locate(name)?;
+                self.expression(right)?;
+                self.emit_store(place);
+            }
             Expr::AssignOp(op, name, right) => {
-                let Place::Slot(slot) = self.locate(name)? else {
+                let place = self.locate(name)?;
+                if matches!(place, Place::Global(_)) {
                     return Err(Fail::Unsupported);
-                };
-                self.code.push(Op::Load(slot as u16));
+                }
+                self.emit_load(place);
                 self.expression(right)?;
                 self.code.push(op.opcode());
-                self.code.push(Op::Store(slot as u16));
+                self.emit_store(place);
             }
             Expr::Update { name, inc, pre } => {
-                let Place::Slot(slot) = self.locate(name)? else {
+                let place = self.locate(name)?;
+                if matches!(place, Place::Global(_)) {
                     return Err(Fail::Unsupported);
-                };
-                self.code.push(Op::Load(slot as u16));
+                }
+                self.emit_load(place);
                 if !pre {
                     self.code.push(Op::Dup);
                 }
                 self.emit_const(Value::Num(1.0));
                 self.code.push(if *inc { Op::Add } else { Op::Sub });
-                self.code.push(Op::Store(slot as u16));
+                self.emit_store(place);
                 if !pre {
                     self.code.push(Op::Pop);
+                }
+            }
+            Expr::Object(props) => {
+                self.code.push(Op::NewObject);
+                for (key, value) in props {
+                    self.code.push(Op::Dup);
+                    self.expression(value)?;
+                    let id = self.intern(key)?;
+                    self.code.push(Op::InitProp(id));
                 }
             }
             Expr::Call { callee, args } => {
@@ -460,6 +484,7 @@ impl<'a> Compiler<'a> {
             opaque,
             dirty: false,
             live: false,
+            cell: None,
         });
         self.scopes[scope].push(slot);
         Ok(slot)
@@ -485,8 +510,19 @@ impl<'a> Compiler<'a> {
         }
         let mut forbidden = self.lexical_names.clone();
         for binding in &self.slots {
+            if binding.cell.is_some() {
+                continue;
+            }
             if self.in_function || binding.kind != Kind::Var {
                 forbidden.push(binding.name.clone());
+            }
+        }
+        let mut captures = self.captures.clone();
+        for binding in &self.slots {
+            if let Some(cell) = binding.cell {
+                if !captures.iter().any(|(item, _)| item == &binding.name) {
+                    captures.push((binding.name.clone(), cell));
+                }
             }
         }
         let mut parent = self.extra.clone();
@@ -495,7 +531,7 @@ impl<'a> Compiler<'a> {
         }
         parent.extend_from_slice(&self.consts);
         let func = compile_function(
-            self.heap, self.store, name, params, body, &forbidden, &parent,
+            self.heap, self.store, name, params, body, &forbidden, &parent, captures,
         )?;
         if self.store.len() >= i16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
@@ -537,12 +573,75 @@ impl<'a> Compiler<'a> {
         Ok(id)
     }
 
+    fn emit_load(&mut self, place: Place) {
+        match place {
+            Place::Slot(slot) => self.code.push(Op::Load(slot as u16)),
+            Place::Global(id) => self.code.push(Op::LoadGlobal(id)),
+            Place::Cell(id) => self.code.push(Op::LoadCell(id)),
+        }
+    }
+
+    fn emit_store(&mut self, place: Place) {
+        match place {
+            Place::Slot(slot) => self.code.push(Op::Store(slot as u16)),
+            Place::Global(id) => self.code.push(Op::StoreGlobal(id)),
+            Place::Cell(id) => self.code.push(Op::StoreCell(id)),
+        }
+    }
+
+    fn emit_store_slot(&mut self, slot: usize) {
+        if let Some(cell) = self.slots[slot].cell {
+            self.code.push(Op::StoreCell(cell));
+        } else {
+            self.code.push(Op::Store(slot as u16));
+        }
+    }
+
+    fn assign_cells(&mut self, stmts: &[Stmt]) {
+        let lexical: Vec<String> = self
+            .slots
+            .iter()
+            .filter(|binding| binding.kind != Kind::Var)
+            .map(|binding| binding.name.clone())
+            .collect();
+        let mut found = Vec::new();
+        for stmt in stmts {
+            let Stmt::Function { params, body, .. } = stmt else {
+                continue;
+            };
+            let mut locals = params.clone();
+            bind_locals(body, &mut locals);
+            free_names(body, &locals, &lexical, &mut found);
+        }
+        for name in found {
+            let Some(slot) = self.slots.iter().position(|binding| {
+                binding.name == name && binding.kind != Kind::Var && binding.cell.is_none()
+            }) else {
+                continue;
+            };
+            let id = (self.cell_base + self.pending_cells.len()) as u16;
+            let constant = self.slots[slot].kind == Kind::Const;
+            self.slots[slot].cell = Some(id);
+            self.pending_cells.push(Cell {
+                value: None,
+                constant,
+                init: false,
+            });
+        }
+    }
+
     fn locate(&mut self, name: &str) -> Result<Place, Fail> {
         if let Some(slot) = self.find_name(name) {
             if self.slots[slot].opaque {
                 return Err(Fail::Unsupported);
             }
+            if let Some(cell) = self.slots[slot].cell {
+                return Ok(Place::Cell(cell));
+            }
             return Ok(Place::Slot(slot));
+        }
+        if let Some((_, cell)) = self.captures.iter().find(|(item, _)| item == name) {
+            return Ok(Place::Cell(*cell));
         }
         if self.lexical_names.iter().any(|item| item == name) {
             return Err(Fail::Unsupported);
@@ -645,7 +744,129 @@ impl Bin {
             Bin::Ge => Op::Ge,
             Bin::Eq => Op::Eq,
             Bin::Ne => Op::Ne,
+            Bin::LooseEq => Op::LooseEq,
+            Bin::LooseNe => Op::LooseNe,
             Bin::And | Bin::Or => Op::Add,
+        }
+    }
+}
+
+fn bind_locals(stmts: &[Stmt], locals: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Var { name, .. } | Stmt::Function { name, .. } => locals.push(name.clone()),
+            Stmt::Block(items) => bind_locals(items, locals),
+            Stmt::If { then_b, else_b, .. } => {
+                bind_locals(std::slice::from_ref(then_b.as_ref()), locals);
+                if let Some(else_b) = else_b {
+                    bind_locals(std::slice::from_ref(else_b.as_ref()), locals);
+                }
+            }
+            Stmt::While { body, .. } => bind_locals(std::slice::from_ref(body.as_ref()), locals),
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    bind_locals(std::slice::from_ref(init.as_ref()), locals);
+                }
+                bind_locals(std::slice::from_ref(body.as_ref()), locals);
+            }
+            Stmt::Expr(_) | Stmt::Return(_) => {}
+        }
+    }
+}
+
+fn free_names(stmts: &[Stmt], locals: &[String], lexical: &[String], out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Var { init, .. } => {
+                if let Some(init) = init {
+                    free_expr(init, locals, lexical, out);
+                }
+            }
+            Stmt::Expr(expr) | Stmt::Return(Some(expr)) => free_expr(expr, locals, lexical, out),
+            Stmt::Return(None) => {}
+            Stmt::Block(items) => free_names(items, locals, lexical, out),
+            Stmt::If {
+                cond,
+                then_b,
+                else_b,
+            } => {
+                free_expr(cond, locals, lexical, out);
+                free_names(std::slice::from_ref(then_b.as_ref()), locals, lexical, out);
+                if let Some(else_b) = else_b {
+                    free_names(std::slice::from_ref(else_b.as_ref()), locals, lexical, out);
+                }
+            }
+            Stmt::While { cond, body } => {
+                free_expr(cond, locals, lexical, out);
+                free_names(std::slice::from_ref(body.as_ref()), locals, lexical, out);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(init) = init {
+                    free_names(std::slice::from_ref(init.as_ref()), locals, lexical, out);
+                }
+                if let Some(cond) = cond {
+                    free_expr(cond, locals, lexical, out);
+                }
+                if let Some(step) = step {
+                    free_expr(step, locals, lexical, out);
+                }
+                free_names(std::slice::from_ref(body.as_ref()), locals, lexical, out);
+            }
+            Stmt::Function { params, body, .. } => {
+                let mut inner = locals.to_vec();
+                inner.extend(params.iter().cloned());
+                bind_locals(body, &mut inner);
+                free_names(body, &inner, lexical, out);
+            }
+        }
+    }
+}
+
+fn note_free(name: &str, locals: &[String], lexical: &[String], out: &mut Vec<String>) {
+    if locals.iter().any(|item| item == name) || !lexical.iter().any(|item| item == name) {
+        return;
+    }
+    if !out.iter().any(|item| item == name) {
+        out.push(name.to_string());
+    }
+}
+
+fn free_expr(expr: &Expr, locals: &[String], lexical: &[String], out: &mut Vec<String>) {
+    match expr {
+        Expr::Ident(name) | Expr::Update { name, .. } => note_free(name, locals, lexical, out),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undef => {}
+        Expr::Neg(inner) | Expr::Not(inner) | Expr::Void(inner) => {
+            free_expr(inner, locals, lexical, out)
+        }
+        Expr::Binary(_, left, right) => {
+            free_expr(left, locals, lexical, out);
+            free_expr(right, locals, lexical, out);
+        }
+        Expr::Assign(name, right) | Expr::AssignOp(_, name, right) => {
+            note_free(name, locals, lexical, out);
+            free_expr(right, locals, lexical, out);
+        }
+        Expr::ReTest(_, right) => free_expr(right, locals, lexical, out),
+        Expr::Call { callee, args } => {
+            free_expr(callee, locals, lexical, out);
+            for arg in args {
+                free_expr(arg, locals, lexical, out);
+            }
+        }
+        Expr::Get { object, .. } => free_expr(object, locals, lexical, out),
+        Expr::Set { object, value, .. } => {
+            free_expr(object, locals, lexical, out);
+            free_expr(value, locals, lexical, out);
+        }
+        Expr::Object(props) => {
+            for (_, value) in props {
+                free_expr(value, locals, lexical, out);
+            }
         }
     }
 }
@@ -658,6 +879,7 @@ fn compile_function(
     body: &[Stmt],
     forbidden: &[String],
     parent: &[Value],
+    captures: Vec<(String, u16)>,
 ) -> Result<Function, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -670,6 +892,9 @@ fn compile_function(
         in_function: true,
         lexical_names: forbidden.to_vec(),
         extra: parent.to_vec(),
+        captures,
+        cell_base: 0,
+        pending_cells: Vec::new(),
     };
     let mut param_slots = Vec::with_capacity(params.len());
     for param in params {

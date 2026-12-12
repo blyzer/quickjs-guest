@@ -160,8 +160,8 @@ for (const code of ["1+2*3", "1<2", '"ab"+"c"', "if (0) 1; else 2", "1===1", '1=
   const c = runC(code);
   if (rust !== c) throw new Error(`diff ${code}: ${rust} vs ${c}`);
 }
-if (run("1==1") !== "true" || wasm.qg_last_engine(id) !== 2) {
-  throw new Error("loose equality did not fall back");
+if (run("1==1") !== "true" || wasm.qg_last_engine(id) !== 1 || run('1=="1"') !== "true" || run("null==undefined") !== "true" || run("false==0") !== "true" || run("1!=1") !== "false" || run("1==2") !== "false") {
+  throw new Error("loose equality");
 }
 if (run("1===2") !== "false" || wasm.qg_last_engine(id) !== 1) {
   throw new Error("strict equality left the Rust machine");
@@ -197,8 +197,10 @@ if (stuck.status === 1 || stuckEngine !== 1 || !stuck.body.includes("SyntaxError
   throw new Error(`1--2 ${stuck.status} ${stuck.body} engine ${stuckEngine} c ${stuckC.status} ${stuckC.body}`);
 }
 const raw = finish('"a\nb"', wasm.qg_eval);
-if (wasm.qg_last_engine(id) !== 2) {
-  throw new Error(`raw newline stayed on engine ${wasm.qg_last_engine(id)}: ${raw.body}`);
+const rawEngine = wasm.qg_last_engine(id);
+const rawC = finish('"a\nb"', wasm.qg_eval_c);
+if (raw.status === 1 || rawEngine !== 1 || !raw.body.includes("SyntaxError") || rawC.status === 1 || !rawC.body.includes("SyntaxError")) {
+  throw new Error(`raw newline ${raw.status} ${raw.body} engine ${rawEngine} c ${rawC.status} ${rawC.body}`);
 }
 if (run("1/0") !== "null" || wasm.qg_last_engine(id) !== 1) {
   throw new Error("non-finite number was not JSON null");
@@ -214,7 +216,7 @@ interruptAfter = 1e15;
 if (stopped.status === 1 || wasm.qg_last_engine(id) !== 1) {
   throw new Error(`interrupt: ${stopped.status} ${stopped.body} engine ${wasm.qg_last_engine(id)}`);
 }
-if (run("persisted == 40") !== "true" || wasm.qg_last_engine(id) !== 2) {
+if (run("persisted == 40") !== "true" || wasm.qg_last_engine(id) !== 1 || runC("persisted == 40") !== "true") {
   throw new Error("Rust var was invisible to QuickJS");
 }
 runC("globalThis.other = 7");
@@ -251,8 +253,18 @@ if (run("function add(a, b) { return a + b; } add(2, 3)") !== "5" || runC("funct
 if (run("var x = 10; function f() { return x + 1; } f()") !== "11" || runC("var x = 10; function f() { return x + 1; } f()") !== "11") {
   throw new Error("function read var");
 }
-if (run("let closed = 1; function readClosed() { return closed; } readClosed()") !== "1" || wasm.qg_last_engine(id) !== 2) {
-  throw new Error("closure over let should fall back to QuickJS");
+if (run("let closed = 1; function readClosed() { return closed; } readClosed()") !== "1" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("closure over let");
+}
+if (run("let bumped = 1; function bumpClosed() { bumped = bumped + 1; return bumped; } bumpClosed(); bumpClosed()") !== "3" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("mutable closure");
+}
+if (run("var bag = {a: 1, b: 2}; bag.a + bag.b") !== "3" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("object literal");
+}
+const methodLit = finish("({ f() { return 1 } })", wasm.qg_eval);
+if (wasm.qg_last_engine(id) !== 2 || methodLit.status !== 1) {
+  throw new Error(`method literal ${methodLit.status} ${methodLit.body} engine ${wasm.qg_last_engine(id)}`);
 }
 const beforeMix = syncEffects;
 const mixed = finish("hostSync('ping', 'x'); /a/.test(1)", wasm.qg_eval);

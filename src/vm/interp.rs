@@ -6,7 +6,8 @@
 
 use super::compile::{Compiled, Op};
 use super::value::{
-    display, relate, strict_equal, to_number, truthy, Frame, HostFn, Kind, RelOp, Value,
+    display, relate, strict_equal, to_number, to_number_string, truthy, Frame, HostFn, Kind, RelOp,
+    Value,
 };
 use super::{Budget, Fail, Machine};
 
@@ -19,6 +20,7 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
     machine.budget.steps = 0;
     machine.budget.effects = false;
     machine.live_consts = program.consts.clone();
+    machine.cells.extend(program.cells.iter().copied());
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings: program.slots.clone(),
@@ -237,6 +239,55 @@ fn drive(
             Op::Gt => rel(machine, index, session, RelOp::Gt)?,
             Op::Le => rel(machine, index, session, RelOp::Le)?,
             Op::Ge => rel(machine, index, session, RelOp::Ge)?,
+            Op::LooseEq => {
+                let right = pop(machine, index)?;
+                let left = pop(machine, index)?;
+                let bit = rooted(machine, index, left, right, |machine| {
+                    loose_equal(machine, session, left, right)
+                })?;
+                machine.frames[index].stack.push(Value::Bool(bit));
+            }
+            Op::LooseNe => {
+                let right = pop(machine, index)?;
+                let left = pop(machine, index)?;
+                let bit = rooted(machine, index, left, right, |machine| {
+                    loose_equal(machine, session, left, right)
+                })?;
+                machine.frames[index].stack.push(Value::Bool(!bit));
+            }
+            Op::NewObject => {
+                let object = unsafe { crate::new_object(session) }?;
+                machine.frames[index].stack.push(object);
+            }
+            Op::InitProp(slot) => {
+                let name = name_at(machine, &source, slot)?;
+                let value = pop(machine, index)?;
+                let base = pop(machine, index)?;
+                member_set(machine, session, base, &name, value)?;
+            }
+            Op::LoadCell(id) => {
+                let cell = *machine.cells.get(id as usize).ok_or_else(oom)?;
+                if !cell.init {
+                    return Err(Fail::Error(
+                        "ReferenceError: Cannot access lexical binding before initialization"
+                            .to_string(),
+                    ));
+                }
+                machine.frames[index]
+                    .stack
+                    .push(cell.value.unwrap_or(Value::Undef));
+            }
+            Op::StoreCell(id) => {
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                let cell = machine.cells.get_mut(id as usize).ok_or_else(oom)?;
+                if cell.constant && cell.init {
+                    return Err(Fail::Error(
+                        "TypeError: Assignment to constant variable.".to_string(),
+                    ));
+                }
+                cell.value = Some(value);
+                cell.init = true;
+            }
             Op::Eq => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
@@ -464,6 +515,68 @@ fn host_call(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Valu
     let value = unsafe { crate::host_call_value(session, &reference, arg) }?;
     machine.budget.effects = true;
     Ok(value)
+}
+
+fn loose_equal(
+    machine: &mut Machine,
+    session: u32,
+    mut left: Value,
+    mut right: Value,
+) -> Result<bool, Fail> {
+    loop {
+        if std::mem::discriminant(&left) == std::mem::discriminant(&right) {
+            return Ok(strict_equal(&machine.heap, left, right));
+        }
+        match (left, right) {
+            (Value::Null, Value::Undef) | (Value::Undef, Value::Null) => return Ok(true),
+            (Value::Num(number), Value::Str(id)) | (Value::Str(id), Value::Num(number)) => {
+                return Ok(number == to_number_string(machine.heap.text(id)));
+            }
+            (Value::Bool(bit), other) => {
+                left = Value::Num(if bit { 1.0 } else { 0.0 });
+                right = other;
+            }
+            (other, Value::Bool(bit)) => {
+                left = other;
+                right = Value::Num(if bit { 1.0 } else { 0.0 });
+            }
+            (Value::Opaque(id), other) | (other, Value::Opaque(id))
+                if is_loose_primitive(other) =>
+            {
+                let converted = primitive(machine, session, Value::Opaque(id), 1)?;
+                machine.budget.effects = true;
+                let value = loose_prim(machine, &converted)?;
+                if matches!(left, Value::Opaque(_)) {
+                    left = value;
+                } else {
+                    right = value;
+                }
+            }
+            (Value::Fun(_), _) | (_, Value::Fun(_)) | (Value::Host(_), _) | (_, Value::Host(_)) => {
+                return Err(Fail::Unsupported);
+            }
+            _ => return Ok(false),
+        }
+    }
+}
+
+fn is_loose_primitive(value: Value) -> bool {
+    matches!(
+        value,
+        Value::Undef | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_)
+    )
+}
+
+fn loose_prim(machine: &mut Machine, value: &crate::JsPrim) -> Result<Value, Fail> {
+    match value {
+        crate::JsPrim::Undef => Ok(Value::Undef),
+        crate::JsPrim::Null => Ok(Value::Null),
+        crate::JsPrim::Bool(bit) => Ok(Value::Bool(*bit)),
+        crate::JsPrim::Num(number) => Ok(Value::Num(*number)),
+        crate::JsPrim::Str(text) => machine
+            .alloc_text(text.clone(), &[])
+            .map_err(|_| Fail::Error("out of memory".to_string())),
+    }
 }
 
 fn host_sync(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {

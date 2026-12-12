@@ -47,6 +47,16 @@ pub struct Binding {
     /// The cached value is an accessor. Read it from QuickJS when the program
     /// evaluates the name, not while refreshing other globals.
     pub live: bool,
+    /// Shared cell when a function closes over this `let` or `const`.
+    pub cell: Option<u16>,
+}
+
+/// A lexical binding that outlives the frame so a closure can read it later.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub value: Option<Value>,
+    pub constant: bool,
+    pub init: bool,
 }
 
 struct Slot {

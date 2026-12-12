@@ -78,6 +78,7 @@ unsafe extern "C" {
     fn JS_GetException(ctx: *mut JsContext) -> u64;
     fn JS_Throw(ctx: *mut JsContext, obj: u64) -> u64;
     fn JS_NewError(ctx: *mut JsContext) -> u64;
+    fn JS_NewObject(ctx: *mut JsContext) -> u64;
     fn JS_NewStringLen(ctx: *mut JsContext, str: *const c_char, len: usize) -> u64;
     fn JS_ToCStringLen2(
         ctx: *mut JsContext,
@@ -502,6 +503,20 @@ pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, v
         return Err(capture_thrown(session, ctx));
     }
     Ok(number)
+}
+
+pub(crate) unsafe fn new_object(session_id: u32) -> Result<vm::Value, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let object = JS_NewObject(ctx);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(vm::Value::Opaque(hold_js(session, object)))
 }
 
 pub(crate) unsafe fn hold_owned(session_id: u32, value: u64) -> u32 {

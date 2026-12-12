@@ -8,7 +8,7 @@ mod value;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use value::{Binding, Frame, Kind};
+use value::{Binding, Cell, Frame, Kind};
 pub use value::{HostFn, Value};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +46,7 @@ pub struct Machine {
     functions: Vec<compile::Function>,
     frames: Vec<Frame>,
     live_consts: Vec<Value>,
+    cells: Vec<Cell>,
     budget: Budget,
 }
 
@@ -57,6 +58,7 @@ impl Machine {
             functions: Vec::new(),
             frames: Vec::new(),
             live_consts: Vec::new(),
+            cells: Vec::new(),
             budget: Budget {
                 steps: 0,
                 limit: 50_000_000,
@@ -106,20 +108,26 @@ impl Machine {
             }
         };
         let mark = self.functions.len();
-        let compiled =
-            match compile::compile(&stmts, &mut self.heap, &self.bindings, &mut self.functions) {
-                Ok(compiled) => compiled,
-                Err(error) => {
-                    self.functions.truncate(mark);
-                    return match error {
-                        Fail::Unsupported => EvalResult::Unsupported,
-                        Fail::Error(text) => EvalResult::Error(text),
-                        Fail::Thrown(id) => {
-                            EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
-                        }
-                    };
-                }
-            };
+        let cell_mark = self.cells.len();
+        let compiled = match compile::compile(
+            &stmts,
+            &mut self.heap,
+            &self.bindings,
+            &mut self.functions,
+            cell_mark,
+        ) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                self.functions.truncate(mark);
+                return match error {
+                    Fail::Unsupported => EvalResult::Unsupported,
+                    Fail::Error(text) => EvalResult::Error(text),
+                    Fail::Thrown(id) => {
+                        EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
+                    }
+                };
+            }
+        };
         let before = self.heap.swept;
         let executed = interp::run(self, &compiled, session);
         let value = match executed.value {
@@ -132,6 +140,7 @@ impl Machine {
                 // No host effect, so this compile's functions were not handed to
                 // JavaScript. Drop them or a later fallback fills the id cap.
                 self.functions.truncate(mark);
+                self.cells.truncate(cell_mark);
                 return EvalResult::Unsupported;
             }
             Err(Fail::Error(text)) => {
@@ -221,6 +230,11 @@ impl Machine {
             roots.extend_from_slice(&func.consts);
         }
         roots.extend_from_slice(&self.live_consts);
+        for cell in &self.cells {
+            if let Some(value) = cell.value {
+                roots.push(value);
+            }
+        }
         roots
     }
 
@@ -241,6 +255,11 @@ impl Machine {
         for value in &self.live_consts {
             if let Value::Opaque(id) = value {
                 ids.push(*id);
+            }
+        }
+        for cell in &self.cells {
+            if let Some(Value::Opaque(id)) = cell.value {
+                ids.push(id);
             }
         }
         ids
@@ -284,6 +303,7 @@ impl Machine {
             binding.opaque = opaque;
             binding.dirty = true;
             binding.live = false;
+            binding.cell = None;
             return;
         }
         self.bindings.push(Binding {
@@ -294,6 +314,7 @@ impl Machine {
             opaque,
             dirty: true,
             live: false,
+            cell: None,
         });
     }
 
