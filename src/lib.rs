@@ -166,6 +166,10 @@ struct Session {
     fun_js: Vec<u64>,
     /// QuickJS values held for [`vm::Value::Opaque`] ids. Zero means vacant.
     js_held: Vec<u64>,
+    /// `Symbol.toPrimitive` captured at startup, not from the mutable global.
+    to_primitive: u32,
+    /// `Date` constructor captured at startup.
+    date_ctor: u64,
 }
 
 struct Slots {
@@ -348,7 +352,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
     if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
         return Ok(prim);
     }
-    let string_first = hint == 2 || (hint == 0 && is_date(ctx, object));
+    let string_first = hint == 2 || (hint == 0 && is_date(session, ctx, object));
     let names: [&str; 2] = if string_first {
         ["toString", "valueOf"]
     } else {
@@ -388,22 +392,11 @@ unsafe fn symbol_primitive(
     object: u64,
     hint: u8,
 ) -> Result<Option<JsPrim>, vm::Fail> {
-    let global = JS_GetGlobalObject(ctx);
-    let symbol = JS_GetPropertyStr(ctx, global, c"Symbol".as_ptr());
-    let key = JS_GetPropertyStr(ctx, symbol, c"toPrimitive".as_ptr());
-    JS_FreeValue(ctx, symbol);
-    JS_FreeValue(ctx, global);
-    if fg_is_exception(key) != 0 {
-        JS_FreeValue(ctx, key);
-        return Err(capture_thrown(session, ctx));
-    }
-    let atom = JS_ValueToAtom(ctx, key);
-    JS_FreeValue(ctx, key);
+    let atom = (*session).to_primitive;
     if atom == 0 {
         return Ok(None);
     }
     let method = JS_GetProperty(ctx, object, atom);
-    JS_FreeAtom(ctx, atom);
     if fg_is_exception(method) != 0 {
         JS_FreeValue(ctx, method);
         return Err(capture_thrown(session, ctx));
@@ -436,17 +429,41 @@ unsafe fn symbol_primitive(
     ))
 }
 
-unsafe fn is_date(ctx: *mut JsContext, object: u64) -> bool {
-    let global = JS_GetGlobalObject(ctx);
-    let date = JS_GetPropertyStr(ctx, global, c"Date".as_ptr());
-    JS_FreeValue(ctx, global);
+unsafe fn is_date(session: *mut Session, ctx: *mut JsContext, object: u64) -> bool {
+    let date = (*session).date_ctor;
+    if date == 0 {
+        return false;
+    }
     let hit = JS_IsInstanceOf(ctx, object, date);
-    JS_FreeValue(ctx, date);
     if hit < 0 {
         let _ = take_exception_text(ctx);
         return false;
     }
     hit > 0
+}
+
+unsafe fn capture_intrinsics(ctx: *mut JsContext) -> (u32, u64) {
+    let global = JS_GetGlobalObject(ctx);
+    let symbol = JS_GetPropertyStr(ctx, global, c"Symbol".as_ptr());
+    let key = JS_GetPropertyStr(ctx, symbol, c"toPrimitive".as_ptr());
+    JS_FreeValue(ctx, symbol);
+    let atom = if fg_is_exception(key) != 0 {
+        JS_FreeValue(ctx, key);
+        clear_exception(ctx);
+        0
+    } else {
+        let atom = JS_ValueToAtom(ctx, key);
+        JS_FreeValue(ctx, key);
+        atom
+    };
+    let date = JS_GetPropertyStr(ctx, global, c"Date".as_ptr());
+    JS_FreeValue(ctx, global);
+    if fg_is_exception(date) != 0 {
+        JS_FreeValue(ctx, date);
+        clear_exception(ctx);
+        return (atom, 0);
+    }
+    (atom, date)
 }
 
 unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
@@ -1466,6 +1483,14 @@ unsafe fn free_js(session: *mut Session) {
             }
         }
     }
+    if (*session).date_ctor != 0 {
+        JS_FreeValue(ctx, (*session).date_ctor);
+        (*session).date_ctor = 0;
+    }
+    if (*session).to_primitive != 0 {
+        JS_FreeAtom(ctx, (*session).to_primitive);
+        (*session).to_primitive = 0;
+    }
 }
 
 unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
@@ -1508,6 +1533,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
         }
         JS_SetMemoryLimit(rt, memory_limit as usize);
         JS_SetMaxStackSize(rt, STACK_BYTES);
+        let (to_primitive, date_ctor) = capture_intrinsics(ctx);
         let session = Box::new(Session {
             id: 0,
             rt,
@@ -1522,6 +1548,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             engine: 0,
             fun_js: Vec::new(),
             js_held: Vec::new(),
+            to_primitive,
+            date_ctor,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);
