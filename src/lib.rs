@@ -807,13 +807,15 @@ pub unsafe extern "C" fn fg_rust_fun(
     {
         Ok(value) => {
             let js = value_to_js(session, "function", value, None);
+            // Held objects created during this call stay until the next refresh
+            // when a frame is still running, so a nested valueOf cannot free them.
             if !frames_busy(session) {
                 release_unbound(session);
             }
             js
         }
         Err(vm::Fail::Thrown(id)) => {
-            let exception = take_held(session, id);
+            let exception = dup_held(session, id);
             if !frames_busy(session) {
                 release_unbound(session);
             }
@@ -985,14 +987,16 @@ pub(crate) unsafe fn describe_thrown(session_id: u32, id: u32) -> String {
     describe(ctx, held)
 }
 
-unsafe fn take_held(session: *mut Session, id: u32) -> u64 {
-    let table = &mut (*session).js_held;
-    let Some(slot) = table.get_mut(id as usize) else {
-        return 0;
+unsafe fn dup_held(session: *mut Session, id: u32) -> u64 {
+    let ctx = (*session).ctx;
+    let value = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
     };
-    let value = *slot;
-    *slot = 0;
-    value
+    if value == 0 {
+        return 0;
+    }
+    JS_DupValue(ctx, value)
 }
 
 unsafe fn frames_busy(session: *mut Session) -> bool {

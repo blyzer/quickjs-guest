@@ -420,10 +420,13 @@ const recJs = finish("globalThis.rec()", wasm.qg_eval_c);
 if (recJs.status === 1 || !recJs.body.includes("RangeError")) {
   throw new Error(`js recursion ${recJs.status} ${recJs.body}`);
 }
-const boomDef = finish("function boom() { throw new Error('x'); }", wasm.qg_eval);
-const boom = finish("globalThis.boom()", wasm.qg_eval_c);
-if (boomDef.status !== 1 || boom.status === 1 || boom.body.includes("TypeError") || !boom.body.includes("Error: x")) {
-  throw new Error(`custom error ${boom.status} ${boom.body}`);
+const throwDef = finish("function call(g) { return g(); }", wasm.qg_eval);
+if (throwDef.status !== 1 || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`call stayed off the Rust machine ${throwDef.status} engine ${wasm.qg_last_engine(id)}`);
+}
+const thrown = finish("globalThis.call(function () { throw new Error('x'); })", wasm.qg_eval_c);
+if (thrown.status === 1 || thrown.body.includes("TypeError") || !thrown.body.includes("Error: x")) {
+  throw new Error(`custom error ${thrown.status} ${thrown.body}`);
 }
 const dateDef = finish("function plusDate(x) { return x + 1; }", wasm.qg_eval);
 const dateRust = finish("globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
