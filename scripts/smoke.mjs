@@ -20,7 +20,9 @@ const { instance } = await WebAssembly.instantiate(bytes, {
       view.set(reply.subarray(0, Math.min(reply.length, outCap)), outPtr);
       return reply.length;
     },
-    qg_host_print() {},
+    qg_host_print() {
+      printEffects += 1;
+    },
     qg_should_interrupt() {
       interruptChecks += 1;
       return interruptChecks > interruptAfter ? 1 : 0;
@@ -32,6 +34,7 @@ const { instance } = await WebAssembly.instantiate(bytes, {
 });
 
 let syncEffects = 0;
+let printEffects = 0;
 let interruptChecks = 0;
 let interruptAfter = 1e15;
 const wasm = instance.exports;
@@ -245,6 +248,47 @@ if (run("var x = 10; function f() { return x + 1; } f()") !== "11" || runC("var 
 }
 if (run("let closed = 1; function readClosed() { return closed; } readClosed()") !== "1" || wasm.qg_last_engine(id) !== 2) {
   throw new Error("closure over let should fall back to QuickJS");
+}
+const beforeMix = syncEffects;
+const mixed = finish("hostSync('ping', 'x'); (0)()", wasm.qg_eval);
+if (mixed.status === 1 || syncEffects !== beforeMix + 1 || !mixed.body.includes("host effect")) {
+  throw new Error(`host effect restarted: status ${mixed.status} effects ${syncEffects - beforeMix} ${mixed.body}`);
+}
+const beforeDot = syncEffects;
+const dotted = finish("hostSync('ping', 'z'); a.b", wasm.qg_eval);
+if (syncEffects !== beforeDot + 1) {
+  throw new Error(`unsupported program doubled hostSync: ${syncEffects - beforeDot} ${dotted.body}`);
+}
+const beforeShadow = syncEffects;
+if (run("function hostSync(a, b) { return a + b; } hostSync(1, 2)") !== "3" || syncEffects !== beforeShadow) {
+  throw new Error("hostSync shadow called the host");
+}
+const beforePrint = printEffects;
+if (run("function print(x) { return x + 1; } print(4)") !== "5" || printEffects !== beforePrint) {
+  throw new Error("print shadow called the host");
+}
+if (run("function g() { return 7; } function f() { return g() + 1; } f()") !== "8" || runC("function g() { return 7; } function f() { return g() + 1; } f()") !== "8") {
+  throw new Error("function dispatch");
+}
+if (run("function down(n) { if (n < 1) return 0; return down(n - 1) + 1; } down(20)") !== "20") {
+  throw new Error("recursive call");
+}
+const defined = finish("function add(a, b) { return a + b; }", wasm.qg_eval);
+if (defined.status !== 1 || run("add(20, 22)") !== "42" || runC("add(2, 3)") !== "5") {
+  throw new Error(`function identity ${defined.status} ${run("add(20, 22)")}`);
+}
+const asi = "function asi() { return\n1 } asi()";
+if (run(asi) !== runC(asi)) {
+  throw new Error(`return ASI ${run(asi)} vs ${runC(asi)}`);
+}
+if (run('function tag() { return "kept"; } var i = 0; while (i < 40) { tag(); i = i + 1; } tag()') !== '"kept"') {
+  throw new Error("function const pool was collected");
+}
+if (run('function join(a) { return a + "x"; } var keep = "stay"; var i = 0; while (i < 40) { join("y"); i = i + 1; } keep') !== '"stay"') {
+  throw new Error("caller binding was collected");
+}
+if (run("function step(n) { return n + 1; } var j = 0; while (j < 300000) j = step(j); j") !== "300000") {
+  throw new Error("shared instruction budget");
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();

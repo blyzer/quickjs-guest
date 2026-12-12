@@ -75,6 +75,7 @@ pub enum Bin {
 pub struct Parser<'a> {
     lex: Lexer<'a>,
     cur: Tok,
+    nl: bool,
 }
 
 pub fn parse(text: &str) -> Result<Vec<Stmt>, Fail> {
@@ -90,11 +91,13 @@ impl<'a> Parser<'a> {
     fn new(text: &'a str) -> Result<Self, Fail> {
         let mut lex = Lexer::new(text);
         let cur = lex.next(true).map_err(fail_lex)?;
-        Ok(Self { lex, cur })
+        let nl = lex.newline_before();
+        Ok(Self { lex, cur, nl })
     }
 
     fn advance(&mut self, regex_ok: bool) -> Result<(), Fail> {
         self.cur = self.lex.next(regex_ok).map_err(fail_lex)?;
+        self.nl = self.lex.newline_before();
         Ok(())
     }
 
@@ -386,11 +389,17 @@ impl<'a> Parser<'a> {
             Tok::Ident(name) => Expr::Ident(name),
             Tok::LParen => {
                 self.advance(true)?;
-                let expr = self.expr()?;
+                let mut expr = self.expr()?;
                 if !matches!(self.cur, Tok::RParen) {
                     return Err(Fail::Unsupported);
                 }
                 self.advance(false)?;
+                while matches!(self.cur, Tok::LParen) {
+                    expr = self.call(expr)?;
+                }
+                if matches!(self.cur, Tok::Dot | Tok::LBrace) {
+                    return Err(Fail::Unsupported);
+                }
                 return Ok(expr);
             }
             Tok::Dot => return Err(Fail::Unsupported),
@@ -461,7 +470,7 @@ impl<'a> Parser<'a> {
 
     fn return_stmt(&mut self) -> Result<Stmt, Fail> {
         self.advance(true)?;
-        if matches!(self.cur, Tok::Semi | Tok::End | Tok::RBrace) {
+        if self.nl || matches!(self.cur, Tok::Semi | Tok::End | Tok::RBrace) {
             if matches!(self.cur, Tok::Semi) {
                 self.advance(true)?;
             }

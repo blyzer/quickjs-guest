@@ -52,6 +52,8 @@ unsafe extern "C" {
     fn fg_bool(ctx: *mut JsContext, value: i32) -> u64;
     fn fg_to_float64(ctx: *mut JsContext, out: *mut f64, value: u64) -> i32;
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
+    fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
+    fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
     fn JS_FreeRuntime(rt: *mut JsRuntime);
@@ -252,7 +254,7 @@ unsafe fn publish_vars(session: *mut Session) {
     let global = JS_GetGlobalObject(ctx);
     let exports = (*session).machine.export_vars();
     for (name, value) in exports {
-        let Ok(c_name) = CString::new(name) else {
+        let Ok(c_name) = CString::new(name.as_str()) else {
             continue;
         };
         let text;
@@ -263,10 +265,93 @@ unsafe fn publish_vars(session: *mut Session) {
             }
             _ => None,
         };
-        let js = vm_to_js(ctx, value, borrowed);
+        let js = value_to_js(ctx, &(*session).machine, &name, value, borrowed);
         JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
     }
     JS_FreeValue(ctx, global);
+}
+
+unsafe fn value_to_js(
+    ctx: *mut JsContext,
+    machine: &vm::Machine,
+    name: &str,
+    value: vm::Value,
+    text: Option<&str>,
+) -> u64 {
+    if let vm::Value::Fun(id) = value {
+        let len = machine.function_len(id).unwrap_or(0);
+        let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
+        return fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
+    }
+    let text = match value {
+        vm::Value::Str(id) if text.is_none() => Some(machine.string(id)),
+        _ => text,
+    };
+    vm_to_js(ctx, value, text)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fg_rust_fun(
+    ctx: *mut JsContext,
+    _this: u64,
+    argc: i32,
+    argv: *mut u64,
+    magic: i32,
+) -> u64 {
+    let session = session_of(ctx);
+    if session.is_null() || magic < 0 {
+        return fg_throw_type(ctx, c"function is gone".as_ptr());
+    }
+    let mut args = Vec::new();
+    let count = argc.max(0) as usize;
+    for index in 0..count {
+        match js_arg(&mut (*session).machine, ctx, *argv.add(index)) {
+            Ok(value) => args.push(value),
+            Err(()) => {
+                let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
+                return fg_throw_type(ctx, msg.as_ptr());
+            }
+        }
+    }
+    match (*session)
+        .machine
+        .call_fun((*session).id, magic as u16, &args)
+    {
+        Ok(value) => value_to_js(ctx, &(*session).machine, "function", value, None),
+        Err(vm::Fail::Error(text)) => {
+            let msg = CString::new(text).unwrap_or_else(|_| c"error".into());
+            fg_throw_type(ctx, msg.as_ptr())
+        }
+        Err(vm::Fail::Unsupported) => fg_throw_type(ctx, c"unsupported".as_ptr()),
+    }
+}
+
+unsafe fn js_arg(
+    machine: &mut vm::Machine,
+    ctx: *mut JsContext,
+    value: u64,
+) -> Result<vm::Value, ()> {
+    if fg_is_undefined(value) != 0 {
+        return Ok(vm::Value::Undef);
+    }
+    if fg_is_null(value) != 0 {
+        return Ok(vm::Value::Null);
+    }
+    if fg_is_bool(value) != 0 {
+        return Ok(vm::Value::Bool(fg_to_bool(ctx, value) != 0));
+    }
+    if fg_is_number(value) != 0 {
+        let mut number = 0.0;
+        if fg_to_float64(ctx, &mut number, value) != 0 {
+            return Err(());
+        }
+        return Ok(vm::Value::Num(number));
+    }
+    if fg_is_string(value) != 0 {
+        let text = js_to_string(ctx, value);
+        return machine.alloc_text(text, &[]).map_err(|_| ());
+    }
+    Err(())
 }
 
 unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) -> u64 {
@@ -275,7 +360,8 @@ unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) ->
         vm::Value::Null => fg_null(),
         vm::Value::Bool(value) => fg_bool(ctx, i32::from(value)),
         vm::Value::Num(value) => fg_float64(ctx, value),
-        vm::Value::Fun(_) => fg_undefined(),
+        vm::Value::Fun(id) => fg_bind_rust_fun(ctx, c"function".as_ptr(), 0, id as i32),
+        vm::Value::Host(_) => fg_undefined(),
         vm::Value::Str(_) => {
             let bytes = text.unwrap_or("");
             JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())

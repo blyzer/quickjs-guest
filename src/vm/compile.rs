@@ -5,7 +5,7 @@
 //! name that was never declared is a `ReferenceError`.
 
 use super::parse::{Bin, Expr, Stmt};
-use super::value::{Binding, Heap, Kind, Roots, Value};
+use super::value::{Binding, Heap, Kind, Value};
 use super::Fail;
 
 pub struct Compiled {
@@ -13,7 +13,6 @@ pub struct Compiled {
     pub consts: Vec<Value>,
     pub slots: Vec<Binding>,
     pub names: Vec<String>,
-    pub functions: Vec<Func>,
 }
 
 enum Place {
@@ -21,6 +20,7 @@ enum Place {
     Global(u16),
 }
 
+#[derive(Clone, Copy)]
 pub enum Op {
     Const(u16),
     Load(u16),
@@ -47,18 +47,17 @@ pub enum Op {
     LoadGlobal(u16),
     StoreGlobal(u16),
     Call(u16),
-    HostSync,
-    Print(u16),
     Return,
 }
 
-pub struct Func {
+/// A function body stored for the life of the session. Its id is the index in
+/// [`super::Machine`]'s function store, not a per-compilation index.
+pub struct Function {
     pub param_count: usize,
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
     pub names: Vec<String>,
     pub slots: Vec<Binding>,
-    pub functions: Vec<Func>,
 }
 
 struct Compiler<'a> {
@@ -68,12 +67,17 @@ struct Compiler<'a> {
     code: Vec<Op>,
     consts: Vec<Value>,
     names: Vec<String>,
-    functions: Vec<Func>,
+    store: &'a mut Vec<Function>,
     in_function: bool,
     lexical_names: Vec<String>,
 }
 
-pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<Compiled, Fail> {
+pub fn compile(
+    stmts: &[Stmt],
+    heap: &mut Heap,
+    existing: &[Binding],
+    store: &mut Vec<Function>,
+) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
         heap,
         slots: existing.to_vec(),
@@ -81,7 +85,7 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         code: Vec::new(),
         consts: Vec::new(),
         names: Vec::new(),
-        functions: Vec::new(),
+        store,
         in_function: false,
         lexical_names: Vec::new(),
     };
@@ -108,7 +112,6 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         consts: compiler.consts,
         slots: compiler.slots,
         names: compiler.names,
-        functions: compiler.functions,
     })
 }
 
@@ -361,27 +364,6 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Call { callee, args } => {
-                if let Expr::Ident(name) = callee.as_ref() {
-                    if name == "hostSync" {
-                        if args.len() != 2 {
-                            return Err(Fail::Unsupported);
-                        }
-                        self.expression(&args[0])?;
-                        self.expression(&args[1])?;
-                        self.code.push(Op::HostSync);
-                        return Ok(());
-                    }
-                    if name == "print" {
-                        for arg in args {
-                            self.expression(arg)?;
-                        }
-                        self.code.push(Op::Print(args.len() as u16));
-                        return Ok(());
-                    }
-                    if name == "hostCall" {
-                        return Err(Fail::Unsupported);
-                    }
-                }
                 self.expression(callee)?;
                 for arg in args {
                     self.expression(arg)?;
@@ -461,16 +443,16 @@ impl<'a> Compiler<'a> {
         }
         let mut forbidden = self.lexical_names.clone();
         for binding in &self.slots {
-            if binding.kind != Kind::Var {
+            if self.in_function || binding.kind != Kind::Var {
                 forbidden.push(binding.name.clone());
             }
         }
-        let func = compile_function(self.heap, params, body, &forbidden)?;
-        if self.functions.len() > u16::MAX as usize {
+        let func = compile_function(self.heap, self.store, params, body, &forbidden)?;
+        if self.store.len() > u16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
         }
-        let id = self.functions.len() as u16;
-        self.functions.push(func);
+        let id = self.store.len() as u16;
+        self.store.push(func);
         let slot = self.ensure_var(name)?;
         self.emit_const(Value::Fun(id));
         self.code.push(Op::Store(slot as u16));
@@ -553,12 +535,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn alloc_str(&mut self, text: &str) -> Result<Value, Fail> {
-        let roots = Roots {
-            stack: &[],
-            bindings: &self.slots,
-            consts: &self.consts,
-            extra: &[],
-        };
+        let mut roots = Vec::new();
+        for binding in &self.slots {
+            roots.push(binding.value);
+        }
+        roots.extend_from_slice(&self.consts);
+        for func in self.store.iter() {
+            roots.extend_from_slice(&func.consts);
+        }
         self.heap
             .alloc(text.to_string(), &roots)
             .map_err(|_| Fail::Error("out of memory".to_string()))
@@ -606,10 +590,11 @@ impl Bin {
 
 fn compile_function(
     heap: &mut Heap,
+    store: &mut Vec<Function>,
     params: &[String],
     body: &[Stmt],
     forbidden: &[String],
-) -> Result<Func, Fail> {
+) -> Result<Function, Fail> {
     let mut compiler = Compiler {
         heap,
         slots: Vec::new(),
@@ -617,7 +602,7 @@ fn compile_function(
         code: Vec::new(),
         consts: Vec::new(),
         names: Vec::new(),
-        functions: Vec::new(),
+        store,
         in_function: true,
         lexical_names: forbidden.to_vec(),
     };
@@ -636,13 +621,12 @@ fn compile_function(
     for stmt in body {
         compiler.statement(stmt, false)?;
     }
-    Ok(Func {
+    Ok(Function {
         param_count: params.len(),
         code: compiler.code,
         consts: compiler.consts,
         names: compiler.names,
         slots: compiler.slots,
-        functions: compiler.functions,
     })
 }
 

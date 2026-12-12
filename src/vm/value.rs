@@ -13,6 +13,15 @@ pub enum Value {
     Num(f64),
     Str(u32),
     Fun(u16),
+    Host(HostFn),
+}
+
+/// A host function installed as a global binding. A script binding of the same
+/// name hides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostFn {
+    Sync,
+    Print,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,11 +53,10 @@ pub struct Heap {
     pub swept: u32,
 }
 
-pub struct Roots<'a> {
-    pub stack: &'a [Value],
-    pub bindings: &'a [Binding],
-    pub consts: &'a [Value],
-    pub extra: &'a [Value],
+/// One live activation. The collector traces every frame, not only the callee.
+pub struct Frame {
+    pub stack: Vec<Value>,
+    pub bindings: Vec<Binding>,
 }
 
 pub enum Rendered {
@@ -67,7 +75,7 @@ impl Heap {
         }
     }
 
-    pub fn alloc(&mut self, text: String, roots: &Roots<'_>) -> Result<Value, ()> {
+    pub fn alloc(&mut self, text: String, roots: &[Value]) -> Result<Value, ()> {
         self.gc(roots);
         let extra = text.len();
         if self.over(extra) {
@@ -86,15 +94,12 @@ impl Heap {
         &self.slots[id as usize].text
     }
 
-    pub fn gc(&mut self, roots: &Roots<'_>) {
+    pub fn gc(&mut self, roots: &[Value]) {
         for slot in &mut self.slots {
             slot.marked = false;
         }
-        for value in roots.stack.iter().chain(roots.consts).chain(roots.extra) {
+        for value in roots {
             self.mark(*value);
-        }
-        for binding in roots.bindings {
-            self.mark(binding.value);
         }
         for slot in &mut self.slots {
             if slot.live && !slot.marked {
@@ -132,7 +137,7 @@ pub fn display(heap: &Heap, value: Value) -> Result<String, ()> {
         Value::Bool(value) => Ok(if value { "true" } else { "false" }.to_string()),
         Value::Null => Ok("null".to_string()),
         Value::Undef => Ok("undefined".to_string()),
-        Value::Fun(_) => Err(()),
+        Value::Fun(_) | Value::Host(_) => Err(()),
         Value::Num(number) => {
             if number.is_nan() {
                 return Ok("NaN".to_string());
@@ -166,7 +171,7 @@ pub fn render(heap: &Heap, value: Value) -> Rendered {
             JsonNumber::Unsupported => Rendered::Unsupported,
         },
         Value::Str(id) => Rendered::Json(json_string(heap.text(id))),
-        Value::Fun(_) => Rendered::Undefined,
+        Value::Fun(_) | Value::Host(_) => Rendered::Undefined,
     }
 }
 
@@ -231,7 +236,7 @@ pub fn truthy(heap: &Heap, value: Value) -> bool {
         Value::Bool(value) => value,
         Value::Num(number) => number != 0.0 && !number.is_nan(),
         Value::Str(id) => !heap.text(id).is_empty(),
-        Value::Fun(_) => true,
+        Value::Fun(_) | Value::Host(_) => true,
     }
 }
 
@@ -248,7 +253,7 @@ pub fn to_number(heap: &Heap, value: Value) -> f64 {
         Value::Null => 0.0,
         Value::Undef => f64::NAN,
         Value::Str(id) => to_number_string(heap.text(id)),
-        Value::Fun(_) => f64::NAN,
+        Value::Fun(_) | Value::Host(_) => f64::NAN,
     }
 }
 
@@ -321,6 +326,7 @@ pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
         (Value::Num(a), Value::Num(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => heap.text(a) == heap.text(b),
         (Value::Fun(a), Value::Fun(b)) => a == b,
+        (Value::Host(a), Value::Host(b)) => a == b,
         _ => false,
     }
 }

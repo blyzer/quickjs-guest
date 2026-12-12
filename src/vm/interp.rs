@@ -1,72 +1,116 @@
-//! Stack interpreter. Garbage collection runs during allocation and traces
-//! the stack, bindings, and constants. The host interrupt is polled so a
-//! loop stops here instead of falling through to QuickJS.
+//! Stack interpreter.
+//!
+//! One [`Budget`] is shared by every frame. After a host effect, an
+//! unsupported operation is an error: the program is not started again on
+//! QuickJS. Function calls use the session function store.
 
-use super::compile::{Compiled, Func, Op};
+use super::compile::{Compiled, Op};
 use super::value::{
-    display, relate, strict_equal, to_number, truthy, Heap, Kind, RelOp, Roots, Value,
+    display, relate, strict_equal, to_number, truthy, Frame, HostFn, Kind, RelOp, Value,
 };
-use super::Fail;
+use super::{Budget, Fail, Machine};
 
-pub fn run(
-    program: &Compiled,
-    heap: &mut Heap,
-    bindings: &mut [super::value::Binding],
-    session: u32,
-    step_limit: u32,
-) -> Result<Value, Fail> {
-    exec(
-        &program.code,
-        &program.consts,
-        &program.names,
-        &program.functions,
-        heap,
-        bindings,
-        &[],
-        session,
-        step_limit,
-        false,
-    )
+pub struct Executed {
+    pub value: Result<Value, Fail>,
+    pub bindings: Vec<super::value::Binding>,
 }
 
-fn exec(
-    code: &[Op],
-    consts: &[Value],
-    names: &[String],
-    functions: &[Func],
-    heap: &mut Heap,
-    bindings: &mut [super::value::Binding],
-    outer: &[(String, Value)],
+pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed {
+    machine.budget.steps = 0;
+    machine.budget.effects = false;
+    machine.frames.push(Frame {
+        stack: Vec::new(),
+        bindings: program.slots.clone(),
+    });
+    let index = machine.frames.len() - 1;
+    let value = drive(machine, Source::Script(program), index, session, false);
+    let frame = machine.frames.pop().expect("script frame");
+    Executed {
+        value,
+        bindings: frame.bindings,
+    }
+}
+
+pub fn call(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
+    machine.budget.steps = 0;
+    machine.budget.effects = false;
+    invoke(machine, session, id, args)
+}
+
+fn invoke(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
+    let Some(func) = machine.functions.get(id as usize) else {
+        return Err(Fail::Unsupported);
+    };
+    let param_count = func.param_count;
+    let mut bindings = func.slots.clone();
+    for (index, arg) in args.iter().enumerate().take(param_count) {
+        bindings[index].value = *arg;
+        bindings[index].init = true;
+    }
+    machine.frames.push(Frame {
+        stack: Vec::new(),
+        bindings,
+    });
+    let index = machine.frames.len() - 1;
+    let value = drive(machine, Source::Fun(id), index, session, true);
+    machine.frames.pop();
+    value
+}
+
+enum Source<'a> {
+    Script(&'a Compiled),
+    Fun(u16),
+}
+
+fn drive(
+    machine: &mut Machine,
+    source: Source<'_>,
+    index: usize,
     session: u32,
-    step_limit: u32,
     function_body: bool,
 ) -> Result<Value, Fail> {
-    let mut stack: Vec<Value> = Vec::new();
-    let mut ip = 0;
-    let mut steps = 0u32;
-    while ip < code.len() {
-        steps += 1;
-        if steps > step_limit {
-            return Err(Fail::Error("instruction budget exceeded".to_string()));
-        }
-        if steps % 64 == 0 && unsafe { crate::qg_should_interrupt(session) } != 0 {
-            return Err(Fail::Error("interrupted".to_string()));
-        }
-        match code[ip] {
-            Op::Const(index) => stack.push(*consts.get(index as usize).ok_or_else(oom)?),
+    let mut ip = 0usize;
+    loop {
+        let op = match source {
+            Source::Script(program) => program.code.get(ip).copied(),
+            Source::Fun(id) => machine
+                .functions
+                .get(id as usize)
+                .and_then(|func| func.code.get(ip).copied()),
+        };
+        let Some(op) = op else {
+            return if function_body {
+                Ok(Value::Undef)
+            } else {
+                Ok(machine.frames[index].stack.pop().unwrap_or(Value::Undef))
+            };
+        };
+        charge(&mut machine.budget, session)?;
+        match op {
+            Op::Const(slot) => {
+                let value = const_at(machine, &source, slot)?;
+                machine.frames[index].stack.push(value);
+            }
             Op::Load(slot) => {
-                let binding = bindings.get(slot as usize).ok_or_else(oom)?;
+                let binding = machine.frames[index]
+                    .bindings
+                    .get(slot as usize)
+                    .ok_or_else(oom)?;
                 if !binding.init {
                     return Err(Fail::Error(format!(
                         "ReferenceError: Cannot access '{}' before initialization",
                         binding.name
                     )));
                 }
-                stack.push(binding.value);
+                let value = binding.value;
+                machine.frames[index].stack.push(value);
             }
             Op::Store(slot) => {
-                let value = stack.pop().ok_or_else(oom)?;
-                let binding = bindings.get_mut(slot as usize).ok_or_else(oom)?;
+                let value = pop(machine, index)?;
+                let binding = machine.frames[index]
+                    .bindings
+                    .get_mut(slot as usize)
+                    .ok_or_else(oom)?;
                 if binding.kind == Kind::Const && binding.init {
                     return Err(Fail::Error(
                         "TypeError: Assignment to constant variable.".to_string(),
@@ -74,279 +118,285 @@ fn exec(
                 }
                 binding.value = value;
                 binding.init = true;
-                stack.push(value);
+                machine.frames[index].stack.push(value);
             }
             Op::Uninit(slot) => {
-                let binding = bindings.get_mut(slot as usize).ok_or_else(oom)?;
+                let binding = machine.frames[index]
+                    .bindings
+                    .get_mut(slot as usize)
+                    .ok_or_else(oom)?;
                 binding.value = Value::Undef;
                 binding.init = false;
             }
-            Op::LoadGlobal(index) => {
-                let name = names.get(index as usize).ok_or_else(oom)?;
-                stack.push(load_global(
-                    session, heap, bindings, consts, &stack, outer, name,
-                )?);
+            Op::LoadGlobal(slot) => {
+                let name = name_at(machine, &source, slot)?;
+                let value = load_global(machine, index, session, &name)?;
+                machine.frames[index].stack.push(value);
             }
-            Op::StoreGlobal(index) => {
-                let value = stack.last().copied().ok_or_else(oom)?;
-                let name = names.get(index as usize).ok_or_else(oom)?;
-                store_global(session, heap, name, value)?;
+            Op::StoreGlobal(slot) => {
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                let name = name_at(machine, &source, slot)?;
+                store_global(machine, session, &name, value)?;
             }
             Op::Pop => {
-                stack.pop().ok_or_else(oom)?;
+                pop(machine, index)?;
             }
             Op::Dup => {
-                let value = *stack.last().ok_or_else(oom)?;
-                stack.push(value);
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                machine.frames[index].stack.push(value);
             }
             Op::Add => {
-                let right = stack.pop().ok_or_else(oom)?;
-                let left = stack.pop().ok_or_else(oom)?;
-                let extra = [left, right];
-                let value = add(heap, bindings, consts, &stack, &extra, left, right)?;
-                stack.push(value);
+                let right = pop(machine, index)?;
+                let left = pop(machine, index)?;
+                let value = add(machine, left, right)?;
+                machine.frames[index].stack.push(value);
             }
-            Op::Sub => bin_num(&mut stack, heap, |a, b| a - b)?,
-            Op::Mul => bin_num(&mut stack, heap, |a, b| a * b)?,
-            Op::Div => bin_num(&mut stack, heap, |a, b| a / b)?,
-            Op::Rem => bin_num(&mut stack, heap, |a, b| a % b)?,
+            Op::Sub => bin_num(machine, index, |a, b| a - b)?,
+            Op::Mul => bin_num(machine, index, |a, b| a * b)?,
+            Op::Div => bin_num(machine, index, |a, b| a / b)?,
+            Op::Rem => bin_num(machine, index, |a, b| a % b)?,
             Op::Neg => {
-                let value = to_number(heap, stack.pop().ok_or_else(oom)?);
-                stack.push(Value::Num(-value));
+                let raw = pop(machine, index)?;
+                let value = to_number(&machine.heap, raw);
+                machine.frames[index].stack.push(Value::Num(-value));
             }
             Op::Not => {
-                let value = stack.pop().ok_or_else(oom)?;
-                stack.push(Value::Bool(!truthy(heap, value)));
+                let value = pop(machine, index)?;
+                let bit = !truthy(&machine.heap, value);
+                machine.frames[index].stack.push(Value::Bool(bit));
             }
-            Op::Lt => rel(&mut stack, heap, RelOp::Lt)?,
-            Op::Gt => rel(&mut stack, heap, RelOp::Gt)?,
-            Op::Le => rel(&mut stack, heap, RelOp::Le)?,
-            Op::Ge => rel(&mut stack, heap, RelOp::Ge)?,
+            Op::Lt => rel(machine, index, RelOp::Lt)?,
+            Op::Gt => rel(machine, index, RelOp::Gt)?,
+            Op::Le => rel(machine, index, RelOp::Le)?,
+            Op::Ge => rel(machine, index, RelOp::Ge)?,
             Op::Eq => {
-                let right = stack.pop().ok_or_else(oom)?;
-                let left = stack.pop().ok_or_else(oom)?;
-                stack.push(Value::Bool(strict_equal(heap, left, right)));
+                let right = pop(machine, index)?;
+                let left = pop(machine, index)?;
+                let bit = strict_equal(&machine.heap, left, right);
+                machine.frames[index].stack.push(Value::Bool(bit));
             }
             Op::Ne => {
-                let right = stack.pop().ok_or_else(oom)?;
-                let left = stack.pop().ok_or_else(oom)?;
-                stack.push(Value::Bool(!strict_equal(heap, left, right)));
+                let right = pop(machine, index)?;
+                let left = pop(machine, index)?;
+                let bit = !strict_equal(&machine.heap, left, right);
+                machine.frames[index].stack.push(Value::Bool(bit));
             }
             Op::Jump(target) => {
                 ip = target as usize;
                 continue;
             }
             Op::JumpIfFalse(target) => {
-                let value = stack.pop().ok_or_else(oom)?;
-                if !truthy(heap, value) {
+                let value = pop(machine, index)?;
+                if !truthy(&machine.heap, value) {
                     ip = target as usize;
                     continue;
                 }
             }
-            Op::ReTest(index) => {
-                let arg = stack.pop().ok_or_else(oom)?;
-                let Value::Str(pattern_id) = consts.get(index as usize).copied().ok_or_else(oom)?
-                else {
+            Op::ReTest(slot) => {
+                let arg = pop(machine, index)?;
+                let Value::Str(pattern_id) = const_at(machine, &source, slot)? else {
                     return Err(Fail::Unsupported);
                 };
                 let Value::Str(text_id) = arg else {
                     return Err(Fail::Unsupported);
                 };
-                let matched = crate::regexp::is_match(heap.text(pattern_id), heap.text(text_id))
-                    .ok_or(Fail::Unsupported)?;
-                stack.push(Value::Bool(matched));
+                let matched = crate::regexp::is_match(
+                    machine.heap.text(pattern_id),
+                    machine.heap.text(text_id),
+                )
+                .ok_or(Fail::Unsupported)?;
+                machine.frames[index].stack.push(Value::Bool(matched));
             }
             Op::Call(argc) => {
-                let argc = argc as usize;
-                let mut args = Vec::with_capacity(argc);
+                let mut args = Vec::with_capacity(argc as usize);
                 for _ in 0..argc {
-                    args.push(stack.pop().ok_or_else(oom)?);
+                    args.push(pop(machine, index)?);
                 }
                 args.reverse();
-                let callee = stack.pop().ok_or_else(oom)?;
-                let Value::Fun(id) = callee else {
-                    return Err(Fail::Unsupported);
+                let callee = pop(machine, index)?;
+                let value = match callee {
+                    Value::Fun(id) => invoke(machine, session, id, &args)?,
+                    Value::Host(HostFn::Sync) => host_sync(machine, session, &args)?,
+                    Value::Host(HostFn::Print) => host_print(machine, session, &args)?,
+                    _ => return Err(Fail::Unsupported),
                 };
-                let func = functions.get(id as usize).ok_or_else(oom)?;
-                let captured = capture_vars(bindings);
-                let result = call_func(func, &args, &captured, heap, session, step_limit)?;
-                stack.push(result);
-            }
-            Op::HostSync => {
-                let arg = stack.pop().ok_or_else(oom)?;
-                let op = stack.pop().ok_or_else(oom)?;
-                let op_text = display(heap, op).map_err(|_| Fail::Unsupported)?;
-                let arg_text = display(heap, arg).map_err(|_| Fail::Unsupported)?;
-                let bytes = unsafe {
-                    crate::call_host_sync(session, op_text.as_bytes(), arg_text.as_bytes())
-                };
-                let extra = [op, arg];
-                let roots = Roots {
-                    stack: &stack,
-                    bindings,
-                    consts,
-                    extra: &extra,
-                };
-                let value = heap
-                    .alloc(String::from_utf8_lossy(&bytes).into_owned(), &roots)
-                    .map_err(|_| Fail::Error("out of memory".to_string()))?;
-                stack.push(value);
-            }
-            Op::Print(argc) => {
-                let argc = argc as usize;
-                let mut parts = Vec::with_capacity(argc);
-                for _ in 0..argc {
-                    parts.push(
-                        display(heap, stack.pop().ok_or_else(oom)?)
-                            .map_err(|_| Fail::Unsupported)?,
-                    );
-                }
-                parts.reverse();
-                let line = parts.join(" ");
-                unsafe { crate::call_host_print(session, &line) };
-                stack.push(Value::Undef);
+                machine.frames[index].stack.push(value);
             }
             Op::Return => {
-                return Ok(stack.pop().unwrap_or(Value::Undef));
+                return Ok(pop(machine, index).unwrap_or(Value::Undef));
             }
         }
         ip += 1;
     }
-    if function_body {
-        Ok(Value::Undef)
-    } else {
-        Ok(stack.pop().unwrap_or(Value::Undef))
+}
+
+fn charge(budget: &mut Budget, session: u32) -> Result<(), Fail> {
+    budget.steps = budget.steps.saturating_add(1);
+    if budget.steps > budget.limit {
+        return Err(Fail::Error("instruction budget exceeded".to_string()));
     }
-}
-
-fn capture_vars(bindings: &[super::value::Binding]) -> Vec<(String, Value)> {
-    bindings
-        .iter()
-        .filter(|binding| binding.kind == Kind::Var && binding.init && !binding.opaque)
-        .map(|binding| (binding.name.clone(), binding.value))
-        .collect()
-}
-
-fn call_func(
-    func: &Func,
-    args: &[Value],
-    outer: &[(String, Value)],
-    heap: &mut Heap,
-    session: u32,
-    step_limit: u32,
-) -> Result<Value, Fail> {
-    let mut frame = func.slots.clone();
-    for (index, arg) in args.iter().enumerate().take(func.param_count) {
-        frame[index].value = *arg;
-        frame[index].init = true;
+    if budget.steps % 64 == 0 && unsafe { crate::qg_should_interrupt(session) } != 0 {
+        return Err(Fail::Error("interrupted".to_string()));
     }
-    exec(
-        &func.code,
-        &func.consts,
-        &func.names,
-        &func.functions,
-        heap,
-        &mut frame,
-        outer,
-        session,
-        step_limit,
-        true,
-    )
-}
-
-fn add(
-    heap: &mut Heap,
-    bindings: &[super::value::Binding],
-    consts: &[Value],
-    stack: &[Value],
-    extra: &[Value],
-    left: Value,
-    right: Value,
-) -> Result<Value, Fail> {
-    if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-        let mut text = display(heap, left).map_err(|_| Fail::Unsupported)?;
-        text.push_str(&display(heap, right).map_err(|_| Fail::Unsupported)?);
-        let roots = Roots {
-            stack,
-            bindings,
-            consts,
-            extra,
-        };
-        return heap
-            .alloc(text, &roots)
-            .map_err(|_| Fail::Error("out of memory".to_string()));
-    }
-    Ok(Value::Num(to_number(heap, left) + to_number(heap, right)))
-}
-
-fn bin_num(stack: &mut Vec<Value>, heap: &Heap, op: impl Fn(f64, f64) -> f64) -> Result<(), Fail> {
-    let right = to_number(heap, stack.pop().ok_or_else(oom)?);
-    let left = to_number(heap, stack.pop().ok_or_else(oom)?);
-    stack.push(Value::Num(op(left, right)));
     Ok(())
 }
 
-fn rel(stack: &mut Vec<Value>, heap: &Heap, op: RelOp) -> Result<(), Fail> {
-    let right = stack.pop().ok_or_else(oom)?;
-    let left = stack.pop().ok_or_else(oom)?;
-    stack.push(Value::Bool(relate(heap, left, right, op)));
+fn const_at(machine: &Machine, source: &Source<'_>, slot: u16) -> Result<Value, Fail> {
+    let value = match source {
+        Source::Script(program) => program.consts.get(slot as usize).copied(),
+        Source::Fun(id) => machine
+            .functions
+            .get(*id as usize)
+            .and_then(|func| func.consts.get(slot as usize).copied()),
+    };
+    value.ok_or_else(oom)
+}
+
+fn name_at(machine: &Machine, source: &Source<'_>, slot: u16) -> Result<String, Fail> {
+    let name = match source {
+        Source::Script(program) => program.names.get(slot as usize).cloned(),
+        Source::Fun(id) => machine
+            .functions
+            .get(*id as usize)
+            .and_then(|func| func.names.get(slot as usize).cloned()),
+    };
+    name.ok_or_else(oom)
+}
+
+fn host_sync(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
+    let op = arg_text(machine, args.first().copied())?;
+    let arg = arg_text(machine, args.get(1).copied())?;
+    machine.budget.effects = true;
+    let bytes = unsafe { crate::call_host_sync(session, op.as_bytes(), arg.as_bytes()) };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    machine
+        .alloc_text(text, &[])
+        .map_err(|_| Fail::Error("out of memory".to_string()))
+}
+
+fn host_print(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
+    let mut parts = Vec::with_capacity(args.len());
+    for arg in args {
+        parts.push(display(&machine.heap, *arg).map_err(|_| Fail::Unsupported)?);
+    }
+    let line = parts.join(" ");
+    machine.budget.effects = true;
+    unsafe { crate::call_host_print(session, &line) };
+    Ok(Value::Undef)
+}
+
+fn arg_text(machine: &Machine, value: Option<Value>) -> Result<String, Fail> {
+    match value {
+        None => Ok(String::new()),
+        Some(value) => display(&machine.heap, value).map_err(|_| Fail::Unsupported),
+    }
+}
+
+fn add(machine: &mut Machine, left: Value, right: Value) -> Result<Value, Fail> {
+    if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
+        let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
+        text.push_str(&display(&machine.heap, right).map_err(|_| Fail::Unsupported)?);
+        return machine
+            .alloc_text(text, &[left, right])
+            .map_err(|_| Fail::Error("out of memory".to_string()));
+    }
+    Ok(Value::Num(
+        to_number(&machine.heap, left) + to_number(&machine.heap, right),
+    ))
+}
+
+fn bin_num(machine: &mut Machine, index: usize, op: impl Fn(f64, f64) -> f64) -> Result<(), Fail> {
+    let right_raw = pop(machine, index)?;
+    let left_raw = pop(machine, index)?;
+    let right = to_number(&machine.heap, right_raw);
+    let left = to_number(&machine.heap, left_raw);
+    machine.frames[index]
+        .stack
+        .push(Value::Num(op(left, right)));
+    Ok(())
+}
+
+fn rel(machine: &mut Machine, index: usize, op: RelOp) -> Result<(), Fail> {
+    let right = pop(machine, index)?;
+    let left = pop(machine, index)?;
+    let bit = relate(&machine.heap, left, right, op);
+    machine.frames[index].stack.push(Value::Bool(bit));
     Ok(())
 }
 
 fn load_global(
+    machine: &mut Machine,
+    index: usize,
     session: u32,
-    heap: &mut Heap,
-    bindings: &[super::value::Binding],
-    consts: &[Value],
-    stack: &[Value],
-    outer: &[(String, Value)],
     name: &str,
 ) -> Result<Value, Fail> {
-    if let Some(binding) = bindings
-        .iter()
-        .find(|binding| binding.name == name && binding.kind == Kind::Var)
-    {
-        if !binding.init {
-            return Err(Fail::Error(format!(
-                "ReferenceError: Cannot access '{name}' before initialization"
-            )));
-        }
-        if binding.opaque {
-            return Err(Fail::Unsupported);
-        }
-        return Ok(binding.value);
+    if let Some(value) = var_here(machine, index, name)? {
+        return Ok(value);
     }
-    if let Some((_, value)) = outer.iter().find(|(item, _)| item == name) {
-        return Ok(*value);
+    if index != 0 {
+        if let Some(value) = var_here(machine, 0, name)? {
+            return Ok(value);
+        }
     }
     match unsafe { crate::lookup_global(session, name) }? {
         crate::HostPrim::Undef => Ok(Value::Undef),
         crate::HostPrim::Null => Ok(Value::Null),
         crate::HostPrim::Bool(value) => Ok(Value::Bool(value)),
         crate::HostPrim::Num(value) => Ok(Value::Num(value)),
-        crate::HostPrim::Str(text) => {
-            let roots = Roots {
-                stack,
-                bindings,
-                consts,
-                extra: &[],
-            };
-            heap.alloc(text, &roots)
-                .map_err(|_| Fail::Error("out of memory".to_string()))
-        }
+        crate::HostPrim::Str(text) => machine
+            .alloc_text(text, &[])
+            .map_err(|_| Fail::Error("out of memory".to_string())),
     }
 }
 
-fn store_global(session: u32, heap: &Heap, name: &str, value: Value) -> Result<(), Fail> {
+fn var_here(machine: &Machine, index: usize, name: &str) -> Result<Option<Value>, Fail> {
+    let Some(binding) = machine.frames[index]
+        .bindings
+        .iter()
+        .find(|binding| binding.name == name && binding.kind == Kind::Var)
+    else {
+        return Ok(None);
+    };
+    if !binding.init {
+        return Err(Fail::Error(format!(
+            "ReferenceError: Cannot access '{name}' before initialization"
+        )));
+    }
+    if binding.opaque {
+        return Err(Fail::Unsupported);
+    }
+    Ok(Some(binding.value))
+}
+
+fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -> Result<(), Fail> {
+    if let Some(binding) = machine.frames[0]
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.name == name && binding.kind == Kind::Var)
+    {
+        if binding.opaque {
+            return Err(Fail::Unsupported);
+        }
+        binding.value = value;
+        binding.init = true;
+        return Ok(());
+    }
+    if matches!(value, Value::Host(_) | Value::Fun(_)) {
+        return Err(Fail::Unsupported);
+    }
     let text;
     let borrowed = match value {
         Value::Str(id) => {
-            text = heap.text(id).to_string();
+            text = machine.heap.text(id).to_string();
             Some(text.as_str())
         }
         _ => None,
     };
     unsafe { crate::store_global(session, name, value, borrowed) }
+}
+
+fn pop(machine: &mut Machine, index: usize) -> Result<Value, Fail> {
+    machine.frames[index].stack.pop().ok_or_else(oom)
 }
 
 fn oom() -> Fail {

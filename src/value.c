@@ -26,6 +26,16 @@ JSValue fg_bool(JSContext *ctx, int v) { return JS_NewBool(ctx, v); }
 
 int fg_to_float64(JSContext *ctx, double *out, JSValue v) { return JS_ToFloat64(ctx, out, v); }
 
+extern JSValue fg_rust_fun(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic);
+
+JSValue fg_bind_rust_fun(JSContext *ctx, const char *name, int length, int magic) {
+    return JS_NewCFunctionMagic(ctx, fg_rust_fun, name, length, JS_CFUNC_generic_magic, magic);
+}
+
+JSValue fg_throw_type(JSContext *ctx, const char *msg) {
+    return JS_ThrowTypeError(ctx, "%s", msg);
+}
+
 int fg_has_property(JSContext *ctx, JSValue obj, const char *name) {
     JSAtom atom = JS_NewAtom(ctx, name);
     int ret = JS_HasProperty(ctx, obj, atom);
