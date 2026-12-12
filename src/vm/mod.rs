@@ -8,7 +8,8 @@ mod value;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use value::{Binding, Kind, Roots, Value};
+pub use value::Value;
+use value::{Binding, Kind, Roots};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
 static SWEPT: AtomicU32 = AtomicU32::new(0);
@@ -32,11 +33,16 @@ pub enum Fail {
 pub struct Machine {
     heap: value::Heap,
     bindings: Vec<Binding>,
+    step_limit: u32,
 }
 
 impl Machine {
     pub fn new(limit: usize) -> Self {
-        Self { heap: value::Heap::new(limit), bindings: Vec::new() }
+        Self {
+            heap: value::Heap::new(limit),
+            bindings: Vec::new(),
+            step_limit: 50_000_000,
+        }
     }
 
     pub fn set_f64(&mut self, name: &str, number: f64) {
@@ -82,7 +88,13 @@ impl Machine {
         };
         let mut slots = compiled.slots.clone();
         let before = self.heap.swept;
-        let value = match interp::run(&compiled, &mut self.heap, &mut slots, session) {
+        let value = match interp::run(
+            &compiled,
+            &mut self.heap,
+            &mut slots,
+            session,
+            self.step_limit,
+        ) {
             Ok(value) => value,
             Err(Fail::Unsupported) => return EvalResult::Unsupported,
             Err(Fail::Error(text)) => {
@@ -113,6 +125,22 @@ impl Machine {
             .into_iter()
             .filter(|binding| binding.kind == Kind::Var)
             .collect();
+    }
+
+    pub fn mark_opaque(&mut self, name: &str) {
+        self.set_binding(name, Value::Undef, true);
+    }
+
+    pub fn export_vars(&self) -> Vec<(String, Value)> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.kind == Kind::Var && binding.init && !binding.opaque)
+            .map(|binding| (binding.name.clone(), binding.value))
+            .collect()
+    }
+
+    pub fn string(&self, id: u32) -> &str {
+        self.heap.text(id)
     }
 
     fn set_binding(&mut self, name: &str, value: Value, opaque: bool) {

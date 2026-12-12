@@ -206,6 +206,37 @@ interruptAfter = 1e15;
 if (stopped.status === 1 || wasm.qg_last_engine(id) !== 1) {
   throw new Error(`interrupt: ${stopped.status} ${stopped.body} engine ${wasm.qg_last_engine(id)}`);
 }
+if (run("persisted == 40") !== "true" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("Rust var was invisible to QuickJS");
+}
+runC("globalThis.other = 7");
+if (run("other") !== "7" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("QuickJS global was invisible to Rust");
+}
+if (run("false && missing") !== "false" || runC("false && missing") !== "false") {
+  throw new Error("short-circuit lookup");
+}
+if (run("var a = 3; var a; a") !== "3" || runC("var a = 3; var a; a") !== "3") {
+  throw new Error("var redeclaration");
+}
+const loopConst = "var i = 0; while (i < 2) { const x = i; i++; } i";
+if (run(loopConst) !== "2" || runC(loopConst) !== "2") {
+  throw new Error("const in loop");
+}
+const shadow = finish("var z = 1; { z; let z = 2; }", wasm.qg_eval);
+const shadowC = finish("var z = 1; { z; let z = 2; }", wasm.qg_eval_c);
+if (shadow.status === 1 || !shadow.body.includes("ReferenceError") || shadowC.status === 1) {
+  throw new Error(`tdz rust ${shadow.body} c ${shadowC.body}`);
+}
+if (run('"10" < "2"') !== "true" || runC('"10" < "2"') !== "true") {
+  throw new Error("string relation");
+}
+if (run('"" - 0') !== "0" || runC('"" - 0') !== "0") {
+  throw new Error("empty string ToNumber");
+}
+if (run("var j = 0; while (j < 300000) j++; j") !== "300000") {
+  throw new Error("instruction budget");
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

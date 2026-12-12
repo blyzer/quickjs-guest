@@ -231,6 +231,84 @@ pub fn truthy(heap: &Heap, value: Value) -> bool {
     }
 }
 
+pub fn to_number(heap: &Heap, value: Value) -> f64 {
+    match value {
+        Value::Num(number) => number,
+        Value::Bool(value) => {
+            if value {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Null => 0.0,
+        Value::Undef => f64::NAN,
+        Value::Str(id) => to_number_string(heap.text(id)),
+    }
+}
+
+fn to_number_string(text: &str) -> f64 {
+    let trimmed = text.trim_matches(|ch: char| ch.is_whitespace());
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if trimmed == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return u64::from_str_radix(hex, 16)
+                .map(|value| value as f64)
+                .unwrap_or(f64::NAN);
+        }
+    }
+    trimmed.parse().unwrap_or(f64::NAN)
+}
+
+pub enum RelOp {
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+/// Abstract relational comparison. Two strings compare as UTF-16 code units.
+/// Anything else is compared with [`to_number`]. `NaN` makes the comparison false.
+pub fn relate(heap: &Heap, left: Value, right: Value, op: RelOp) -> bool {
+    if let (Value::Str(left_id), Value::Str(right_id)) = (left, right) {
+        let order = cmp_utf16(heap.text(left_id), heap.text(right_id));
+        return match op {
+            RelOp::Lt => order.is_lt(),
+            RelOp::Gt => order.is_gt(),
+            RelOp::Le => order.is_le(),
+            RelOp::Ge => order.is_ge(),
+        };
+    }
+    let left_n = to_number(heap, left);
+    let right_n = to_number(heap, right);
+    if left_n.is_nan() || right_n.is_nan() {
+        return false;
+    }
+    match op {
+        RelOp::Lt => left_n < right_n,
+        RelOp::Gt => left_n > right_n,
+        RelOp::Le => left_n <= right_n,
+        RelOp::Ge => left_n >= right_n,
+    }
+}
+
+fn cmp_utf16(left: &str, right: &str) -> std::cmp::Ordering {
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    left.cmp(&right)
+}
+
 pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
     match (left, right) {
         (Value::Undef, Value::Undef) | (Value::Null, Value::Null) => true,

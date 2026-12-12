@@ -12,6 +12,12 @@ pub struct Compiled {
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
     pub slots: Vec<Binding>,
+    pub names: Vec<String>,
+}
+
+enum Place {
+    Slot(usize),
+    Global(u16),
 }
 
 pub enum Op {
@@ -36,6 +42,9 @@ pub enum Op {
     Jump(i32),
     JumpIfFalse(i32),
     ReTest(u16),
+    Uninit(u16),
+    LoadGlobal(u16),
+    StoreGlobal(u16),
 }
 
 struct Compiler<'a> {
@@ -44,6 +53,7 @@ struct Compiler<'a> {
     scopes: Vec<Vec<usize>>,
     code: Vec<Op>,
     consts: Vec<Value>,
+    names: Vec<String>,
 }
 
 pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<Compiled, Fail> {
@@ -53,12 +63,17 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         scopes: vec![Vec::new()],
         code: Vec::new(),
         consts: Vec::new(),
+        names: Vec::new(),
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
     }
     for stmt in stmts {
         compiler.hoist(stmt)?;
+    }
+    let lexical = compiler.predeclare(stmts)?;
+    for slot in lexical {
+        compiler.code.push(Op::Uninit(slot as u16));
     }
     if stmts.is_empty() {
         compiler.emit_const(Value::Undef);
@@ -71,6 +86,7 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         code: compiler.code,
         consts: compiler.consts,
         slots: compiler.slots,
+        names: compiler.names,
     })
 }
 
@@ -113,18 +129,26 @@ impl<'a> Compiler<'a> {
             Stmt::Var { name, kind, init } => {
                 let slot = if *kind == Kind::Var {
                     self.ensure_var(name)?
+                } else if let Some(slot) = self.innermost(name) {
+                    slot
                 } else {
                     self.declare(name, *kind)?
                 };
-                if let Some(init) = init {
-                    self.expression(init)?;
+                if *kind == Kind::Var && init.is_none() {
+                    if keep {
+                        self.code.push(Op::Load(slot as u16));
+                    }
                 } else {
-                    self.emit_const(Value::Undef);
-                }
-                self.code.push(Op::Store(slot as u16));
-                self.code.push(Op::Pop);
-                if keep {
-                    self.emit_const(Value::Undef);
+                    if let Some(init) = init {
+                        self.expression(init)?;
+                    } else {
+                        self.emit_const(Value::Undef);
+                    }
+                    self.code.push(Op::Store(slot as u16));
+                    self.code.push(Op::Pop);
+                    if keep {
+                        self.emit_const(Value::Undef);
+                    }
                 }
             }
             Stmt::Expr(expr) => {
@@ -135,6 +159,10 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Block(items) => {
                 self.scopes.push(Vec::new());
+                let lexical = self.predeclare(items)?;
+                for slot in lexical {
+                    self.code.push(Op::Uninit(slot as u16));
+                }
                 if items.is_empty() && keep {
                     self.emit_const(Value::Undef);
                 }
@@ -218,10 +246,10 @@ impl<'a> Compiler<'a> {
             Expr::Bool(value) => self.emit_const(Value::Bool(*value)),
             Expr::Null => self.emit_const(Value::Null),
             Expr::Undef => self.emit_const(Value::Undef),
-            Expr::Ident(name) => {
-                let slot = self.resolve(name)?;
-                self.code.push(Op::Load(slot as u16));
-            }
+            Expr::Ident(name) => match self.locate(name)? {
+                Place::Slot(slot) => self.code.push(Op::Load(slot as u16)),
+                Place::Global(id) => self.code.push(Op::LoadGlobal(id)),
+            },
             Expr::Neg(inner) => {
                 self.expression(inner)?;
                 self.code.push(Op::Neg);
@@ -252,19 +280,29 @@ impl<'a> Compiler<'a> {
                 self.expression(right)?;
                 self.code.push(op.opcode());
             }
-            Expr::Assign(name, right) | Expr::AssignOp(_, name, right) => {
-                let slot = self.resolve(name)?;
-                if let Expr::AssignOp(op, _, _) = expr {
-                    self.code.push(Op::Load(slot as u16));
+            Expr::Assign(name, right) => match self.locate(name)? {
+                Place::Slot(slot) => {
                     self.expression(right)?;
-                    self.code.push(op.opcode());
-                } else {
-                    self.expression(right)?;
+                    self.code.push(Op::Store(slot as u16));
                 }
+                Place::Global(id) => {
+                    self.expression(right)?;
+                    self.code.push(Op::StoreGlobal(id));
+                }
+            },
+            Expr::AssignOp(op, name, right) => {
+                let Place::Slot(slot) = self.locate(name)? else {
+                    return Err(Fail::Unsupported);
+                };
+                self.code.push(Op::Load(slot as u16));
+                self.expression(right)?;
+                self.code.push(op.opcode());
                 self.code.push(Op::Store(slot as u16));
             }
             Expr::Update { name, inc, pre } => {
-                let slot = self.resolve(name)?;
+                let Place::Slot(slot) = self.locate(name)? else {
+                    return Err(Fail::Unsupported);
+                };
                 self.code.push(Op::Load(slot as u16));
                 if !pre {
                     self.code.push(Op::Dup);
@@ -329,20 +367,59 @@ impl<'a> Compiler<'a> {
         Ok(slot)
     }
 
-    fn resolve(&self, name: &str) -> Result<usize, Fail> {
+    fn predeclare(&mut self, stmts: &[Stmt]) -> Result<Vec<usize>, Fail> {
+        let mut slots = Vec::new();
+        for stmt in stmts {
+            let Stmt::Var { name, kind, .. } = stmt else {
+                continue;
+            };
+            if *kind == Kind::Var {
+                continue;
+            }
+            if stmts.iter().any(|item| {
+                matches!(item, Stmt::Var { name: other, kind: Kind::Var, .. } if other == name)
+            }) {
+                return Err(declared(name));
+            }
+            slots.push(self.declare(name, *kind)?);
+        }
+        Ok(slots)
+    }
+
+    fn locate(&mut self, name: &str) -> Result<Place, Fail> {
+        if let Some(slot) = self.find_name(name) {
+            if self.slots[slot].opaque {
+                return Err(Fail::Unsupported);
+            }
+            return Ok(Place::Slot(slot));
+        }
+        if self.names.len() > u16::MAX as usize {
+            return Err(Fail::Error("out of memory".to_string()));
+        }
+        let id = self.names.len() as u16;
+        self.names.push(name.to_string());
+        Ok(Place::Global(id))
+    }
+
+    fn find_name(&self, name: &str) -> Option<usize> {
         for scope in self.scopes.iter().rev() {
             for &slot in scope.iter().rev() {
                 if self.slots[slot].name == name {
-                    if self.slots[slot].opaque {
-                        return Err(Fail::Unsupported);
-                    }
-                    return Ok(slot);
+                    return Some(slot);
                 }
             }
         }
-        Err(Fail::Error(format!(
-            "ReferenceError: {name} is not defined"
-        )))
+        None
+    }
+
+    fn innermost(&self, name: &str) -> Option<usize> {
+        self.scopes.last().and_then(|scope| {
+            scope
+                .iter()
+                .rev()
+                .find(|slot| self.slots[**slot].name == name)
+                .copied()
+        })
     }
 
     fn lookup_script(&self, name: &str) -> Option<usize> {
