@@ -288,17 +288,46 @@ pub(crate) fn to_number_string(text: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return u64::from_str_radix(hex, 16)
-                .map(|value| value as f64)
-                .unwrap_or(f64::NAN);
-        }
+    let (sign, rest) = if let Some(rest) = trimmed.strip_prefix('+') {
+        (1.0, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('-') {
+        (-1.0, rest)
+    } else {
+        (1.0, trimmed)
+    };
+    if let Some(magnitude) = prefixed_integer(rest) {
+        return sign * magnitude;
     }
     trimmed.parse().unwrap_or(f64::NAN)
+}
+
+fn prefixed_integer(text: &str) -> Option<f64> {
+    let (radix, digits) =
+        if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, digits)
+        } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2, digits)
+        } else if let Some(digits) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (8, digits)
+        } else {
+            return None;
+        };
+    if digits.is_empty() {
+        return Some(f64::NAN);
+    }
+    let valid = match radix {
+        2 => digits.chars().all(|ch| ch == '0' || ch == '1'),
+        8 => digits.chars().all(|ch| matches!(ch, '0'..='7')),
+        _ => digits.chars().all(|ch| ch.is_ascii_hexdigit()),
+    };
+    if !valid {
+        return Some(f64::NAN);
+    }
+    Some(
+        u64::from_str_radix(digits, radix)
+            .map(|value| value as f64)
+            .unwrap_or(f64::NAN),
+    )
 }
 
 pub enum RelOp {

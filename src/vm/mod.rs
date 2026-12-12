@@ -131,6 +131,7 @@ impl Machine {
             }
         };
         let before = self.heap.swept;
+        let saved_cells = self.cells.clone();
         let executed = interp::run(self, &compiled, session);
         let value = match executed.value {
             Ok(value) => value,
@@ -141,8 +142,10 @@ impl Machine {
             Err(Fail::Unsupported) => {
                 // No host effect, so this compile's functions were not handed to
                 // JavaScript. Drop them or a later fallback fills the id cap.
+                // Restore cells too: a write to an existing closure ran before
+                // the unsupported operation, and QuickJS will run it again.
                 self.functions.truncate(mark);
-                self.cells.truncate(cell_mark);
+                self.cells.clone_from(&saved_cells);
                 return EvalResult::Unsupported;
             }
             Err(Fail::Error(text)) => {

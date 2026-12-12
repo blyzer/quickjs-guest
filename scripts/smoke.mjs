@@ -564,6 +564,21 @@ runC("delete Object.prototype.abc");
 if (literalObj.status !== 1 || literalObj.body !== '{"abc":42}' || literalEngine !== 1 || literalRes.body !== "0") {
   throw new Error(`own literal ${literalObj.status} ${literalObj.body} engine ${literalEngine} res ${literalRes.body}`);
 }
+const shadowed = finish("let u = 1; function base() { return u; } function outer(u) { function inner() { return u; } return inner(); } outer(9)", wasm.qg_eval);
+const shadowedEngine = wasm.qg_last_engine(id);
+if (shadowed.status !== 1 || shadowed.body !== "9" || shadowedEngine !== 2) {
+  throw new Error(`shadowed capture ${shadowed.status} ${shadowed.body} engine ${shadowedEngine}`);
+}
+finish("let k = 0; function inc() { return ++k; } function read() { return k; }", wasm.qg_eval);
+const replayedInc = finish("inc(); /1/.test(1)", wasm.qg_eval);
+const replayEngine = wasm.qg_last_engine(id);
+const readK = finish("read()", wasm.qg_eval);
+if (replayedInc.status !== 1 || replayEngine !== 2 || readK.status !== 1 || readK.body !== "1") {
+  throw new Error(`replayed cell ${replayedInc.status} ${replayedInc.body} engine ${replayEngine} read ${readK.status} ${readK.body}`);
+}
+if (run('2=="0b10"') !== "true" || run('"0b10"==2') !== "true" || run('8=="0o10"') !== "true" || run('"0o10"==8') !== "true" || run('2=="0b12"') !== "false" || run('"0o8"==8') !== "false" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("binary and octal equality");
+}
 const protoLit = finish("({__proto__: {a: 1}}).a", wasm.qg_eval);
 if (protoLit.status !== 1 || protoLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {
   throw new Error(`proto literal ${protoLit.status} ${protoLit.body} engine ${wasm.qg_last_engine(id)}`);

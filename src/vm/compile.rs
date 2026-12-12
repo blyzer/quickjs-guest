@@ -522,6 +522,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut captures = self.captures.clone();
+        captures.retain(|(name, _)| !self.slots.iter().any(|binding| binding.name == *name));
         for binding in &self.slots {
             if let Some(cell) = binding.cell {
                 if !captures.iter().any(|(item, _)| item == &binding.name) {
