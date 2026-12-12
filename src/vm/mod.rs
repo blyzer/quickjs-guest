@@ -88,7 +88,9 @@ impl Machine {
     }
 
     pub fn eval(&mut self, session: u32, source: &[u8]) -> EvalResult {
-        self.refresh(session);
+        if let Err(Fail::Error(text)) = self.refresh(session) {
+            return EvalResult::Error(text);
+        }
         let Ok(text) = std::str::from_utf8(source) else {
             return EvalResult::Unsupported;
         };
@@ -198,6 +200,23 @@ impl Machine {
         roots
     }
 
+    pub fn frame_opaque_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for frame in &self.frames {
+            for value in &frame.stack {
+                if let Value::Opaque(id) = value {
+                    ids.push(*id);
+                }
+            }
+            for binding in &frame.bindings {
+                if let Value::Opaque(id) = binding.value {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn opaque_ids(&self) -> Vec<u32> {
         self.bindings
             .iter()
@@ -206,6 +225,12 @@ impl Machine {
                 _ => None,
             })
             .collect()
+    }
+
+    pub fn function_name(&self, id: u16) -> Option<&str> {
+        self.functions
+            .get(id as usize)
+            .map(|func| func.name.as_str())
     }
 
     pub fn function_len(&self, id: u16) -> Option<i32> {
@@ -243,7 +268,7 @@ impl Machine {
         });
     }
 
-    fn refresh(&mut self, session: u32) {
+    fn refresh(&mut self, session: u32) -> Result<(), Fail> {
         for index in 0..self.bindings.len() {
             self.bindings[index].dirty = false;
             if !self.bindings[index].init {
@@ -270,15 +295,17 @@ impl Machine {
                     self.bindings[index].live = false;
                     self.bindings[index].opaque = false;
                 }
+                Err(error) => return Err(error),
                 Ok(crate::Sync::Set(value)) => {
                     self.bindings[index].value = value;
                     self.bindings[index].init = true;
                     self.bindings[index].opaque = false;
                     self.bindings[index].live = false;
                 }
-                Err(_) => {}
             }
         }
+        unsafe { crate::sweep_held(session) };
+        Ok(())
     }
 }
 

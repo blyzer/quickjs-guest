@@ -53,7 +53,10 @@ pub enum Op {
 /// A function body stored for the life of the session. Its id is the index in
 /// [`super::Machine`]'s function store, not a per-compilation index.
 pub struct Function {
+    pub name: String,
     pub param_count: usize,
+    /// Slot for each parameter. Duplicate sloppy-mode names share a slot.
+    pub param_slots: Vec<usize>,
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
     pub names: Vec<String>,
@@ -456,8 +459,10 @@ impl<'a> Compiler<'a> {
             parent.push(binding.value);
         }
         parent.extend_from_slice(&self.consts);
-        let func = compile_function(self.heap, self.store, params, body, &forbidden, &parent)?;
-        if self.store.len() > u16::MAX as usize {
+        let func = compile_function(
+            self.heap, self.store, name, params, body, &forbidden, &parent,
+        )?;
+        if self.store.len() >= i16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
         }
         let id = self.store.len() as u16;
@@ -496,6 +501,9 @@ impl<'a> Compiler<'a> {
             return Ok(Place::Slot(slot));
         }
         if self.lexical_names.iter().any(|item| item == name) {
+            return Err(Fail::Unsupported);
+        }
+        if self.in_function && name == "arguments" {
             return Err(Fail::Unsupported);
         }
         if self.names.len() > u16::MAX as usize {
@@ -601,6 +609,7 @@ impl Bin {
 fn compile_function(
     heap: &mut Heap,
     store: &mut Vec<Function>,
+    name: &str,
     params: &[String],
     body: &[Stmt],
     forbidden: &[String],
@@ -618,9 +627,20 @@ fn compile_function(
         lexical_names: forbidden.to_vec(),
         extra: parent.to_vec(),
     };
+    let mut param_slots = Vec::with_capacity(params.len());
     for param in params {
-        let slot = compiler.declare(param, Kind::Var)?;
-        compiler.slots[slot].init = true;
+        let slot = if let Some(existing) = compiler
+            .slots
+            .iter()
+            .position(|binding| binding.name == *param)
+        {
+            existing
+        } else {
+            let slot = compiler.declare(param, Kind::Var)?;
+            compiler.slots[slot].init = true;
+            slot
+        };
+        param_slots.push(slot);
     }
     for stmt in body {
         compiler.hoist(stmt)?;
@@ -634,7 +654,9 @@ fn compile_function(
         compiler.statement(stmt, false)?;
     }
     Ok(Function {
+        name: name.to_string(),
         param_count: params.len(),
+        param_slots,
         code: compiler.code,
         consts: compiler.consts,
         names: compiler.names,

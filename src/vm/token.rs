@@ -68,7 +68,6 @@ impl<'a> Lexer<'a> {
 
     pub fn next(&mut self, regex_ok: bool) -> Result<Tok, LexFail> {
         self.skip()?;
-        self.newline = self.saw_line();
         let Some(ch) = self.peek_char() else {
             return Ok(Tok::End);
         };
@@ -323,10 +322,6 @@ impl<'a> Lexer<'a> {
                 _ => return Ok(()),
             }
         }
-    }
-
-    fn saw_line(&self) -> bool {
-        self.newline
     }
 
     fn peek_char(&self) -> Option<char> {

@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
     fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
+    fn fg_throw_named(ctx: *mut JsContext, name: *const c_char, msg: *const c_char) -> u64;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
     fn JS_FreeRuntime(rt: *mut JsRuntime);
@@ -84,6 +85,10 @@ unsafe extern "C" {
     fn JS_FreeCString(ctx: *mut JsContext, ptr: *const c_char);
     fn JS_GetGlobalObject(ctx: *mut JsContext) -> u64;
     fn JS_GetPropertyStr(ctx: *mut JsContext, this_obj: u64, prop: *const c_char) -> u64;
+    fn JS_GetProperty(ctx: *mut JsContext, this_obj: u64, prop: u32) -> u64;
+    fn JS_ValueToAtom(ctx: *mut JsContext, val: u64) -> u32;
+    fn JS_FreeAtom(ctx: *mut JsContext, atom: u32);
+    fn JS_IsInstanceOf(ctx: *mut JsContext, val: u64, obj: u64) -> i32;
     fn JS_SetPropertyStr(ctx: *mut JsContext, this_obj: u64, prop: *const c_char, val: u64) -> i32;
     fn JS_NewCFunction2(
         ctx: *mut JsContext,
@@ -223,8 +228,6 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
             return Err(vm::Fail::Unsupported);
         }
         HostPrim::Num(number)
-    } else if let Some(id) = fun_id(session, ctx, value) {
-        HostPrim::Fun(id)
     } else if fg_is_string(value) != 0 {
         let mut len = 0;
         let ptr = JS_ToCStringLen2(ctx, &mut len, value, 0);
@@ -236,6 +239,8 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
         let owned = String::from_utf8_lossy(text).into_owned();
         JS_FreeCString(ctx, ptr);
         HostPrim::Str(owned)
+    } else if let Some(id) = fun_id(session, ctx, value) {
+        HostPrim::Fun(id)
     } else {
         return Ok(HostPrim::Object(value));
     };
@@ -261,6 +266,14 @@ pub(crate) unsafe fn sync_global(
     match kind {
         2 => Ok(Sync::Accessor),
         1 => adopt(session, ctx, owned, current),
+        -1 => {
+            let text = take_exception_text(ctx);
+            Err(vm::Fail::Error(if text.is_empty() {
+                "TypeError".to_string()
+            } else {
+                text
+            }))
+        }
         _ => Ok(Sync::Keep),
     }
 }
@@ -319,11 +332,7 @@ pub(crate) enum JsPrim {
 
 /// Ordinary `ToPrimitive`. `string_hint` tries `toString` before `valueOf`.
 /// Addition and numeric comparison use the default order, `valueOf` first.
-pub(crate) unsafe fn to_primitive(
-    session_id: u32,
-    id: u32,
-    string_hint: bool,
-) -> Result<JsPrim, vm::Fail> {
+pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<JsPrim, vm::Fail> {
     let session = raw_session(session_id);
     if session.is_null() {
         return Err(vm::Fail::Error("session is gone".to_string()));
@@ -336,7 +345,11 @@ pub(crate) unsafe fn to_primitive(
     if object == 0 {
         return Err(vm::Fail::Unsupported);
     }
-    let names: [&str; 2] = if string_hint {
+    if let Some(prim) = symbol_primitive(ctx, object, hint)? {
+        return Ok(prim);
+    }
+    let string_first = hint == 2 || (hint == 0 && is_date(ctx, object));
+    let names: [&str; 2] = if string_first {
         ["toString", "valueOf"]
     } else {
         ["valueOf", "toString"]
@@ -367,6 +380,68 @@ pub(crate) unsafe fn to_primitive(
     Err(vm::Fail::Error(
         "TypeError: Cannot convert object to primitive value".to_string(),
     ))
+}
+
+unsafe fn symbol_primitive(
+    ctx: *mut JsContext,
+    object: u64,
+    hint: u8,
+) -> Result<Option<JsPrim>, vm::Fail> {
+    let global = JS_GetGlobalObject(ctx);
+    let symbol = JS_GetPropertyStr(ctx, global, c"Symbol".as_ptr());
+    let key = JS_GetPropertyStr(ctx, symbol, c"toPrimitive".as_ptr());
+    JS_FreeValue(ctx, symbol);
+    JS_FreeValue(ctx, global);
+    if fg_is_exception(key) != 0 {
+        JS_FreeValue(ctx, key);
+        return Err(vm::Fail::Error(take_exception_text(ctx)));
+    }
+    let atom = JS_ValueToAtom(ctx, key);
+    JS_FreeValue(ctx, key);
+    if atom == 0 {
+        return Ok(None);
+    }
+    let method = JS_GetProperty(ctx, object, atom);
+    JS_FreeAtom(ctx, atom);
+    if fg_is_exception(method) != 0 {
+        JS_FreeValue(ctx, method);
+        return Err(vm::Fail::Error(take_exception_text(ctx)));
+    }
+    if fg_is_callable(ctx, method) == 0 {
+        JS_FreeValue(ctx, method);
+        return Ok(None);
+    }
+    let hint_text = match hint {
+        2 => c"string",
+        1 => c"number",
+        _ => c"default",
+    };
+    let hint_js = JS_NewStringLen(ctx, hint_text.as_ptr(), hint_text.to_bytes().len());
+    let mut argv = [hint_js];
+    let result = JS_Call(ctx, method, object, 1, argv.as_mut_ptr());
+    JS_FreeValue(ctx, method);
+    JS_FreeValue(ctx, hint_js);
+    if fg_is_exception(result) != 0 {
+        JS_FreeValue(ctx, result);
+        return Err(vm::Fail::Error(take_exception_text(ctx)));
+    }
+    if let Some(prim) = js_prim(ctx, result) {
+        JS_FreeValue(ctx, result);
+        return Ok(Some(prim));
+    }
+    JS_FreeValue(ctx, result);
+    Err(vm::Fail::Error(
+        "TypeError: Cannot convert object to primitive value".to_string(),
+    ))
+}
+
+unsafe fn is_date(ctx: *mut JsContext, object: u64) -> bool {
+    let global = JS_GetGlobalObject(ctx);
+    let date = JS_GetPropertyStr(ctx, global, c"Date".as_ptr());
+    JS_FreeValue(ctx, global);
+    let hit = JS_IsInstanceOf(ctx, object, date) != 0;
+    JS_FreeValue(ctx, date);
+    hit
 }
 
 unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
@@ -511,7 +586,11 @@ unsafe fn cached_fun(session: *mut Session, id: u16, name: &str) -> u64 {
         let machine = &(*session).machine;
         machine.function_len(id).unwrap_or(0)
     };
-    let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
+    let declared = {
+        let machine = &(*session).machine;
+        machine.function_name(id).unwrap_or(name).to_string()
+    };
+    let c_name = CString::new(declared).unwrap_or_else(|_| c"function".into());
     let fun = fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
     let kept = JS_DupValue(ctx, fun);
     {
@@ -525,6 +604,9 @@ unsafe fn cached_fun(session: *mut Session, id: u16, name: &str) -> u64 {
 }
 
 unsafe fn fun_id(session: *mut Session, ctx: *mut JsContext, value: u64) -> Option<u16> {
+    if fg_is_callable(ctx, value) == 0 {
+        return None;
+    }
     let table = &(*session).fun_js;
     for (index, &held) in table.iter().enumerate() {
         if held != 0 && (held == value || fg_same(ctx, held, value) != 0) {
@@ -552,6 +634,13 @@ unsafe fn hold_js(session: *mut Session, value: u64) -> u32 {
     (table.len() - 1) as u32
 }
 
+pub(crate) unsafe fn sweep_held(session_id: u32) {
+    let session = raw_session(session_id);
+    if !session.is_null() {
+        release_unbound(session);
+    }
+}
+
 unsafe fn release_unbound(session: *mut Session) {
     let ctx = (*session).ctx;
     let held_len = {
@@ -568,6 +657,15 @@ unsafe fn release_unbound(session: *mut Session) {
             *slot = true;
         }
     }
+    let frame_ids = {
+        let machine = &(*session).machine;
+        machine.frame_opaque_ids()
+    };
+    for id in frame_ids {
+        if let Some(slot) = live.get_mut(id as usize) {
+            *slot = true;
+        }
+    }
     let table = &mut (*session).js_held;
     for (index, slot) in table.iter_mut().enumerate() {
         if *slot != 0 && !live[index] {
@@ -575,6 +673,102 @@ unsafe fn release_unbound(session: *mut Session) {
             *slot = 0;
         }
     }
+}
+
+unsafe fn throw_named(ctx: *mut JsContext, text: &str) -> u64 {
+    let (name, message) = if let Some(message) = text.strip_prefix("ReferenceError: ") {
+        ("ReferenceError", message)
+    } else if let Some(message) = text.strip_prefix("SyntaxError: ") {
+        ("SyntaxError", message)
+    } else if let Some(message) = text.strip_prefix("RangeError: ") {
+        ("RangeError", message)
+    } else if let Some(message) = text.strip_prefix("TypeError: ") {
+        ("TypeError", message)
+    } else {
+        ("TypeError", text)
+    };
+    let c_name = CString::new(name).unwrap_or_else(|_| c"TypeError".into());
+    let c_message = CString::new(message).unwrap_or_else(|_| c"error".into());
+    fg_throw_named(ctx, c_name.as_ptr(), c_message.as_ptr())
+}
+
+pub(crate) unsafe fn call_opaque(
+    session_id: u32,
+    callee: u32,
+    args: &[vm::Value],
+) -> Result<vm::Value, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let func = {
+        let table = &(*session).js_held;
+        table.get(callee as usize).copied().unwrap_or(0)
+    };
+    if func == 0 || fg_is_callable(ctx, func) == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    let func = JS_DupValue(ctx, func);
+    let mut argv = Vec::with_capacity(args.len());
+    for arg in args {
+        argv.push(value_to_js(session, "function", *arg, None));
+    }
+    let result = if argv.is_empty() {
+        JS_Call(ctx, func, fg_undefined(), 0, std::ptr::null_mut())
+    } else {
+        JS_Call(
+            ctx,
+            func,
+            fg_undefined(),
+            argv.len() as i32,
+            argv.as_mut_ptr(),
+        )
+    };
+    JS_FreeValue(ctx, func);
+    for arg in argv {
+        JS_FreeValue(ctx, arg);
+    }
+    if fg_is_exception(result) != 0 {
+        JS_FreeValue(ctx, result);
+        return Err(vm::Fail::Error(take_exception_text(ctx)));
+    }
+    if let Some(prim) = js_prim(ctx, result) {
+        JS_FreeValue(ctx, result);
+        return prim_to_value(session, prim);
+    }
+    if let Some(id) = fun_id(session, ctx, result) {
+        JS_FreeValue(ctx, result);
+        return Ok(vm::Value::Fun(id));
+    }
+    Ok(vm::Value::Opaque(hold_js(session, result)))
+}
+
+unsafe fn prim_to_value(session: *mut Session, prim: JsPrim) -> Result<vm::Value, vm::Fail> {
+    Ok(match prim {
+        JsPrim::Undef => vm::Value::Undef,
+        JsPrim::Null => vm::Value::Null,
+        JsPrim::Bool(bit) => vm::Value::Bool(bit),
+        JsPrim::Num(number) => vm::Value::Num(number),
+        JsPrim::Str(text) => {
+            let machine = &mut (*session).machine;
+            machine
+                .alloc_text(text, &[])
+                .map_err(|_| vm::Fail::Error("out of memory".to_string()))?
+        }
+    })
+}
+
+pub(crate) unsafe fn number_text(session_id: u32, number: f64) -> String {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return "NaN".to_string();
+    }
+    let ctx = (*session).ctx;
+    let value = fg_float64(ctx, number);
+    let text = js_to_string(ctx, value);
+    JS_FreeValue(ctx, value);
+    text
 }
 
 #[unsafe(no_mangle)]
@@ -610,10 +804,7 @@ pub unsafe extern "C" fn fg_rust_fun(
             release_unbound(session);
             js
         }
-        Err(vm::Fail::Error(text)) => {
-            let msg = CString::new(text).unwrap_or_else(|_| c"error".into());
-            fg_throw_type(ctx, msg.as_ptr())
-        }
+        Err(vm::Fail::Error(text)) => throw_named(ctx, &text),
         Err(vm::Fail::Unsupported) => fg_throw_type(ctx, c"unsupported".as_ptr()),
     }
 }

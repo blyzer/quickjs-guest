@@ -376,6 +376,45 @@ const order = finish('var order = ""; globalThis.sub({ valueOf() { order += "L";
 if (convDef.status !== 1 || plusArr.body !== '"31"' || lessArr.body !== "true" || order.body !== '"LR"') {
   throw new Error(`coercion plus ${plusArr.body} less ${lessArr.body} order ${order.body}`);
 }
+const bumpDef = finish("function bump() { return 1; }", wasm.qg_eval);
+const bumpArm = finish("globalThis.calls = 0; globalThis.val = { valueOf() { calls++; bump(); return 1 } }; 0", wasm.qg_eval_c);
+const bumpReplay = finish("val * 2; /1/.test(1)", wasm.qg_eval);
+const bumpCalls = finish("globalThis.calls", wasm.qg_eval_c);
+if (bumpDef.status !== 1 || bumpArm.status !== 1 || bumpCalls.body !== "1") {
+  throw new Error(`re-entered valueOf replayed ${bumpCalls.body} status ${bumpReplay.status} ${bumpReplay.body}`);
+}
+const deep = finish("function rec() { return rec(); } rec()", wasm.qg_eval);
+if (deep.status === 1 || !deep.body.includes("RangeError")) {
+  throw new Error(`recursion ${deep.status} ${deep.body}`);
+}
+const catDef = finish("function cat(x) { return x + ''; }", wasm.qg_eval);
+const bigNum = finish("globalThis.cat({ valueOf() { return 1e21; } })", wasm.qg_eval_c);
+const tinyNum = finish("globalThis.cat({ valueOf() { return 1e-7; } })", wasm.qg_eval_c);
+const negZero = finish("globalThis.cat({ valueOf() { return -0; } })", wasm.qg_eval_c);
+if (catDef.status !== 1 || bigNum.body !== '"1e+21"' || tinyNum.body !== '"1e-7"' || negZero.body !== '"0"') {
+  throw new Error(`number text ${bigNum.body} ${tinyNum.body} ${negZero.body}`);
+}
+const applyDef = finish("function apply(g, x) { return g(x); }", wasm.qg_eval);
+const applied = finish("globalThis.apply(function (n) { return n + 1; }, 1)", wasm.qg_eval_c);
+if (applyDef.status !== 1 || applied.status !== 1 || applied.body !== "2") {
+  throw new Error(`opaque callee ${applied.status} ${applied.body}`);
+}
+const missDef = finish("function missing() { return noSuchName; }", wasm.qg_eval);
+const missed = finish("globalThis.missing()", wasm.qg_eval_c);
+if (missDef.status !== 1 || missed.status === 1 || !missed.body.includes("ReferenceError") || missed.body.includes("TypeError")) {
+  throw new Error(`error class ${missed.status} ${missed.body}`);
+}
+if (run("function argsLen() { return arguments.length; } argsLen(1, 2, 3)") !== "3" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("arguments did not fall back");
+}
+if (run("function last(a, a) { return a; } last(1, 2)") !== "2" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("duplicate parameter");
+}
+const symDef = finish("function plusSym(x) { return x + 1; }", wasm.qg_eval);
+const symCall = finish("globalThis.plusSym({ [Symbol.toPrimitive]() { return 'z'; } })", wasm.qg_eval_c);
+if (symDef.status !== 1 || symCall.status !== 1 || symCall.body !== '"z1"') {
+  throw new Error(`toPrimitive ${symCall.status} ${symCall.body}`);
+}
 const mulDef = finish("function mul(a) { return a * 2; }", wasm.qg_eval);
 const mulCall = finish("globalThis.mul([3])", wasm.qg_eval_c);
 if (mulDef.status !== 1 || mulCall.status !== 1 || mulCall.body !== "6") {

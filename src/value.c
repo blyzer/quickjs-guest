@@ -1,5 +1,7 @@
 #include "quickjs.h"
 
+#include <string.h>
+
 JSValue fg_undefined(void) { return JS_UNDEFINED; }
 
 JSValue fg_null(void) { return JS_NULL; }
@@ -61,6 +63,16 @@ int fg_own_kind(JSContext *ctx, JSValue obj, const char *name, JSValue *out) {
 }
 
 JSValue fg_throw_type(JSContext *ctx, const char *msg) {
+    return JS_ThrowTypeError(ctx, "%s", msg);
+}
+
+JSValue fg_throw_named(JSContext *ctx, const char *name, const char *msg) {
+    if (strcmp(name, "ReferenceError") == 0)
+        return JS_ThrowReferenceError(ctx, "%s", msg);
+    if (strcmp(name, "SyntaxError") == 0)
+        return JS_ThrowSyntaxError(ctx, "%s", msg);
+    if (strcmp(name, "RangeError") == 0)
+        return JS_ThrowRangeError(ctx, "%s", msg);
     return JS_ThrowTypeError(ctx, "%s", msg);
 }
 

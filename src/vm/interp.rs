@@ -34,8 +34,9 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
 }
 
 pub fn call(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
-    machine.budget.steps = 0;
-    machine.budget.effects = false;
+    if machine.frames.is_empty() {
+        machine.budget.steps = 0;
+    }
     invoke(machine, session, id, args)
 }
 
@@ -43,11 +44,19 @@ fn invoke(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Resul
     let Some(func) = machine.functions.get(id as usize) else {
         return Err(Fail::Unsupported);
     };
-    let param_count = func.param_count;
+    if machine.frames.len() >= MAX_FRAMES {
+        return Err(Fail::Error(
+            "RangeError: Maximum call stack size exceeded".to_string(),
+        ));
+    }
+    let param_slots = func.param_slots.clone();
     let mut bindings = func.slots.clone();
-    for (index, arg) in args.iter().enumerate().take(param_count) {
-        bindings[index].value = *arg;
-        bindings[index].init = true;
+    for (index, arg) in args.iter().enumerate().take(param_slots.len()) {
+        let slot = param_slots[index];
+        if let Some(binding) = bindings.get_mut(slot) {
+            binding.value = *arg;
+            binding.init = true;
+        }
     }
     machine.frames.push(Frame {
         stack: Vec::new(),
@@ -58,6 +67,8 @@ fn invoke(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Resul
     machine.frames.pop();
     value
 }
+
+const MAX_FRAMES: usize = 1024;
 
 enum Source<'a> {
     Script(&'a Compiled),
@@ -236,6 +247,11 @@ fn drive(
                     Value::Fun(id) => invoke(machine, session, id, &args)?,
                     Value::Host(HostFn::Sync) => host_sync(machine, session, &args)?,
                     Value::Host(HostFn::Print) => host_print(machine, session, &args)?,
+                    Value::Opaque(id) => {
+                        let value = unsafe { crate::call_opaque(session, id, &args) }?;
+                        machine.budget.effects = true;
+                        value
+                    }
                     _ => return Err(Fail::Unsupported),
                 };
                 machine.frames[index].stack.push(value);
@@ -323,12 +339,17 @@ fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result
             number(machine, session, left)? + number(machine, session, right)?,
         ));
     }
-    machine.budget.effects = true;
-    let left_p = primitive(machine, session, left, false)?;
-    let right_p = primitive(machine, session, right, false)?;
+    let left_p = primitive(machine, session, left, 0)?;
+    if matches!(left, Value::Opaque(_)) {
+        machine.budget.effects = true;
+    }
+    let right_p = primitive(machine, session, right, 0)?;
+    if matches!(right, Value::Opaque(_)) {
+        machine.budget.effects = true;
+    }
     if matches!(left_p, crate::JsPrim::Str(_)) || matches!(right_p, crate::JsPrim::Str(_)) {
-        let mut text = prim_text(&left_p);
-        text.push_str(&prim_text(&right_p));
+        let mut text = prim_text(session, &left_p);
+        text.push_str(&prim_text(session, &right_p));
         return machine
             .alloc_text(text, &[])
             .map_err(|_| Fail::Error("out of memory".to_string()));
@@ -340,10 +361,10 @@ fn primitive(
     machine: &Machine,
     session: u32,
     value: Value,
-    string_hint: bool,
+    hint: u8,
 ) -> Result<crate::JsPrim, Fail> {
     match value {
-        Value::Opaque(id) => unsafe { crate::to_primitive(session, id, string_hint) },
+        Value::Opaque(id) => unsafe { crate::to_primitive(session, id, hint) },
         Value::Undef => Ok(crate::JsPrim::Undef),
         Value::Null => Ok(crate::JsPrim::Null),
         Value::Bool(bit) => Ok(crate::JsPrim::Bool(bit)),
@@ -353,10 +374,10 @@ fn primitive(
     }
 }
 
-fn prim_text(value: &crate::JsPrim) -> String {
+fn prim_text(session: u32, value: &crate::JsPrim) -> String {
     match value {
         crate::JsPrim::Str(text) => text.clone(),
-        crate::JsPrim::Num(number) => display_number(*number),
+        crate::JsPrim::Num(number) => unsafe { crate::number_text(session, *number) },
         crate::JsPrim::Bool(bit) => {
             if *bit {
                 "true".to_string()
@@ -367,24 +388,6 @@ fn prim_text(value: &crate::JsPrim) -> String {
         crate::JsPrim::Null => "null".to_string(),
         crate::JsPrim::Undef => "undefined".to_string(),
     }
-}
-
-fn display_number(number: f64) -> String {
-    if number.is_nan() {
-        return "NaN".to_string();
-    }
-    if number.is_infinite() {
-        return if number.is_sign_negative() {
-            "-Infinity".to_string()
-        } else {
-            "Infinity".to_string()
-        };
-    }
-    let text = format!("{number}");
-    if text.contains(['e', 'E']) {
-        return text;
-    }
-    text
 }
 
 fn prim_number(value: &crate::JsPrim) -> f64 {
@@ -405,8 +408,9 @@ fn prim_number(value: &crate::JsPrim) -> f64 {
 
 fn number(machine: &mut Machine, session: u32, value: Value) -> Result<f64, Fail> {
     if let Value::Opaque(id) = value {
+        let number = unsafe { crate::opaque_to_number(session, id) }?;
         machine.budget.effects = true;
-        return unsafe { crate::opaque_to_number(session, id) };
+        return Ok(number);
     }
     Ok(to_number(&machine.heap, value))
 }
@@ -431,9 +435,14 @@ fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
     let bit = if matches!(left, Value::Opaque(_)) || matches!(right, Value::Opaque(_)) {
-        machine.budget.effects = true;
-        let left_p = primitive(machine, session, left, false)?;
-        let right_p = primitive(machine, session, right, false)?;
+        let left_p = primitive(machine, session, left, 1)?;
+        if matches!(left, Value::Opaque(_)) {
+            machine.budget.effects = true;
+        }
+        let right_p = primitive(machine, session, right, 1)?;
+        if matches!(right, Value::Opaque(_)) {
+            machine.budget.effects = true;
+        }
         match (&left_p, &right_p) {
             (crate::JsPrim::Str(left_text), crate::JsPrim::Str(right_text)) => {
                 let order = cmp_text(left_text, right_text);
