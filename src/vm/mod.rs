@@ -109,12 +109,14 @@ impl Machine {
         };
         let mark = self.functions.len();
         let cell_mark = self.cells.len();
+        let live_cells: Vec<Value> = self.cells.iter().filter_map(|cell| cell.value).collect();
         let compiled = match compile::compile(
             &stmts,
             &mut self.heap,
             &self.bindings,
             &mut self.functions,
             cell_mark,
+            &live_cells,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {

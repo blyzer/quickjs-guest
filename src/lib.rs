@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn fg_throw_named(ctx: *mut JsContext, name: *const c_char, msg: *const c_char) -> u64;
     fn fg_assign_kind(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_set_sloppy(ctx: *mut JsContext, obj: u64, name: *const c_char, val: u64) -> i32;
+    fn fg_define_data(ctx: *mut JsContext, obj: u64, name: *const c_char, val: u64) -> i32;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
     fn JS_FreeRuntime(rt: *mut JsRuntime);
@@ -517,6 +518,32 @@ pub(crate) unsafe fn new_object(session_id: u32) -> Result<vm::Value, vm::Fail> 
         return Err(capture_thrown(session, ctx));
     }
     Ok(vm::Value::Opaque(hold_js(session, object)))
+}
+
+pub(crate) unsafe fn define_own(
+    session_id: u32,
+    base: vm::Value,
+    name: &str,
+    value: vm::Value,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let object = materialize(session, base);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let js = materialize(session, value);
+    let defined = fg_define_data(ctx, object, c_name.as_ptr(), js);
+    JS_FreeValue(ctx, object);
+    if defined < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(())
 }
 
 pub(crate) unsafe fn hold_owned(session_id: u32, value: u64) -> u32 {

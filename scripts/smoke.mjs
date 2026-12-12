@@ -539,6 +539,35 @@ const beforeShadowCall = hostCalls;
 if (run("function hostCall() { return 4; } hostCall()") !== "4" || hostCalls !== beforeShadowCall) {
   throw new Error("hostCall shadow called the host");
 }
+const captured = finish('let txt = "keep"; function getTxt() { return txt; } getTxt()', wasm.qg_eval);
+const capturedEngine = wasm.qg_last_engine(id);
+finish('"other"', wasm.qg_eval);
+const capturedAgain = finish("getTxt()", wasm.qg_eval);
+if (captured.status !== 1 || captured.body !== '"keep"' || capturedEngine !== 1 || capturedAgain.status !== 1 || capturedAgain.body !== '"keep"') {
+  throw new Error(`closure string ${captured.status} ${captured.body} then ${capturedAgain.status} ${capturedAgain.body} engine ${capturedEngine}`);
+}
+runC("var calls = 0; var eqObj = { valueOf() { calls++; return null; } }; 0");
+const nullEq = finish("eqObj==null", wasm.qg_eval);
+const nullEqEngine = wasm.qg_last_engine(id);
+const nullRev = finish("null==eqObj", wasm.qg_eval);
+const undefNe = finish("eqObj!=undefined", wasm.qg_eval);
+const undefRev = finish("undefined!=eqObj", wasm.qg_eval);
+const eqCalls = finish("calls", wasm.qg_eval_c);
+if (nullEq.body !== "false" || nullRev.body !== "false" || undefNe.body !== "true" || undefRev.body !== "true" || nullEqEngine !== 1 || eqCalls.body !== "0") {
+  throw new Error(`nullish equality ${nullEq.body} ${nullRev.body} ${undefNe.body} ${undefRev.body} calls ${eqCalls.body} engine ${nullEqEngine}`);
+}
+runC("var res = 0; Object.defineProperty(Object.prototype, 'abc', { set(v) { res = v }, configurable: true }); 0");
+const literalObj = finish("var made = {abc: 42}; made", wasm.qg_eval);
+const literalEngine = wasm.qg_last_engine(id);
+const literalRes = finish("res", wasm.qg_eval_c);
+runC("delete Object.prototype.abc");
+if (literalObj.status !== 1 || literalObj.body !== '{"abc":42}' || literalEngine !== 1 || literalRes.body !== "0") {
+  throw new Error(`own literal ${literalObj.status} ${literalObj.body} engine ${literalEngine} res ${literalRes.body}`);
+}
+const protoLit = finish("({__proto__: {a: 1}}).a", wasm.qg_eval);
+if (protoLit.status !== 1 || protoLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`proto literal ${protoLit.status} ${protoLit.body} engine ${wasm.qg_last_engine(id)}`);
+}
 const hijack = finish("Date[Symbol.hasInstance] = function () { return false }; globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
 if (hijack.status !== 1 || hijack.body !== dateJs.body) {
   throw new Error(`date class ${hijack.status} ${hijack.body} vs ${dateJs.body}`);

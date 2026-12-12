@@ -263,7 +263,7 @@ fn drive(
                 let name = name_at(machine, &source, slot)?;
                 let value = pop(machine, index)?;
                 let base = pop(machine, index)?;
-                member_set(machine, session, base, &name, value)?;
+                unsafe { crate::define_own(session, base, &name, value) }?;
             }
             Op::LoadCell(id) => {
                 let cell = *machine.cells.get(id as usize).ok_or_else(oom)?;
@@ -541,7 +541,7 @@ fn loose_equal(
                 right = Value::Num(if bit { 1.0 } else { 0.0 });
             }
             (Value::Opaque(id), other) | (other, Value::Opaque(id))
-                if is_loose_primitive(other) =>
+                if matches!(other, Value::Num(_) | Value::Str(_)) =>
             {
                 let converted = primitive(machine, session, Value::Opaque(id), 1)?;
                 machine.budget.effects = true;
@@ -558,13 +558,6 @@ fn loose_equal(
             _ => return Ok(false),
         }
     }
-}
-
-fn is_loose_primitive(value: Value) -> bool {
-    matches!(
-        value,
-        Value::Undef | Value::Null | Value::Bool(_) | Value::Num(_) | Value::Str(_)
-    )
 }
 
 fn loose_prim(machine: &mut Machine, value: &crate::JsPrim) -> Result<Value, Fail> {

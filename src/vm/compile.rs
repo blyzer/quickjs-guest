@@ -98,6 +98,7 @@ pub fn compile(
     existing: &[Binding],
     store: &mut Vec<Function>,
     cell_base: usize,
+    live_cells: &[Value],
 ) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -109,7 +110,7 @@ pub fn compile(
         store,
         in_function: false,
         lexical_names: Vec::new(),
-        extra: Vec::new(),
+        extra: live_cells.to_vec(),
         captures: Vec::new(),
         cell_base,
         pending_cells: Vec::new(),
@@ -388,6 +389,9 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Object(props) => {
+                if props.iter().any(|(key, _)| key == "__proto__") {
+                    return Err(Fail::Unsupported);
+                }
                 self.code.push(Op::NewObject);
                 for (key, value) in props {
                     self.code.push(Op::Dup);
