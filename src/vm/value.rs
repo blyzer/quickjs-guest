@@ -43,6 +43,9 @@ pub struct Binding {
     pub opaque: bool,
     /// This evaluation wrote the binding. Only written bindings are published.
     pub dirty: bool,
+    /// The cached value is an accessor. Read it from QuickJS when the program
+    /// evaluates the name, not while refreshing other globals.
+    pub live: bool,
 }
 
 struct Slot {

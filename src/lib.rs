@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
+    fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
@@ -176,6 +177,15 @@ pub(crate) enum HostPrim {
     Num(f64),
     Str(String),
     Fun(u16),
+    /// An owned QuickJS value that is not a primitive or a Rust function.
+    Object(u64),
+}
+
+pub(crate) enum Sync {
+    Keep,
+    Accessor,
+    Set(vm::Value),
+    Text(String),
 }
 
 pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPrim, vm::Fail> {
@@ -226,11 +236,102 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
         JS_FreeCString(ctx, ptr);
         HostPrim::Str(owned)
     } else {
-        JS_FreeValue(ctx, value);
-        return Err(vm::Fail::Unsupported);
+        return Ok(HostPrim::Object(value));
     };
     JS_FreeValue(ctx, value);
     Ok(prim)
+}
+
+pub(crate) unsafe fn sync_global(
+    session_id: u32,
+    name: &str,
+    current: vm::Value,
+) -> Result<Sync, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let mut owned = 0u64;
+    let kind = fg_own_kind(ctx, global, c_name.as_ptr(), &mut owned);
+    JS_FreeValue(ctx, global);
+    match kind {
+        2 => Ok(Sync::Accessor),
+        1 => adopt(session, ctx, owned, current),
+        _ => Ok(Sync::Keep),
+    }
+}
+
+unsafe fn adopt(
+    session: *mut Session,
+    ctx: *mut JsContext,
+    value: u64,
+    current: vm::Value,
+) -> Result<Sync, vm::Fail> {
+    if fg_is_undefined(value) != 0 {
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Set(vm::Value::Undef));
+    }
+    if fg_is_null(value) != 0 {
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Set(vm::Value::Null));
+    }
+    if fg_is_bool(value) != 0 {
+        let bit = fg_to_bool(ctx, value) != 0;
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Set(vm::Value::Bool(bit)));
+    }
+    if fg_is_number(value) != 0 {
+        let mut number = 0.0;
+        if fg_to_float64(ctx, &mut number, value) != 0 {
+            JS_FreeValue(ctx, value);
+            return Err(vm::Fail::Unsupported);
+        }
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Set(vm::Value::Num(number)));
+    }
+    if let Some(id) = fun_id(session, ctx, value) {
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Set(vm::Value::Fun(id)));
+    }
+    if fg_is_string(value) != 0 {
+        let text = js_to_string(ctx, value);
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Text(text));
+    }
+    if matches!(current, vm::Value::Host(_)) {
+        JS_FreeValue(ctx, value);
+        return Ok(Sync::Keep);
+    }
+    Ok(Sync::Set(vm::Value::Opaque(hold_js(session, value))))
+}
+
+pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if held == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    let mut number = 0.0;
+    if fg_to_float64(ctx, &mut number, held) != 0 {
+        let text = take_exception_text(ctx);
+        return Err(vm::Fail::Error(text));
+    }
+    Ok(number)
+}
+
+pub(crate) unsafe fn hold_owned(session_id: u32, value: u64) -> u32 {
+    let session = raw_session(session_id);
+    hold_js(session, value)
 }
 
 pub(crate) unsafe fn store_global(
@@ -292,7 +393,10 @@ unsafe fn value_to_js(
         return cached_fun(session, id, name);
     }
     if let vm::Value::Opaque(id) = value {
-        let held = *(*session).js_held.get(id as usize).unwrap_or(&0);
+        let held = {
+            let table = &(*session).js_held;
+            table.get(id as usize).copied().unwrap_or(0)
+        };
         if held == 0 {
             return fg_undefined();
         }
@@ -311,25 +415,34 @@ unsafe fn value_to_js(
 
 unsafe fn cached_fun(session: *mut Session, id: u16, name: &str) -> u64 {
     let ctx = (*session).ctx;
-    if let Some(&held) = (*session).fun_js.get(id as usize) {
-        if held != 0 {
-            return JS_DupValue(ctx, held);
-        }
+    let slot = id as usize;
+    let existing = {
+        let table = &(*session).fun_js;
+        table.get(slot).copied().unwrap_or(0)
+    };
+    if existing != 0 {
+        return JS_DupValue(ctx, existing);
     }
-    let len = (*session).machine.function_len(id).unwrap_or(0);
+    let len = {
+        let machine = &(*session).machine;
+        machine.function_len(id).unwrap_or(0)
+    };
     let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
     let fun = fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
     let kept = JS_DupValue(ctx, fun);
-    let slot = id as usize;
-    if (*session).fun_js.len() <= slot {
-        (*session).fun_js.resize(slot + 1, 0);
+    {
+        let table = &mut (*session).fun_js;
+        if table.len() <= slot {
+            table.resize(slot + 1, 0);
+        }
+        table[slot] = kept;
     }
-    (*session).fun_js[slot] = kept;
     fun
 }
 
 unsafe fn fun_id(session: *mut Session, ctx: *mut JsContext, value: u64) -> Option<u16> {
-    for (index, &held) in (*session).fun_js.iter().enumerate() {
+    let table = &(*session).fun_js;
+    for (index, &held) in table.iter().enumerate() {
         if held != 0 && (held == value || fg_same(ctx, held, value) != 0) {
             return Some(index as u16);
         }
@@ -338,23 +451,41 @@ unsafe fn fun_id(session: *mut Session, ctx: *mut JsContext, value: u64) -> Opti
 }
 
 unsafe fn hold_js(session: *mut Session, value: u64) -> u32 {
-    if let Some(index) = (*session).js_held.iter().position(|slot| *slot == 0) {
-        (*session).js_held[index] = value;
+    let ctx = (*session).ctx;
+    let table = &mut (*session).js_held;
+    if let Some(index) = table
+        .iter()
+        .position(|&held| held != 0 && (held == value || fg_same(ctx, held, value) != 0))
+    {
+        JS_FreeValue(ctx, value);
         return index as u32;
     }
-    (*session).js_held.push(value);
-    ((*session).js_held.len() - 1) as u32
+    if let Some(index) = table.iter().position(|slot| *slot == 0) {
+        table[index] = value;
+        return index as u32;
+    }
+    table.push(value);
+    (table.len() - 1) as u32
 }
 
 unsafe fn release_unbound(session: *mut Session) {
     let ctx = (*session).ctx;
-    let mut live = vec![false; (*session).js_held.len()];
-    for id in (*session).machine.opaque_ids() {
+    let held_len = {
+        let table = &(*session).js_held;
+        table.len()
+    };
+    let mut live = vec![false; held_len];
+    let ids = {
+        let machine = &(*session).machine;
+        machine.opaque_ids()
+    };
+    for id in ids {
         if let Some(slot) = live.get_mut(id as usize) {
             *slot = true;
         }
     }
-    for (index, slot) in (*session).js_held.iter_mut().enumerate() {
+    let table = &mut (*session).js_held;
+    for (index, slot) in table.iter_mut().enumerate() {
         if *slot != 0 && !live[index] {
             JS_FreeValue(ctx, *slot);
             *slot = 0;
@@ -423,7 +554,8 @@ unsafe fn js_arg(session: *mut Session, value: u64, roots: &[vm::Value]) -> Resu
     }
     if fg_is_string(value) != 0 {
         let text = js_to_string(ctx, value);
-        return (*session).machine.alloc_text(text, roots).map_err(|_| ());
+        let machine = &mut (*session).machine;
+        return machine.alloc_text(text, roots).map_err(|_| ());
     }
     if let Some(id) = fun_id(session, ctx, value) {
         return Ok(vm::Value::Fun(id));
@@ -722,6 +854,21 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
             publish_vars(session);
             return (*session).state;
         }
+        vm::EvalResult::Held(id) => {
+            (*session).engine = 1;
+            let held = {
+                let table = &(*session).js_held;
+                table.get(id as usize).copied().unwrap_or(0)
+            };
+            if held == 0 {
+                set_error(session, "missing value");
+                return (*session).state;
+            }
+            let owned = JS_DupValue((*session).ctx, held);
+            capture_success(session, owned);
+            publish_vars(session);
+            return (*session).state;
+        }
         vm::EvalResult::Error(text) => {
             (*session).engine = 1;
             publish_vars(session);
@@ -951,26 +1098,35 @@ unsafe fn install_functions(session: *mut Session) {
 
 unsafe fn free_js(session: *mut Session) {
     let ctx = (*session).ctx;
-    for slot in (*session).promises.iter_mut() {
-        if let Some(resolvers) = slot.take() {
-            JS_FreeValue(ctx, resolvers.resolve);
-            JS_FreeValue(ctx, resolvers.reject);
+    {
+        let promises = &mut (*session).promises;
+        for slot in promises.iter_mut() {
+            if let Some(resolvers) = slot.take() {
+                JS_FreeValue(ctx, resolvers.resolve);
+                JS_FreeValue(ctx, resolvers.reject);
+            }
         }
     }
     if (*session).top_live {
         JS_FreeValue(ctx, (*session).top);
         (*session).top_live = false;
     }
-    for slot in (*session).fun_js.iter_mut() {
-        if *slot != 0 {
-            JS_FreeValue(ctx, *slot);
-            *slot = 0;
+    {
+        let funs = &mut (*session).fun_js;
+        for slot in funs.iter_mut() {
+            if *slot != 0 {
+                JS_FreeValue(ctx, *slot);
+                *slot = 0;
+            }
         }
     }
-    for slot in (*session).js_held.iter_mut() {
-        if *slot != 0 {
-            JS_FreeValue(ctx, *slot);
-            *slot = 0;
+    {
+        let held = &mut (*session).js_held;
+        for slot in held.iter_mut() {
+            if *slot != 0 {
+                JS_FreeValue(ctx, *slot);
+                *slot = 0;
+            }
         }
     }
 }
@@ -1234,7 +1390,10 @@ pub extern "C" fn qg_result_len(id: u32) -> usize {
         if session.is_null() {
             0
         } else {
-            (*session).result.len()
+            {
+                let result = &(*session).result;
+                result.len()
+            }
         }
     }
 }
@@ -1258,11 +1417,11 @@ pub extern "C" fn qg_settle(
         let Some(index) = usize::try_from(promise_id).ok() else {
             return -1;
         };
-        let Some(resolvers) = (*session)
-            .promises
-            .get_mut(index)
-            .and_then(|slot| slot.take())
-        else {
+        let resolvers = {
+            let promises = &mut (*session).promises;
+            promises.get_mut(index).and_then(|slot| slot.take())
+        };
+        let Some(resolvers) = resolvers else {
             return 0;
         };
         let payload = bytes(ptr, len);

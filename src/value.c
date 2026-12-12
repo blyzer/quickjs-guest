@@ -36,6 +36,26 @@ int fg_same(JSContext *ctx, JSValue a, JSValue b) {
     return JS_IsStrictEqual(ctx, a, b) ? 1 : 0;
 }
 
+/* 0 missing, 1 data value in *out, 2 accessor (not invoked), -1 exception. */
+int fg_own_kind(JSContext *ctx, JSValue obj, const char *name, JSValue *out) {
+    JSAtom atom = JS_NewAtom(ctx, name);
+    JSPropertyDescriptor desc;
+    int ret = JS_GetOwnProperty(ctx, &desc, obj, atom);
+    JS_FreeAtom(ctx, atom);
+    if (ret <= 0)
+        return ret;
+    if ((desc.flags & JS_PROP_GETSET) != 0) {
+        JS_FreeValue(ctx, desc.value);
+        JS_FreeValue(ctx, desc.getter);
+        JS_FreeValue(ctx, desc.setter);
+        return 2;
+    }
+    *out = desc.value;
+    JS_FreeValue(ctx, desc.getter);
+    JS_FreeValue(ctx, desc.setter);
+    return 1;
+}
+
 JSValue fg_throw_type(JSContext *ctx, const char *msg) {
     return JS_ThrowTypeError(ctx, "%s", msg);
 }

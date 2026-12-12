@@ -331,6 +331,30 @@ const idCall = finish("globalThis.idFn([1])", wasm.qg_eval_c);
 if (idDef.status !== 1 || idCall.status !== 1 || idCall.body !== "[1]") {
   throw new Error(`opaque argument ${idCall.status} ${idCall.body}`);
 }
+const changed = finish("globalThis.n = { x: 1 }", wasm.qg_eval_c);
+const readObj = finish("readN()", wasm.qg_eval);
+const readCb = finish("globalThis.readN()", wasm.qg_eval_c);
+if (changed.status !== 1 || readObj.status !== 1 || readObj.body !== '{"x":1}' || readCb.body !== '{"x":1}') {
+  throw new Error(`stale n ${readObj.status} ${readObj.body} cb ${readCb.body}`);
+}
+const watched = finish("var watch = 1", wasm.qg_eval);
+const getter = finish("globalThis.hits = 0; Object.defineProperty(globalThis, 'watch', { get() { hits++; return 1 }, configurable: true }); 0", wasm.qg_eval_c);
+const plus = finish("1+1", wasm.qg_eval);
+const hits = finish("globalThis.hits", wasm.qg_eval_c);
+if (watched.status !== 1 || getter.status !== 1 || plus.body !== "2" || hits.body !== "0") {
+  throw new Error(`getter ran during refresh ${plus.body} hits ${hits.body}`);
+}
+const mulDef = finish("function mul(a) { return a * 2; }", wasm.qg_eval);
+const mulCall = finish("globalThis.mul([3])", wasm.qg_eval_c);
+if (mulDef.status !== 1 || mulCall.status !== 1 || mulCall.body !== "6") {
+  throw new Error(`opaque mul ${mulCall.status} ${mulCall.body}`);
+}
+const sameDef = finish("function same(a, b) { return a === b; }", wasm.qg_eval);
+const sameCall = finish("var obj = {}; globalThis.same(obj, obj)", wasm.qg_eval_c);
+const diffCall = finish("globalThis.same({}, {})", wasm.qg_eval_c);
+if (sameDef.status !== 1 || sameCall.body !== "true" || diffCall.body !== "false") {
+  throw new Error(`object identity ${sameCall.body} distinct ${diffCall.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

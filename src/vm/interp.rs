@@ -121,6 +121,7 @@ fn drive(
                 binding.value = value;
                 binding.init = true;
                 binding.opaque = false;
+                binding.live = false;
                 binding.dirty = true;
                 machine.frames[index].stack.push(value);
             }
@@ -152,16 +153,16 @@ fn drive(
             Op::Add => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
-                let value = add(machine, left, right)?;
+                let value = add(machine, session, left, right)?;
                 machine.frames[index].stack.push(value);
             }
-            Op::Sub => bin_num(machine, index, |a, b| a - b)?,
-            Op::Mul => bin_num(machine, index, |a, b| a * b)?,
-            Op::Div => bin_num(machine, index, |a, b| a / b)?,
-            Op::Rem => bin_num(machine, index, |a, b| a % b)?,
+            Op::Sub => bin_num(machine, index, session, |a, b| a - b)?,
+            Op::Mul => bin_num(machine, index, session, |a, b| a * b)?,
+            Op::Div => bin_num(machine, index, session, |a, b| a / b)?,
+            Op::Rem => bin_num(machine, index, session, |a, b| a % b)?,
             Op::Neg => {
                 let raw = pop(machine, index)?;
-                let value = to_number(&machine.heap, raw);
+                let value = number(machine, session, raw)?;
                 machine.frames[index].stack.push(Value::Num(-value));
             }
             Op::Not => {
@@ -296,7 +297,7 @@ fn arg_text(machine: &Machine, value: Option<Value>) -> Result<String, Fail> {
     }
 }
 
-fn add(machine: &mut Machine, left: Value, right: Value) -> Result<Value, Fail> {
+fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
     if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
         let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
         text.push_str(&display(&machine.heap, right).map_err(|_| Fail::Unsupported)?);
@@ -305,15 +306,27 @@ fn add(machine: &mut Machine, left: Value, right: Value) -> Result<Value, Fail> 
             .map_err(|_| Fail::Error("out of memory".to_string()));
     }
     Ok(Value::Num(
-        to_number(&machine.heap, left) + to_number(&machine.heap, right),
+        number(machine, session, left)? + number(machine, session, right)?,
     ))
 }
 
-fn bin_num(machine: &mut Machine, index: usize, op: impl Fn(f64, f64) -> f64) -> Result<(), Fail> {
+fn number(machine: &Machine, session: u32, value: Value) -> Result<f64, Fail> {
+    if let Value::Opaque(id) = value {
+        return unsafe { crate::opaque_to_number(session, id) };
+    }
+    Ok(to_number(&machine.heap, value))
+}
+
+fn bin_num(
+    machine: &mut Machine,
+    index: usize,
+    session: u32,
+    op: impl Fn(f64, f64) -> f64,
+) -> Result<(), Fail> {
     let right_raw = pop(machine, index)?;
     let left_raw = pop(machine, index)?;
-    let right = to_number(&machine.heap, right_raw);
-    let left = to_number(&machine.heap, left_raw);
+    let right = number(machine, session, right_raw)?;
+    let left = number(machine, session, left_raw)?;
     machine.frames[index]
         .stack
         .push(Value::Num(op(left, right)));
@@ -357,6 +370,10 @@ fn load_global(
                 Err(Fail::Unsupported)
             }
         }
+        Ok(crate::HostPrim::Object(js)) => {
+            let id = unsafe { crate::hold_owned(session, js) };
+            Ok(Value::Opaque(id))
+        }
         Err(Fail::Unsupported) => match session_var(machine, name) {
             Some(Value::Host(kind)) => Ok(Value::Host(kind)),
             Some(Value::Fun(id)) if machine.functions.get(id as usize).is_some() => {
@@ -386,6 +403,9 @@ fn var_here(machine: &Machine, index: usize, name: &str) -> Result<Option<Value>
     else {
         return Ok(None);
     };
+    if binding.live {
+        return Ok(None);
+    }
     if !binding.init {
         return Err(Fail::Error(format!(
             "ReferenceError: Cannot access '{name}' before initialization"
@@ -409,6 +429,7 @@ fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -
         binding.value = value;
         binding.init = true;
         binding.opaque = false;
+        binding.live = false;
         binding.dirty = true;
         return Ok(());
     }

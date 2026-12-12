@@ -23,6 +23,8 @@ pub enum EvalResult {
     Unsupported,
     Done(Outcome),
     Error(String),
+    /// The result is a QuickJS value held at this id.
+    Held(u32),
 }
 
 pub enum Fail {
@@ -115,6 +117,14 @@ impl Machine {
                 return EvalResult::Error(text);
             }
         };
+        if let Value::Opaque(id) = value {
+            self.keep_vars(executed.bindings);
+            let roots = self.root_values(&[value]);
+            self.heap.gc(&roots);
+            SWEPT.fetch_add(self.heap.swept.saturating_sub(before), Ordering::Relaxed);
+            EVALS.fetch_add(1, Ordering::Relaxed);
+            return EvalResult::Held(id);
+        }
         let rendered = match value::render(&self.heap, value) {
             value::Rendered::Undefined => Outcome::Undefined,
             value::Rendered::Json(bytes) => Outcome::Json(bytes),
@@ -153,6 +163,7 @@ impl Machine {
                     && binding.init
                     && !binding.opaque
                     && binding.dirty
+                    && !binding.live
                     && !matches!(binding.value, Value::Host(_))
             })
             .map(|binding| (binding.name.clone(), binding.value))
@@ -218,6 +229,7 @@ impl Machine {
             binding.init = true;
             binding.opaque = opaque;
             binding.dirty = true;
+            binding.live = false;
             return;
         }
         self.bindings.push(Binding {
@@ -227,52 +239,45 @@ impl Machine {
             init: true,
             opaque,
             dirty: true,
+            live: false,
         });
     }
 
     fn refresh(&mut self, session: u32) {
         for index in 0..self.bindings.len() {
             self.bindings[index].dirty = false;
-            if !self.bindings[index].init || self.bindings[index].opaque {
+            if !self.bindings[index].init {
                 continue;
             }
             let name = self.bindings[index].name.clone();
             let current = self.bindings[index].value;
-            let next = match unsafe { crate::lookup_global(session, &name) } {
-                Ok(crate::HostPrim::Undef) => Value::Undef,
-                Ok(crate::HostPrim::Null) => Value::Null,
-                Ok(crate::HostPrim::Bool(bit)) => Value::Bool(bit),
-                Ok(crate::HostPrim::Num(number)) => Value::Num(number),
-                Ok(crate::HostPrim::Fun(id)) => Value::Fun(id),
-                Ok(crate::HostPrim::Str(text)) => {
+            match unsafe { crate::sync_global(session, &name, current) } {
+                Ok(crate::Sync::Keep) => {}
+                Ok(crate::Sync::Accessor) => {
+                    self.bindings[index].live = true;
+                }
+                Ok(crate::Sync::Text(text)) => {
                     if let Value::Str(id) = current {
                         if self.heap.text(id) == text {
+                            self.bindings[index].live = false;
                             continue;
                         }
                     }
                     let Ok(value) = self.alloc_text(text, &[]) else {
                         continue;
                     };
-                    value
+                    self.bindings[index].value = value;
+                    self.bindings[index].live = false;
+                    self.bindings[index].opaque = false;
                 }
-                _ => continue,
-            };
-            if matches!(current, Value::Host(_))
-                && !matches!(
-                    next,
-                    Value::Num(_)
-                        | Value::Bool(_)
-                        | Value::Str(_)
-                        | Value::Null
-                        | Value::Undef
-                        | Value::Fun(_)
-                )
-            {
-                continue;
+                Ok(crate::Sync::Set(value)) => {
+                    self.bindings[index].value = value;
+                    self.bindings[index].init = true;
+                    self.bindings[index].opaque = false;
+                    self.bindings[index].live = false;
+                }
+                Err(_) => {}
             }
-            self.bindings[index].value = next;
-            self.bindings[index].init = true;
-            self.bindings[index].opaque = false;
         }
     }
 }

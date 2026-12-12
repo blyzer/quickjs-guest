@@ -421,6 +421,7 @@ impl<'a> Compiler<'a> {
             init,
             opaque,
             dirty: false,
+            live: false,
         });
         self.scopes[scope].push(slot);
         Ok(slot)
