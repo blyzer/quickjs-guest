@@ -86,6 +86,7 @@ impl Machine {
     }
 
     pub fn eval(&mut self, session: u32, source: &[u8]) -> EvalResult {
+        self.refresh(session);
         let Ok(text) = std::str::from_utf8(source) else {
             return EvalResult::Unsupported;
         };
@@ -151,6 +152,7 @@ impl Machine {
                 binding.kind == Kind::Var
                     && binding.init
                     && !binding.opaque
+                    && binding.dirty
                     && !matches!(binding.value, Value::Host(_))
             })
             .map(|binding| (binding.name.clone(), binding.value))
@@ -185,6 +187,16 @@ impl Machine {
         roots
     }
 
+    pub fn opaque_ids(&self) -> Vec<u32> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match binding.value {
+                Value::Opaque(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn function_len(&self, id: u16) -> Option<i32> {
         self.functions
             .get(id as usize)
@@ -205,6 +217,7 @@ impl Machine {
             binding.value = value;
             binding.init = true;
             binding.opaque = opaque;
+            binding.dirty = true;
             return;
         }
         self.bindings.push(Binding {
@@ -213,7 +226,54 @@ impl Machine {
             value,
             init: true,
             opaque,
+            dirty: true,
         });
+    }
+
+    fn refresh(&mut self, session: u32) {
+        for index in 0..self.bindings.len() {
+            self.bindings[index].dirty = false;
+            if !self.bindings[index].init || self.bindings[index].opaque {
+                continue;
+            }
+            let name = self.bindings[index].name.clone();
+            let current = self.bindings[index].value;
+            let next = match unsafe { crate::lookup_global(session, &name) } {
+                Ok(crate::HostPrim::Undef) => Value::Undef,
+                Ok(crate::HostPrim::Null) => Value::Null,
+                Ok(crate::HostPrim::Bool(bit)) => Value::Bool(bit),
+                Ok(crate::HostPrim::Num(number)) => Value::Num(number),
+                Ok(crate::HostPrim::Fun(id)) => Value::Fun(id),
+                Ok(crate::HostPrim::Str(text)) => {
+                    if let Value::Str(id) = current {
+                        if self.heap.text(id) == text {
+                            continue;
+                        }
+                    }
+                    let Ok(value) = self.alloc_text(text, &[]) else {
+                        continue;
+                    };
+                    value
+                }
+                _ => continue,
+            };
+            if matches!(current, Value::Host(_))
+                && !matches!(
+                    next,
+                    Value::Num(_)
+                        | Value::Bool(_)
+                        | Value::Str(_)
+                        | Value::Null
+                        | Value::Undef
+                        | Value::Fun(_)
+                )
+            {
+                continue;
+            }
+            self.bindings[index].value = next;
+            self.bindings[index].init = true;
+            self.bindings[index].opaque = false;
+        }
     }
 }
 

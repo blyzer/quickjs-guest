@@ -120,6 +120,8 @@ fn drive(
                 }
                 binding.value = value;
                 binding.init = true;
+                binding.opaque = false;
+                binding.dirty = true;
                 machine.frames[index].stack.push(value);
             }
             Op::Uninit(slot) => {
@@ -357,6 +359,9 @@ fn load_global(
         }
         Err(Fail::Unsupported) => match session_var(machine, name) {
             Some(Value::Host(kind)) => Ok(Value::Host(kind)),
+            Some(Value::Fun(id)) if machine.functions.get(id as usize).is_some() => {
+                Ok(Value::Fun(id))
+            }
             _ => Err(Fail::Unsupported),
         },
         Err(error) => Err(error),
@@ -403,6 +408,8 @@ fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -
         }
         binding.value = value;
         binding.init = true;
+        binding.opaque = false;
+        binding.dirty = true;
         return Ok(());
     }
     if matches!(value, Value::Host(_) | Value::Fun(_)) {

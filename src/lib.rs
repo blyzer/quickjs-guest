@@ -53,7 +53,7 @@ unsafe extern "C" {
     fn fg_to_float64(ctx: *mut JsContext, out: *mut f64, value: u64) -> i32;
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
-    fn fg_rust_magic(ctx: *mut JsContext, value: u64) -> i32;
+    fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
@@ -67,6 +67,8 @@ unsafe extern "C" {
     fn JS_GetRuntimeOpaque(rt: *mut JsRuntime) -> *mut c_void;
     fn JS_SetInterruptHandler(rt: *mut JsRuntime, cb: Option<InterruptFn>, opaque: *mut c_void);
     fn JS_FreeValue(ctx: *mut JsContext, value: u64);
+    fn JS_DupValue(ctx: *mut JsContext, value: u64) -> u64;
+    fn JS_IsStrictEqual(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn JS_GetException(ctx: *mut JsContext) -> u64;
     fn JS_Throw(ctx: *mut JsContext, obj: u64) -> u64;
     fn JS_NewError(ctx: *mut JsContext) -> u64;
@@ -153,6 +155,10 @@ struct Session {
     result: Vec<u8>,
     machine: vm::Machine,
     engine: i32,
+    /// One QuickJS function object per Rust function id. Zero means vacant.
+    fun_js: Vec<u64>,
+    /// QuickJS values held for [`vm::Value::Opaque`] ids. Zero means vacant.
+    js_held: Vec<u64>,
 }
 
 struct Slots {
@@ -206,8 +212,8 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
             return Err(vm::Fail::Unsupported);
         }
         HostPrim::Num(number)
-    } else if fg_rust_magic(ctx, value) >= 0 {
-        HostPrim::Fun(fg_rust_magic(ctx, value) as u16)
+    } else if let Some(id) = fun_id(session, ctx, value) {
+        HostPrim::Fun(id)
     } else if fg_is_string(value) != 0 {
         let mut len = 0;
         let ptr = JS_ToCStringLen2(ctx, &mut len, value, 0);
@@ -269,29 +275,91 @@ unsafe fn publish_vars(session: *mut Session) {
             }
             _ => None,
         };
-        let js = value_to_js(ctx, &(*session).machine, &name, value, borrowed);
+        let js = value_to_js(session, &name, value, borrowed);
         JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
     }
     JS_FreeValue(ctx, global);
 }
 
 unsafe fn value_to_js(
-    ctx: *mut JsContext,
-    machine: &vm::Machine,
+    session: *mut Session,
     name: &str,
     value: vm::Value,
     text: Option<&str>,
 ) -> u64 {
+    let ctx = (*session).ctx;
     if let vm::Value::Fun(id) = value {
-        let len = machine.function_len(id).unwrap_or(0);
-        let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
-        return fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
+        return cached_fun(session, id, name);
     }
+    if let vm::Value::Opaque(id) = value {
+        let held = *(*session).js_held.get(id as usize).unwrap_or(&0);
+        if held == 0 {
+            return fg_undefined();
+        }
+        return JS_DupValue(ctx, held);
+    }
+    let owned;
     let text = match value {
-        vm::Value::Str(id) if text.is_none() => Some(machine.string(id)),
+        vm::Value::Str(id) if text.is_none() => {
+            owned = (*session).machine.string(id).to_string();
+            Some(owned.as_str())
+        }
         _ => text,
     };
     vm_to_js(ctx, value, text)
+}
+
+unsafe fn cached_fun(session: *mut Session, id: u16, name: &str) -> u64 {
+    let ctx = (*session).ctx;
+    if let Some(&held) = (*session).fun_js.get(id as usize) {
+        if held != 0 {
+            return JS_DupValue(ctx, held);
+        }
+    }
+    let len = (*session).machine.function_len(id).unwrap_or(0);
+    let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
+    let fun = fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
+    let kept = JS_DupValue(ctx, fun);
+    let slot = id as usize;
+    if (*session).fun_js.len() <= slot {
+        (*session).fun_js.resize(slot + 1, 0);
+    }
+    (*session).fun_js[slot] = kept;
+    fun
+}
+
+unsafe fn fun_id(session: *mut Session, ctx: *mut JsContext, value: u64) -> Option<u16> {
+    for (index, &held) in (*session).fun_js.iter().enumerate() {
+        if held != 0 && (held == value || fg_same(ctx, held, value) != 0) {
+            return Some(index as u16);
+        }
+    }
+    None
+}
+
+unsafe fn hold_js(session: *mut Session, value: u64) -> u32 {
+    if let Some(index) = (*session).js_held.iter().position(|slot| *slot == 0) {
+        (*session).js_held[index] = value;
+        return index as u32;
+    }
+    (*session).js_held.push(value);
+    ((*session).js_held.len() - 1) as u32
+}
+
+unsafe fn release_unbound(session: *mut Session) {
+    let ctx = (*session).ctx;
+    let mut live = vec![false; (*session).js_held.len()];
+    for id in (*session).machine.opaque_ids() {
+        if let Some(slot) = live.get_mut(id as usize) {
+            *slot = true;
+        }
+    }
+    for (index, slot) in (*session).js_held.iter_mut().enumerate() {
+        if *slot != 0 && !live[index] {
+            JS_FreeValue(ctx, *slot);
+            *slot = 0;
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -309,9 +377,10 @@ pub unsafe extern "C" fn fg_rust_fun(
     let mut args = Vec::new();
     let count = argc.max(0) as usize;
     for index in 0..count {
-        match js_arg(&mut (*session).machine, ctx, *argv.add(index), &args) {
+        match js_arg(session, *argv.add(index), &args) {
             Ok(value) => args.push(value),
             Err(()) => {
+                release_unbound(session);
                 let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
                 return fg_throw_type(ctx, msg.as_ptr());
             }
@@ -321,7 +390,11 @@ pub unsafe extern "C" fn fg_rust_fun(
         .machine
         .call_fun((*session).id, magic as u16, &args)
     {
-        Ok(value) => value_to_js(ctx, &(*session).machine, "function", value, None),
+        Ok(value) => {
+            let js = value_to_js(session, "function", value, None);
+            release_unbound(session);
+            js
+        }
         Err(vm::Fail::Error(text)) => {
             let msg = CString::new(text).unwrap_or_else(|_| c"error".into());
             fg_throw_type(ctx, msg.as_ptr())
@@ -330,12 +403,8 @@ pub unsafe extern "C" fn fg_rust_fun(
     }
 }
 
-unsafe fn js_arg(
-    machine: &mut vm::Machine,
-    ctx: *mut JsContext,
-    value: u64,
-    roots: &[vm::Value],
-) -> Result<vm::Value, ()> {
+unsafe fn js_arg(session: *mut Session, value: u64, roots: &[vm::Value]) -> Result<vm::Value, ()> {
+    let ctx = (*session).ctx;
     if fg_is_undefined(value) != 0 {
         return Ok(vm::Value::Undef);
     }
@@ -354,9 +423,13 @@ unsafe fn js_arg(
     }
     if fg_is_string(value) != 0 {
         let text = js_to_string(ctx, value);
-        return machine.alloc_text(text, roots).map_err(|_| ());
+        return (*session).machine.alloc_text(text, roots).map_err(|_| ());
     }
-    Err(())
+    if let Some(id) = fun_id(session, ctx, value) {
+        return Ok(vm::Value::Fun(id));
+    }
+    let held = JS_DupValue(ctx, value);
+    Ok(vm::Value::Opaque(hold_js(session, held)))
 }
 
 unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) -> u64 {
@@ -366,7 +439,7 @@ unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) ->
         vm::Value::Bool(value) => fg_bool(ctx, i32::from(value)),
         vm::Value::Num(value) => fg_float64(ctx, value),
         vm::Value::Fun(id) => fg_bind_rust_fun(ctx, c"function".as_ptr(), 0, id as i32),
-        vm::Value::Host(_) => fg_undefined(),
+        vm::Value::Host(_) | vm::Value::Opaque(_) => fg_undefined(),
         vm::Value::Str(_) => {
             let bytes = text.unwrap_or("");
             JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())
@@ -888,6 +961,18 @@ unsafe fn free_js(session: *mut Session) {
         JS_FreeValue(ctx, (*session).top);
         (*session).top_live = false;
     }
+    for slot in (*session).fun_js.iter_mut() {
+        if *slot != 0 {
+            JS_FreeValue(ctx, *slot);
+            *slot = 0;
+        }
+    }
+    for slot in (*session).js_held.iter_mut() {
+        if *slot != 0 {
+            JS_FreeValue(ctx, *slot);
+            *slot = 0;
+        }
+    }
 }
 
 unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
@@ -942,6 +1027,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             result: Vec::new(),
             machine: vm::Machine::new(memory_limit as usize),
             engine: 0,
+            fun_js: Vec::new(),
+            js_held: Vec::new(),
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);

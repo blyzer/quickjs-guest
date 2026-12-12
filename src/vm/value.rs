@@ -14,6 +14,9 @@ pub enum Value {
     Str(u32),
     Fun(u16),
     Host(HostFn),
+    /// A QuickJS value the Rust machine does not inspect. The id is an index
+    /// in the session's held-value table.
+    Opaque(u32),
 }
 
 /// A host function installed as a global binding. A script binding of the same
@@ -38,6 +41,8 @@ pub struct Binding {
     pub value: Value,
     pub init: bool,
     pub opaque: bool,
+    /// This evaluation wrote the binding. Only written bindings are published.
+    pub dirty: bool,
 }
 
 struct Slot {
@@ -137,7 +142,7 @@ pub fn display(heap: &Heap, value: Value) -> Result<String, ()> {
         Value::Bool(value) => Ok(if value { "true" } else { "false" }.to_string()),
         Value::Null => Ok("null".to_string()),
         Value::Undef => Ok("undefined".to_string()),
-        Value::Fun(_) | Value::Host(_) => Err(()),
+        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => Err(()),
         Value::Num(number) => {
             if number.is_nan() {
                 return Ok("NaN".to_string());
@@ -172,6 +177,7 @@ pub fn render(heap: &Heap, value: Value) -> Rendered {
         },
         Value::Str(id) => Rendered::Json(json_string(heap.text(id))),
         Value::Fun(_) | Value::Host(_) => Rendered::Undefined,
+        Value::Opaque(_) => Rendered::Unsupported,
     }
 }
 
@@ -236,7 +242,7 @@ pub fn truthy(heap: &Heap, value: Value) -> bool {
         Value::Bool(value) => value,
         Value::Num(number) => number != 0.0 && !number.is_nan(),
         Value::Str(id) => !heap.text(id).is_empty(),
-        Value::Fun(_) | Value::Host(_) => true,
+        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => true,
     }
 }
 
@@ -253,7 +259,7 @@ pub fn to_number(heap: &Heap, value: Value) -> f64 {
         Value::Null => 0.0,
         Value::Undef => f64::NAN,
         Value::Str(id) => to_number_string(heap.text(id)),
-        Value::Fun(_) | Value::Host(_) => f64::NAN,
+        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => f64::NAN,
     }
 }
 
@@ -327,6 +333,7 @@ pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
         (Value::Str(a), Value::Str(b)) => heap.text(a) == heap.text(b),
         (Value::Fun(a), Value::Fun(b)) => a == b,
         (Value::Host(a), Value::Host(b)) => a == b,
+        (Value::Opaque(a), Value::Opaque(b)) => a == b,
         _ => false,
     }
 }

@@ -309,8 +309,27 @@ if (callDef.status !== 1 || run("g()") !== "1" || fromJs.status !== 1 || fromJs.
 }
 const readDef = finish("var n = 3; function readN() { return n; }", wasm.qg_eval);
 const readJs = finish("n = 8; globalThis.readN()", wasm.qg_eval_c);
-if (readDef.status !== 1 || readJs.status !== 1 || readJs.body !== "8") {
-  throw new Error(`reassignment ${readJs.status} ${readJs.body}`);
+if (readDef.status !== 1 || readJs.status !== 1 || readJs.body !== "8" || run("readN()") !== "8") {
+  throw new Error(`reassignment ${readJs.status} ${readJs.body} then ${run("readN()")}`);
+}
+const seen = finish("globalThis.n", wasm.qg_eval_c);
+if (seen.status !== 1 || seen.body !== "8") {
+  throw new Error(`published stale n ${seen.status} ${seen.body}`);
+}
+const kept = finish('function label() { return "hello"; } saved', wasm.qg_eval);
+if (kept.status !== 1 || kept.body !== '"ab"' || run("saved") !== '"ab"') {
+  throw new Error(`compile collected saved ${kept.status} ${kept.body}`);
+}
+const aliasDef = finish("function one() { return 1; } var alias = one", wasm.qg_eval);
+const same = finish("globalThis.alias === globalThis.one", wasm.qg_eval_c);
+const keys = finish("Object.keys(globalThis.one).length", wasm.qg_eval_c);
+if (aliasDef.status !== 1 || same.status !== 1 || same.body !== "true" || keys.body !== "0") {
+  throw new Error(`function alias ${same.status} ${same.body} keys ${keys.body}`);
+}
+const idDef = finish("function idFn(x) { return x; }", wasm.qg_eval);
+const idCall = finish("globalThis.idFn([1])", wasm.qg_eval_c);
+if (idDef.status !== 1 || idCall.status !== 1 || idCall.body !== "[1]") {
+  throw new Error(`opaque argument ${idCall.status} ${idCall.body}`);
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();

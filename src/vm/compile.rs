@@ -70,6 +70,7 @@ struct Compiler<'a> {
     store: &'a mut Vec<Function>,
     in_function: bool,
     lexical_names: Vec<String>,
+    extra: Vec<Value>,
 }
 
 pub fn compile(
@@ -88,6 +89,7 @@ pub fn compile(
         store,
         in_function: false,
         lexical_names: Vec::new(),
+        extra: Vec::new(),
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
@@ -418,6 +420,7 @@ impl<'a> Compiler<'a> {
             value,
             init,
             opaque,
+            dirty: false,
         });
         self.scopes[scope].push(slot);
         Ok(slot)
@@ -447,7 +450,12 @@ impl<'a> Compiler<'a> {
                 forbidden.push(binding.name.clone());
             }
         }
-        let func = compile_function(self.heap, self.store, params, body, &forbidden)?;
+        let mut parent = self.extra.clone();
+        for binding in &self.slots {
+            parent.push(binding.value);
+        }
+        parent.extend_from_slice(&self.consts);
+        let func = compile_function(self.heap, self.store, params, body, &forbidden, &parent)?;
         if self.store.len() > u16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
         }
@@ -540,6 +548,7 @@ impl<'a> Compiler<'a> {
             roots.push(binding.value);
         }
         roots.extend_from_slice(&self.consts);
+        roots.extend_from_slice(&self.extra);
         for func in self.store.iter() {
             roots.extend_from_slice(&func.consts);
         }
@@ -594,6 +603,7 @@ fn compile_function(
     params: &[String],
     body: &[Stmt],
     forbidden: &[String],
+    parent: &[Value],
 ) -> Result<Function, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -605,6 +615,7 @@ fn compile_function(
         store,
         in_function: true,
         lexical_names: forbidden.to_vec(),
+        extra: parent.to_vec(),
     };
     for param in params {
         let slot = compiler.declare(param, Kind::Var)?;
