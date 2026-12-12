@@ -488,6 +488,41 @@ const called = finish("hostCall('ping')", wasm.qg_eval);
 if (called.status !== 0 || wasm.qg_last_engine(id) !== 1 || hostCalls !== beforeHost + 1) {
   throw new Error(`hostCall ${called.status} ${called.body} engine ${wasm.qg_last_engine(id)} calls ${hostCalls - beforeHost}`);
 }
+runC("globalThis.altCall = function () { return 6; }; globalThis.hostCall = function () { return 9; };");
+const replaced = finish("hostCall()", wasm.qg_eval);
+const replacedEngine = wasm.qg_last_engine(id);
+if (replaced.status !== 1 || replaced.body !== "9" || replacedEngine !== 1 || hostCalls !== beforeHost + 1) {
+  throw new Error(`replaced hostCall ${replaced.status} ${replaced.body} engine ${replacedEngine} calls ${hostCalls - beforeHost}`);
+}
+const swapped = finish("globalThis.hostCall = altCall; hostCall()", wasm.qg_eval);
+if (swapped.status !== 1 || swapped.body !== "6" || wasm.qg_last_engine(id) !== 1 || hostCalls !== beforeHost + 1) {
+  throw new Error(`swapped hostCall ${swapped.status} ${swapped.body} calls ${hostCalls - beforeHost}`);
+}
+if (run("var syncN = 1; globalThis.syncN") !== "1" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("globalThis missed the var");
+}
+if (run("globalThis.syncN = 4; syncN") !== "4" || wasm.qg_last_engine(id) !== 1 || runC("globalThis.syncN") !== "4") {
+  throw new Error("var missed the globalThis write");
+}
+runC("Object.defineProperty(globalThis, 'roName', { value: 1, writable: false, configurable: true });");
+const roRust = finish("roName = 5; roName", wasm.qg_eval);
+const roEngine = wasm.qg_last_engine(id);
+const roC = finish("roName = 5; roName", wasm.qg_eval_c);
+if (roRust.status !== 1 || roRust.body !== "1" || roEngine !== 1 || roC.status !== 1 || roC.body !== "1") {
+  throw new Error(`read-only assign ${roRust.status} ${roRust.body} engine ${roEngine} c ${roC.status} ${roC.body}`);
+}
+runC("globalThis.locked = {}; Object.defineProperty(globalThis.locked, 'ro', { value: 1, writable: false, configurable: true });");
+const roMember = finish("locked.ro = 5; locked.ro", wasm.qg_eval);
+const roMemberEngine = wasm.qg_last_engine(id);
+if (roMember.status !== 1 || roMember.body !== "1" || roMemberEngine !== 1) {
+  throw new Error(`read-only member ${roMember.status} ${roMember.body} engine ${roMemberEngine}`);
+}
+runC("globalThis.plain = { n: 3 };");
+const fell = finish("plain.n; /a/.test(1)", wasm.qg_eval);
+const fellEngine = wasm.qg_last_engine(id);
+if (fell.status !== 1 || fell.body !== "false" || fellEngine !== 2) {
+  throw new Error(`data read blocked fallback ${fell.status} ${fell.body} engine ${fellEngine}`);
+}
 const beforeShadowCall = hostCalls;
 if (run("function hostCall() { return 4; } hostCall()") !== "4" || hostCalls !== beforeShadowCall) {
   throw new Error("hostCall shadow called the host");

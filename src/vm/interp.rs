@@ -136,20 +136,56 @@ fn drive(
             }
             Op::Store(slot) => {
                 let value = pop(machine, index)?;
-                let binding = machine.frames[index]
+                let name = machine.frames[index]
                     .bindings
-                    .get_mut(slot as usize)
-                    .ok_or_else(oom)?;
-                if binding.kind == Kind::Const && binding.init {
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .name
+                    .clone();
+                let kind = machine.frames[index]
+                    .bindings
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .kind;
+                let init = machine.frames[index]
+                    .bindings
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .init;
+                if kind == Kind::Const && init {
                     return Err(Fail::Error(
                         "TypeError: Assignment to constant variable.".to_string(),
                     ));
                 }
-                binding.value = value;
-                binding.init = true;
-                binding.opaque = false;
-                binding.live = false;
-                binding.dirty = true;
+                let mut rejected = false;
+                if index == 0 && kind == Kind::Var {
+                    match unsafe { crate::global_assign_kind(session, &name) }? {
+                        2 => rejected = true,
+                        3 => {
+                            machine.budget.effects = true;
+                            unsafe { crate::write_global_property(session, &name, value) }?;
+                            rejected = true;
+                            if let Some(binding) =
+                                machine.frames[index].bindings.get_mut(slot as usize)
+                            {
+                                binding.live = true;
+                                binding.dirty = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !rejected {
+                    let binding = machine.frames[index]
+                        .bindings
+                        .get_mut(slot as usize)
+                        .ok_or_else(oom)?;
+                    binding.value = value;
+                    binding.init = true;
+                    binding.opaque = false;
+                    binding.live = false;
+                    binding.dirty = true;
+                }
                 machine.frames[index].stack.push(value);
             }
             Op::Uninit(slot) => {
@@ -357,13 +393,16 @@ fn dispatch(
 }
 
 fn member_get(machine: &mut Machine, session: u32, base: Value, name: &str) -> Result<Value, Fail> {
-    match unsafe { crate::get_member(session, base, name) } {
-        Err(Fail::Unsupported) => Err(Fail::Unsupported),
-        other => {
-            machine.budget.effects = true;
-            other
+    if unsafe { crate::is_global_object(session, base) } {
+        if let Some(value) = bound_var(machine, name)? {
+            return Ok(value);
         }
     }
+    let read = unsafe { crate::get_member(session, base, name) }?;
+    if read.observed {
+        machine.budget.effects = true;
+    }
+    Ok(read.value)
 }
 
 fn member_set(
@@ -373,13 +412,50 @@ fn member_set(
     name: &str,
     value: Value,
 ) -> Result<(), Fail> {
-    match unsafe { crate::set_member(session, base, name, value) } {
-        Err(Fail::Unsupported) => Err(Fail::Unsupported),
-        other => {
-            machine.budget.effects = true;
-            other
+    let global = unsafe { crate::is_global_object(session, base) };
+    let stored = unsafe { crate::set_member(session, base, name, value) }?;
+    if stored {
+        machine.budget.effects = true;
+        if global {
+            write_bound_var(machine, name, value);
         }
     }
+    Ok(())
+}
+
+fn bound_var(machine: &Machine, name: &str) -> Result<Option<Value>, Fail> {
+    let Some(frame) = machine.frames.first() else {
+        return Ok(None);
+    };
+    let Some(binding) = frame
+        .bindings
+        .iter()
+        .find(|binding| binding.name == name && binding.kind == Kind::Var)
+    else {
+        return Ok(None);
+    };
+    if binding.opaque {
+        return Err(Fail::Unsupported);
+    }
+    if binding.live || !binding.init {
+        return Ok(None);
+    }
+    Ok(Some(binding.value))
+}
+
+fn write_bound_var(machine: &mut Machine, name: &str, value: Value) {
+    let Some(frame) = machine.frames.first_mut() else {
+        return;
+    };
+    let Some(binding) = frame.bindings.iter_mut().find(|binding| {
+        binding.name == name && binding.kind == Kind::Var && !binding.opaque && !binding.live
+    }) else {
+        return;
+    };
+    binding.value = value;
+    binding.init = true;
+    binding.dirty = true;
+    binding.live = false;
 }
 
 fn host_call(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
@@ -710,7 +786,11 @@ fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -
         }
         _ => None,
     };
-    unsafe { crate::store_global(session, name, value, borrowed) }
+    let changed = unsafe { crate::store_global(session, name, value, borrowed) }?;
+    if changed {
+        machine.budget.effects = true;
+    }
+    Ok(())
 }
 
 fn pop(machine: &mut Machine, index: usize) -> Result<Value, Fail> {

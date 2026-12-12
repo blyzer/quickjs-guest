@@ -88,3 +88,70 @@ int fg_has_property(JSContext *ctx, JSValue obj, const char *name) {
     JS_FreeAtom(ctx, atom);
     return ret;
 }
+
+int fg_is_proxy(JSValue value) {
+    return JS_IsProxy(value) ? 1 : 0;
+}
+
+/* 0 absent, 1 writable data, 2 read-only data, 3 accessor or proxy, -1 error.
+   Does not call getters or setters. */
+int fg_assign_kind(JSContext *ctx, JSValue obj, const char *name) {
+    JSValue cur = JS_ToObject(ctx, obj);
+    if (JS_IsException(cur)) {
+        JS_FreeValue(ctx, cur);
+        return -1;
+    }
+    int guard;
+    for (guard = 0; guard < 64; guard++) {
+        JSAtom atom;
+        JSPropertyDescriptor desc;
+        int ret;
+        JSValue proto;
+        if (JS_IsProxy(cur)) {
+            JS_FreeValue(ctx, cur);
+            return 3;
+        }
+        atom = JS_NewAtom(ctx, name);
+        ret = JS_GetOwnProperty(ctx, &desc, cur, atom);
+        JS_FreeAtom(ctx, atom);
+        if (ret < 0) {
+            JS_FreeValue(ctx, cur);
+            return -1;
+        }
+        if (ret > 0) {
+            int kind = 2;
+            if ((desc.flags & JS_PROP_GETSET) != 0)
+                kind = 3;
+            else if ((desc.flags & JS_PROP_WRITABLE) != 0)
+                kind = 1;
+            JS_FreeValue(ctx, desc.value);
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+            JS_FreeValue(ctx, cur);
+            return kind;
+        }
+        proto = JS_GetPrototype(ctx, cur);
+        JS_FreeValue(ctx, cur);
+        if (JS_IsException(proto)) {
+            JS_FreeValue(ctx, proto);
+            return -1;
+        }
+        if (JS_IsNull(proto) || JS_IsUndefined(proto)) {
+            JS_FreeValue(ctx, proto);
+            return 0;
+        }
+        cur = proto;
+    }
+    JS_FreeValue(ctx, cur);
+    return 3;
+}
+
+/* Sloppy assignment: a rejected write returns 0 and does not throw. */
+int fg_set_sloppy(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
+    JSValue prop = JS_NewString(ctx, name);
+    if (JS_IsException(prop)) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    return JS_SetPropertyValue(ctx, obj, prop, val, 0);
+}
