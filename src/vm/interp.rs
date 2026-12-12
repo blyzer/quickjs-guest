@@ -339,22 +339,25 @@ fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result
             number(machine, session, left)? + number(machine, session, right)?,
         ));
     }
-    let left_p = primitive(machine, session, left, 0)?;
-    if matches!(left, Value::Opaque(_)) {
-        machine.budget.effects = true;
-    }
-    let right_p = primitive(machine, session, right, 0)?;
-    if matches!(right, Value::Opaque(_)) {
-        machine.budget.effects = true;
-    }
-    if matches!(left_p, crate::JsPrim::Str(_)) || matches!(right_p, crate::JsPrim::Str(_)) {
-        let mut text = prim_text(session, &left_p);
-        text.push_str(&prim_text(session, &right_p));
-        return machine
-            .alloc_text(text, &[])
-            .map_err(|_| Fail::Error("out of memory".to_string()));
-    }
-    Ok(Value::Num(prim_number(&left_p) + prim_number(&right_p)))
+    let frame = machine.frames.len() - 1;
+    rooted(machine, frame, left, right, |machine| {
+        let left_p = primitive(machine, session, left, 0)?;
+        if matches!(left, Value::Opaque(_)) {
+            machine.budget.effects = true;
+        }
+        let right_p = primitive(machine, session, right, 0)?;
+        if matches!(right, Value::Opaque(_)) {
+            machine.budget.effects = true;
+        }
+        if matches!(left_p, crate::JsPrim::Str(_)) || matches!(right_p, crate::JsPrim::Str(_)) {
+            let mut text = prim_text(session, &left_p);
+            text.push_str(&prim_text(session, &right_p));
+            return machine
+                .alloc_text(text, &[left, right])
+                .map_err(|_| Fail::Error("out of memory".to_string()));
+        }
+        Ok(Value::Num(prim_number(&left_p) + prim_number(&right_p)))
+    })
 }
 
 fn primitive(
@@ -423,51 +426,73 @@ fn bin_num(
 ) -> Result<(), Fail> {
     let right_raw = pop(machine, index)?;
     let left_raw = pop(machine, index)?;
-    let left = number(machine, session, left_raw)?;
-    let right = number(machine, session, right_raw)?;
+    let converted = rooted(machine, index, left_raw, right_raw, |machine| {
+        let left = number(machine, session, left_raw)?;
+        let right = number(machine, session, right_raw)?;
+        Ok((left, right))
+    })?;
     machine.frames[index]
         .stack
-        .push(Value::Num(op(left, right)));
+        .push(Value::Num(op(converted.0, converted.1)));
     Ok(())
+}
+
+fn rooted<T>(
+    machine: &mut Machine,
+    index: usize,
+    left: Value,
+    right: Value,
+    body: impl FnOnce(&mut Machine) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    machine.frames[index].stack.push(left);
+    machine.frames[index].stack.push(right);
+    let result = body(machine);
+    let _ = machine.frames[index].stack.pop();
+    let _ = machine.frames[index].stack.pop();
+    result
 }
 
 fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(), Fail> {
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
+    let frame = machine.frames.len() - 1;
     let bit = if matches!(left, Value::Opaque(_)) || matches!(right, Value::Opaque(_)) {
-        let left_p = primitive(machine, session, left, 1)?;
-        if matches!(left, Value::Opaque(_)) {
-            machine.budget.effects = true;
-        }
-        let right_p = primitive(machine, session, right, 1)?;
-        if matches!(right, Value::Opaque(_)) {
-            machine.budget.effects = true;
-        }
-        match (&left_p, &right_p) {
-            (crate::JsPrim::Str(left_text), crate::JsPrim::Str(right_text)) => {
-                let order = cmp_text(left_text, right_text);
-                match op {
-                    RelOp::Lt => order.is_lt(),
-                    RelOp::Gt => order.is_gt(),
-                    RelOp::Le => order.is_le(),
-                    RelOp::Ge => order.is_ge(),
-                }
+        let compared = rooted(machine, frame, left, right, |machine| {
+            let left_p = primitive(machine, session, left, 1)?;
+            if matches!(left, Value::Opaque(_)) {
+                machine.budget.effects = true;
             }
-            _ => {
-                let left_n = prim_number(&left_p);
-                let right_n = prim_number(&right_p);
-                if left_n.is_nan() || right_n.is_nan() {
-                    false
-                } else {
+            let right_p = primitive(machine, session, right, 1)?;
+            if matches!(right, Value::Opaque(_)) {
+                machine.budget.effects = true;
+            }
+            Ok(match (&left_p, &right_p) {
+                (crate::JsPrim::Str(left_text), crate::JsPrim::Str(right_text)) => {
+                    let order = cmp_text(left_text, right_text);
                     match op {
-                        RelOp::Lt => left_n < right_n,
-                        RelOp::Gt => left_n > right_n,
-                        RelOp::Le => left_n <= right_n,
-                        RelOp::Ge => left_n >= right_n,
+                        RelOp::Lt => order.is_lt(),
+                        RelOp::Gt => order.is_gt(),
+                        RelOp::Le => order.is_le(),
+                        RelOp::Ge => order.is_ge(),
                     }
                 }
-            }
-        }
+                _ => {
+                    let left_n = prim_number(&left_p);
+                    let right_n = prim_number(&right_p);
+                    if left_n.is_nan() || right_n.is_nan() {
+                        false
+                    } else {
+                        match op {
+                            RelOp::Lt => left_n < right_n,
+                            RelOp::Gt => left_n > right_n,
+                            RelOp::Le => left_n <= right_n,
+                            RelOp::Ge => left_n >= right_n,
+                        }
+                    }
+                }
+            })
+        })?;
+        compared
     } else {
         relate(&machine.heap, left, right, op)
     };

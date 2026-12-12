@@ -410,6 +410,27 @@ if (run("function argsLen() { return arguments.length; } argsLen(1, 2, 3)") !== 
 if (run("function last(a, a) { return a; } last(1, 2)") !== "2" || wasm.qg_last_engine(id) !== 1) {
   throw new Error("duplicate parameter");
 }
+const mul2Def = finish("function mul2(a, b) { return a * b; } function note() { var s = ''; var i = 0; while (i < 20) { s = s + 'a'; i = i + 1; } return s; }", wasm.qg_eval);
+const mul2Call = finish("globalThis.calls = 0; globalThis.mul2({ valueOf() { calls++; note(); return 3; } }, { valueOf() { calls++; return 4; } })", wasm.qg_eval_c);
+const mul2Calls = finish("globalThis.calls", wasm.qg_eval_c);
+if (mul2Def.status !== 1 || mul2Call.status !== 1 || mul2Call.body !== "12" || mul2Calls.body !== "2") {
+  throw new Error(`two operands ${mul2Call.status} ${mul2Call.body} calls ${mul2Calls.body}`);
+}
+const recJs = finish("globalThis.rec()", wasm.qg_eval_c);
+if (recJs.status === 1 || !recJs.body.includes("RangeError")) {
+  throw new Error(`js recursion ${recJs.status} ${recJs.body}`);
+}
+const boomDef = finish("function boom() { throw new Error('x'); }", wasm.qg_eval);
+const boom = finish("globalThis.boom()", wasm.qg_eval_c);
+if (boomDef.status !== 1 || boom.status === 1 || boom.body.includes("TypeError") || !boom.body.includes("Error: x")) {
+  throw new Error(`custom error ${boom.status} ${boom.body}`);
+}
+const dateDef = finish("function plusDate(x) { return x + 1; }", wasm.qg_eval);
+const dateRust = finish("globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
+const dateJs = finish("(new Date(0)) + 1", wasm.qg_eval_c);
+if (dateDef.status !== 1 || dateRust.status !== 1 || dateRust.body !== dateJs.body) {
+  throw new Error(`date hint ${dateRust.body} vs ${dateJs.body}`);
+}
 const symDef = finish("function plusSym(x) { return x + 1; }", wasm.qg_eval);
 const symCall = finish("globalThis.plusSym({ [Symbol.toPrimitive]() { return 'z'; } })", wasm.qg_eval_c);
 if (symDef.status !== 1 || symCall.status !== 1 || symCall.body !== '"z1"') {

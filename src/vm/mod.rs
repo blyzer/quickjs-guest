@@ -30,6 +30,8 @@ pub enum EvalResult {
 pub enum Fail {
     Unsupported,
     Error(String),
+    /// A QuickJS exception kept in the held-value table.
+    Thrown(u32),
 }
 
 pub struct Budget {
@@ -98,12 +100,24 @@ impl Machine {
             Ok(stmts) => stmts,
             Err(Fail::Unsupported) => return EvalResult::Unsupported,
             Err(Fail::Error(text)) => return EvalResult::Error(text),
+            Err(Fail::Thrown(id)) => {
+                return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
+            }
         };
+        let mark = self.functions.len();
         let compiled =
             match compile::compile(&stmts, &mut self.heap, &self.bindings, &mut self.functions) {
                 Ok(compiled) => compiled,
-                Err(Fail::Unsupported) => return EvalResult::Unsupported,
-                Err(Fail::Error(text)) => return EvalResult::Error(text),
+                Err(error) => {
+                    self.functions.truncate(mark);
+                    return match error {
+                        Fail::Unsupported => EvalResult::Unsupported,
+                        Fail::Error(text) => EvalResult::Error(text),
+                        Fail::Thrown(id) => {
+                            EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
+                        }
+                    };
+                }
             };
         let before = self.heap.swept;
         let executed = interp::run(self, &compiled, session);
@@ -117,6 +131,10 @@ impl Machine {
             Err(Fail::Error(text)) => {
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(text);
+            }
+            Err(Fail::Thrown(id)) => {
+                self.keep_vars(executed.bindings);
+                return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
         if let Value::Opaque(id) = value {
@@ -198,6 +216,10 @@ impl Machine {
         }
         roots.extend_from_slice(&self.live_consts);
         roots
+    }
+
+    pub fn frames_busy(&self) -> bool {
+        !self.frames.is_empty()
     }
 
     pub fn frame_opaque_ids(&self) -> Vec<u32> {
@@ -295,6 +317,7 @@ impl Machine {
                     self.bindings[index].live = false;
                     self.bindings[index].opaque = false;
                 }
+                Err(Fail::Unsupported) => {}
                 Err(error) => return Err(error),
                 Ok(crate::Sync::Set(value)) => {
                     self.bindings[index].value = value;

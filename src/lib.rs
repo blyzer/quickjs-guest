@@ -345,7 +345,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
     if object == 0 {
         return Err(vm::Fail::Unsupported);
     }
-    if let Some(prim) = symbol_primitive(ctx, object, hint)? {
+    if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
         return Ok(prim);
     }
     let string_first = hint == 2 || (hint == 0 && is_date(ctx, object));
@@ -359,7 +359,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
         let method = JS_GetPropertyStr(ctx, object, c_name.as_ptr());
         if fg_is_exception(method) != 0 {
             JS_FreeValue(ctx, method);
-            return Err(vm::Fail::Error(take_exception_text(ctx)));
+            return Err(capture_thrown(session, ctx));
         }
         if fg_is_callable(ctx, method) == 0 {
             JS_FreeValue(ctx, method);
@@ -369,7 +369,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
         JS_FreeValue(ctx, method);
         if fg_is_exception(result) != 0 {
             JS_FreeValue(ctx, result);
-            return Err(vm::Fail::Error(take_exception_text(ctx)));
+            return Err(capture_thrown(session, ctx));
         }
         if let Some(prim) = js_prim(ctx, result) {
             JS_FreeValue(ctx, result);
@@ -383,6 +383,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
 }
 
 unsafe fn symbol_primitive(
+    session: *mut Session,
     ctx: *mut JsContext,
     object: u64,
     hint: u8,
@@ -394,7 +395,7 @@ unsafe fn symbol_primitive(
     JS_FreeValue(ctx, global);
     if fg_is_exception(key) != 0 {
         JS_FreeValue(ctx, key);
-        return Err(vm::Fail::Error(take_exception_text(ctx)));
+        return Err(capture_thrown(session, ctx));
     }
     let atom = JS_ValueToAtom(ctx, key);
     JS_FreeValue(ctx, key);
@@ -405,7 +406,7 @@ unsafe fn symbol_primitive(
     JS_FreeAtom(ctx, atom);
     if fg_is_exception(method) != 0 {
         JS_FreeValue(ctx, method);
-        return Err(vm::Fail::Error(take_exception_text(ctx)));
+        return Err(capture_thrown(session, ctx));
     }
     if fg_is_callable(ctx, method) == 0 {
         JS_FreeValue(ctx, method);
@@ -423,7 +424,7 @@ unsafe fn symbol_primitive(
     JS_FreeValue(ctx, hint_js);
     if fg_is_exception(result) != 0 {
         JS_FreeValue(ctx, result);
-        return Err(vm::Fail::Error(take_exception_text(ctx)));
+        return Err(capture_thrown(session, ctx));
     }
     if let Some(prim) = js_prim(ctx, result) {
         JS_FreeValue(ctx, result);
@@ -439,9 +440,13 @@ unsafe fn is_date(ctx: *mut JsContext, object: u64) -> bool {
     let global = JS_GetGlobalObject(ctx);
     let date = JS_GetPropertyStr(ctx, global, c"Date".as_ptr());
     JS_FreeValue(ctx, global);
-    let hit = JS_IsInstanceOf(ctx, object, date) != 0;
+    let hit = JS_IsInstanceOf(ctx, object, date);
     JS_FreeValue(ctx, date);
-    hit
+    if hit < 0 {
+        let _ = take_exception_text(ctx);
+        return false;
+    }
+    hit > 0
 }
 
 unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
@@ -482,8 +487,7 @@ pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, v
     }
     let mut number = 0.0;
     if fg_to_float64(ctx, &mut number, held) != 0 {
-        let text = take_exception_text(ctx);
-        return Err(vm::Fail::Error(text));
+        return Err(capture_thrown(session, ctx));
     }
     Ok(number)
 }
@@ -731,7 +735,7 @@ pub(crate) unsafe fn call_opaque(
     }
     if fg_is_exception(result) != 0 {
         JS_FreeValue(ctx, result);
-        return Err(vm::Fail::Error(take_exception_text(ctx)));
+        return Err(capture_thrown(session, ctx));
     }
     if let Some(prim) = js_prim(ctx, result) {
         JS_FreeValue(ctx, result);
@@ -789,7 +793,9 @@ pub unsafe extern "C" fn fg_rust_fun(
         match js_arg(session, *argv.add(index), &args) {
             Ok(value) => args.push(value),
             Err(()) => {
-                release_unbound(session);
+                if !frames_busy(session) {
+                    release_unbound(session);
+                }
                 let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
                 return fg_throw_type(ctx, msg.as_ptr());
             }
@@ -801,8 +807,17 @@ pub unsafe extern "C" fn fg_rust_fun(
     {
         Ok(value) => {
             let js = value_to_js(session, "function", value, None);
-            release_unbound(session);
+            if !frames_busy(session) {
+                release_unbound(session);
+            }
             js
+        }
+        Err(vm::Fail::Thrown(id)) => {
+            let exception = take_held(session, id);
+            if !frames_busy(session) {
+                release_unbound(session);
+            }
+            JS_Throw(ctx, exception)
         }
         Err(vm::Fail::Error(text)) => throw_named(ctx, &text),
         Err(vm::Fail::Unsupported) => fg_throw_type(ctx, c"unsupported".as_ptr()),
@@ -947,6 +962,42 @@ unsafe fn describe(ctx: *mut JsContext, value: u64) -> String {
     }
     text.push_str(&stack);
     text
+}
+
+unsafe fn capture_thrown(session: *mut Session, ctx: *mut JsContext) -> vm::Fail {
+    let exception = JS_GetException(ctx);
+    vm::Fail::Thrown(hold_js(session, exception))
+}
+
+pub(crate) unsafe fn describe_thrown(session_id: u32, id: u32) -> String {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return "Error".to_string();
+    }
+    let ctx = (*session).ctx;
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if held == 0 {
+        return "Error".to_string();
+    }
+    describe(ctx, held)
+}
+
+unsafe fn take_held(session: *mut Session, id: u32) -> u64 {
+    let table = &mut (*session).js_held;
+    let Some(slot) = table.get_mut(id as usize) else {
+        return 0;
+    };
+    let value = *slot;
+    *slot = 0;
+    value
+}
+
+unsafe fn frames_busy(session: *mut Session) -> bool {
+    let machine = &(*session).machine;
+    machine.frames_busy()
 }
 
 unsafe fn take_exception_text(ctx: *mut JsContext) -> String {
