@@ -8,8 +8,8 @@ mod value;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub use value::Value;
-use value::{Binding, Frame, HostFn, Kind};
+use value::{Binding, Frame, Kind};
+pub use value::{HostFn, Value};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
 static SWEPT: AtomicU32 = AtomicU32::new(0);
@@ -65,6 +65,7 @@ impl Machine {
         };
         machine.set_binding("hostSync", Value::Host(HostFn::Sync), false);
         machine.set_binding("print", Value::Host(HostFn::Print), false);
+        machine.set_binding("hostCall", Value::Host(HostFn::Call), false);
         machine
     }
 
@@ -127,7 +128,12 @@ impl Machine {
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error("cannot fall back after a host effect".to_string());
             }
-            Err(Fail::Unsupported) => return EvalResult::Unsupported,
+            Err(Fail::Unsupported) => {
+                // No host effect, so this compile's functions were not handed to
+                // JavaScript. Drop them or a later fallback fills the id cap.
+                self.functions.truncate(mark);
+                return EvalResult::Unsupported;
+            }
             Err(Fail::Error(text)) => {
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(text);
@@ -218,10 +224,6 @@ impl Machine {
         roots
     }
 
-    pub fn frames_busy(&self) -> bool {
-        !self.frames.is_empty()
-    }
-
     pub fn frame_opaque_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         for frame in &self.frames {
@@ -234,6 +236,11 @@ impl Machine {
                 if let Value::Opaque(id) = binding.value {
                     ids.push(id);
                 }
+            }
+        }
+        for value in &self.live_consts {
+            if let Value::Opaque(id) = value {
+                ids.push(*id);
             }
         }
         ids

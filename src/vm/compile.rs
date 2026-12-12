@@ -47,6 +47,10 @@ pub enum Op {
     LoadGlobal(u16),
     StoreGlobal(u16),
     Call(u16),
+    /// `this`, callee, then arguments are on the stack.
+    CallThis(u16),
+    Get(u16),
+    Set(u16),
     Return,
 }
 
@@ -369,11 +373,42 @@ impl<'a> Compiler<'a> {
                 }
             }
             Expr::Call { callee, args } => {
-                self.expression(callee)?;
-                for arg in args {
-                    self.expression(arg)?;
+                if let Expr::Get { object, name } = callee.as_ref() {
+                    self.expression(object)?;
+                    self.code.push(Op::Dup);
+                    let id = self.intern(name)?;
+                    self.code.push(Op::Get(id));
+                    for arg in args {
+                        self.expression(arg)?;
+                    }
+                    self.code.push(Op::CallThis(args.len() as u16));
+                } else {
+                    self.expression(callee)?;
+                    for arg in args {
+                        self.expression(arg)?;
+                    }
+                    self.code.push(Op::Call(args.len() as u16));
                 }
-                self.code.push(Op::Call(args.len() as u16));
+            }
+            Expr::Get { object, name } => {
+                self.expression(object)?;
+                let id = self.intern(name)?;
+                self.code.push(Op::Get(id));
+            }
+            Expr::Set {
+                object,
+                name,
+                value,
+            } => {
+                self.expression(object)?;
+                self.expression(value)?;
+                let id = self.intern(name)?;
+                self.code.push(Op::Set(id));
+            }
+            Expr::Void(inner) => {
+                self.expression(inner)?;
+                self.code.push(Op::Pop);
+                self.emit_const(Value::Undef);
             }
             Expr::ReTest(pattern, arg) => {
                 let value = self.alloc_str(pattern)?;
@@ -491,6 +526,15 @@ impl<'a> Compiler<'a> {
             slots.push(self.declare(name, *kind)?);
         }
         Ok(slots)
+    }
+
+    fn intern(&mut self, name: &str) -> Result<u16, Fail> {
+        if self.names.len() > u16::MAX as usize {
+            return Err(Fail::Error("out of memory".to_string()));
+        }
+        let id = self.names.len() as u16;
+        self.names.push(name.to_string());
+        Ok(id)
     }
 
     fn locate(&mut self, name: &str) -> Result<Place, Fail> {

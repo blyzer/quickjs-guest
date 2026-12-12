@@ -84,6 +84,9 @@ fn drive(
 ) -> Result<Value, Fail> {
     let mut ip = 0usize;
     loop {
+        // Drop held QuickJS values that no frame still names. The operand
+        // stack and bindings are traced, so this is safe between instructions.
+        unsafe { crate::sweep_held(session) };
         let op = match source {
             Source::Script(program) => program.code.get(ip).copied(),
             Source::Fun(id) => machine
@@ -133,20 +136,56 @@ fn drive(
             }
             Op::Store(slot) => {
                 let value = pop(machine, index)?;
-                let binding = machine.frames[index]
+                let name = machine.frames[index]
                     .bindings
-                    .get_mut(slot as usize)
-                    .ok_or_else(oom)?;
-                if binding.kind == Kind::Const && binding.init {
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .name
+                    .clone();
+                let kind = machine.frames[index]
+                    .bindings
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .kind;
+                let init = machine.frames[index]
+                    .bindings
+                    .get(slot as usize)
+                    .ok_or_else(oom)?
+                    .init;
+                if kind == Kind::Const && init {
                     return Err(Fail::Error(
                         "TypeError: Assignment to constant variable.".to_string(),
                     ));
                 }
-                binding.value = value;
-                binding.init = true;
-                binding.opaque = false;
-                binding.live = false;
-                binding.dirty = true;
+                let mut rejected = false;
+                if index == 0 && kind == Kind::Var {
+                    match unsafe { crate::global_assign_kind(session, &name) }? {
+                        2 => rejected = true,
+                        3 => {
+                            machine.budget.effects = true;
+                            unsafe { crate::write_global_property(session, &name, value) }?;
+                            rejected = true;
+                            if let Some(binding) =
+                                machine.frames[index].bindings.get_mut(slot as usize)
+                            {
+                                binding.live = true;
+                                binding.dirty = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !rejected {
+                    let binding = machine.frames[index]
+                        .bindings
+                        .get_mut(slot as usize)
+                        .ok_or_else(oom)?;
+                    binding.value = value;
+                    binding.init = true;
+                    binding.opaque = false;
+                    binding.live = false;
+                    binding.dirty = true;
+                }
                 machine.frames[index].stack.push(value);
             }
             Op::Uninit(slot) => {
@@ -237,23 +276,31 @@ fn drive(
                 machine.frames[index].stack.push(Value::Bool(matched));
             }
             Op::Call(argc) => {
-                let mut args = Vec::with_capacity(argc as usize);
-                for _ in 0..argc {
-                    args.push(pop(machine, index)?);
+                let value = call_on_stack(machine, index, session, argc, false)?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::CallThis(argc) => {
+                let value = call_on_stack(machine, index, session, argc, true)?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::Get(slot) => {
+                let name = name_at(machine, &source, slot)?;
+                let base = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                let value = member_get(machine, session, base, &name)?;
+                pop(machine, index)?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::Set(slot) => {
+                let name = name_at(machine, &source, slot)?;
+                let len = machine.frames[index].stack.len();
+                if len < 2 {
+                    return Err(oom());
                 }
-                args.reverse();
-                let callee = pop(machine, index)?;
-                let value = match callee {
-                    Value::Fun(id) => invoke(machine, session, id, &args)?,
-                    Value::Host(HostFn::Sync) => host_sync(machine, session, &args)?,
-                    Value::Host(HostFn::Print) => host_print(machine, session, &args)?,
-                    Value::Opaque(id) => {
-                        let value = unsafe { crate::call_opaque(session, id, &args) }?;
-                        machine.budget.effects = true;
-                        value
-                    }
-                    _ => return Err(Fail::Unsupported),
-                };
+                let value = machine.frames[index].stack[len - 1];
+                let base = machine.frames[index].stack[len - 2];
+                member_set(machine, session, base, &name, value)?;
+                let value = pop(machine, index)?;
+                pop(machine, index)?;
                 machine.frames[index].stack.push(value);
             }
             Op::Return => {
@@ -295,6 +342,128 @@ fn name_at(machine: &Machine, source: &Source<'_>, slot: u16) -> Result<String, 
             .and_then(|func| func.names.get(slot as usize).cloned()),
     };
     name.ok_or_else(oom)
+}
+
+fn call_on_stack(
+    machine: &mut Machine,
+    index: usize,
+    session: u32,
+    argc: u16,
+    with_this: bool,
+) -> Result<Value, Fail> {
+    let extra = if with_this { 2 } else { 1 };
+    let len = machine.frames[index].stack.len();
+    let need = argc as usize + extra;
+    if len < need {
+        return Err(oom());
+    }
+    let start = len - need;
+    let this = if with_this {
+        Some(machine.frames[index].stack[start])
+    } else {
+        None
+    };
+    let callee_at = if with_this { start + 1 } else { start };
+    let callee = machine.frames[index].stack[callee_at];
+    let args = machine.frames[index].stack[callee_at + 1..].to_vec();
+    let value = dispatch(machine, session, callee, this, &args)?;
+    machine.frames[index].stack.truncate(start);
+    Ok(value)
+}
+
+fn dispatch(
+    machine: &mut Machine,
+    session: u32,
+    callee: Value,
+    this: Option<Value>,
+    args: &[Value],
+) -> Result<Value, Fail> {
+    match callee {
+        Value::Fun(id) => invoke(machine, session, id, args),
+        Value::Host(HostFn::Sync) => host_sync(machine, session, args),
+        Value::Host(HostFn::Print) => host_print(machine, session, args),
+        Value::Host(HostFn::Call) => host_call(machine, session, args),
+        Value::Opaque(id) => {
+            let value = unsafe { crate::call_opaque(session, id, this, args) }?;
+            machine.budget.effects = true;
+            Ok(value)
+        }
+        _ => Err(Fail::Error("TypeError: not a function".to_string())),
+    }
+}
+
+fn member_get(machine: &mut Machine, session: u32, base: Value, name: &str) -> Result<Value, Fail> {
+    if unsafe { crate::is_global_object(session, base) } {
+        if let Some(value) = bound_var(machine, name)? {
+            return Ok(value);
+        }
+    }
+    let read = unsafe { crate::get_member(session, base, name) }?;
+    if read.observed {
+        machine.budget.effects = true;
+    }
+    Ok(read.value)
+}
+
+fn member_set(
+    machine: &mut Machine,
+    session: u32,
+    base: Value,
+    name: &str,
+    value: Value,
+) -> Result<(), Fail> {
+    let global = unsafe { crate::is_global_object(session, base) };
+    let stored = unsafe { crate::set_member(session, base, name, value) }?;
+    if stored {
+        machine.budget.effects = true;
+        if global {
+            write_bound_var(machine, name, value);
+        }
+    }
+    Ok(())
+}
+
+fn bound_var(machine: &Machine, name: &str) -> Result<Option<Value>, Fail> {
+    let Some(frame) = machine.frames.first() else {
+        return Ok(None);
+    };
+    let Some(binding) = frame
+        .bindings
+        .iter()
+        .find(|binding| binding.name == name && binding.kind == Kind::Var)
+    else {
+        return Ok(None);
+    };
+    if binding.opaque {
+        return Err(Fail::Unsupported);
+    }
+    if binding.live || !binding.init {
+        return Ok(None);
+    }
+    Ok(Some(binding.value))
+}
+
+fn write_bound_var(machine: &mut Machine, name: &str, value: Value) {
+    let Some(frame) = machine.frames.first_mut() else {
+        return;
+    };
+    let Some(binding) = frame.bindings.iter_mut().find(|binding| {
+        binding.name == name && binding.kind == Kind::Var && !binding.opaque && !binding.live
+    }) else {
+        return;
+    };
+    binding.value = value;
+    binding.init = true;
+    binding.dirty = true;
+    binding.live = false;
+}
+
+fn host_call(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
+    let reference = arg_text(machine, args.first().copied())?;
+    let arg = args.get(1).copied();
+    let value = unsafe { crate::host_call_value(session, &reference, arg) }?;
+    machine.budget.effects = true;
+    Ok(value)
 }
 
 fn host_sync(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
@@ -617,7 +786,11 @@ fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -
         }
         _ => None,
     };
-    unsafe { crate::store_global(session, name, value, borrowed) }
+    let changed = unsafe { crate::store_global(session, name, value, borrowed) }?;
+    if changed {
+        machine.budget.effects = true;
+    }
+    Ok(())
 }
 
 fn pop(machine: &mut Machine, index: usize) -> Result<Value, Fail> {

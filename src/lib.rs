@@ -55,9 +55,12 @@ unsafe extern "C" {
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
+    fn fg_is_date(value: u64) -> i32;
     fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
     fn fg_throw_named(ctx: *mut JsContext, name: *const c_char, msg: *const c_char) -> u64;
+    fn fg_assign_kind(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
+    fn fg_set_sloppy(ctx: *mut JsContext, obj: u64, name: *const c_char, val: u64) -> i32;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
     fn JS_FreeRuntime(rt: *mut JsRuntime);
@@ -168,8 +171,10 @@ struct Session {
     js_held: Vec<u64>,
     /// `Symbol.toPrimitive` captured at startup, not from the mutable global.
     to_primitive: u32,
-    /// `Date` constructor captured at startup.
-    date_ctor: u64,
+    /// The original host functions. A script replacement is a different object.
+    host_sync: u64,
+    host_print: u64,
+    host_call: u64,
 }
 
 struct Slots {
@@ -319,9 +324,16 @@ unsafe fn adopt(
         JS_FreeValue(ctx, value);
         return Ok(Sync::Text(text));
     }
-    if matches!(current, vm::Value::Host(_)) {
-        JS_FreeValue(ctx, value);
-        return Ok(Sync::Keep);
+    if let vm::Value::Host(kind) = current {
+        let saved = match kind {
+            vm::HostFn::Sync => (*session).host_sync,
+            vm::HostFn::Print => (*session).host_print,
+            vm::HostFn::Call => (*session).host_call,
+        };
+        if saved != 0 && (saved == value || fg_same(ctx, saved, value) != 0) {
+            JS_FreeValue(ctx, value);
+            return Ok(Sync::Keep);
+        }
     }
     Ok(Sync::Set(vm::Value::Opaque(hold_js(session, value))))
 }
@@ -352,7 +364,7 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
     if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
         return Ok(prim);
     }
-    let string_first = hint == 2 || (hint == 0 && is_date(session, ctx, object));
+    let string_first = hint == 2 || (hint == 0 && is_date(object));
     let names: [&str; 2] = if string_first {
         ["toString", "valueOf"]
     } else {
@@ -429,41 +441,24 @@ unsafe fn symbol_primitive(
     ))
 }
 
-unsafe fn is_date(session: *mut Session, ctx: *mut JsContext, object: u64) -> bool {
-    let date = (*session).date_ctor;
-    if date == 0 {
-        return false;
-    }
-    let hit = JS_IsInstanceOf(ctx, object, date);
-    if hit < 0 {
-        let _ = take_exception_text(ctx);
-        return false;
-    }
-    hit > 0
+unsafe fn is_date(object: u64) -> bool {
+    fg_is_date(object) != 0
 }
 
-unsafe fn capture_intrinsics(ctx: *mut JsContext) -> (u32, u64) {
+unsafe fn capture_intrinsics(ctx: *mut JsContext) -> u32 {
     let global = JS_GetGlobalObject(ctx);
     let symbol = JS_GetPropertyStr(ctx, global, c"Symbol".as_ptr());
     let key = JS_GetPropertyStr(ctx, symbol, c"toPrimitive".as_ptr());
     JS_FreeValue(ctx, symbol);
-    let atom = if fg_is_exception(key) != 0 {
-        JS_FreeValue(ctx, key);
-        clear_exception(ctx);
-        0
-    } else {
-        let atom = JS_ValueToAtom(ctx, key);
-        JS_FreeValue(ctx, key);
-        atom
-    };
-    let date = JS_GetPropertyStr(ctx, global, c"Date".as_ptr());
     JS_FreeValue(ctx, global);
-    if fg_is_exception(date) != 0 {
-        JS_FreeValue(ctx, date);
+    if fg_is_exception(key) != 0 {
+        JS_FreeValue(ctx, key);
         clear_exception(ctx);
-        return (atom, 0);
+        return 0;
     }
-    (atom, date)
+    let atom = JS_ValueToAtom(ctx, key);
+    JS_FreeValue(ctx, key);
+    atom
 }
 
 unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
@@ -519,7 +514,7 @@ pub(crate) unsafe fn store_global(
     name: &str,
     value: vm::Value,
     text: Option<&str>,
-) -> Result<(), vm::Fail> {
+) -> Result<bool, vm::Fail> {
     let session = raw_session(session_id);
     if session.is_null() {
         return Err(vm::Fail::Error("session is gone".to_string()));
@@ -534,10 +529,93 @@ pub(crate) unsafe fn store_global(
             "ReferenceError: {name} is not defined"
         )));
     }
+    let kind = fg_assign_kind(ctx, global, c_name.as_ptr());
+    if kind < 0 {
+        JS_FreeValue(ctx, global);
+        return Err(capture_thrown(session, ctx));
+    }
+    if kind == 3 {
+        JS_FreeValue(ctx, global);
+        return Err(vm::Fail::Unsupported);
+    }
+    if kind == 2 {
+        JS_FreeValue(ctx, global);
+        return Ok(false);
+    }
     let js = vm_to_js(ctx, value, text);
-    JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
+    let wrote = fg_set_sloppy(ctx, global, c_name.as_ptr(), js);
     JS_FreeValue(ctx, global);
+    if wrote < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(wrote > 0)
+}
+
+pub(crate) unsafe fn is_global_object(session_id: u32, value: vm::Value) -> bool {
+    let vm::Value::Opaque(id) = value else {
+        return false;
+    };
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return false;
+    }
+    let ctx = (*session).ctx;
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if held == 0 {
+        return false;
+    }
+    let global = JS_GetGlobalObject(ctx);
+    let same = fg_same(ctx, held, global) != 0;
+    JS_FreeValue(ctx, global);
+    same
+}
+
+pub(crate) unsafe fn write_global_property(
+    session_id: u32,
+    name: &str,
+    value: vm::Value,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let owned;
+    let text = match value {
+        vm::Value::Str(id) => {
+            owned = (*session).machine.string(id).to_string();
+            Some(owned.as_str())
+        }
+        _ => None,
+    };
+    let js = value_to_js(session, name, value, text);
+    let wrote = fg_set_sloppy(ctx, global, c_name.as_ptr(), js);
+    JS_FreeValue(ctx, global);
+    if wrote < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
     Ok(())
+}
+
+pub(crate) unsafe fn global_assign_kind(session_id: u32, name: &str) -> Result<i32, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let kind = fg_assign_kind(ctx, global, c_name.as_ptr());
+    JS_FreeValue(ctx, global);
+    if kind < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(kind)
 }
 
 unsafe fn publish_vars(session: *mut Session) {
@@ -557,7 +635,10 @@ unsafe fn publish_vars(session: *mut Session) {
             _ => None,
         };
         let js = value_to_js(session, &name, value, borrowed);
-        JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
+        let wrote = fg_set_sloppy(ctx, global, c_name.as_ptr(), js);
+        if wrote < 0 {
+            let _ = take_exception_text(ctx);
+        }
     }
     JS_FreeValue(ctx, global);
 }
@@ -716,6 +797,7 @@ unsafe fn throw_named(ctx: *mut JsContext, text: &str) -> u64 {
 pub(crate) unsafe fn call_opaque(
     session_id: u32,
     callee: u32,
+    this_value: Option<vm::Value>,
     args: &[vm::Value],
 ) -> Result<vm::Value, vm::Fail> {
     let session = raw_session(session_id);
@@ -731,25 +813,123 @@ pub(crate) unsafe fn call_opaque(
         return Err(vm::Fail::Unsupported);
     }
     let func = JS_DupValue(ctx, func);
+    let this_js = match this_value {
+        Some(value) => materialize(session, value),
+        None => fg_undefined(),
+    };
     let mut argv = Vec::with_capacity(args.len());
     for arg in args {
-        argv.push(value_to_js(session, "function", *arg, None));
+        argv.push(materialize(session, *arg));
     }
     let result = if argv.is_empty() {
-        JS_Call(ctx, func, fg_undefined(), 0, std::ptr::null_mut())
+        JS_Call(ctx, func, this_js, 0, std::ptr::null_mut())
     } else {
-        JS_Call(
-            ctx,
-            func,
-            fg_undefined(),
-            argv.len() as i32,
-            argv.as_mut_ptr(),
-        )
+        JS_Call(ctx, func, this_js, argv.len() as i32, argv.as_mut_ptr())
     };
     JS_FreeValue(ctx, func);
+    JS_FreeValue(ctx, this_js);
     for arg in argv {
         JS_FreeValue(ctx, arg);
     }
+    adopt_result(session, result)
+}
+
+pub(crate) struct MemberRead {
+    pub value: vm::Value,
+    /// A getter or proxy trap ran. A data read leaves this false.
+    pub observed: bool,
+}
+
+pub(crate) unsafe fn get_member(
+    session_id: u32,
+    base: vm::Value,
+    name: &str,
+) -> Result<MemberRead, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let object = materialize(session, base);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let kind = fg_assign_kind(ctx, object, c_name.as_ptr());
+    if kind < 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let result = JS_GetPropertyStr(ctx, object, c_name.as_ptr());
+    JS_FreeValue(ctx, object);
+    Ok(MemberRead {
+        value: adopt_result(session, result)?,
+        observed: kind == 3,
+    })
+}
+
+/// `Ok(true)` when the write changed the object or ran a setter.
+pub(crate) unsafe fn set_member(
+    session_id: u32,
+    base: vm::Value,
+    name: &str,
+    value: vm::Value,
+) -> Result<bool, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let object = materialize(session, base);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let kind = fg_assign_kind(ctx, object, c_name.as_ptr());
+    if kind < 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    if kind == 2 {
+        JS_FreeValue(ctx, object);
+        return Ok(false);
+    }
+    let js = materialize(session, value);
+    let wrote = fg_set_sloppy(ctx, object, c_name.as_ptr(), js);
+    JS_FreeValue(ctx, object);
+    if wrote < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(wrote > 0 || kind == 3)
+}
+
+pub(crate) unsafe fn host_call_value(
+    session_id: u32,
+    reference: &str,
+    arg: Option<vm::Value>,
+) -> Result<vm::Value, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let args_json = match arg {
+        None => "{}".to_string(),
+        Some(value) => {
+            let ctx = (*session).ctx;
+            let js = materialize(session, value);
+            let text = stringify_args(ctx, js).map_err(vm::Fail::Error)?;
+            JS_FreeValue(ctx, js);
+            text
+        }
+    };
+    let promise = start_host_call(session, reference, &args_json)?;
+    Ok(vm::Value::Opaque(hold_js(session, promise)))
+}
+
+unsafe fn adopt_result(session: *mut Session, result: u64) -> Result<vm::Value, vm::Fail> {
+    let ctx = (*session).ctx;
     if fg_is_exception(result) != 0 {
         JS_FreeValue(ctx, result);
         return Err(capture_thrown(session, ctx));
@@ -763,6 +943,56 @@ pub(crate) unsafe fn call_opaque(
         return Ok(vm::Value::Fun(id));
     }
     Ok(vm::Value::Opaque(hold_js(session, result)))
+}
+
+unsafe fn materialize(session: *mut Session, value: vm::Value) -> u64 {
+    if let vm::Value::Host(kind) = value {
+        let name = match kind {
+            vm::HostFn::Sync => c"hostSync",
+            vm::HostFn::Print => c"print",
+            vm::HostFn::Call => c"hostCall",
+        };
+        let ctx = (*session).ctx;
+        let global = JS_GetGlobalObject(ctx);
+        let fun = JS_GetPropertyStr(ctx, global, name.as_ptr());
+        JS_FreeValue(ctx, global);
+        return fun;
+    }
+    value_to_js(session, "value", value, None)
+}
+
+unsafe fn start_host_call(
+    session: *mut Session,
+    reference: &str,
+    args_json: &str,
+) -> Result<u64, vm::Fail> {
+    let ctx = (*session).ctx;
+    let mut funcs = [fg_undefined(), fg_undefined()];
+    let promise = JS_NewPromiseCapability(ctx, funcs.as_mut_ptr());
+    if fg_is_exception(promise) != 0 {
+        clear_exception(ctx);
+        JS_FreeValue(ctx, promise);
+        return Err(vm::Fail::Error("out of memory".to_string()));
+    }
+    let promise_id = {
+        let promises = &mut (*session).promises;
+        let promise_id = promises.len() as u32;
+        promises.push(Some(Resolvers {
+            resolve: funcs[0],
+            reject: funcs[1],
+        }));
+        promise_id
+    };
+    let session_id = (*session).id;
+    qg_host_call(
+        session_id,
+        promise_id,
+        reference.as_ptr(),
+        reference.len(),
+        args_json.as_ptr(),
+        args_json.len(),
+    );
+    Ok(promise)
 }
 
 unsafe fn prim_to_value(session: *mut Session, prim: JsPrim) -> Result<vm::Value, vm::Fail> {
@@ -810,9 +1040,7 @@ pub unsafe extern "C" fn fg_rust_fun(
         match js_arg(session, *argv.add(index), &args) {
             Ok(value) => args.push(value),
             Err(()) => {
-                if !frames_busy(session) {
-                    release_unbound(session);
-                }
+                release_unbound(session);
                 let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
                 return fg_throw_type(ctx, msg.as_ptr());
             }
@@ -824,18 +1052,14 @@ pub unsafe extern "C" fn fg_rust_fun(
     {
         Ok(value) => {
             let js = value_to_js(session, "function", value, None);
-            // Held objects created during this call stay until the next refresh
-            // when a frame is still running, so a nested valueOf cannot free them.
-            if !frames_busy(session) {
-                release_unbound(session);
-            }
+            // Frame stacks and bindings are traced, so a nested call can drop
+            // held values that no frame still names.
+            release_unbound(session);
             js
         }
         Err(vm::Fail::Thrown(id)) => {
             let exception = dup_held(session, id);
-            if !frames_busy(session) {
-                release_unbound(session);
-            }
+            release_unbound(session);
             JS_Throw(ctx, exception)
         }
         Err(vm::Fail::Error(text)) => throw_named(ctx, &text),
@@ -1014,11 +1238,6 @@ unsafe fn dup_held(session: *mut Session, id: u32) -> u64 {
         return 0;
     }
     JS_DupValue(ctx, value)
-}
-
-unsafe fn frames_busy(session: *mut Session) -> bool {
-    let machine = &(*session).machine;
-    machine.frames_busy()
 }
 
 unsafe fn take_exception_text(ctx: *mut JsContext) -> String {
@@ -1335,31 +1554,10 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
     } else {
         "{}".to_string()
     };
-    let mut funcs = [fg_undefined(), fg_undefined()];
-    let promise = JS_NewPromiseCapability(ctx, funcs.as_mut_ptr());
-    if fg_is_exception(promise) != 0 {
-        clear_exception(ctx);
-        return promise;
+    match start_host_call(session, &reference, &args_json) {
+        Ok(promise) => promise,
+        Err(_) => thrown(ctx, "hostCall failed"),
     }
-    let promise_id = {
-        let promises = &mut (*session).promises;
-        let promise_id = promises.len() as u32;
-        promises.push(Some(Resolvers {
-            resolve: funcs[0],
-            reject: funcs[1],
-        }));
-        promise_id
-    };
-    let session_id = (*session).id;
-    qg_host_call(
-        session_id,
-        promise_id,
-        reference.as_ptr(),
-        reference.len(),
-        args_json.as_ptr(),
-        args_json.len(),
-    );
-    promise
 }
 
 pub(crate) unsafe fn call_host_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {
@@ -1442,10 +1640,13 @@ unsafe fn install_functions(session: *mut Session) {
     let ctx = (*session).ctx;
     let global = JS_GetGlobalObject(ctx);
     let host = JS_NewCFunction2(ctx, host_call, c"hostCall".as_ptr(), 2, 0, 0);
+    (*session).host_call = JS_DupValue(ctx, host);
     JS_SetPropertyStr(ctx, global, c"hostCall".as_ptr(), host);
     let sync = JS_NewCFunction2(ctx, host_sync, c"hostSync".as_ptr(), 2, 0, 0);
+    (*session).host_sync = JS_DupValue(ctx, sync);
     JS_SetPropertyStr(ctx, global, c"hostSync".as_ptr(), sync);
     let print = JS_NewCFunction2(ctx, host_print, c"print".as_ptr(), 1, 0, 0);
+    (*session).host_print = JS_DupValue(ctx, print);
     JS_SetPropertyStr(ctx, global, c"print".as_ptr(), print);
     JS_FreeValue(ctx, global);
 }
@@ -1483,13 +1684,19 @@ unsafe fn free_js(session: *mut Session) {
             }
         }
     }
-    if (*session).date_ctor != 0 {
-        JS_FreeValue(ctx, (*session).date_ctor);
-        (*session).date_ctor = 0;
-    }
     if (*session).to_primitive != 0 {
         JS_FreeAtom(ctx, (*session).to_primitive);
         (*session).to_primitive = 0;
+    }
+    for slot in [
+        &mut (*session).host_sync,
+        &mut (*session).host_print,
+        &mut (*session).host_call,
+    ] {
+        if *slot != 0 {
+            JS_FreeValue(ctx, *slot);
+            *slot = 0;
+        }
     }
 }
 
@@ -1533,7 +1740,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
         }
         JS_SetMemoryLimit(rt, memory_limit as usize);
         JS_SetMaxStackSize(rt, STACK_BYTES);
-        let (to_primitive, date_ctor) = capture_intrinsics(ctx);
+        let to_primitive = capture_intrinsics(ctx);
         let session = Box::new(Session {
             id: 0,
             rt,
@@ -1549,7 +1756,9 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             fun_js: Vec::new(),
             js_held: Vec::new(),
             to_primitive,
-            date_ctor,
+            host_sync: 0,
+            host_print: 0,
+            host_call: 0,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);
