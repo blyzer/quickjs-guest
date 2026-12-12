@@ -250,9 +250,11 @@ fn parse_escape(src: &mut Src<'_>) -> Option<Re> {
         'n' => Some(Re::Lit('\n')),
         't' => Some(Re::Lit('\t')),
         'r' => Some(Re::Lit('\r')),
-        'p' | 'k' | 'b' | 'B' => None,
-        ch if ch.is_ascii_digit() => None,
-        ch => Some(Re::Lit(ch)),
+        'f' => Some(Re::Lit('\u{000c}')),
+        'v' => Some(Re::Lit('\u{000b}')),
+        ch @ ('\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^'
+        | '$' | '/' | '-') => Some(Re::Lit(ch)),
+        _ => None,
     }
 }
 
@@ -268,8 +270,9 @@ fn parse_class(src: &mut Src<'_>) -> Option<Re> {
             match src.bump()? {
                 'n' => '\n',
                 't' => '\t',
-                'd' | 'w' | 's' | 'p' => return None,
-                other => other,
+                'r' => '\r',
+                esc @ ('\\' | ']' | '-' | '^') => esc,
+                _ => return None,
             }
         } else {
             ch
@@ -351,7 +354,10 @@ pub extern "C" fn qg_re_probe() -> i32 {
     if is_match("[a-c]+", "bc") != Some(true) || is_match("[^0-9]", "a") != Some(true) {
         return 0;
     }
-    if is_match(r"\p{L}", "a").is_some() {
+    if is_match(r"\p{L}", "a").is_some()
+        || is_match(r"\q", "q").is_some()
+        || is_match(r"\c", "c").is_some()
+    {
         return 0;
     }
     1

@@ -140,6 +140,8 @@ struct Session {
     state: i32,
     kind: i32,
     result: Vec<u8>,
+    machine: vm::Machine,
+    engine: i32,
 }
 
 struct Slots {
@@ -409,19 +411,28 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
 
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
-    if let Some(outcome) = vm::try_eval(source) {
-        match outcome {
-            vm::Outcome::Undefined => {
-                (*session).state = STATE_OK;
-                (*session).kind = KIND_UNDEFINED;
-            }
-            vm::Outcome::Json(bytes) => {
-                (*session).state = STATE_OK;
-                (*session).kind = KIND_JSON;
-                (*session).result = bytes;
-            }
+    match (*session).machine.eval((*session).id, source) {
+        vm::EvalResult::Done(vm::Outcome::Undefined) => {
+            (*session).engine = 1;
+            (*session).state = STATE_OK;
+            (*session).kind = KIND_UNDEFINED;
+            return (*session).state;
         }
-        return (*session).state;
+        vm::EvalResult::Done(vm::Outcome::Json(bytes)) => {
+            (*session).engine = 1;
+            (*session).state = STATE_OK;
+            (*session).kind = KIND_JSON;
+            (*session).result = bytes;
+            return (*session).state;
+        }
+        vm::EvalResult::Error(text) => {
+            (*session).engine = 1;
+            set_error(session, &text);
+            return (*session).state;
+        }
+        vm::EvalResult::Unsupported => {
+            (*session).engine = 2;
+        }
     }
     let ctx = (*session).ctx;
     let mut src = Vec::with_capacity(source.len() + 1);
@@ -552,31 +563,35 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
 }
 
 unsafe fn read_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {
-    let mut cap = 8 * 1024;
-    loop {
-        let mut buf = vec![0u8; cap];
-        let wrote = qg_host_sync(
-            session_id,
-            op.as_ptr(),
-            op.len(),
-            arg.as_ptr(),
-            arg.len(),
-            buf.as_mut_ptr(),
-            cap,
-        );
-        if wrote >= 0 {
-            buf.truncate(wrote as usize);
-            return buf;
-        }
-        let need = (-wrote) as usize;
-        if need > cap && need <= 32 * 1024 * 1024 {
-            cap = need;
-        } else if cap < 32 * 1024 * 1024 {
-            cap = cap.saturating_mul(2);
-        } else {
-            return Vec::new();
-        }
+    // A zero-capacity call is a size query and must not perform the host operation.
+    // The following call writes the bytes once, so a short buffer is not retried.
+    let need = qg_host_sync(
+        session_id,
+        op.as_ptr(),
+        op.len(),
+        arg.as_ptr(),
+        arg.len(),
+        std::ptr::null_mut(),
+        0,
+    );
+    if need <= 0 {
+        return Vec::new();
     }
+    let mut buf = vec![0u8; need as usize];
+    let wrote = qg_host_sync(
+        session_id,
+        op.as_ptr(),
+        op.len(),
+        arg.as_ptr(),
+        arg.len(),
+        buf.as_mut_ptr(),
+        buf.len(),
+    );
+    if wrote < 0 {
+        return Vec::new();
+    }
+    buf.truncate((wrote as usize).min(buf.len()));
+    buf
 }
 
 unsafe extern "C" fn host_sync(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
@@ -691,6 +706,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             state: STATE_PENDING,
             kind: KIND_UNDEFINED,
             result: Vec::new(),
+            machine: vm::Machine::new(memory_limit as usize),
+            engine: 0,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);
@@ -751,6 +768,11 @@ pub extern "C" fn qg_set_json(
         let global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, name.as_ptr(), value);
         JS_FreeValue(ctx, global);
+        if let Ok(owned) = std::str::from_utf8(bytes(name_ptr, name_len)) {
+            (*session)
+                .machine
+                .set_json(owned, bytes(json_ptr, json_len));
+        }
         0
     }
 }
@@ -771,7 +793,62 @@ pub extern "C" fn qg_set_f64(id: u32, name_ptr: *const u8, name_len: usize, valu
         let global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, name.as_ptr(), number);
         JS_FreeValue(ctx, global);
+        if let Ok(owned) = std::str::from_utf8(bytes(name_ptr, name_len)) {
+            (*session).machine.set_f64(owned, value);
+        }
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_eval_c(
+    id: u32,
+    ptr: *const u8,
+    len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            return STATE_ERR;
+        }
+        reset_eval(session);
+        (*session).engine = 2;
+        let ctx = (*session).ctx;
+        let source = bytes(ptr, len);
+        let mut src = Vec::with_capacity(source.len() + 1);
+        src.extend_from_slice(source);
+        src.push(0);
+        let file =
+            CString::new(bytes(file_ptr, file_len).to_vec()).unwrap_or_else(|_| c"eval.js".into());
+        let value = JS_Eval(
+            ctx,
+            src.as_ptr() as *const c_char,
+            source.len(),
+            file.as_ptr(),
+            0,
+        );
+        if fg_is_exception(value) != 0 {
+            let text = take_exception_text(ctx);
+            JS_FreeValue(ctx, value);
+            set_error(session, &text);
+            return (*session).state;
+        }
+        capture_success(session, value);
+        (*session).state
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_last_engine(id: u32) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            0
+        } else {
+            (*session).engine
+        }
     }
 }
 

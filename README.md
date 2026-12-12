@@ -9,11 +9,11 @@ Callers instantiate `fabric-guest.wasm`. They do not link QuickJS into their pro
 | Piece | Path | Today |
 | --- | --- | --- |
 | Rust edge | `src/lib.rs` | Sessions, eval, job pump, host calls, imported linear memory |
-| Language core | `src/vm.rs`, `src/regexp.rs`, `src/unicode.rs`, `vendor/quickjs` | Rust bytecode for statements this parser accepts. QuickJS-NG 0.18.0 (`6ec2310`) still runs everything else |
+| Language core | `src/vm/`, `src/regexp.rs`, `src/unicode.rs`, `vendor/quickjs` | Rust bytecode for the statement subset. QuickJS-NG 0.18.0 (`6ec2310`) still runs calls and anything the parser refuses |
 | Heap | `src/alloc.rs`, `src/libc.rs`, `src/fmt.c` | `malloc` and a byte cap. `memcpy` is a compiler builtin. `strtod`, libm, and `snprintf` are ours. `wasi-libc` is headers only |
 | OS tail | `vendor/wasm-shim` | Clock and stdio stubs |
 
-Statements the Rust parser accepts (`src/vm.rs`) compile to bytecode and run on a mark-and-sweep heap. That includes arithmetic, strings, `if` / `while` / `for`, and `/pattern/.test(...)` for the regexp subset in `src/regexp.rs`. Identifiers use Unicode letters (`src/unicode.rs`). Calls, member access, and the rest of the language still go through QuickJS-NG. Hosts use the `qg_*` exports: a session, eval, a job pump, an interrupt import, and `hostCall` / `hostSync`.
+Statements the Rust parser accepts (`src/vm/`) compile to bytecode and run on a mark-and-sweep heap. `var` bindings and `qg_set_*` values persist across evaluations. `let` and `const` stay in their block, and an undeclared name is a `ReferenceError`. Loose `==` / `!=`, `1--2`, and a raw newline in a string fall through to QuickJS-NG. `/pattern/.test(...)` uses the regexp subset; an unsupported escape does too. The interpreter polls `qg_should_interrupt`. Host sync asks for a size with a zero-capacity call, then writes once. Hosts use the `qg_*` exports.
 
 ## Build
 
