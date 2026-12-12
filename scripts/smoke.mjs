@@ -143,8 +143,8 @@ const syncText = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray
 if (syncState !== 1 || syncText !== '"ok:ping"') {
   throw new Error(`hostSync ${syncState} ${syncText}`);
 }
-if (wasm.qg_expr_evals() !== afterLoop) {
-  throw new Error("hostSync was taken by the Rust core");
+if (wasm.qg_expr_evals() !== afterLoop + 1 || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("hostSync did not run on the Rust core");
 }
 if (syncEffects !== 1) {
   throw new Error(`host sync ran ${syncEffects} times`);
@@ -236,6 +236,15 @@ if (run('"" - 0') !== "0" || runC('"" - 0') !== "0") {
 }
 if (run("var j = 0; while (j < 300000) j++; j") !== "300000") {
   throw new Error("instruction budget");
+}
+if (run("function add(a, b) { return a + b; } add(2, 3)") !== "5" || runC("function add(a, b) { return a + b; } add(2, 3)") !== "5") {
+  throw new Error("function call");
+}
+if (run("var x = 10; function f() { return x + 1; } f()") !== "11" || runC("var x = 10; function f() { return x + 1; } f()") !== "11") {
+  throw new Error("function read var");
+}
+if (run("let closed = 1; function readClosed() { return closed; } readClosed()") !== "1" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("closure over let should fall back to QuickJS");
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();

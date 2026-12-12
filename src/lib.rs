@@ -275,6 +275,7 @@ unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) ->
         vm::Value::Null => fg_null(),
         vm::Value::Bool(value) => fg_bool(ctx, i32::from(value)),
         vm::Value::Num(value) => fg_float64(ctx, value),
+        vm::Value::Fun(_) => fg_undefined(),
         vm::Value::Str(_) => {
             let bytes = text.unwrap_or("");
             JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())
@@ -694,6 +695,14 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
         args_json.len(),
     );
     promise
+}
+
+pub(crate) unsafe fn call_host_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {
+    read_sync(session_id, op, arg)
+}
+
+pub(crate) unsafe fn call_host_print(session_id: u32, text: &str) {
+    qg_host_print(session_id, text.as_ptr(), text.len());
 }
 
 unsafe fn read_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {

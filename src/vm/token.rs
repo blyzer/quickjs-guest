@@ -11,6 +11,7 @@ pub enum Tok {
     Str(String),
     Regex(String),
     Semi,
+    Comma,
     LParen,
     RParen,
     LBrace,
@@ -78,6 +79,7 @@ impl<'a> Lexer<'a> {
         self.bump_char();
         let tok = match ch {
             ';' => Tok::Semi,
+            ',' => Tok::Comma,
             '(' => Tok::LParen,
             ')' => Tok::RParen,
             '{' => Tok::LBrace,

@@ -13,6 +13,7 @@ pub struct Compiled {
     pub consts: Vec<Value>,
     pub slots: Vec<Binding>,
     pub names: Vec<String>,
+    pub functions: Vec<Func>,
 }
 
 enum Place {
@@ -45,6 +46,19 @@ pub enum Op {
     Uninit(u16),
     LoadGlobal(u16),
     StoreGlobal(u16),
+    Call(u16),
+    HostSync,
+    Print(u16),
+    Return,
+}
+
+pub struct Func {
+    pub param_count: usize,
+    pub code: Vec<Op>,
+    pub consts: Vec<Value>,
+    pub names: Vec<String>,
+    pub slots: Vec<Binding>,
+    pub functions: Vec<Func>,
 }
 
 struct Compiler<'a> {
@@ -54,6 +68,9 @@ struct Compiler<'a> {
     code: Vec<Op>,
     consts: Vec<Value>,
     names: Vec<String>,
+    functions: Vec<Func>,
+    in_function: bool,
+    lexical_names: Vec<String>,
 }
 
 pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<Compiled, Fail> {
@@ -64,6 +81,9 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         code: Vec::new(),
         consts: Vec::new(),
         names: Vec::new(),
+        functions: Vec::new(),
+        in_function: false,
+        lexical_names: Vec::new(),
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
@@ -75,6 +95,7 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
     for slot in lexical {
         compiler.code.push(Op::Uninit(slot as u16));
     }
+    compiler.emit_functions(stmts)?;
     if stmts.is_empty() {
         compiler.emit_const(Value::Undef);
     } else {
@@ -87,6 +108,7 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         consts: compiler.consts,
         slots: compiler.slots,
         names: compiler.names,
+        functions: compiler.functions,
     })
 }
 
@@ -119,7 +141,10 @@ impl<'a> Compiler<'a> {
                 }
                 self.hoist(body)?;
             }
-            Stmt::Expr(_) => {}
+            Stmt::Expr(_) | Stmt::Return(_) => {}
+            Stmt::Function { name, .. } => {
+                self.ensure_var(name)?;
+            }
         }
         Ok(())
     }
@@ -150,6 +175,27 @@ impl<'a> Compiler<'a> {
                         self.emit_const(Value::Undef);
                     }
                 }
+            }
+            Stmt::Function { .. } => {
+                if self.scopes.len() != 1 {
+                    return Err(Fail::Unsupported);
+                }
+                if keep {
+                    self.emit_const(Value::Undef);
+                }
+            }
+            Stmt::Return(expr) => {
+                if !self.in_function {
+                    return Err(Fail::Error(
+                        "SyntaxError: Illegal return statement".to_string(),
+                    ));
+                }
+                if let Some(expr) = expr {
+                    self.expression(expr)?;
+                } else {
+                    self.emit_const(Value::Undef);
+                }
+                self.code.push(Op::Return);
             }
             Stmt::Expr(expr) => {
                 self.expression(expr)?;
@@ -314,6 +360,34 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Pop);
                 }
             }
+            Expr::Call { callee, args } => {
+                if let Expr::Ident(name) = callee.as_ref() {
+                    if name == "hostSync" {
+                        if args.len() != 2 {
+                            return Err(Fail::Unsupported);
+                        }
+                        self.expression(&args[0])?;
+                        self.expression(&args[1])?;
+                        self.code.push(Op::HostSync);
+                        return Ok(());
+                    }
+                    if name == "print" {
+                        for arg in args {
+                            self.expression(arg)?;
+                        }
+                        self.code.push(Op::Print(args.len() as u16));
+                        return Ok(());
+                    }
+                    if name == "hostCall" {
+                        return Err(Fail::Unsupported);
+                    }
+                }
+                self.expression(callee)?;
+                for arg in args {
+                    self.expression(arg)?;
+                }
+                self.code.push(Op::Call(args.len() as u16));
+            }
             Expr::ReTest(pattern, arg) => {
                 let value = self.alloc_str(pattern)?;
                 let index = self.consts.len() as u16;
@@ -367,6 +441,43 @@ impl<'a> Compiler<'a> {
         Ok(slot)
     }
 
+    fn emit_functions(&mut self, stmts: &[Stmt]) -> Result<(), Fail> {
+        for stmt in stmts {
+            if let Stmt::Function { name, params, body } = stmt {
+                self.install_function(name, params, body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_function(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+    ) -> Result<(), Fail> {
+        if self.scopes.len() != 1 {
+            return Err(Fail::Unsupported);
+        }
+        let mut forbidden = self.lexical_names.clone();
+        for binding in &self.slots {
+            if binding.kind != Kind::Var {
+                forbidden.push(binding.name.clone());
+            }
+        }
+        let func = compile_function(self.heap, params, body, &forbidden)?;
+        if self.functions.len() > u16::MAX as usize {
+            return Err(Fail::Error("out of memory".to_string()));
+        }
+        let id = self.functions.len() as u16;
+        self.functions.push(func);
+        let slot = self.ensure_var(name)?;
+        self.emit_const(Value::Fun(id));
+        self.code.push(Op::Store(slot as u16));
+        self.code.push(Op::Pop);
+        Ok(())
+    }
+
     fn predeclare(&mut self, stmts: &[Stmt]) -> Result<Vec<usize>, Fail> {
         let mut slots = Vec::new();
         for stmt in stmts {
@@ -392,6 +503,9 @@ impl<'a> Compiler<'a> {
                 return Err(Fail::Unsupported);
             }
             return Ok(Place::Slot(slot));
+        }
+        if self.lexical_names.iter().any(|item| item == name) {
+            return Err(Fail::Unsupported);
         }
         if self.names.len() > u16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
@@ -488,6 +602,48 @@ impl Bin {
             Bin::And | Bin::Or => Op::Add,
         }
     }
+}
+
+fn compile_function(
+    heap: &mut Heap,
+    params: &[String],
+    body: &[Stmt],
+    forbidden: &[String],
+) -> Result<Func, Fail> {
+    let mut compiler = Compiler {
+        heap,
+        slots: Vec::new(),
+        scopes: vec![Vec::new()],
+        code: Vec::new(),
+        consts: Vec::new(),
+        names: Vec::new(),
+        functions: Vec::new(),
+        in_function: true,
+        lexical_names: forbidden.to_vec(),
+    };
+    for param in params {
+        let slot = compiler.declare(param, Kind::Var)?;
+        compiler.slots[slot].init = true;
+    }
+    for stmt in body {
+        compiler.hoist(stmt)?;
+    }
+    let lexical = compiler.predeclare(body)?;
+    for slot in lexical {
+        compiler.code.push(Op::Uninit(slot as u16));
+    }
+    compiler.emit_functions(body)?;
+    for stmt in body {
+        compiler.statement(stmt, false)?;
+    }
+    Ok(Func {
+        param_count: params.len(),
+        code: compiler.code,
+        consts: compiler.consts,
+        names: compiler.names,
+        slots: compiler.slots,
+        functions: compiler.functions,
+    })
 }
 
 fn declared(name: &str) -> Fail {

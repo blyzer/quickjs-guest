@@ -29,6 +29,12 @@ pub enum Stmt {
         step: Option<Expr>,
         body: Box<Stmt>,
     },
+    Function {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+    },
+    Return(Option<Expr>),
 }
 
 #[derive(Clone)]
@@ -46,6 +52,7 @@ pub enum Expr {
     AssignOp(Bin, String, Box<Expr>),
     Update { name: String, inc: bool, pre: bool },
     ReTest(String, Box<Expr>),
+    Call { callee: Box<Expr>, args: Vec<Expr> },
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +110,12 @@ impl<'a> Parser<'a> {
         }
         if self.kw("if") {
             return self.if_stmt();
+        }
+        if self.kw("function") {
+            return self.function_decl();
+        }
+        if self.kw("return") {
+            return self.return_stmt();
         }
         if matches!(self.cur, Tok::LBrace) {
             return self.block();
@@ -384,10 +397,86 @@ impl<'a> Parser<'a> {
             _ => return Err(Fail::Unsupported),
         };
         self.advance(false)?;
-        if matches!(self.cur, Tok::LParen | Tok::Dot | Tok::LBrace) {
+        let mut expr = expr;
+        while matches!(self.cur, Tok::LParen) {
+            expr = self.call(expr)?;
+        }
+        if matches!(self.cur, Tok::Dot | Tok::LBrace) {
             return Err(Fail::Unsupported);
         }
         Ok(expr)
+    }
+
+    fn call(&mut self, callee: Expr) -> Result<Expr, Fail> {
+        self.advance(true)?;
+        let mut args = Vec::new();
+        if !matches!(self.cur, Tok::RParen) {
+            loop {
+                args.push(self.expr()?);
+                if matches!(self.cur, Tok::Comma) {
+                    self.advance(true)?;
+                    continue;
+                }
+                break;
+            }
+        }
+        if !matches!(self.cur, Tok::RParen) {
+            return Err(Fail::Unsupported);
+        }
+        self.advance(false)?;
+        Ok(Expr::Call {
+            callee: Box::new(callee),
+            args,
+        })
+    }
+
+    fn function_decl(&mut self) -> Result<Stmt, Fail> {
+        self.advance(false)?;
+        let Tok::Ident(name) = self.cur.clone() else {
+            return Err(Fail::Unsupported);
+        };
+        self.advance(false)?;
+        self.expect_tok(&Tok::LParen, false)?;
+        let mut params = Vec::new();
+        if !matches!(self.cur, Tok::RParen) {
+            loop {
+                let Tok::Ident(param) = self.cur.clone() else {
+                    return Err(Fail::Unsupported);
+                };
+                params.push(param);
+                self.advance(false)?;
+                if matches!(self.cur, Tok::Comma) {
+                    self.advance(false)?;
+                    continue;
+                }
+                break;
+            }
+        }
+        self.expect_tok(&Tok::RParen, true)?;
+        let Stmt::Block(body) = self.block()? else {
+            return Err(Fail::Unsupported);
+        };
+        Ok(Stmt::Function { name, params, body })
+    }
+
+    fn return_stmt(&mut self) -> Result<Stmt, Fail> {
+        self.advance(true)?;
+        if matches!(self.cur, Tok::Semi | Tok::End | Tok::RBrace) {
+            if matches!(self.cur, Tok::Semi) {
+                self.advance(true)?;
+            }
+            return Ok(Stmt::Return(None));
+        }
+        let expr = self.expr()?;
+        self.end_stmt()?;
+        Ok(Stmt::Return(Some(expr)))
+    }
+
+    fn expect_tok(&mut self, tok: &Tok, regex_ok: bool) -> Result<(), Fail> {
+        if std::mem::discriminant(&self.cur) != std::mem::discriminant(tok) {
+            return Err(Fail::Unsupported);
+        }
+        self.advance(regex_ok)
     }
 
     fn regex_test(&mut self, pattern: String) -> Result<Expr, Fail> {
@@ -439,7 +528,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(name)
                 if matches!(
                     name.as_str(),
-                    "function" | "return" | "new" | "class" | "this" | "typeof" | "void" | "delete"
+                    "new" | "class" | "this" | "typeof" | "void" | "delete"
                         | "in" | "instanceof" | "switch" | "break" | "continue" | "try" | "throw"
                         | "import" | "export" | "with" | "debugger" | "yield" | "await"
                 )

@@ -12,6 +12,7 @@ pub enum Value {
     Bool(bool),
     Num(f64),
     Str(u32),
+    Fun(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +132,7 @@ pub fn display(heap: &Heap, value: Value) -> Result<String, ()> {
         Value::Bool(value) => Ok(if value { "true" } else { "false" }.to_string()),
         Value::Null => Ok("null".to_string()),
         Value::Undef => Ok("undefined".to_string()),
+        Value::Fun(_) => Err(()),
         Value::Num(number) => {
             if number.is_nan() {
                 return Ok("NaN".to_string());
@@ -164,6 +166,7 @@ pub fn render(heap: &Heap, value: Value) -> Rendered {
             JsonNumber::Unsupported => Rendered::Unsupported,
         },
         Value::Str(id) => Rendered::Json(json_string(heap.text(id))),
+        Value::Fun(_) => Rendered::Undefined,
     }
 }
 
@@ -228,6 +231,7 @@ pub fn truthy(heap: &Heap, value: Value) -> bool {
         Value::Bool(value) => value,
         Value::Num(number) => number != 0.0 && !number.is_nan(),
         Value::Str(id) => !heap.text(id).is_empty(),
+        Value::Fun(_) => true,
     }
 }
 
@@ -244,6 +248,7 @@ pub fn to_number(heap: &Heap, value: Value) -> f64 {
         Value::Null => 0.0,
         Value::Undef => f64::NAN,
         Value::Str(id) => to_number_string(heap.text(id)),
+        Value::Fun(_) => f64::NAN,
     }
 }
 
@@ -315,6 +320,7 @@ pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Num(a), Value::Num(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => heap.text(a) == heap.text(b),
+        (Value::Fun(a), Value::Fun(b)) => a == b,
         _ => false,
     }
 }
