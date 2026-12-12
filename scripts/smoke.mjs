@@ -20,7 +20,9 @@ const { instance } = await WebAssembly.instantiate(bytes, {
       view.set(reply.subarray(0, Math.min(reply.length, outCap)), outPtr);
       return reply.length;
     },
-    qg_host_print() {},
+    qg_host_print() {
+      printEffects += 1;
+    },
     qg_should_interrupt() {
       interruptChecks += 1;
       return interruptChecks > interruptAfter ? 1 : 0;
@@ -32,6 +34,7 @@ const { instance } = await WebAssembly.instantiate(bytes, {
 });
 
 let syncEffects = 0;
+let printEffects = 0;
 let interruptChecks = 0;
 let interruptAfter = 1e15;
 const wasm = instance.exports;
@@ -143,8 +146,8 @@ const syncText = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray
 if (syncState !== 1 || syncText !== '"ok:ping"') {
   throw new Error(`hostSync ${syncState} ${syncText}`);
 }
-if (wasm.qg_expr_evals() !== afterLoop) {
-  throw new Error("hostSync was taken by the Rust core");
+if (wasm.qg_expr_evals() !== afterLoop + 1 || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("hostSync did not run on the Rust core");
 }
 if (syncEffects !== 1) {
   throw new Error(`host sync ran ${syncEffects} times`);
@@ -236,6 +239,216 @@ if (run('"" - 0') !== "0" || runC('"" - 0') !== "0") {
 }
 if (run("var j = 0; while (j < 300000) j++; j") !== "300000") {
   throw new Error("instruction budget");
+}
+if (run("function add(a, b) { return a + b; } add(2, 3)") !== "5" || runC("function add(a, b) { return a + b; } add(2, 3)") !== "5") {
+  throw new Error("function call");
+}
+if (run("var x = 10; function f() { return x + 1; } f()") !== "11" || runC("var x = 10; function f() { return x + 1; } f()") !== "11") {
+  throw new Error("function read var");
+}
+if (run("let closed = 1; function readClosed() { return closed; } readClosed()") !== "1" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("closure over let should fall back to QuickJS");
+}
+const beforeMix = syncEffects;
+const mixed = finish("hostSync('ping', 'x'); (0)()", wasm.qg_eval);
+if (mixed.status === 1 || syncEffects !== beforeMix + 1 || !mixed.body.includes("host effect")) {
+  throw new Error(`host effect restarted: status ${mixed.status} effects ${syncEffects - beforeMix} ${mixed.body}`);
+}
+const beforeDot = syncEffects;
+const dotted = finish("hostSync('ping', 'z'); a.b", wasm.qg_eval);
+if (syncEffects !== beforeDot + 1) {
+  throw new Error(`unsupported program doubled hostSync: ${syncEffects - beforeDot} ${dotted.body}`);
+}
+const beforeShadow = syncEffects;
+if (run("function hostSync(a, b) { return a + b; } hostSync(1, 2)") !== "3" || syncEffects !== beforeShadow) {
+  throw new Error("hostSync shadow called the host");
+}
+const beforePrint = printEffects;
+if (run("function print(x) { return x + 1; } print(4)") !== "5" || printEffects !== beforePrint) {
+  throw new Error("print shadow called the host");
+}
+if (run("function g() { return 7; } function f() { return g() + 1; } f()") !== "8" || runC("function g() { return 7; } function f() { return g() + 1; } f()") !== "8") {
+  throw new Error("function dispatch");
+}
+if (run("function down(n) { if (n < 1) return 0; return down(n - 1) + 1; } down(20)") !== "20") {
+  throw new Error("recursive call");
+}
+const defined = finish("function add(a, b) { return a + b; }", wasm.qg_eval);
+if (defined.status !== 1 || run("add(20, 22)") !== "42" || runC("add(2, 3)") !== "5") {
+  throw new Error(`function identity ${defined.status} ${run("add(20, 22)")}`);
+}
+const asi = "function asi() { return\n1 } asi()";
+if (run(asi) !== runC(asi)) {
+  throw new Error(`return ASI ${run(asi)} vs ${runC(asi)}`);
+}
+if (run('function tag() { return "kept"; } var i = 0; while (i < 40) { tag(); i = i + 1; } tag()') !== '"kept"') {
+  throw new Error("function const pool was collected");
+}
+if (run('function join(a) { return a + "x"; } var keep = "stay"; var i = 0; while (i < 40) { join("y"); i = i + 1; } keep') !== '"stay"') {
+  throw new Error("caller binding was collected");
+}
+if (run("function step(n) { return n + 1; } var j = 0; while (j < 300000) j = step(j); j") !== "300000") {
+  throw new Error("shared instruction budget");
+}
+if (run('"a" + "b" + "c"') !== '"abc"' || runC('"a" + "b" + "c"') !== '"abc"') {
+  throw new Error("script constants were collected");
+}
+const saved = finish('var saved = "a" + "b"; saved', wasm.qg_eval);
+if (saved.status !== 1 || saved.body !== '"ab"' || run("saved") !== '"ab"') {
+  throw new Error(`saved string ${saved.status} ${saved.body} then ${run("saved")}`);
+}
+const joinDef = finish("function join2(a, b) { return a + b; }", wasm.qg_eval);
+const joined = finish('globalThis.join2("abc", "def")', wasm.qg_eval_c);
+if (joinDef.status !== 1 || joined.status !== 1 || joined.body !== '"abcdef"') {
+  throw new Error(`joined arguments ${joined.status} ${joined.body}`);
+}
+const callDef = finish("function f() { return 1; } function g() { return f(); }", wasm.qg_eval);
+const fromJs = finish("globalThis.g()", wasm.qg_eval_c);
+if (callDef.status !== 1 || run("g()") !== "1" || fromJs.status !== 1 || fromJs.body !== "1") {
+  throw new Error(`session call ${fromJs.status} ${fromJs.body}`);
+}
+const readDef = finish("var n = 3; function readN() { return n; }", wasm.qg_eval);
+const readJs = finish("n = 8; globalThis.readN()", wasm.qg_eval_c);
+if (readDef.status !== 1 || readJs.status !== 1 || readJs.body !== "8" || run("readN()") !== "8") {
+  throw new Error(`reassignment ${readJs.status} ${readJs.body} then ${run("readN()")}`);
+}
+const seen = finish("globalThis.n", wasm.qg_eval_c);
+if (seen.status !== 1 || seen.body !== "8") {
+  throw new Error(`published stale n ${seen.status} ${seen.body}`);
+}
+const kept = finish('function label() { return "hello"; } saved', wasm.qg_eval);
+if (kept.status !== 1 || kept.body !== '"ab"' || run("saved") !== '"ab"') {
+  throw new Error(`compile collected saved ${kept.status} ${kept.body}`);
+}
+const aliasDef = finish("function one() { return 1; } var alias = one", wasm.qg_eval);
+const same = finish("globalThis.alias === globalThis.one", wasm.qg_eval_c);
+const keys = finish("Object.keys(globalThis.one).length", wasm.qg_eval_c);
+if (aliasDef.status !== 1 || same.status !== 1 || same.body !== "true" || keys.body !== "0") {
+  throw new Error(`function alias ${same.status} ${same.body} keys ${keys.body}`);
+}
+const idDef = finish("function idFn(x) { return x; }", wasm.qg_eval);
+const idCall = finish("globalThis.idFn([1])", wasm.qg_eval_c);
+if (idDef.status !== 1 || idCall.status !== 1 || idCall.body !== "[1]") {
+  throw new Error(`opaque argument ${idCall.status} ${idCall.body}`);
+}
+const changed = finish("globalThis.n = { x: 1 }", wasm.qg_eval_c);
+const readObj = finish("readN()", wasm.qg_eval);
+const readCb = finish("globalThis.readN()", wasm.qg_eval_c);
+if (changed.status !== 1 || readObj.status !== 1 || readObj.body !== '{"x":1}' || readCb.body !== '{"x":1}') {
+  throw new Error(`stale n ${readObj.status} ${readObj.body} cb ${readCb.body}`);
+}
+const watched = finish("var watch = 1", wasm.qg_eval);
+const getter = finish("globalThis.hits = 0; Object.defineProperty(globalThis, 'watch', { get() { hits++; return 1 }, configurable: true }); 0", wasm.qg_eval_c);
+const plus = finish("1+1", wasm.qg_eval);
+const hits = finish("globalThis.hits", wasm.qg_eval_c);
+if (watched.status !== 1 || getter.status !== 1 || plus.body !== "2" || hits.body !== "0") {
+  throw new Error(`getter ran during refresh ${plus.body} hits ${hits.body}`);
+}
+const readWatch = finish("watch", wasm.qg_eval);
+const hitsOnce = finish("globalThis.hits", wasm.qg_eval_c);
+if (readWatch.status !== 1 || readWatch.body !== "1" || hitsOnce.body !== "1") {
+  throw new Error(`getter read ${readWatch.status} ${readWatch.body} hits ${hitsOnce.body}`);
+}
+const valDef = finish("var val = 0", wasm.qg_eval);
+const valArm = finish("globalThis.calls = 0; globalThis.val = { valueOf() { calls++; return 1 } }; 0", wasm.qg_eval_c);
+const replayed = finish("val * 2; /1/.test(1)", wasm.qg_eval);
+const callCount = finish("globalThis.calls", wasm.qg_eval_c);
+if (valDef.status !== 1 || valArm.status !== 1 || callCount.body !== "1") {
+  throw new Error(`valueOf replayed ${callCount.body} status ${replayed.status} ${replayed.body}`);
+}
+const boxDef = finish("var box = 0", wasm.qg_eval);
+const boxSet = finish("globalThis.box = Promise.resolve(42); 0", wasm.qg_eval_c);
+const boxRead = finish("box", wasm.qg_eval);
+if (boxDef.status !== 1 || boxSet.status !== 1 || boxRead.status !== 0) {
+  throw new Error(`promise was ${boxRead.status} ${boxRead.body}`);
+}
+let boxState = boxRead.status;
+for (let i = 0; i < 50 && boxState === 0; i++) boxState = wasm.qg_poll(id);
+const boxLen = wasm.qg_result_len(id);
+const boxBody = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + boxLen));
+if (boxState !== 1 || boxBody !== "42") {
+  throw new Error(`promise result ${boxState} ${boxBody}`);
+}
+const convDef = finish("function plus(x) { return x + 1; } function less(x) { return x < 4; } function sub(a, b) { return a - b; }", wasm.qg_eval);
+const plusArr = finish("globalThis.plus([3])", wasm.qg_eval_c);
+const lessArr = finish("globalThis.less([3])", wasm.qg_eval_c);
+const order = finish('var order = ""; globalThis.sub({ valueOf() { order += "L"; return 5 } }, { valueOf() { order += "R"; return 2 } }); order', wasm.qg_eval_c);
+if (convDef.status !== 1 || plusArr.body !== '"31"' || lessArr.body !== "true" || order.body !== '"LR"') {
+  throw new Error(`coercion plus ${plusArr.body} less ${lessArr.body} order ${order.body}`);
+}
+const bumpDef = finish("function bump() { return 1; }", wasm.qg_eval);
+const bumpArm = finish("globalThis.calls = 0; globalThis.val = { valueOf() { calls++; bump(); return 1 } }; 0", wasm.qg_eval_c);
+const bumpReplay = finish("val * 2; /1/.test(1)", wasm.qg_eval);
+const bumpCalls = finish("globalThis.calls", wasm.qg_eval_c);
+if (bumpDef.status !== 1 || bumpArm.status !== 1 || bumpCalls.body !== "1") {
+  throw new Error(`re-entered valueOf replayed ${bumpCalls.body} status ${bumpReplay.status} ${bumpReplay.body}`);
+}
+const deep = finish("function rec() { return rec(); } rec()", wasm.qg_eval);
+if (deep.status === 1 || !deep.body.includes("RangeError")) {
+  throw new Error(`recursion ${deep.status} ${deep.body}`);
+}
+const catDef = finish("function cat(x) { return x + ''; }", wasm.qg_eval);
+const bigNum = finish("globalThis.cat({ valueOf() { return 1e21; } })", wasm.qg_eval_c);
+const tinyNum = finish("globalThis.cat({ valueOf() { return 1e-7; } })", wasm.qg_eval_c);
+const negZero = finish("globalThis.cat({ valueOf() { return -0; } })", wasm.qg_eval_c);
+if (catDef.status !== 1 || bigNum.body !== '"1e+21"' || tinyNum.body !== '"1e-7"' || negZero.body !== '"0"') {
+  throw new Error(`number text ${bigNum.body} ${tinyNum.body} ${negZero.body}`);
+}
+const applyDef = finish("function apply(g, x) { return g(x); }", wasm.qg_eval);
+const applied = finish("globalThis.apply(function (n) { return n + 1; }, 1)", wasm.qg_eval_c);
+if (applyDef.status !== 1 || applied.status !== 1 || applied.body !== "2") {
+  throw new Error(`opaque callee ${applied.status} ${applied.body}`);
+}
+const missDef = finish("function missing() { return noSuchName; }", wasm.qg_eval);
+const missed = finish("globalThis.missing()", wasm.qg_eval_c);
+if (missDef.status !== 1 || missed.status === 1 || !missed.body.includes("ReferenceError") || missed.body.includes("TypeError")) {
+  throw new Error(`error class ${missed.status} ${missed.body}`);
+}
+if (run("function argsLen() { return arguments.length; } argsLen(1, 2, 3)") !== "3" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("arguments did not fall back");
+}
+if (run("function last(a, a) { return a; } last(1, 2)") !== "2" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("duplicate parameter");
+}
+const mul2Def = finish("function mul2(a, b) { return a * b; } function note() { var s = ''; var i = 0; while (i < 20) { s = s + 'a'; i = i + 1; } return s; }", wasm.qg_eval);
+const mul2Call = finish("globalThis.calls = 0; globalThis.mul2({ valueOf() { calls++; note(); return 3; } }, { valueOf() { calls++; return 4; } })", wasm.qg_eval_c);
+const mul2Calls = finish("globalThis.calls", wasm.qg_eval_c);
+if (mul2Def.status !== 1 || mul2Call.status !== 1 || mul2Call.body !== "12" || mul2Calls.body !== "2") {
+  throw new Error(`two operands ${mul2Call.status} ${mul2Call.body} calls ${mul2Calls.body}`);
+}
+const recJs = finish("globalThis.rec()", wasm.qg_eval_c);
+if (recJs.status === 1 || !recJs.body.includes("RangeError")) {
+  throw new Error(`js recursion ${recJs.status} ${recJs.body}`);
+}
+const throwDef = finish("function call(g) { return g(); }", wasm.qg_eval);
+if (throwDef.status !== 1 || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`call stayed off the Rust machine ${throwDef.status} engine ${wasm.qg_last_engine(id)}`);
+}
+const thrown = finish("globalThis.call(function () { throw new Error('x'); })", wasm.qg_eval_c);
+if (thrown.status === 1 || thrown.body.includes("TypeError") || !thrown.body.includes("Error: x")) {
+  throw new Error(`custom error ${thrown.status} ${thrown.body}`);
+}
+const dateDef = finish("function plusDate(x) { return x + 1; }", wasm.qg_eval);
+const dateRust = finish("globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
+const dateJs = finish("(new Date(0)) + 1", wasm.qg_eval_c);
+if (dateDef.status !== 1 || dateRust.status !== 1 || dateRust.body !== dateJs.body) {
+  throw new Error(`date hint ${dateRust.body} vs ${dateJs.body}`);
+}
+const symDef = finish("function plusSym(x) { return x + 1; }", wasm.qg_eval);
+const symCall = finish("globalThis.plusSym({ [Symbol.toPrimitive]() { return 'z'; } })", wasm.qg_eval_c);
+if (symDef.status !== 1 || symCall.status !== 1 || symCall.body !== '"z1"') {
+  throw new Error(`toPrimitive ${symCall.status} ${symCall.body}`);
+}
+const mulDef = finish("function mul(a) { return a * 2; }", wasm.qg_eval);
+const mulCall = finish("globalThis.mul([3])", wasm.qg_eval_c);
+if (mulDef.status !== 1 || mulCall.status !== 1 || mulCall.body !== "6") {
+  throw new Error(`opaque mul ${mulCall.status} ${mulCall.body}`);
+}
+const sameDef = finish("function same(a, b) { return a === b; }", wasm.qg_eval);
+const sameCall = finish("var obj = {}; globalThis.same(obj, obj)", wasm.qg_eval_c);
+const diffCall = finish("globalThis.same({}, {})", wasm.qg_eval_c);
+if (sameDef.status !== 1 || sameCall.body !== "true" || diffCall.body !== "false") {
+  throw new Error(`object identity ${sameCall.body} distinct ${diffCall.body}`);
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();

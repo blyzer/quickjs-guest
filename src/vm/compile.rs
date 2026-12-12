@@ -5,7 +5,7 @@
 //! name that was never declared is a `ReferenceError`.
 
 use super::parse::{Bin, Expr, Stmt};
-use super::value::{Binding, Heap, Kind, Roots, Value};
+use super::value::{Binding, Heap, Kind, Value};
 use super::Fail;
 
 pub struct Compiled {
@@ -20,6 +20,7 @@ enum Place {
     Global(u16),
 }
 
+#[derive(Clone, Copy)]
 pub enum Op {
     Const(u16),
     Load(u16),
@@ -45,6 +46,21 @@ pub enum Op {
     Uninit(u16),
     LoadGlobal(u16),
     StoreGlobal(u16),
+    Call(u16),
+    Return,
+}
+
+/// A function body stored for the life of the session. Its id is the index in
+/// [`super::Machine`]'s function store, not a per-compilation index.
+pub struct Function {
+    pub name: String,
+    pub param_count: usize,
+    /// Slot for each parameter. Duplicate sloppy-mode names share a slot.
+    pub param_slots: Vec<usize>,
+    pub code: Vec<Op>,
+    pub consts: Vec<Value>,
+    pub names: Vec<String>,
+    pub slots: Vec<Binding>,
 }
 
 struct Compiler<'a> {
@@ -54,9 +70,18 @@ struct Compiler<'a> {
     code: Vec<Op>,
     consts: Vec<Value>,
     names: Vec<String>,
+    store: &'a mut Vec<Function>,
+    in_function: bool,
+    lexical_names: Vec<String>,
+    extra: Vec<Value>,
 }
 
-pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<Compiled, Fail> {
+pub fn compile(
+    stmts: &[Stmt],
+    heap: &mut Heap,
+    existing: &[Binding],
+    store: &mut Vec<Function>,
+) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
         heap,
         slots: existing.to_vec(),
@@ -64,6 +89,10 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
         code: Vec::new(),
         consts: Vec::new(),
         names: Vec::new(),
+        store,
+        in_function: false,
+        lexical_names: Vec::new(),
+        extra: Vec::new(),
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
@@ -75,6 +104,7 @@ pub fn compile(stmts: &[Stmt], heap: &mut Heap, existing: &[Binding]) -> Result<
     for slot in lexical {
         compiler.code.push(Op::Uninit(slot as u16));
     }
+    compiler.emit_functions(stmts)?;
     if stmts.is_empty() {
         compiler.emit_const(Value::Undef);
     } else {
@@ -119,7 +149,10 @@ impl<'a> Compiler<'a> {
                 }
                 self.hoist(body)?;
             }
-            Stmt::Expr(_) => {}
+            Stmt::Expr(_) | Stmt::Return(_) => {}
+            Stmt::Function { name, .. } => {
+                self.ensure_var(name)?;
+            }
         }
         Ok(())
     }
@@ -150,6 +183,27 @@ impl<'a> Compiler<'a> {
                         self.emit_const(Value::Undef);
                     }
                 }
+            }
+            Stmt::Function { .. } => {
+                if self.scopes.len() != 1 {
+                    return Err(Fail::Unsupported);
+                }
+                if keep {
+                    self.emit_const(Value::Undef);
+                }
+            }
+            Stmt::Return(expr) => {
+                if !self.in_function {
+                    return Err(Fail::Error(
+                        "SyntaxError: Illegal return statement".to_string(),
+                    ));
+                }
+                if let Some(expr) = expr {
+                    self.expression(expr)?;
+                } else {
+                    self.emit_const(Value::Undef);
+                }
+                self.code.push(Op::Return);
             }
             Stmt::Expr(expr) => {
                 self.expression(expr)?;
@@ -314,6 +368,13 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Pop);
                 }
             }
+            Expr::Call { callee, args } => {
+                self.expression(callee)?;
+                for arg in args {
+                    self.expression(arg)?;
+                }
+                self.code.push(Op::Call(args.len() as u16));
+            }
             Expr::ReTest(pattern, arg) => {
                 let value = self.alloc_str(pattern)?;
                 let index = self.consts.len() as u16;
@@ -362,9 +423,55 @@ impl<'a> Compiler<'a> {
             value,
             init,
             opaque,
+            dirty: false,
+            live: false,
         });
         self.scopes[scope].push(slot);
         Ok(slot)
+    }
+
+    fn emit_functions(&mut self, stmts: &[Stmt]) -> Result<(), Fail> {
+        for stmt in stmts {
+            if let Stmt::Function { name, params, body } = stmt {
+                self.install_function(name, params, body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn install_function(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+    ) -> Result<(), Fail> {
+        if self.scopes.len() != 1 {
+            return Err(Fail::Unsupported);
+        }
+        let mut forbidden = self.lexical_names.clone();
+        for binding in &self.slots {
+            if self.in_function || binding.kind != Kind::Var {
+                forbidden.push(binding.name.clone());
+            }
+        }
+        let mut parent = self.extra.clone();
+        for binding in &self.slots {
+            parent.push(binding.value);
+        }
+        parent.extend_from_slice(&self.consts);
+        let func = compile_function(
+            self.heap, self.store, name, params, body, &forbidden, &parent,
+        )?;
+        if self.store.len() >= i16::MAX as usize {
+            return Err(Fail::Error("out of memory".to_string()));
+        }
+        let id = self.store.len() as u16;
+        self.store.push(func);
+        let slot = self.ensure_var(name)?;
+        self.emit_const(Value::Fun(id));
+        self.code.push(Op::Store(slot as u16));
+        self.code.push(Op::Pop);
+        Ok(())
     }
 
     fn predeclare(&mut self, stmts: &[Stmt]) -> Result<Vec<usize>, Fail> {
@@ -392,6 +499,12 @@ impl<'a> Compiler<'a> {
                 return Err(Fail::Unsupported);
             }
             return Ok(Place::Slot(slot));
+        }
+        if self.lexical_names.iter().any(|item| item == name) {
+            return Err(Fail::Unsupported);
+        }
+        if self.in_function && name == "arguments" {
+            return Err(Fail::Unsupported);
         }
         if self.names.len() > u16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
@@ -439,12 +552,15 @@ impl<'a> Compiler<'a> {
     }
 
     fn alloc_str(&mut self, text: &str) -> Result<Value, Fail> {
-        let roots = Roots {
-            stack: &[],
-            bindings: &self.slots,
-            consts: &self.consts,
-            extra: &[],
-        };
+        let mut roots = Vec::new();
+        for binding in &self.slots {
+            roots.push(binding.value);
+        }
+        roots.extend_from_slice(&self.consts);
+        roots.extend_from_slice(&self.extra);
+        for func in self.store.iter() {
+            roots.extend_from_slice(&func.consts);
+        }
         self.heap
             .alloc(text.to_string(), &roots)
             .map_err(|_| Fail::Error("out of memory".to_string()))
@@ -488,6 +604,64 @@ impl Bin {
             Bin::And | Bin::Or => Op::Add,
         }
     }
+}
+
+fn compile_function(
+    heap: &mut Heap,
+    store: &mut Vec<Function>,
+    name: &str,
+    params: &[String],
+    body: &[Stmt],
+    forbidden: &[String],
+    parent: &[Value],
+) -> Result<Function, Fail> {
+    let mut compiler = Compiler {
+        heap,
+        slots: Vec::new(),
+        scopes: vec![Vec::new()],
+        code: Vec::new(),
+        consts: Vec::new(),
+        names: Vec::new(),
+        store,
+        in_function: true,
+        lexical_names: forbidden.to_vec(),
+        extra: parent.to_vec(),
+    };
+    let mut param_slots = Vec::with_capacity(params.len());
+    for param in params {
+        let slot = if let Some(existing) = compiler
+            .slots
+            .iter()
+            .position(|binding| binding.name == *param)
+        {
+            existing
+        } else {
+            let slot = compiler.declare(param, Kind::Var)?;
+            compiler.slots[slot].init = true;
+            slot
+        };
+        param_slots.push(slot);
+    }
+    for stmt in body {
+        compiler.hoist(stmt)?;
+    }
+    let lexical = compiler.predeclare(body)?;
+    for slot in lexical {
+        compiler.code.push(Op::Uninit(slot as u16));
+    }
+    compiler.emit_functions(body)?;
+    for stmt in body {
+        compiler.statement(stmt, false)?;
+    }
+    Ok(Function {
+        name: name.to_string(),
+        param_count: params.len(),
+        param_slots,
+        code: compiler.code,
+        consts: compiler.consts,
+        names: compiler.names,
+        slots: compiler.slots,
+    })
 }
 
 fn declared(name: &str) -> Fail {

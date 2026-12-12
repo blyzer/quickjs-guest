@@ -9,7 +9,7 @@ mod value;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub use value::Value;
-use value::{Binding, Kind, Roots};
+use value::{Binding, Frame, HostFn, Kind};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
 static SWEPT: AtomicU32 = AtomicU32::new(0);
@@ -23,26 +23,49 @@ pub enum EvalResult {
     Unsupported,
     Done(Outcome),
     Error(String),
+    /// The result is a QuickJS value held at this id.
+    Held(u32),
 }
 
 pub enum Fail {
     Unsupported,
     Error(String),
+    /// A QuickJS exception kept in the held-value table.
+    Thrown(u32),
+}
+
+pub struct Budget {
+    pub steps: u32,
+    pub limit: u32,
+    pub effects: bool,
 }
 
 pub struct Machine {
     heap: value::Heap,
     bindings: Vec<Binding>,
-    step_limit: u32,
+    functions: Vec<compile::Function>,
+    frames: Vec<Frame>,
+    live_consts: Vec<Value>,
+    budget: Budget,
 }
 
 impl Machine {
     pub fn new(limit: usize) -> Self {
-        Self {
+        let mut machine = Self {
             heap: value::Heap::new(limit),
             bindings: Vec::new(),
-            step_limit: 50_000_000,
-        }
+            functions: Vec::new(),
+            frames: Vec::new(),
+            live_consts: Vec::new(),
+            budget: Budget {
+                steps: 0,
+                limit: 50_000_000,
+                effects: false,
+            },
+        };
+        machine.set_binding("hostSync", Value::Host(HostFn::Sync), false);
+        machine.set_binding("print", Value::Host(HostFn::Print), false);
+        machine
     }
 
     pub fn set_f64(&mut self, name: &str, number: f64) {
@@ -55,13 +78,7 @@ impl Machine {
             HostJson::Bool(value) => self.set_binding(name, Value::Bool(value), false),
             HostJson::Num(value) => self.set_binding(name, Value::Num(value), false),
             HostJson::Text(text) => {
-                let roots = Roots {
-                    stack: &[],
-                    bindings: &self.bindings,
-                    consts: &[],
-                    extra: &[],
-                };
-                let Ok(value) = self.heap.alloc(text, &roots) else {
+                let Ok(value) = self.alloc_text(text, &[]) else {
                     return false;
                 };
                 self.set_binding(name, value, false);
@@ -73,6 +90,9 @@ impl Machine {
     }
 
     pub fn eval(&mut self, session: u32, source: &[u8]) -> EvalResult {
+        if let Err(Fail::Error(text)) = self.refresh(session) {
+            return EvalResult::Error(text);
+        }
         let Ok(text) = std::str::from_utf8(source) else {
             return EvalResult::Unsupported;
         };
@@ -80,41 +100,65 @@ impl Machine {
             Ok(stmts) => stmts,
             Err(Fail::Unsupported) => return EvalResult::Unsupported,
             Err(Fail::Error(text)) => return EvalResult::Error(text),
-        };
-        let compiled = match compile::compile(&stmts, &mut self.heap, &self.bindings) {
-            Ok(compiled) => compiled,
-            Err(Fail::Unsupported) => return EvalResult::Unsupported,
-            Err(Fail::Error(text)) => return EvalResult::Error(text),
-        };
-        let mut slots = compiled.slots.clone();
-        let before = self.heap.swept;
-        let value = match interp::run(
-            &compiled,
-            &mut self.heap,
-            &mut slots,
-            session,
-            self.step_limit,
-        ) {
-            Ok(value) => value,
-            Err(Fail::Unsupported) => return EvalResult::Unsupported,
-            Err(Fail::Error(text)) => {
-                self.keep_vars(slots);
-                return EvalResult::Error(text);
+            Err(Fail::Thrown(id)) => {
+                return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
+        let mark = self.functions.len();
+        let compiled =
+            match compile::compile(&stmts, &mut self.heap, &self.bindings, &mut self.functions) {
+                Ok(compiled) => compiled,
+                Err(error) => {
+                    self.functions.truncate(mark);
+                    return match error {
+                        Fail::Unsupported => EvalResult::Unsupported,
+                        Fail::Error(text) => EvalResult::Error(text),
+                        Fail::Thrown(id) => {
+                            EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
+                        }
+                    };
+                }
+            };
+        let before = self.heap.swept;
+        let executed = interp::run(self, &compiled, session);
+        let value = match executed.value {
+            Ok(value) => value,
+            Err(Fail::Unsupported) if self.budget.effects => {
+                self.keep_vars(executed.bindings);
+                return EvalResult::Error("cannot fall back after a host effect".to_string());
+            }
+            Err(Fail::Unsupported) => return EvalResult::Unsupported,
+            Err(Fail::Error(text)) => {
+                self.keep_vars(executed.bindings);
+                return EvalResult::Error(text);
+            }
+            Err(Fail::Thrown(id)) => {
+                self.keep_vars(executed.bindings);
+                return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
+            }
+        };
+        if let Value::Opaque(id) = value {
+            self.keep_vars(executed.bindings);
+            let roots = self.root_values(&[value]);
+            self.heap.gc(&roots);
+            SWEPT.fetch_add(self.heap.swept.saturating_sub(before), Ordering::Relaxed);
+            EVALS.fetch_add(1, Ordering::Relaxed);
+            return EvalResult::Held(id);
+        }
         let rendered = match value::render(&self.heap, value) {
             value::Rendered::Undefined => Outcome::Undefined,
             value::Rendered::Json(bytes) => Outcome::Json(bytes),
-            value::Rendered::Unsupported => return EvalResult::Unsupported,
+            value::Rendered::Unsupported => {
+                if self.budget.effects {
+                    self.keep_vars(executed.bindings);
+                    return EvalResult::Error("cannot fall back after a host effect".to_string());
+                }
+                return EvalResult::Unsupported;
+            }
         };
-        let roots = value::Roots {
-            stack: &[],
-            bindings: &slots,
-            consts: &[],
-            extra: &[],
-        };
+        self.keep_vars(executed.bindings);
+        let roots = self.root_values(&[value]);
         self.heap.gc(&roots);
-        self.keep_vars(slots);
         SWEPT.fetch_add(self.heap.swept.saturating_sub(before), Ordering::Relaxed);
         EVALS.fetch_add(1, Ordering::Relaxed);
         EvalResult::Done(rendered)
@@ -134,13 +178,91 @@ impl Machine {
     pub fn export_vars(&self) -> Vec<(String, Value)> {
         self.bindings
             .iter()
-            .filter(|binding| binding.kind == Kind::Var && binding.init && !binding.opaque)
+            .filter(|binding| {
+                binding.kind == Kind::Var
+                    && binding.init
+                    && !binding.opaque
+                    && binding.dirty
+                    && !binding.live
+                    && !matches!(binding.value, Value::Host(_))
+            })
             .map(|binding| (binding.name.clone(), binding.value))
             .collect()
     }
 
     pub fn string(&self, id: u32) -> &str {
         self.heap.text(id)
+    }
+
+    pub fn alloc_text(&mut self, text: String, extra: &[Value]) -> Result<Value, ()> {
+        let roots = self.root_values(extra);
+        self.heap.alloc(text, &roots)
+    }
+
+    pub fn root_values(&self, extra: &[Value]) -> Vec<Value> {
+        let mut roots = Vec::new();
+        roots.extend_from_slice(extra);
+        for binding in &self.bindings {
+            roots.push(binding.value);
+        }
+        for frame in &self.frames {
+            roots.extend_from_slice(&frame.stack);
+            for binding in &frame.bindings {
+                roots.push(binding.value);
+            }
+        }
+        for func in &self.functions {
+            roots.extend_from_slice(&func.consts);
+        }
+        roots.extend_from_slice(&self.live_consts);
+        roots
+    }
+
+    pub fn frames_busy(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    pub fn frame_opaque_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for frame in &self.frames {
+            for value in &frame.stack {
+                if let Value::Opaque(id) = value {
+                    ids.push(*id);
+                }
+            }
+            for binding in &frame.bindings {
+                if let Value::Opaque(id) = binding.value {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    pub fn opaque_ids(&self) -> Vec<u32> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match binding.value {
+                Value::Opaque(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn function_name(&self, id: u16) -> Option<&str> {
+        self.functions
+            .get(id as usize)
+            .map(|func| func.name.as_str())
+    }
+
+    pub fn function_len(&self, id: u16) -> Option<i32> {
+        self.functions
+            .get(id as usize)
+            .map(|func| func.param_count as i32)
+    }
+
+    pub fn call_fun(&mut self, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
+        interp::call(self, session, id, args)
     }
 
     fn set_binding(&mut self, name: &str, value: Value, opaque: bool) {
@@ -153,6 +275,8 @@ impl Machine {
             binding.value = value;
             binding.init = true;
             binding.opaque = opaque;
+            binding.dirty = true;
+            binding.live = false;
             return;
         }
         self.bindings.push(Binding {
@@ -161,7 +285,50 @@ impl Machine {
             value,
             init: true,
             opaque,
+            dirty: true,
+            live: false,
         });
+    }
+
+    fn refresh(&mut self, session: u32) -> Result<(), Fail> {
+        for index in 0..self.bindings.len() {
+            self.bindings[index].dirty = false;
+            if !self.bindings[index].init {
+                continue;
+            }
+            let name = self.bindings[index].name.clone();
+            let current = self.bindings[index].value;
+            match unsafe { crate::sync_global(session, &name, current) } {
+                Ok(crate::Sync::Keep) => {}
+                Ok(crate::Sync::Accessor) => {
+                    self.bindings[index].live = true;
+                }
+                Ok(crate::Sync::Text(text)) => {
+                    if let Value::Str(id) = current {
+                        if self.heap.text(id) == text {
+                            self.bindings[index].live = false;
+                            continue;
+                        }
+                    }
+                    let Ok(value) = self.alloc_text(text, &[]) else {
+                        continue;
+                    };
+                    self.bindings[index].value = value;
+                    self.bindings[index].live = false;
+                    self.bindings[index].opaque = false;
+                }
+                Err(Fail::Unsupported) => {}
+                Err(error) => return Err(error),
+                Ok(crate::Sync::Set(value)) => {
+                    self.bindings[index].value = value;
+                    self.bindings[index].init = true;
+                    self.bindings[index].opaque = false;
+                    self.bindings[index].live = false;
+                }
+            }
+        }
+        unsafe { crate::sweep_held(session) };
+        Ok(())
     }
 }
 

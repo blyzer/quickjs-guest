@@ -11,6 +11,7 @@ pub enum Tok {
     Str(String),
     Regex(String),
     Semi,
+    Comma,
     LParen,
     RParen,
     LBrace,
@@ -49,11 +50,20 @@ pub enum LexFail {
 pub struct Lexer<'a> {
     text: &'a str,
     at: usize,
+    newline: bool,
 }
 
 impl<'a> Lexer<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, at: 0 }
+        Self {
+            text,
+            at: 0,
+            newline: false,
+        }
+    }
+
+    pub fn newline_before(&self) -> bool {
+        self.newline
     }
 
     pub fn next(&mut self, regex_ok: bool) -> Result<Tok, LexFail> {
@@ -78,6 +88,7 @@ impl<'a> Lexer<'a> {
         self.bump_char();
         let tok = match ch {
             ';' => Tok::Semi,
+            ',' => Tok::Comma,
             '(' => Tok::LParen,
             ')' => Tok::RParen,
             '{' => Tok::LBrace,
@@ -279,9 +290,13 @@ impl<'a> Lexer<'a> {
     }
 
     fn skip(&mut self) -> Result<(), LexFail> {
+        self.newline = false;
         loop {
             match self.peek_char() {
                 Some(ch) if ch.is_whitespace() => {
+                    if ch == '\n' || ch == '\r' {
+                        self.newline = true;
+                    }
                     self.bump_char();
                 }
                 Some('/') if self.peek_at(1) == Some(b'/') => {
@@ -295,6 +310,9 @@ impl<'a> Lexer<'a> {
                     while self.at < self.text.len()
                         && !(self.peek_char() == Some('*') && self.peek_at(1) == Some(b'/'))
                     {
+                        if matches!(self.peek_char(), Some('\n' | '\r')) {
+                            self.newline = true;
+                        }
                         self.at += 1;
                     }
                     if self.peek_char() == Some('*') {
