@@ -5,6 +5,7 @@
 //! and the eval/job pump. `fg_*` is the bootstrap ABI, not the stable embed API.
 
 mod alloc;
+mod libc;
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;

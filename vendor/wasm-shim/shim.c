@@ -2,10 +2,8 @@
 // single host-provided clock import. Everything else is a no-op or pure.
 //
 // This file is compiled into libquickjs.a for the wasm32-unknown-unknown
-// target only. Because it lands in the same archive as quickjs.o, lld resolves
-// it to a fixpoint before ever reaching wasi-libc, so each definition here
-// keeps the corresponding wasi-libc member (and its wasi imports) out of the
-// link entirely.
+// target only. wasi-libc is not linked. These definitions keep the C engine
+// off host imports other than the clock.
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

@@ -25,6 +25,9 @@ const { instance } = await WebAssembly.instantiate(bytes, {
 });
 
 const wasm = instance.exports;
+if (wasm.qg_libc_probe() !== 1) {
+  throw new Error("libc probe failed");
+}
 if (wasm.qg_alloc_roundtrip() !== 1) {
   throw new Error(`alloc roundtrip failed, heap=${wasm.qg_heap_used()}`);
 }

@@ -12,12 +12,11 @@ fn main() {
 	let quickjs = vendor.join("quickjs");
 	let shim = vendor.join("wasm-shim");
 	let wasi_include = vendor.join("wasi-libc/include");
-	let wasi_lib = vendor.join("wasi-libc/lib");
 
 	println!("cargo:rerun-if-changed={}", quickjs.display());
 	println!("cargo:rerun-if-changed={}", shim.display());
 	println!("cargo:rerun-if-changed={}", wasi_include.display());
-	println!("cargo:rerun-if-changed={}", wasi_lib.display());
+	println!("cargo:rerun-if-changed={}", manifest.join("src/fmt.c").display());
 
 	let mut builder = cc::Build::new();
 	builder
@@ -39,12 +38,11 @@ fn main() {
 		.file(quickjs.join("quickjs.c"))
 		.file(quickjs.join("dtoa.c"))
 		.file(shim.join("shim.c"))
-		.file(manifest.join("src/value.c"));
+		.file(manifest.join("src/value.c"))
+		.file(manifest.join("src/fmt.c"));
 	builder.compile("quickjs");
 
 	// The host supplies linear memory and sets its maximum to this execution's
-	// limit. A defined memory cannot be capped per call.
+	// limit. A defined memory cannot be capped per call. wasi-libc is not linked.
 	println!("cargo:rustc-link-arg=--import-memory");
-	println!("cargo:rustc-link-search=native={}", wasi_lib.display());
-	println!("cargo:rustc-link-lib=static=c");
 }

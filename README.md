@@ -10,7 +10,7 @@ An independent QuickJS redesign. The product is a WASM module: faster and leaner
 | --- | --- | --- |
 | Rust edge | `src/lib.rs` | Sessions, eval, job pump, host calls, imported linear memory |
 | Language core | `vendor/quickjs` | QuickJS-NG 0.18.0 (`6ec2310`), still C |
-| Allocator | `src/alloc.rs` | `malloc` / `calloc` / `realloc` / `free` and a byte cap. `wasi-libc` still supplies `memcpy` and libm |
+| Heap | `src/alloc.rs`, `src/libc.rs`, `src/fmt.c` | `malloc` and a byte cap. `memcpy` is a compiler builtin. `strtod`, libm, and `snprintf` are ours. `wasi-libc` is headers only |
 | OS tail | `vendor/wasm-shim` | Clock and stdio stubs |
 
 The parser, bytecode compiler, interpreter, and garbage collector are still QuickJS-NG. Replacing them, then deleting `vendor/quickjs`, is the redesign. The current `fg_*` host-call names are bootstrap glue, not a stable embed API.
