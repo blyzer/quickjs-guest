@@ -13,7 +13,7 @@ An independent QuickJS redesign. The product is a WASM module: faster and leaner
 | Heap | `src/alloc.rs`, `src/libc.rs`, `src/fmt.c` | `malloc` and a byte cap. `memcpy` is a compiler builtin. `strtod`, libm, and `snprintf` are ours. `wasi-libc` is headers only |
 | OS tail | `vendor/wasm-shim` | Clock and stdio stubs |
 
-The parser, bytecode compiler, interpreter, and garbage collector are still QuickJS-NG. Replacing them, then deleting `vendor/quickjs`, is the redesign. Hosts use the `qg_*` exports: a session, eval, a job pump, an interrupt import, and `hostCall` / `hostSync`.
+A single arithmetic or string expression is parsed, evaluated, and collected in Rust (`src/expr.rs`). Every other program still goes through QuickJS-NG's parser, interpreter, and collector. Hosts use the `qg_*` exports: a session, eval, a job pump, an interrupt import, and `hostCall` / `hostSync`.
 
 ## Build
 

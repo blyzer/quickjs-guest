@@ -49,6 +49,29 @@ const id = wasm.qg_session_new(8 * 1024 * 1024);
 if (id === 0) {
   throw new Error("session_new failed under an 8MiB cap");
 }
+const exprBefore = wasm.qg_expr_evals();
+const sweptBefore = wasm.qg_expr_swept();
+function run(code) {
+  const text = `${code}\0`;
+  const slot = wasm.qg_alloc(text.length);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < text.length; i++) bytes[slot + i] = text.charCodeAt(i);
+  const status = wasm.qg_eval(id, slot, text.length - 1, 0, 0);
+  wasm.qg_dealloc(slot, text.length);
+  const size = wasm.qg_result_len(id);
+  const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + size));
+  if (status !== 1) throw new Error(`${code} -> ${status} ${body}`);
+  return body;
+}
+if (run("1+2*3") !== "7" || run('"ab"+"c"') !== '"abc"' || run('"a\\nb"') !== '"a\\nb"') {
+  throw new Error("rust expression path mismatch");
+}
+if (wasm.qg_expr_evals() !== exprBefore + 3) {
+  throw new Error(`expr evals ${wasm.qg_expr_evals()}`);
+}
+if (wasm.qg_expr_swept() <= sweptBefore) {
+  throw new Error("string expression did not sweep");
+}
 const source = "var n = 0; for (var i = 0; i < 1000; i++) n += i; n\0";
 const ptr = wasm.qg_alloc(source.length);
 const view = new Uint8Array(memory.buffer);
@@ -64,6 +87,9 @@ const len = wasm.qg_result_len(id);
 const text = new TextDecoder().decode(view.subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + len));
 if (text !== "499500") {
   throw new Error(`eval result ${text}`);
+}
+if (wasm.qg_expr_evals() !== exprBefore + 3) {
+  throw new Error("loop was parsed by the expression front end");
 }
 const live = wasm.qg_heap_used();
 if (live === 0) {

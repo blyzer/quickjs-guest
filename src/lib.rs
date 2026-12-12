@@ -5,11 +5,12 @@
 //! and the eval/job pump. Hosts use the `qg_*` exports.
 
 mod alloc;
+mod expr;
 mod libc;
 
-use std::alloc::{Layout, alloc, dealloc};
+use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CString};
 use std::ptr::NonNull;
 
 const STATE_PENDING: i32 = 0;
@@ -57,7 +58,12 @@ unsafe extern "C" {
     fn JS_Throw(ctx: *mut JsContext, obj: u64) -> u64;
     fn JS_NewError(ctx: *mut JsContext) -> u64;
     fn JS_NewStringLen(ctx: *mut JsContext, str: *const c_char, len: usize) -> u64;
-    fn JS_ToCStringLen2(ctx: *mut JsContext, plen: *mut usize, val: u64, cesu8: i32) -> *const c_char;
+    fn JS_ToCStringLen2(
+        ctx: *mut JsContext,
+        plen: *mut usize,
+        val: u64,
+        cesu8: i32,
+    ) -> *const c_char;
     fn JS_FreeCString(ctx: *mut JsContext, ptr: *const c_char);
     fn JS_GetGlobalObject(ctx: *mut JsContext) -> u64;
     fn JS_GetPropertyStr(ctx: *mut JsContext, this_obj: u64, prop: *const c_char) -> u64;
@@ -179,7 +185,9 @@ fn take_session(id: u32) -> *mut Session {
         let Some(slot) = slots.items.get_mut(id as usize) else {
             return std::ptr::null_mut();
         };
-        slot.take().map(|ptr| ptr.as_ptr()).unwrap_or(std::ptr::null_mut())
+        slot.take()
+            .map(|ptr| ptr.as_ptr())
+            .unwrap_or(std::ptr::null_mut())
     })
 }
 
@@ -218,7 +226,11 @@ unsafe fn describe(ctx: *mut JsContext, value: u64) -> String {
     };
     JS_FreeValue(ctx, stack_value);
     if stack.is_empty() {
-        return if message.is_empty() { "Error".to_string() } else { message };
+        return if message.is_empty() {
+            "Error".to_string()
+        } else {
+            message
+        };
     }
     if message.is_empty() || stack.contains(&message) {
         return stack;
@@ -286,7 +298,12 @@ unsafe fn parse_json(ctx: *mut JsContext, bytes: &[u8]) -> u64 {
     let mut buf = Vec::with_capacity(bytes.len() + 1);
     buf.extend_from_slice(bytes);
     buf.push(0);
-    JS_ParseJSON(ctx, buf.as_ptr() as *const c_char, bytes.len(), c"<json>".as_ptr())
+    JS_ParseJSON(
+        ctx,
+        buf.as_ptr() as *const c_char,
+        bytes.len(),
+        c"<json>".as_ptr(),
+    )
 }
 
 unsafe fn capture_success(session: *mut Session, value: u64) {
@@ -390,6 +407,20 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
 
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
+    if let Some(outcome) = expr::try_eval(source) {
+        match outcome {
+            expr::Outcome::Undefined => {
+                (*session).state = STATE_OK;
+                (*session).kind = KIND_UNDEFINED;
+            }
+            expr::Outcome::Json(bytes) => {
+                (*session).state = STATE_OK;
+                (*session).kind = KIND_JSON;
+                (*session).result = bytes;
+            }
+        }
+        return (*session).state;
+    }
     let ctx = (*session).ctx;
     let mut src = Vec::with_capacity(source.len() + 1);
     src.extend_from_slice(source);
@@ -427,7 +458,11 @@ unsafe fn stringify_args(ctx: *mut JsContext, value: u64) -> Result<String, Stri
     if fg_is_exception(json) != 0 {
         let text = take_exception_text(ctx);
         JS_FreeValue(ctx, json);
-        return Err(if text.is_empty() { "host arguments are not JSON".to_string() } else { text });
+        return Err(if text.is_empty() {
+            "host arguments are not JSON".to_string()
+        } else {
+            text
+        });
     }
     if fg_is_undefined(json) != 0 {
         JS_FreeValue(ctx, json);
@@ -474,7 +509,11 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
     if session.is_null() {
         return thrown(ctx, "session is gone");
     }
-    let reference = if argc >= 1 { js_to_string(ctx, *argv) } else { String::new() };
+    let reference = if argc >= 1 {
+        js_to_string(ctx, *argv)
+    } else {
+        String::new()
+    };
     let args_json = if argc >= 2 {
         match stringify_args(ctx, *argv.add(1)) {
             Ok(json) => json,
@@ -492,7 +531,10 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
     let promise_id = {
         let promises = &mut (*session).promises;
         let promise_id = promises.len() as u32;
-        promises.push(Some(Resolvers { resolve: funcs[0], reject: funcs[1] }));
+        promises.push(Some(Resolvers {
+            resolve: funcs[0],
+            reject: funcs[1],
+        }));
         promise_id
     };
     let session_id = (*session).id;
@@ -540,8 +582,16 @@ unsafe extern "C" fn host_sync(ctx: *mut JsContext, _this: u64, argc: i32, argv:
     if session.is_null() {
         return JS_NewStringLen(ctx, c"".as_ptr(), 0);
     }
-    let op = if argc >= 1 { js_to_string(ctx, *argv) } else { String::new() };
-    let arg = if argc >= 2 { js_to_string(ctx, *argv.add(1)) } else { String::new() };
+    let op = if argc >= 1 {
+        js_to_string(ctx, *argv)
+    } else {
+        String::new()
+    };
+    let arg = if argc >= 2 {
+        js_to_string(ctx, *argv.add(1))
+    } else {
+        String::new()
+    };
     let bytes = read_sync((*session).id, op.as_bytes(), arg.as_bytes());
     JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())
 }
@@ -755,7 +805,11 @@ pub extern "C" fn qg_poll(id: u32) -> i32 {
 pub extern "C" fn qg_result_kind(id: u32) -> i32 {
     unsafe {
         let session = raw_session(id);
-        if session.is_null() { KIND_TEXT } else { (*session).kind }
+        if session.is_null() {
+            KIND_TEXT
+        } else {
+            (*session).kind
+        }
     }
 }
 
@@ -774,7 +828,11 @@ pub extern "C" fn qg_result_ptr(id: u32) -> *const u8 {
 pub extern "C" fn qg_result_len(id: u32) -> usize {
     unsafe {
         let session = raw_session(id);
-        if session.is_null() { 0 } else { (*session).result.len() }
+        if session.is_null() {
+            0
+        } else {
+            (*session).result.len()
+        }
     }
 }
 
@@ -797,7 +855,11 @@ pub extern "C" fn qg_settle(
         let Some(index) = usize::try_from(promise_id).ok() else {
             return -1;
         };
-        let Some(resolvers) = (*session).promises.get_mut(index).and_then(|slot| slot.take()) else {
+        let Some(resolvers) = (*session)
+            .promises
+            .get_mut(index)
+            .and_then(|slot| slot.take())
+        else {
             return 0;
         };
         let payload = bytes(ptr, len);
