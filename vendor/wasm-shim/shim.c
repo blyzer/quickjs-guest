@@ -13,12 +13,12 @@
 #include <time.h>
 
 // the single host import: microseconds since the unix epoch.
-__attribute__((import_module("env"), import_name("fg_host_now_us")))
-extern double fg_host_now_us(void);
+__attribute__((import_module("env"), import_name("qg_now_us")))
+extern double qg_now_us(void);
 
 int gettimeofday(struct timeval *restrict tv, void *restrict tz) {
     (void)tz;
-    long long us = (long long)fg_host_now_us();
+    long long us = (long long)qg_now_us();
     tv->tv_sec = (time_t)(us / 1000000);
     tv->tv_usec = (suseconds_t)(us % 1000000);
     return 0;
@@ -26,7 +26,7 @@ int gettimeofday(struct timeval *restrict tv, void *restrict tz) {
 
 int clock_gettime(clockid_t clock, struct timespec *ts) {
     (void)clock;
-    long long us = (long long)fg_host_now_us();
+    long long us = (long long)qg_now_us();
     ts->tv_sec = (time_t)(us / 1000000);
     ts->tv_nsec = (long)((us % 1000000) * 1000);
     return 0;
@@ -46,7 +46,7 @@ struct tm *localtime_r(const time_t *restrict t, struct tm *restrict tm) {
 int getentropy(void *buffer, size_t length) {
     static uint64_t state;
     if (!state) {
-        state = (uint64_t)fg_host_now_us() | 1;
+        state = (uint64_t)qg_now_us() | 1;
     }
     uint8_t *out = (uint8_t *)buffer;
     while (length > 0) {

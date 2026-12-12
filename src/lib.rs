@@ -2,7 +2,7 @@
 //!
 //! The language core is still QuickJS-NG C. This crate owns the heap those C
 //! allocations use, the session table, the promise bridge, interrupt checks,
-//! and the eval/job pump. `fg_*` is the bootstrap ABI, not the stable embed API.
+//! and the eval/job pump. Hosts use the `qg_*` exports.
 
 mod alloc;
 mod libc;
@@ -95,7 +95,7 @@ unsafe extern "C" {
 
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
-    fn fg_host_call(
+    fn qg_host_call(
         session: u32,
         promise_id: u32,
         ref_ptr: *const u8,
@@ -103,7 +103,7 @@ unsafe extern "C" {
         args_ptr: *const u8,
         args_len: usize,
     );
-    fn fg_host_sync(
+    fn qg_host_sync(
         session: u32,
         op_ptr: *const u8,
         op_len: usize,
@@ -112,9 +112,9 @@ unsafe extern "C" {
         out_ptr: *mut u8,
         out_cap: usize,
     ) -> i32;
-    fn fg_host_print(session: u32, ptr: *const u8, len: usize);
-    fn fg_should_interrupt(session: u32) -> i32;
-    fn fg_host_now_us() -> f64;
+    fn qg_host_print(session: u32, ptr: *const u8, len: usize);
+    fn qg_should_interrupt(session: u32) -> i32;
+    fn qg_now_us() -> f64;
 }
 
 struct Resolvers {
@@ -127,9 +127,6 @@ struct Session {
     rt: *mut JsRuntime,
     ctx: *mut JsContext,
     promises: Vec<Option<Resolvers>>,
-    gate_resolve: u64,
-    gate_reject: u64,
-    gate_live: bool,
     top: u64,
     top_live: bool,
     state: i32,
@@ -340,7 +337,7 @@ unsafe fn drain(session: *mut Session) -> bool {
     let id = (*session).id;
     let mut steps = 0u32;
     while steps < MAX_JOBS {
-        if fg_should_interrupt(id) != 0 {
+        if qg_should_interrupt(id) != 0 {
             return false;
         }
         let mut ctx = std::ptr::null_mut();
@@ -469,13 +466,13 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
     if session.is_null() {
         return 1;
     }
-    fg_should_interrupt((*session).id)
+    qg_should_interrupt((*session).id)
 }
 
 unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
     let session = session_of(ctx);
     if session.is_null() {
-        return thrown(ctx, "fabric guest session is gone");
+        return thrown(ctx, "session is gone");
     }
     let reference = if argc >= 1 { js_to_string(ctx, *argv) } else { String::new() };
     let args_json = if argc >= 2 {
@@ -499,7 +496,7 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
         promise_id
     };
     let session_id = (*session).id;
-    fg_host_call(
+    qg_host_call(
         session_id,
         promise_id,
         reference.as_ptr(),
@@ -514,7 +511,7 @@ unsafe fn read_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {
     let mut cap = 8 * 1024;
     loop {
         let mut buf = vec![0u8; cap];
-        let wrote = fg_host_sync(
+        let wrote = qg_host_sync(
             session_id,
             op.as_ptr(),
             op.len(),
@@ -562,17 +559,17 @@ unsafe extern "C" fn host_print(ctx: *mut JsContext, _this: u64, argc: i32, argv
         }
         line.push_str(&print_arg(ctx, *argv.add(index)));
     }
-    fg_host_print((*session).id, line.as_ptr(), line.len());
+    qg_host_print((*session).id, line.as_ptr(), line.len());
     fg_undefined()
 }
 
 unsafe fn install_functions(session: *mut Session) {
     let ctx = (*session).ctx;
     let global = JS_GetGlobalObject(ctx);
-    let host = JS_NewCFunction2(ctx, host_call, c"__fabricHostCall".as_ptr(), 2, 0, 0);
-    JS_SetPropertyStr(ctx, global, c"__fabricHostCall".as_ptr(), host);
-    let sync = JS_NewCFunction2(ctx, host_sync, c"__fabricSync".as_ptr(), 2, 0, 0);
-    JS_SetPropertyStr(ctx, global, c"__fabricSync".as_ptr(), sync);
+    let host = JS_NewCFunction2(ctx, host_call, c"hostCall".as_ptr(), 2, 0, 0);
+    JS_SetPropertyStr(ctx, global, c"hostCall".as_ptr(), host);
+    let sync = JS_NewCFunction2(ctx, host_sync, c"hostSync".as_ptr(), 2, 0, 0);
+    JS_SetPropertyStr(ctx, global, c"hostSync".as_ptr(), sync);
     let print = JS_NewCFunction2(ctx, host_print, c"print".as_ptr(), 1, 0, 0);
     JS_SetPropertyStr(ctx, global, c"print".as_ptr(), print);
     JS_FreeValue(ctx, global);
@@ -585,11 +582,6 @@ unsafe fn free_js(session: *mut Session) {
             JS_FreeValue(ctx, resolvers.resolve);
             JS_FreeValue(ctx, resolvers.reject);
         }
-    }
-    if (*session).gate_live {
-        JS_FreeValue(ctx, (*session).gate_resolve);
-        JS_FreeValue(ctx, (*session).gate_reject);
-        (*session).gate_live = false;
     }
     if (*session).top_live {
         JS_FreeValue(ctx, (*session).top);
@@ -606,14 +598,14 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_alloc(len: usize) -> *mut u8 {
+pub extern "C" fn qg_alloc(len: usize) -> *mut u8 {
     let size = len.max(1);
     let layout = Layout::from_size_align(size, 1).unwrap();
     unsafe { alloc(layout) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_dealloc(ptr: *mut u8, len: usize) {
+pub extern "C" fn qg_dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
@@ -623,7 +615,7 @@ pub extern "C" fn fg_dealloc(ptr: *mut u8, len: usize) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_session_new(memory_limit: u32) -> u32 {
+pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
     unsafe {
         alloc::set_limit(memory_limit as usize);
         let rt = JS_NewRuntime();
@@ -642,9 +634,6 @@ pub extern "C" fn fg_session_new(memory_limit: u32) -> u32 {
             rt,
             ctx,
             promises: Vec::new(),
-            gate_resolve: 0,
-            gate_reject: 0,
-            gate_live: false,
             top: 0,
             top_live: false,
             state: STATE_PENDING,
@@ -662,7 +651,7 @@ pub extern "C" fn fg_session_new(memory_limit: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_session_free(id: u32) {
+pub extern "C" fn qg_session_free(id: u32) {
     unsafe {
         let session = take_session(id);
         if session.is_null() {
@@ -680,7 +669,7 @@ pub extern "C" fn fg_session_free(id: u32) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_set_json(
+pub extern "C" fn qg_set_json(
     id: u32,
     name_ptr: *const u8,
     name_len: usize,
@@ -696,7 +685,7 @@ pub extern "C" fn fg_set_json(
         let name = match CString::new(bytes(name_ptr, name_len).to_vec()) {
             Ok(name) => name,
             Err(_) => {
-                set_error(session, "guest global name is not a C string");
+                set_error(session, "global name is not a C string");
                 return -1;
             }
         };
@@ -715,7 +704,7 @@ pub extern "C" fn fg_set_json(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_set_f64(id: u32, name_ptr: *const u8, name_len: usize, value: f64) -> i32 {
+pub extern "C" fn qg_set_f64(id: u32, name_ptr: *const u8, name_len: usize, value: f64) -> i32 {
     unsafe {
         let session = raw_session(id);
         if session.is_null() {
@@ -735,58 +724,7 @@ pub extern "C" fn fg_set_f64(id: u32, name_ptr: *const u8, name_len: usize, valu
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_install_gate(id: u32) -> i32 {
-    unsafe {
-        let session = raw_session(id);
-        if session.is_null() {
-            return -1;
-        }
-        let ctx = (*session).ctx;
-        if (*session).gate_live {
-            JS_FreeValue(ctx, (*session).gate_resolve);
-            JS_FreeValue(ctx, (*session).gate_reject);
-            (*session).gate_live = false;
-        }
-        let mut funcs = [fg_undefined(), fg_undefined()];
-        let promise = JS_NewPromiseCapability(ctx, funcs.as_mut_ptr());
-        if fg_is_exception(promise) != 0 {
-            let text = take_exception_text(ctx);
-            JS_FreeValue(ctx, promise);
-            set_error(session, &text);
-            return -1;
-        }
-        let global = JS_GetGlobalObject(ctx);
-        JS_SetPropertyStr(ctx, global, c"__fabricExecutionGate".as_ptr(), promise);
-        JS_FreeValue(ctx, global);
-        (*session).gate_resolve = funcs[0];
-        (*session).gate_reject = funcs[1];
-        (*session).gate_live = true;
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn fg_reject_gate(id: u32, ptr: *const u8, len: usize) {
-    unsafe {
-        let session = raw_session(id);
-        if session.is_null() || !(*session).gate_live {
-            return;
-        }
-        let ctx = (*session).ctx;
-        (*session).gate_live = false;
-        let reject = (*session).gate_reject;
-        let resolve = (*session).gate_resolve;
-        let message = String::from_utf8_lossy(bytes(ptr, len)).into_owned();
-        let err = make_error(ctx, &message);
-        call_discard(ctx, reject, err);
-        JS_FreeValue(ctx, err);
-        JS_FreeValue(ctx, reject);
-        JS_FreeValue(ctx, resolve);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn fg_eval(
+pub extern "C" fn qg_eval(
     id: u32,
     ptr: *const u8,
     len: usize,
@@ -803,7 +741,7 @@ pub extern "C" fn fg_eval(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_poll(id: u32) -> i32 {
+pub extern "C" fn qg_poll(id: u32) -> i32 {
     unsafe {
         let session = raw_session(id);
         if session.is_null() {
@@ -814,7 +752,7 @@ pub extern "C" fn fg_poll(id: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_result_kind(id: u32) -> i32 {
+pub extern "C" fn qg_result_kind(id: u32) -> i32 {
     unsafe {
         let session = raw_session(id);
         if session.is_null() { KIND_TEXT } else { (*session).kind }
@@ -822,7 +760,7 @@ pub extern "C" fn fg_result_kind(id: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_result_ptr(id: u32) -> *const u8 {
+pub extern "C" fn qg_result_ptr(id: u32) -> *const u8 {
     unsafe {
         let session = raw_session(id);
         if session.is_null() || (*session).result.is_empty() {
@@ -833,7 +771,7 @@ pub extern "C" fn fg_result_ptr(id: u32) -> *const u8 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_result_len(id: u32) -> usize {
+pub extern "C" fn qg_result_len(id: u32) -> usize {
     unsafe {
         let session = raw_session(id);
         if session.is_null() { 0 } else { (*session).result.len() }
@@ -841,7 +779,7 @@ pub extern "C" fn fg_result_len(id: u32) -> usize {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn fg_settle_host(
+pub extern "C" fn qg_settle(
     id: u32,
     promise_id: u32,
     kind: i32,
@@ -887,7 +825,7 @@ pub extern "C" fn fg_settle_host(
                         clear_exception(ctx);
                         JS_FreeValue(ctx, meta);
                     } else {
-                        JS_SetPropertyStr(ctx, err, c"__fabricBashExit".as_ptr(), meta);
+                        JS_SetPropertyStr(ctx, err, c"cause".as_ptr(), meta);
                     }
                 }
                 call_discard(ctx, resolvers.reject, err);
@@ -907,5 +845,5 @@ pub extern "C" fn fg_settle_host(
 
 #[allow(dead_code)]
 fn _clock_link_use() -> f64 {
-    unsafe { fg_host_now_us() }
+    unsafe { qg_now_us() }
 }
