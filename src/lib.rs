@@ -1,12 +1,14 @@
 //! WASM edge of the QuickJS redesign.
 //!
-//! The language core is still QuickJS-NG C. This crate owns the heap those C
-//! allocations use, the session table, the promise bridge, interrupt checks,
-//! and the eval/job pump. Hosts use the `qg_*` exports.
+//! Programs the Rust parser accepts run on a bytecode interpreter in this
+//! crate. Everything else still goes through QuickJS-NG. This crate also owns
+//! the heap, the session table, the promise bridge, and the `qg_*` exports.
 
 mod alloc;
-mod expr;
 mod libc;
+mod regexp;
+mod unicode;
+mod vm;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
@@ -42,6 +44,14 @@ unsafe extern "C" {
     fn fg_is_string(value: u64) -> i32;
     fn fg_is_promise(value: u64) -> i32;
     fn fg_float64(ctx: *mut JsContext, value: f64) -> u64;
+    fn fg_null() -> u64;
+    fn fg_is_null(value: u64) -> i32;
+    fn fg_is_bool(value: u64) -> i32;
+    fn fg_is_number(value: u64) -> i32;
+    fn fg_to_bool(ctx: *mut JsContext, value: u64) -> i32;
+    fn fg_bool(ctx: *mut JsContext, value: i32) -> u64;
+    fn fg_to_float64(ctx: *mut JsContext, out: *mut f64, value: u64) -> i32;
+    fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
 
     fn JS_NewRuntime() -> *mut JsRuntime;
     fn JS_FreeRuntime(rt: *mut JsRuntime);
@@ -119,7 +129,7 @@ unsafe extern "C" {
         out_cap: usize,
     ) -> i32;
     fn qg_host_print(session: u32, ptr: *const u8, len: usize);
-    fn qg_should_interrupt(session: u32) -> i32;
+    pub(crate) fn qg_should_interrupt(session: u32) -> i32;
     fn qg_now_us() -> f64;
 }
 
@@ -138,6 +148,8 @@ struct Session {
     state: i32,
     kind: i32,
     result: Vec<u8>,
+    machine: vm::Machine,
+    engine: i32,
 }
 
 struct Slots {
@@ -146,6 +158,128 @@ struct Slots {
 
 thread_local! {
     static SLOTS: RefCell<Slots> = RefCell::new(Slots { items: vec![None] });
+}
+
+pub(crate) enum HostPrim {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPrim, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let has = fg_has_property(ctx, global, c_name.as_ptr());
+    if has <= 0 {
+        JS_FreeValue(ctx, global);
+        return Err(vm::Fail::Error(format!(
+            "ReferenceError: {name} is not defined"
+        )));
+    }
+    let value = JS_GetPropertyStr(ctx, global, c_name.as_ptr());
+    JS_FreeValue(ctx, global);
+    if fg_is_exception(value) != 0 {
+        JS_FreeValue(ctx, value);
+        return Err(vm::Fail::Unsupported);
+    }
+    let prim = if fg_is_undefined(value) != 0 {
+        HostPrim::Undef
+    } else if fg_is_null(value) != 0 {
+        HostPrim::Null
+    } else if fg_is_bool(value) != 0 {
+        HostPrim::Bool(fg_to_bool(ctx, value) != 0)
+    } else if fg_is_number(value) != 0 {
+        let mut number = 0.0;
+        if fg_to_float64(ctx, &mut number, value) != 0 {
+            JS_FreeValue(ctx, value);
+            return Err(vm::Fail::Unsupported);
+        }
+        HostPrim::Num(number)
+    } else if fg_is_string(value) != 0 {
+        let mut len = 0;
+        let ptr = JS_ToCStringLen2(ctx, &mut len, value, 0);
+        if ptr.is_null() {
+            JS_FreeValue(ctx, value);
+            return Err(vm::Fail::Unsupported);
+        }
+        let text = std::slice::from_raw_parts(ptr as *const u8, len);
+        let owned = String::from_utf8_lossy(text).into_owned();
+        JS_FreeCString(ctx, ptr);
+        HostPrim::Str(owned)
+    } else {
+        JS_FreeValue(ctx, value);
+        return Err(vm::Fail::Unsupported);
+    };
+    JS_FreeValue(ctx, value);
+    Ok(prim)
+}
+
+pub(crate) unsafe fn store_global(
+    session_id: u32,
+    name: &str,
+    value: vm::Value,
+    text: Option<&str>,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let has = fg_has_property(ctx, global, c_name.as_ptr());
+    if has <= 0 {
+        JS_FreeValue(ctx, global);
+        return Err(vm::Fail::Error(format!(
+            "ReferenceError: {name} is not defined"
+        )));
+    }
+    let js = vm_to_js(ctx, value, text);
+    JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
+    JS_FreeValue(ctx, global);
+    Ok(())
+}
+
+unsafe fn publish_vars(session: *mut Session) {
+    let ctx = (*session).ctx;
+    let global = JS_GetGlobalObject(ctx);
+    let exports = (*session).machine.export_vars();
+    for (name, value) in exports {
+        let Ok(c_name) = CString::new(name) else {
+            continue;
+        };
+        let text;
+        let borrowed = match value {
+            vm::Value::Str(id) => {
+                text = (*session).machine.string(id).to_string();
+                Some(text.as_str())
+            }
+            _ => None,
+        };
+        let js = vm_to_js(ctx, value, borrowed);
+        JS_SetPropertyStr(ctx, global, c_name.as_ptr(), js);
+    }
+    JS_FreeValue(ctx, global);
+}
+
+unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) -> u64 {
+    match value {
+        vm::Value::Undef => fg_undefined(),
+        vm::Value::Null => fg_null(),
+        vm::Value::Bool(value) => fg_bool(ctx, i32::from(value)),
+        vm::Value::Num(value) => fg_float64(ctx, value),
+        vm::Value::Str(_) => {
+            let bytes = text.unwrap_or("");
+            JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())
+        }
+    }
 }
 
 fn insert_session(ptr: *mut Session) -> u32 {
@@ -407,19 +541,32 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
 
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
-    if let Some(outcome) = expr::try_eval(source) {
-        match outcome {
-            expr::Outcome::Undefined => {
-                (*session).state = STATE_OK;
-                (*session).kind = KIND_UNDEFINED;
-            }
-            expr::Outcome::Json(bytes) => {
-                (*session).state = STATE_OK;
-                (*session).kind = KIND_JSON;
-                (*session).result = bytes;
-            }
+    match (*session).machine.eval((*session).id, source) {
+        vm::EvalResult::Done(vm::Outcome::Undefined) => {
+            (*session).engine = 1;
+            (*session).state = STATE_OK;
+            (*session).kind = KIND_UNDEFINED;
+            publish_vars(session);
+            return (*session).state;
         }
-        return (*session).state;
+        vm::EvalResult::Done(vm::Outcome::Json(bytes)) => {
+            (*session).engine = 1;
+            (*session).state = STATE_OK;
+            (*session).kind = KIND_JSON;
+            (*session).result = bytes;
+            publish_vars(session);
+            return (*session).state;
+        }
+        vm::EvalResult::Error(text) => {
+            (*session).engine = 1;
+            publish_vars(session);
+            set_error(session, &text);
+            return (*session).state;
+        }
+        vm::EvalResult::Unsupported => {
+            (*session).engine = 2;
+            publish_vars(session);
+        }
     }
     let ctx = (*session).ctx;
     let mut src = Vec::with_capacity(source.len() + 1);
@@ -550,31 +697,35 @@ unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv:
 }
 
 unsafe fn read_sync(session_id: u32, op: &[u8], arg: &[u8]) -> Vec<u8> {
-    let mut cap = 8 * 1024;
-    loop {
-        let mut buf = vec![0u8; cap];
-        let wrote = qg_host_sync(
-            session_id,
-            op.as_ptr(),
-            op.len(),
-            arg.as_ptr(),
-            arg.len(),
-            buf.as_mut_ptr(),
-            cap,
-        );
-        if wrote >= 0 {
-            buf.truncate(wrote as usize);
-            return buf;
-        }
-        let need = (-wrote) as usize;
-        if need > cap && need <= 32 * 1024 * 1024 {
-            cap = need;
-        } else if cap < 32 * 1024 * 1024 {
-            cap = cap.saturating_mul(2);
-        } else {
-            return Vec::new();
-        }
+    // A zero-capacity call is a size query and must not perform the host operation.
+    // The following call writes the bytes once, so a short buffer is not retried.
+    let need = qg_host_sync(
+        session_id,
+        op.as_ptr(),
+        op.len(),
+        arg.as_ptr(),
+        arg.len(),
+        std::ptr::null_mut(),
+        0,
+    );
+    if need <= 0 {
+        return Vec::new();
     }
+    let mut buf = vec![0u8; need as usize];
+    let wrote = qg_host_sync(
+        session_id,
+        op.as_ptr(),
+        op.len(),
+        arg.as_ptr(),
+        arg.len(),
+        buf.as_mut_ptr(),
+        buf.len(),
+    );
+    if wrote < 0 {
+        return Vec::new();
+    }
+    buf.truncate((wrote as usize).min(buf.len()));
+    buf
 }
 
 unsafe extern "C" fn host_sync(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
@@ -689,6 +840,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             state: STATE_PENDING,
             kind: KIND_UNDEFINED,
             result: Vec::new(),
+            machine: vm::Machine::new(memory_limit as usize),
+            engine: 0,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);
@@ -749,6 +902,14 @@ pub extern "C" fn qg_set_json(
         let global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, name.as_ptr(), value);
         JS_FreeValue(ctx, global);
+        if let Ok(owned) = std::str::from_utf8(bytes(name_ptr, name_len)) {
+            if !(*session)
+                .machine
+                .set_json(owned, bytes(json_ptr, json_len))
+            {
+                (*session).machine.mark_opaque(owned);
+            }
+        }
         0
     }
 }
@@ -769,7 +930,62 @@ pub extern "C" fn qg_set_f64(id: u32, name_ptr: *const u8, name_len: usize, valu
         let global = JS_GetGlobalObject(ctx);
         JS_SetPropertyStr(ctx, global, name.as_ptr(), number);
         JS_FreeValue(ctx, global);
+        if let Ok(owned) = std::str::from_utf8(bytes(name_ptr, name_len)) {
+            (*session).machine.set_f64(owned, value);
+        }
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_eval_c(
+    id: u32,
+    ptr: *const u8,
+    len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            return STATE_ERR;
+        }
+        reset_eval(session);
+        (*session).engine = 2;
+        let ctx = (*session).ctx;
+        let source = bytes(ptr, len);
+        let mut src = Vec::with_capacity(source.len() + 1);
+        src.extend_from_slice(source);
+        src.push(0);
+        let file =
+            CString::new(bytes(file_ptr, file_len).to_vec()).unwrap_or_else(|_| c"eval.js".into());
+        let value = JS_Eval(
+            ctx,
+            src.as_ptr() as *const c_char,
+            source.len(),
+            file.as_ptr(),
+            0,
+        );
+        if fg_is_exception(value) != 0 {
+            let text = take_exception_text(ctx);
+            JS_FreeValue(ctx, value);
+            set_error(session, &text);
+            return (*session).state;
+        }
+        capture_success(session, value);
+        (*session).state
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_last_engine(id: u32) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            0
+        } else {
+            (*session).engine
+        }
     }
 }
 

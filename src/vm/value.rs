@@ -1,0 +1,320 @@
+//! Values and the mark-and-sweep heap for the Rust machine.
+//!
+//! JSON rendering of a non-finite number is `null`. String conversion for `+`
+//! still uses `NaN` / `Infinity`, which is what JavaScript's `ToString` does.
+
+use crate::alloc;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Value {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Var,
+    Let,
+    Const,
+}
+
+#[derive(Clone)]
+pub struct Binding {
+    pub name: String,
+    pub kind: Kind,
+    pub value: Value,
+    pub init: bool,
+    pub opaque: bool,
+}
+
+struct Slot {
+    live: bool,
+    marked: bool,
+    text: String,
+}
+
+pub struct Heap {
+    slots: Vec<Slot>,
+    bytes: usize,
+    limit: usize,
+    pub swept: u32,
+}
+
+pub struct Roots<'a> {
+    pub stack: &'a [Value],
+    pub bindings: &'a [Binding],
+    pub consts: &'a [Value],
+    pub extra: &'a [Value],
+}
+
+pub enum Rendered {
+    Undefined,
+    Json(Vec<u8>),
+    Unsupported,
+}
+
+impl Heap {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            slots: Vec::new(),
+            bytes: 0,
+            limit,
+            swept: 0,
+        }
+    }
+
+    pub fn alloc(&mut self, text: String, roots: &Roots<'_>) -> Result<Value, ()> {
+        self.gc(roots);
+        let extra = text.len();
+        if self.over(extra) {
+            return Err(());
+        }
+        self.bytes += extra;
+        self.slots.push(Slot {
+            live: true,
+            marked: false,
+            text,
+        });
+        Ok(Value::Str((self.slots.len() - 1) as u32))
+    }
+
+    pub fn text(&self, id: u32) -> &str {
+        &self.slots[id as usize].text
+    }
+
+    pub fn gc(&mut self, roots: &Roots<'_>) {
+        for slot in &mut self.slots {
+            slot.marked = false;
+        }
+        for value in roots.stack.iter().chain(roots.consts).chain(roots.extra) {
+            self.mark(*value);
+        }
+        for binding in roots.bindings {
+            self.mark(binding.value);
+        }
+        for slot in &mut self.slots {
+            if slot.live && !slot.marked {
+                self.bytes = self.bytes.saturating_sub(slot.text.len());
+                slot.text.clear();
+                slot.live = false;
+                self.swept += 1;
+            }
+        }
+    }
+
+    fn mark(&mut self, value: Value) {
+        let Value::Str(id) = value else {
+            return;
+        };
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.marked = slot.live;
+        }
+    }
+
+    fn over(&self, extra: usize) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        alloc::used()
+            .saturating_add(self.bytes)
+            .saturating_add(extra)
+            > self.limit
+    }
+}
+
+pub fn display(heap: &Heap, value: Value) -> Result<String, ()> {
+    match value {
+        Value::Str(id) => Ok(heap.text(id).to_string()),
+        Value::Bool(value) => Ok(if value { "true" } else { "false" }.to_string()),
+        Value::Null => Ok("null".to_string()),
+        Value::Undef => Ok("undefined".to_string()),
+        Value::Num(number) => {
+            if number.is_nan() {
+                return Ok("NaN".to_string());
+            }
+            if number.is_infinite() {
+                return Ok(if number.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                }
+                .to_string());
+            }
+            let text = format_finite(number)?;
+            Ok(String::from_utf8(text).map_err(|_| ())?)
+        }
+    }
+}
+
+pub fn render(heap: &Heap, value: Value) -> Rendered {
+    match value {
+        Value::Undef => Rendered::Undefined,
+        Value::Null => Rendered::Json(b"null".to_vec()),
+        Value::Bool(value) => Rendered::Json(if value {
+            b"true".to_vec()
+        } else {
+            b"false".to_vec()
+        }),
+        Value::Num(number) => match json_number(number) {
+            JsonNumber::Null => Rendered::Json(b"null".to_vec()),
+            JsonNumber::Text(bytes) => Rendered::Json(bytes),
+            JsonNumber::Unsupported => Rendered::Unsupported,
+        },
+        Value::Str(id) => Rendered::Json(json_string(heap.text(id))),
+    }
+}
+
+enum JsonNumber {
+    Null,
+    Text(Vec<u8>),
+    Unsupported,
+}
+
+/// JSON number token. Non-finite values are the JSON `null` token.
+fn json_number(number: f64) -> JsonNumber {
+    if !number.is_finite() {
+        return JsonNumber::Null;
+    }
+    if number == 0.0 {
+        return JsonNumber::Text(if number.is_sign_negative() {
+            b"-0".to_vec()
+        } else {
+            b"0".to_vec()
+        });
+    }
+    match format_finite(number) {
+        Ok(bytes) => JsonNumber::Text(bytes),
+        Err(()) => JsonNumber::Unsupported,
+    }
+}
+
+fn format_finite(number: f64) -> Result<Vec<u8>, ()> {
+    let text = format!("{number}");
+    if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
+        return Err(());
+    }
+    Ok(text.into_bytes())
+}
+
+fn json_string(text: &str) -> Vec<u8> {
+    let mut out = vec![b'"'];
+    for ch in text.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            ch if (ch as u32) < 0x20 => {
+                let code = ch as u32;
+                out.extend_from_slice(format!("\\u{code:04x}").as_bytes());
+            }
+            ch => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+    out
+}
+
+pub fn truthy(heap: &Heap, value: Value) -> bool {
+    match value {
+        Value::Undef | Value::Null => false,
+        Value::Bool(value) => value,
+        Value::Num(number) => number != 0.0 && !number.is_nan(),
+        Value::Str(id) => !heap.text(id).is_empty(),
+    }
+}
+
+pub fn to_number(heap: &Heap, value: Value) -> f64 {
+    match value {
+        Value::Num(number) => number,
+        Value::Bool(value) => {
+            if value {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Value::Null => 0.0,
+        Value::Undef => f64::NAN,
+        Value::Str(id) => to_number_string(heap.text(id)),
+    }
+}
+
+fn to_number_string(text: &str) -> f64 {
+    let trimmed = text.trim_matches(|ch: char| ch.is_whitespace());
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return f64::INFINITY;
+    }
+    if trimmed == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return u64::from_str_radix(hex, 16)
+                .map(|value| value as f64)
+                .unwrap_or(f64::NAN);
+        }
+    }
+    trimmed.parse().unwrap_or(f64::NAN)
+}
+
+pub enum RelOp {
+    Lt,
+    Gt,
+    Le,
+    Ge,
+}
+
+/// Abstract relational comparison. Two strings compare as UTF-16 code units.
+/// Anything else is compared with [`to_number`]. `NaN` makes the comparison false.
+pub fn relate(heap: &Heap, left: Value, right: Value, op: RelOp) -> bool {
+    if let (Value::Str(left_id), Value::Str(right_id)) = (left, right) {
+        let order = cmp_utf16(heap.text(left_id), heap.text(right_id));
+        return match op {
+            RelOp::Lt => order.is_lt(),
+            RelOp::Gt => order.is_gt(),
+            RelOp::Le => order.is_le(),
+            RelOp::Ge => order.is_ge(),
+        };
+    }
+    let left_n = to_number(heap, left);
+    let right_n = to_number(heap, right);
+    if left_n.is_nan() || right_n.is_nan() {
+        return false;
+    }
+    match op {
+        RelOp::Lt => left_n < right_n,
+        RelOp::Gt => left_n > right_n,
+        RelOp::Le => left_n <= right_n,
+        RelOp::Ge => left_n >= right_n,
+    }
+}
+
+fn cmp_utf16(left: &str, right: &str) -> std::cmp::Ordering {
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    left.cmp(&right)
+}
+
+pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
+    match (left, right) {
+        (Value::Undef, Value::Undef) | (Value::Null, Value::Null) => true,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Num(a), Value::Num(b)) => a == b,
+        (Value::Str(a), Value::Str(b)) => heap.text(a) == heap.text(b),
+        _ => false,
+    }
+}

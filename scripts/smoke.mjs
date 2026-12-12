@@ -15,13 +15,15 @@ const { instance } = await WebAssembly.instantiate(bytes, {
       const view = new Uint8Array(memory.buffer);
       const op = new TextDecoder().decode(view.subarray(opPtr, opPtr + opLen));
       const reply = new TextEncoder().encode(`ok:${op}`);
-      if (reply.length > outCap) return -reply.length;
-      view.set(reply, outPtr);
+      if (outCap === 0) return reply.length;
+      syncEffects += 1;
+      view.set(reply.subarray(0, Math.min(reply.length, outCap)), outPtr);
       return reply.length;
     },
     qg_host_print() {},
     qg_should_interrupt() {
-      return 0;
+      interruptChecks += 1;
+      return interruptChecks > interruptAfter ? 1 : 0;
     },
     qg_now_us() {
       return Date.now() * 1000;
@@ -29,9 +31,18 @@ const { instance } = await WebAssembly.instantiate(bytes, {
   },
 });
 
+let syncEffects = 0;
+let interruptChecks = 0;
+let interruptAfter = 1e15;
 const wasm = instance.exports;
 if (wasm.qg_libc_probe() !== 1) {
   throw new Error("libc probe failed");
+}
+if (wasm.qg_unicode_probe() !== 1) {
+  throw new Error("unicode probe failed");
+}
+if (wasm.qg_re_probe() !== 1) {
+  throw new Error("regexp probe failed");
 }
 if (wasm.qg_alloc_roundtrip() !== 1) {
   throw new Error(`alloc roundtrip failed, heap=${wasm.qg_heap_used()}`);
@@ -63,6 +74,22 @@ function run(code) {
   if (status !== 1) throw new Error(`${code} -> ${status} ${body}`);
   return body;
 }
+function finish(code, fn) {
+  const text = `${code}\0`;
+  const slot = wasm.qg_alloc(text.length);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < text.length; i++) bytes[slot + i] = text.charCodeAt(i);
+  const status = fn(id, slot, text.length - 1, 0, 0);
+  wasm.qg_dealloc(slot, text.length);
+  const size = wasm.qg_result_len(id);
+  const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + size));
+  return { status, body };
+}
+function runC(code) {
+  const done = finish(code, wasm.qg_eval_c);
+  if (done.status !== 1) throw new Error(`c ${code} -> ${done.status} ${done.body}`);
+  return done.body;
+}
 if (run("1+2*3") !== "7" || run('"ab"+"c"') !== '"abc"' || run('"a\\nb"') !== '"a\\nb"') {
   throw new Error("rust expression path mismatch");
 }
@@ -72,6 +99,16 @@ if (wasm.qg_expr_evals() !== exprBefore + 3) {
 if (wasm.qg_expr_swept() <= sweptBefore) {
   throw new Error("string expression did not sweep");
 }
+if (run('/a.c/.test("abc")') !== "true" || run('/^a+/.test("ba")') !== "false") {
+  throw new Error("regexp literal mismatch");
+}
+if (run("if (1<2) 3; else 4") !== "3") {
+  throw new Error("if mismatch");
+}
+if (run("var n = 0; while (n < 3) n = n + 1; n") !== "3") {
+  throw new Error("while mismatch");
+}
+const beforeLoop = wasm.qg_expr_evals();
 const source = "var n = 0; for (var i = 0; i < 1000; i++) n += i; n\0";
 const ptr = wasm.qg_alloc(source.length);
 const view = new Uint8Array(memory.buffer);
@@ -88,9 +125,10 @@ const text = new TextDecoder().decode(view.subarray(wasm.qg_result_ptr(id), wasm
 if (text !== "499500") {
   throw new Error(`eval result ${text}`);
 }
-if (wasm.qg_expr_evals() !== exprBefore + 3) {
-  throw new Error("loop was parsed by the expression front end");
+if (wasm.qg_expr_evals() !== beforeLoop + 1) {
+  throw new Error("loop stayed on the C engine");
 }
+const afterLoop = wasm.qg_expr_evals();
 const live = wasm.qg_heap_used();
 if (live === 0) {
   throw new Error("heap stayed empty while a runtime was alive");
@@ -104,6 +142,100 @@ const syncLen = wasm.qg_result_len(id);
 const syncText = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + syncLen));
 if (syncState !== 1 || syncText !== '"ok:ping"') {
   throw new Error(`hostSync ${syncState} ${syncText}`);
+}
+if (wasm.qg_expr_evals() !== afterLoop) {
+  throw new Error("hostSync was taken by the Rust core");
+}
+if (syncEffects !== 1) {
+  throw new Error(`host sync ran ${syncEffects} times`);
+}
+for (const code of ["1+2*3", "1<2", '"ab"+"c"', "if (0) 1; else 2", "1===1", '1==="1"']) {
+  const rust = run(code);
+  const c = runC(code);
+  if (rust !== c) throw new Error(`diff ${code}: ${rust} vs ${c}`);
+}
+if (run("1==1") !== "true" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("loose equality did not fall back");
+}
+if (run("1===2") !== "false" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("strict equality left the Rust machine");
+}
+const declared = finish("var persisted = 40", wasm.qg_eval);
+if (declared.status !== 1 || run("persisted + 2") !== "42" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`var binding did not persist: ${declared.status} ${run("persisted + 2")}`);
+}
+const hostName = "hostNum\0";
+const hostPtr = wasm.qg_alloc(hostName.length);
+const hostBytes = new Uint8Array(memory.buffer);
+for (let i = 0; i < hostName.length; i++) hostBytes[hostPtr + i] = hostName.charCodeAt(i);
+if (wasm.qg_set_f64(id, hostPtr, hostName.length - 1, 10) !== 0 || run("hostNum + 1") !== "11") {
+  throw new Error("qg_set_f64 was not visible");
+}
+wasm.qg_dealloc(hostPtr, hostName.length);
+const missing = finish("noSuch", wasm.qg_eval);
+if (missing.status === 1 || !missing.body.includes("ReferenceError") || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`undeclared: ${missing.status} ${missing.body} engine ${wasm.qg_last_engine(id)}`);
+}
+const frozen = finish("const c = 1; c = 2", wasm.qg_eval);
+if (frozen.status === 1 || !frozen.body.includes("TypeError") || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`const: ${frozen.body}`);
+}
+const hidden = finish("{ let hidden = 1; } hidden", wasm.qg_eval);
+if (hidden.status === 1 || !hidden.body.includes("ReferenceError") || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`let scope: ${hidden.body}`);
+}
+const stuck = finish("1--2", wasm.qg_eval);
+if (wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`1--2 stayed on engine ${wasm.qg_last_engine(id)}: ${stuck.body}`);
+}
+const raw = finish('"a\nb"', wasm.qg_eval);
+if (wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`raw newline stayed on engine ${wasm.qg_last_engine(id)}: ${raw.body}`);
+}
+if (run("1/0") !== "null" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("non-finite number was not JSON null");
+}
+const grown = run('var s = ""; var i = 0; while (i < 20) { s = s + "a"; i = i + 1; } s');
+if (grown !== `"${"a".repeat(20)}"` || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`gc string ${grown}`);
+}
+interruptChecks = 0;
+interruptAfter = 40;
+const stopped = finish("while (true) 1", wasm.qg_eval);
+interruptAfter = 1e15;
+if (stopped.status === 1 || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`interrupt: ${stopped.status} ${stopped.body} engine ${wasm.qg_last_engine(id)}`);
+}
+if (run("persisted == 40") !== "true" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error("Rust var was invisible to QuickJS");
+}
+runC("globalThis.other = 7");
+if (run("other") !== "7" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("QuickJS global was invisible to Rust");
+}
+if (run("false && missing") !== "false" || runC("false && missing") !== "false") {
+  throw new Error("short-circuit lookup");
+}
+if (run("var a = 3; var a; a") !== "3" || runC("var a = 3; var a; a") !== "3") {
+  throw new Error("var redeclaration");
+}
+const loopConst = "var i = 0; while (i < 2) { const x = i; i++; } i";
+if (run(loopConst) !== "2" || runC(loopConst) !== "2") {
+  throw new Error("const in loop");
+}
+const shadow = finish("var z = 1; { z; let z = 2; }", wasm.qg_eval);
+const shadowC = finish("var z = 1; { z; let z = 2; }", wasm.qg_eval_c);
+if (shadow.status === 1 || !shadow.body.includes("ReferenceError") || shadowC.status === 1) {
+  throw new Error(`tdz rust ${shadow.body} c ${shadowC.body}`);
+}
+if (run('"10" < "2"') !== "true" || runC('"10" < "2"') !== "true") {
+  throw new Error("string relation");
+}
+if (run('"" - 0') !== "0" || runC('"" - 0') !== "0") {
+  throw new Error("empty string ToNumber");
+}
+if (run("var j = 0; while (j < 300000) j++; j") !== "300000") {
+  throw new Error("instruction budget");
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();

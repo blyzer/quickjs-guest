@@ -17,6 +17,7 @@ fn main() {
 	println!("cargo:rerun-if-changed={}", shim.display());
 	println!("cargo:rerun-if-changed={}", wasi_include.display());
 	println!("cargo:rerun-if-changed={}", manifest.join("src/fmt.c").display());
+	println!("cargo:rerun-if-changed={}", manifest.join("src/value.c").display());
 
 	let mut builder = cc::Build::new();
 	builder
