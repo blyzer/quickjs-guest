@@ -576,8 +576,20 @@ const readK = finish("read()", wasm.qg_eval);
 if (replayedInc.status !== 1 || replayEngine !== 2 || readK.status !== 1 || readK.body !== "1") {
   throw new Error(`replayed cell ${replayedInc.status} ${replayedInc.body} engine ${replayEngine} read ${readK.status} ${readK.body}`);
 }
-if (run('2=="0b10"') !== "true" || run('"0b10"==2') !== "true" || run('8=="0o10"') !== "true" || run('"0o10"==8') !== "true" || run('2=="0b12"') !== "false" || run('"0o8"==8') !== "false" || wasm.qg_last_engine(id) !== 1) {
+if (run('2=="0b10"') !== "true" || run('"0b10"==2') !== "true" || run('8=="0o10"') !== "true" || run('"0o10"==8') !== "true" || run('2=="0b12"') !== "false" || run('"0o8"==8') !== "false" || run('-2=="-0b10"') !== "false" || run('8=="+0o10"') !== "false" || run('16=="+0x10"') !== "false" || run('18446744073709551616=="0x10000000000000000"') !== "true" || wasm.qg_last_engine(id) !== 1) {
   throw new Error("binary and octal equality");
+}
+finish("let v = 1; function readV() { return v; } readV()", wasm.qg_eval);
+const laterV = finish("v = 4; readV()", wasm.qg_eval);
+if (laterV.status !== 1 || laterV.body !== "4" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error(`later lexical ${laterV.status} ${laterV.body} engine ${wasm.qg_last_engine(id)}`);
+}
+const seeded = finish('let lexS = "a" + "b"; function addS() { lexS = lexS + "!"; } function showS() { return lexS; } showS()', wasm.qg_eval);
+const rolled = finish('addS(); "x" + "y"; /1/.test(1)', wasm.qg_eval);
+const rolledEngine = wasm.qg_last_engine(id);
+const got = finish("showS()", wasm.qg_eval);
+if (seeded.status !== 1 || seeded.body !== '"ab"' || rolled.status !== 1 || rolledEngine !== 2 || got.status !== 1 || got.body !== '"ab!"') {
+  throw new Error(`rollback string seed ${seeded.status} ${seeded.body} rolled ${rolled.status} ${rolled.body} engine ${rolledEngine} get ${got.status} ${got.body}`);
 }
 const protoLit = finish("({__proto__: {a: 1}}).a", wasm.qg_eval);
 if (protoLit.status !== 1 || protoLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {

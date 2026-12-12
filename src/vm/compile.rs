@@ -8,12 +8,21 @@ use super::parse::{Bin, Expr, Stmt};
 use super::value::{Binding, Cell, Heap, Kind, Value};
 use super::Fail;
 
+/// A script-level `let` or `const` that later evaluations still name.
+#[derive(Clone)]
+pub struct Lexical {
+    pub name: String,
+    pub cell: u16,
+    pub constant: bool,
+}
+
 pub struct Compiled {
     pub code: Vec<Op>,
     pub consts: Vec<Value>,
     pub slots: Vec<Binding>,
     pub names: Vec<String>,
     pub cells: Vec<Cell>,
+    pub lexicals: Vec<Lexical>,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +97,7 @@ struct Compiler<'a> {
     lexical_names: Vec<String>,
     extra: Vec<Value>,
     captures: Vec<(String, u16)>,
+    known: Vec<Lexical>,
     cell_base: usize,
     pending_cells: Vec<Cell>,
 }
@@ -99,6 +109,7 @@ pub fn compile(
     store: &mut Vec<Function>,
     cell_base: usize,
     live_cells: &[Value],
+    known: &[Lexical],
 ) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -112,6 +123,7 @@ pub fn compile(
         lexical_names: Vec::new(),
         extra: live_cells.to_vec(),
         captures: Vec::new(),
+        known: known.to_vec(),
         cell_base,
         pending_cells: Vec::new(),
     };
@@ -134,12 +146,27 @@ pub fn compile(
             compiler.statement(stmt, index + 1 == stmts.len())?;
         }
     }
+    let lexicals = compiler
+        .slots
+        .iter()
+        .filter(|binding| {
+            binding.kind != Kind::Var
+                && binding.cell.is_some()
+                && !compiler.known.iter().any(|item| item.name == binding.name)
+        })
+        .map(|binding| Lexical {
+            name: binding.name.clone(),
+            cell: binding.cell.unwrap_or(0),
+            constant: binding.kind == Kind::Const,
+        })
+        .collect();
     Ok(Compiled {
         code: compiler.code,
         consts: compiler.consts,
         slots: compiler.slots,
         names: compiler.names,
         cells: compiler.pending_cells,
+        lexicals,
     })
 }
 
@@ -523,6 +550,8 @@ impl<'a> Compiler<'a> {
         }
         let mut captures = self.captures.clone();
         captures.retain(|(name, _)| !self.slots.iter().any(|binding| binding.name == *name));
+        let mut known = self.known.clone();
+        known.retain(|item| !self.slots.iter().any(|binding| binding.name == item.name));
         for binding in &self.slots {
             if let Some(cell) = binding.cell {
                 if !captures.iter().any(|(item, _)| item == &binding.name) {
@@ -536,7 +565,7 @@ impl<'a> Compiler<'a> {
         }
         parent.extend_from_slice(&self.consts);
         let func = compile_function(
-            self.heap, self.store, name, params, body, &forbidden, &parent, captures,
+            self.heap, self.store, name, params, body, &forbidden, &parent, captures, known,
         )?;
         if self.store.len() >= i16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
@@ -558,6 +587,9 @@ impl<'a> Compiler<'a> {
             };
             if *kind == Kind::Var {
                 continue;
+            }
+            if self.known.iter().any(|item| item.name == *name) {
+                return Err(declared(name));
             }
             if stmts.iter().any(|item| {
                 matches!(item, Stmt::Var { name: other, kind: Kind::Var, .. } if other == name)
@@ -619,20 +651,32 @@ impl<'a> Compiler<'a> {
             free_names(body, &locals, &lexical, &mut found);
         }
         for name in found {
-            let Some(slot) = self.slots.iter().position(|binding| {
-                binding.name == name && binding.kind != Kind::Var && binding.cell.is_none()
-            }) else {
+            self.ensure_cell(&name);
+        }
+        for stmt in stmts {
+            let Stmt::Var { name, kind, .. } = stmt else {
                 continue;
             };
-            let id = (self.cell_base + self.pending_cells.len()) as u16;
-            let constant = self.slots[slot].kind == Kind::Const;
-            self.slots[slot].cell = Some(id);
-            self.pending_cells.push(Cell {
-                value: None,
-                constant,
-                init: false,
-            });
+            if *kind != Kind::Var {
+                self.ensure_cell(name);
+            }
         }
+    }
+
+    fn ensure_cell(&mut self, name: &str) {
+        let Some(slot) = self.slots.iter().position(|binding| {
+            binding.name == name && binding.kind != Kind::Var && binding.cell.is_none()
+        }) else {
+            return;
+        };
+        let id = (self.cell_base + self.pending_cells.len()) as u16;
+        let constant = self.slots[slot].kind == Kind::Const;
+        self.slots[slot].cell = Some(id);
+        self.pending_cells.push(Cell {
+            value: None,
+            constant,
+            init: false,
+        });
     }
 
     fn locate(&mut self, name: &str) -> Result<Place, Fail> {
@@ -647,6 +691,9 @@ impl<'a> Compiler<'a> {
         }
         if let Some((_, cell)) = self.captures.iter().find(|(item, _)| item == name) {
             return Ok(Place::Cell(*cell));
+        }
+        if let Some(item) = self.known.iter().find(|item| item.name == name) {
+            return Ok(Place::Cell(item.cell));
         }
         if self.lexical_names.iter().any(|item| item == name) {
             return Err(Fail::Unsupported);
@@ -885,6 +932,7 @@ fn compile_function(
     forbidden: &[String],
     parent: &[Value],
     captures: Vec<(String, u16)>,
+    known: Vec<Lexical>,
 ) -> Result<Function, Fail> {
     let mut compiler = Compiler {
         heap,
@@ -898,6 +946,7 @@ fn compile_function(
         lexical_names: forbidden.to_vec(),
         extra: parent.to_vec(),
         captures,
+        known,
         cell_base: 0,
         pending_cells: Vec::new(),
     };

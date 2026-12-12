@@ -47,6 +47,10 @@ pub struct Machine {
     frames: Vec<Frame>,
     live_consts: Vec<Value>,
     cells: Vec<Cell>,
+    /// Script `let` and `const` names that later evaluations still resolve.
+    lexicals: Vec<compile::Lexical>,
+    /// Cell values from before this evaluation. Kept live until it commits or rolls back.
+    rollback: Vec<Value>,
     budget: Budget,
 }
 
@@ -59,6 +63,8 @@ impl Machine {
             frames: Vec::new(),
             live_consts: Vec::new(),
             cells: Vec::new(),
+            lexicals: Vec::new(),
+            rollback: Vec::new(),
             budget: Budget {
                 steps: 0,
                 limit: 50_000_000,
@@ -117,6 +123,7 @@ impl Machine {
             &mut self.functions,
             cell_mark,
             &live_cells,
+            &self.lexicals,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -132,10 +139,12 @@ impl Machine {
         };
         let before = self.heap.swept;
         let saved_cells = self.cells.clone();
+        self.rollback = saved_cells.iter().filter_map(|cell| cell.value).collect();
         let executed = interp::run(self, &compiled, session);
         let value = match executed.value {
             Ok(value) => value,
             Err(Fail::Unsupported) if self.budget.effects => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error("cannot fall back after a host effect".to_string());
             }
@@ -146,18 +155,23 @@ impl Machine {
                 // the unsupported operation, and QuickJS will run it again.
                 self.functions.truncate(mark);
                 self.cells.clone_from(&saved_cells);
+                self.rollback.clear();
                 return EvalResult::Unsupported;
             }
             Err(Fail::Error(text)) => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(text);
             }
             Err(Fail::Thrown(id)) => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
         if let Value::Opaque(id) = value {
+            self.lexicals.extend(compiled.lexicals);
+            self.rollback.clear();
             self.keep_vars(executed.bindings);
             let roots = self.root_values(&[value]);
             self.heap.gc(&roots);
@@ -170,12 +184,18 @@ impl Machine {
             value::Rendered::Json(bytes) => Outcome::Json(bytes),
             value::Rendered::Unsupported => {
                 if self.budget.effects {
+                    self.rollback.clear();
                     self.keep_vars(executed.bindings);
                     return EvalResult::Error("cannot fall back after a host effect".to_string());
                 }
+                self.functions.truncate(mark);
+                self.cells.clone_from(&saved_cells);
+                self.rollback.clear();
                 return EvalResult::Unsupported;
             }
         };
+        self.lexicals.extend(compiled.lexicals);
+        self.rollback.clear();
         self.keep_vars(executed.bindings);
         let roots = self.root_values(&[value]);
         self.heap.gc(&roots);
@@ -240,6 +260,7 @@ impl Machine {
                 roots.push(value);
             }
         }
+        roots.extend_from_slice(&self.rollback);
         roots
     }
 
@@ -265,6 +286,11 @@ impl Machine {
         for cell in &self.cells {
             if let Some(Value::Opaque(id)) = cell.value {
                 ids.push(id);
+            }
+        }
+        for value in &self.rollback {
+            if let Value::Opaque(id) = value {
+                ids.push(*id);
             }
         }
         ids

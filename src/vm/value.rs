@@ -288,15 +288,8 @@ pub(crate) fn to_number_string(text: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    let (sign, rest) = if let Some(rest) = trimmed.strip_prefix('+') {
-        (1.0, rest)
-    } else if let Some(rest) = trimmed.strip_prefix('-') {
-        (-1.0, rest)
-    } else {
-        (1.0, trimmed)
-    };
-    if let Some(magnitude) = prefixed_integer(rest) {
-        return sign * magnitude;
+    if let Some(magnitude) = prefixed_integer(trimmed) {
+        return magnitude;
     }
     trimmed.parse().unwrap_or(f64::NAN)
 }
@@ -323,11 +316,15 @@ fn prefixed_integer(text: &str) -> Option<f64> {
     if !valid {
         return Some(f64::NAN);
     }
-    Some(
-        u64::from_str_radix(digits, radix)
-            .map(|value| value as f64)
-            .unwrap_or(f64::NAN),
-    )
+    let mut value = 0.0;
+    let scale = f64::from(radix);
+    for ch in digits.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            return Some(f64::NAN);
+        };
+        value = value * scale + f64::from(digit);
+    }
+    Some(value)
 }
 
 pub enum RelOp {
