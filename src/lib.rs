@@ -1,8 +1,10 @@
-//! WASM ABI between omp-fabric's JavaScript host and a QuickJS-NG runtime.
+//! WASM edge of the QuickJS redesign.
 //!
-//! QuickJS-NG stays C. This crate owns the session table, the promise bridge,
-//! interrupt checks, and the eval/job pump. The host supplies clock, print,
-//! synchronous fabric helpers, and asynchronous host-call completion.
+//! The language core is still QuickJS-NG C. This crate owns the heap those C
+//! allocations use, the session table, the promise bridge, interrupt checks,
+//! and the eval/job pump. `fg_*` is the bootstrap ABI, not the stable embed API.
+
+mod alloc;
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
@@ -622,6 +624,7 @@ pub extern "C" fn fg_dealloc(ptr: *mut u8, len: usize) {
 #[unsafe(no_mangle)]
 pub extern "C" fn fg_session_new(memory_limit: u32) -> u32 {
     unsafe {
+        alloc::set_limit(memory_limit as usize);
         let rt = JS_NewRuntime();
         if rt.is_null() {
             return 0;
