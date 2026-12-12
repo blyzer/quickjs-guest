@@ -47,6 +47,16 @@ pub struct Binding {
     /// The cached value is an accessor. Read it from QuickJS when the program
     /// evaluates the name, not while refreshing other globals.
     pub live: bool,
+    /// Shared cell when a function closes over this `let` or `const`.
+    pub cell: Option<u16>,
+}
+
+/// A lexical binding that outlives the frame so a closure can read it later.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub value: Option<Value>,
+    pub constant: bool,
+    pub init: bool,
 }
 
 struct Slot {
@@ -278,17 +288,43 @@ pub(crate) fn to_number_string(text: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
-            return u64::from_str_radix(hex, 16)
-                .map(|value| value as f64)
-                .unwrap_or(f64::NAN);
-        }
+    if let Some(magnitude) = prefixed_integer(trimmed) {
+        return magnitude;
     }
     trimmed.parse().unwrap_or(f64::NAN)
+}
+
+fn prefixed_integer(text: &str) -> Option<f64> {
+    let (radix, digits) =
+        if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, digits)
+        } else if let Some(digits) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2, digits)
+        } else if let Some(digits) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (8, digits)
+        } else {
+            return None;
+        };
+    if digits.is_empty() {
+        return Some(f64::NAN);
+    }
+    let valid = match radix {
+        2 => digits.chars().all(|ch| ch == '0' || ch == '1'),
+        8 => digits.chars().all(|ch| matches!(ch, '0'..='7')),
+        _ => digits.chars().all(|ch| ch.is_ascii_hexdigit()),
+    };
+    if !valid {
+        return Some(f64::NAN);
+    }
+    let mut value = 0.0;
+    let scale = f64::from(radix);
+    for ch in digits.chars() {
+        let Some(digit) = ch.to_digit(radix) else {
+            return Some(f64::NAN);
+        };
+        value = value * scale + f64::from(digit);
+    }
+    Some(value)
 }
 
 pub enum RelOp {

@@ -1,5 +1,5 @@
 //! Lexer. `++` and `--` are one token, so `1--2` is a postfix update.
-//! A raw newline inside a string is rejected and the program falls back.
+//! A raw newline inside a string is a syntax error, the same as QuickJS.
 
 use crate::unicode;
 
@@ -12,6 +12,7 @@ pub enum Tok {
     Regex(String),
     Semi,
     Comma,
+    Colon,
     LParen,
     RParen,
     LBrace,
@@ -45,6 +46,7 @@ pub enum Tok {
 
 pub enum LexFail {
     Unsupported,
+    Error(&'static str),
 }
 
 pub struct Lexer<'a> {
@@ -89,6 +91,7 @@ impl<'a> Lexer<'a> {
         let tok = match ch {
             ';' => Tok::Semi,
             ',' => Tok::Comma,
+            ':' => Tok::Colon,
             '(' => Tok::LParen,
             ')' => Tok::RParen,
             '{' => Tok::LBrace,
@@ -204,7 +207,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
             if ch == '\n' || ch == '\r' {
-                return Err(LexFail::Unsupported);
+                return Err(LexFail::Error("SyntaxError: unexpected end of string"));
             }
             if ch != '\\' {
                 text.push(ch);

@@ -8,7 +8,7 @@ mod value;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use value::{Binding, Frame, Kind};
+use value::{Binding, Cell, Frame, Kind};
 pub use value::{HostFn, Value};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
@@ -46,6 +46,11 @@ pub struct Machine {
     functions: Vec<compile::Function>,
     frames: Vec<Frame>,
     live_consts: Vec<Value>,
+    cells: Vec<Cell>,
+    /// Script `let` and `const` names that later evaluations still resolve.
+    lexicals: Vec<compile::Lexical>,
+    /// Cell values from before this evaluation. Kept live until it commits or rolls back.
+    rollback: Vec<Value>,
     budget: Budget,
 }
 
@@ -57,6 +62,9 @@ impl Machine {
             functions: Vec::new(),
             frames: Vec::new(),
             live_consts: Vec::new(),
+            cells: Vec::new(),
+            lexicals: Vec::new(),
+            rollback: Vec::new(),
             budget: Budget {
                 steps: 0,
                 limit: 50_000_000,
@@ -106,44 +114,64 @@ impl Machine {
             }
         };
         let mark = self.functions.len();
-        let compiled =
-            match compile::compile(&stmts, &mut self.heap, &self.bindings, &mut self.functions) {
-                Ok(compiled) => compiled,
-                Err(error) => {
-                    self.functions.truncate(mark);
-                    return match error {
-                        Fail::Unsupported => EvalResult::Unsupported,
-                        Fail::Error(text) => EvalResult::Error(text),
-                        Fail::Thrown(id) => {
-                            EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
-                        }
-                    };
-                }
-            };
+        let cell_mark = self.cells.len();
+        let live_cells: Vec<Value> = self.cells.iter().filter_map(|cell| cell.value).collect();
+        let compiled = match compile::compile(
+            &stmts,
+            &mut self.heap,
+            &self.bindings,
+            &mut self.functions,
+            cell_mark,
+            &live_cells,
+            &self.lexicals,
+        ) {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                self.functions.truncate(mark);
+                return match error {
+                    Fail::Unsupported => EvalResult::Unsupported,
+                    Fail::Error(text) => EvalResult::Error(text),
+                    Fail::Thrown(id) => {
+                        EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
+                    }
+                };
+            }
+        };
         let before = self.heap.swept;
+        let saved_cells = self.cells.clone();
+        self.rollback = saved_cells.iter().filter_map(|cell| cell.value).collect();
         let executed = interp::run(self, &compiled, session);
         let value = match executed.value {
             Ok(value) => value,
             Err(Fail::Unsupported) if self.budget.effects => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error("cannot fall back after a host effect".to_string());
             }
             Err(Fail::Unsupported) => {
                 // No host effect, so this compile's functions were not handed to
                 // JavaScript. Drop them or a later fallback fills the id cap.
+                // Restore cells too: a write to an existing closure ran before
+                // the unsupported operation, and QuickJS will run it again.
                 self.functions.truncate(mark);
+                self.cells.clone_from(&saved_cells);
+                self.rollback.clear();
                 return EvalResult::Unsupported;
             }
             Err(Fail::Error(text)) => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(text);
             }
             Err(Fail::Thrown(id)) => {
+                self.rollback.clear();
                 self.keep_vars(executed.bindings);
                 return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
         if let Value::Opaque(id) = value {
+            self.lexicals.extend(compiled.lexicals);
+            self.rollback.clear();
             self.keep_vars(executed.bindings);
             let roots = self.root_values(&[value]);
             self.heap.gc(&roots);
@@ -156,12 +184,18 @@ impl Machine {
             value::Rendered::Json(bytes) => Outcome::Json(bytes),
             value::Rendered::Unsupported => {
                 if self.budget.effects {
+                    self.rollback.clear();
                     self.keep_vars(executed.bindings);
                     return EvalResult::Error("cannot fall back after a host effect".to_string());
                 }
+                self.functions.truncate(mark);
+                self.cells.clone_from(&saved_cells);
+                self.rollback.clear();
                 return EvalResult::Unsupported;
             }
         };
+        self.lexicals.extend(compiled.lexicals);
+        self.rollback.clear();
         self.keep_vars(executed.bindings);
         let roots = self.root_values(&[value]);
         self.heap.gc(&roots);
@@ -221,6 +255,12 @@ impl Machine {
             roots.extend_from_slice(&func.consts);
         }
         roots.extend_from_slice(&self.live_consts);
+        for cell in &self.cells {
+            if let Some(value) = cell.value {
+                roots.push(value);
+            }
+        }
+        roots.extend_from_slice(&self.rollback);
         roots
     }
 
@@ -239,6 +279,16 @@ impl Machine {
             }
         }
         for value in &self.live_consts {
+            if let Value::Opaque(id) = value {
+                ids.push(*id);
+            }
+        }
+        for cell in &self.cells {
+            if let Some(Value::Opaque(id)) = cell.value {
+                ids.push(id);
+            }
+        }
+        for value in &self.rollback {
             if let Value::Opaque(id) = value {
                 ids.push(*id);
             }
@@ -284,6 +334,7 @@ impl Machine {
             binding.opaque = opaque;
             binding.dirty = true;
             binding.live = false;
+            binding.cell = None;
             return;
         }
         self.bindings.push(Binding {
@@ -294,6 +345,7 @@ impl Machine {
             opaque,
             dirty: true,
             live: false,
+            cell: None,
         });
     }
 

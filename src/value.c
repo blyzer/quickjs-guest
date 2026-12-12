@@ -155,3 +155,7 @@ int fg_set_sloppy(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
     }
     return JS_SetPropertyValue(ctx, obj, prop, val, 0);
 }
+
+int fg_define_data(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
+    return JS_DefinePropertyValueStr(ctx, obj, name, val, JS_PROP_C_W_E);
+}

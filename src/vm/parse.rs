@@ -1,6 +1,7 @@
-//! Parser for the statement subset. Loose `==` / `!=`, object literals, and
-//! the keywords in [`Parser::unsupported_word`] are `Unsupported`, so QuickJS
-//! handles them. Member access and calls run here.
+//! Parser for the statement subset. Methods, getters, and computed keys in
+//! object literals, plus the keywords in [`Parser::unsupported_word`], are
+//! `Unsupported`, so QuickJS handles them. Member access, calls, loose
+//! equality, and data-property object literals run here.
 
 use super::token::{LexFail, Lexer, Tok};
 use super::value::Kind;
@@ -71,6 +72,7 @@ pub enum Expr {
         value: Box<Expr>,
     },
     Void(Box<Expr>),
+    Object(Vec<(String, Expr)>),
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +88,8 @@ pub enum Bin {
     Ge,
     Eq,
     Ne,
+    LooseEq,
+    LooseNe,
     And,
     Or,
 }
@@ -311,7 +315,8 @@ impl<'a> Parser<'a> {
         let mut left = self.relation()?;
         loop {
             let op = match self.cur {
-                Tok::EqEq | Tok::BangEq => return Err(Fail::Unsupported),
+                Tok::EqEq => Bin::LooseEq,
+                Tok::BangEq => Bin::LooseNe,
                 Tok::EqEqEq => Bin::Eq,
                 Tok::BangEqEq => Bin::Ne,
                 _ => break,
@@ -436,10 +441,45 @@ impl<'a> Parser<'a> {
                 self.advance(false)?;
                 expr
             }
-            Tok::Dot | Tok::LBrace => return Err(Fail::Unsupported),
+            Tok::LBrace => self.object_literal()?,
+            Tok::Dot => return Err(Fail::Unsupported),
             _ => return Err(Fail::Unsupported),
         };
         self.postfix(expr)
+    }
+
+    fn object_literal(&mut self) -> Result<Expr, Fail> {
+        self.advance(true)?;
+        let mut props = Vec::new();
+        if !matches!(self.cur, Tok::RBrace) {
+            loop {
+                let key = match self.cur.clone() {
+                    Tok::Ident(name) => name,
+                    Tok::Str(text) => text,
+                    _ => return Err(Fail::Unsupported),
+                };
+                self.advance(true)?;
+                if !matches!(self.cur, Tok::Colon) {
+                    return Err(Fail::Unsupported);
+                }
+                self.advance(true)?;
+                let value = self.expr()?;
+                props.push((key, value));
+                if matches!(self.cur, Tok::Comma) {
+                    self.advance(true)?;
+                    if matches!(self.cur, Tok::RBrace) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        if !matches!(self.cur, Tok::RBrace) {
+            return Err(Fail::Unsupported);
+        }
+        self.advance(false)?;
+        Ok(Expr::Object(props))
     }
 
     fn postfix(&mut self, mut expr: Expr) -> Result<Expr, Fail> {
@@ -606,8 +646,11 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn fail_lex(_: LexFail) -> Fail {
-    Fail::Unsupported
+fn fail_lex(error: LexFail) -> Fail {
+    match error {
+        LexFail::Unsupported => Fail::Unsupported,
+        LexFail::Error(text) => Fail::Error(text.to_string()),
+    }
 }
 
 fn update_target(expr: Expr, prefix: bool) -> Result<String, Fail> {
