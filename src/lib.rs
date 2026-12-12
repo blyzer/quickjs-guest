@@ -1,12 +1,14 @@
 //! WASM edge of the QuickJS redesign.
 //!
-//! The language core is still QuickJS-NG C. This crate owns the heap those C
-//! allocations use, the session table, the promise bridge, interrupt checks,
-//! and the eval/job pump. Hosts use the `qg_*` exports.
+//! Programs the Rust parser accepts run on a bytecode interpreter in this
+//! crate. Everything else still goes through QuickJS-NG. This crate also owns
+//! the heap, the session table, the promise bridge, and the `qg_*` exports.
 
 mod alloc;
-mod expr;
 mod libc;
+mod regexp;
+mod unicode;
+mod vm;
 
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::RefCell;
@@ -407,13 +409,13 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
 
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
-    if let Some(outcome) = expr::try_eval(source) {
+    if let Some(outcome) = vm::try_eval(source) {
         match outcome {
-            expr::Outcome::Undefined => {
+            vm::Outcome::Undefined => {
                 (*session).state = STATE_OK;
                 (*session).kind = KIND_UNDEFINED;
             }
-            expr::Outcome::Json(bytes) => {
+            vm::Outcome::Json(bytes) => {
                 (*session).state = STATE_OK;
                 (*session).kind = KIND_JSON;
                 (*session).result = bytes;

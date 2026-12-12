@@ -33,6 +33,12 @@ const wasm = instance.exports;
 if (wasm.qg_libc_probe() !== 1) {
   throw new Error("libc probe failed");
 }
+if (wasm.qg_unicode_probe() !== 1) {
+  throw new Error("unicode probe failed");
+}
+if (wasm.qg_re_probe() !== 1) {
+  throw new Error("regexp probe failed");
+}
 if (wasm.qg_alloc_roundtrip() !== 1) {
   throw new Error(`alloc roundtrip failed, heap=${wasm.qg_heap_used()}`);
 }
@@ -72,6 +78,16 @@ if (wasm.qg_expr_evals() !== exprBefore + 3) {
 if (wasm.qg_expr_swept() <= sweptBefore) {
   throw new Error("string expression did not sweep");
 }
+if (run('/a.c/.test("abc")') !== "true" || run('/^a+/.test("ba")') !== "false") {
+  throw new Error("regexp literal mismatch");
+}
+if (run("if (1<2) 3; else 4") !== "3") {
+  throw new Error("if mismatch");
+}
+if (run("var n = 0; while (n < 3) n = n + 1; n") !== "3") {
+  throw new Error("while mismatch");
+}
+const beforeLoop = wasm.qg_expr_evals();
 const source = "var n = 0; for (var i = 0; i < 1000; i++) n += i; n\0";
 const ptr = wasm.qg_alloc(source.length);
 const view = new Uint8Array(memory.buffer);
@@ -88,9 +104,10 @@ const text = new TextDecoder().decode(view.subarray(wasm.qg_result_ptr(id), wasm
 if (text !== "499500") {
   throw new Error(`eval result ${text}`);
 }
-if (wasm.qg_expr_evals() !== exprBefore + 3) {
-  throw new Error("loop was parsed by the expression front end");
+if (wasm.qg_expr_evals() !== beforeLoop + 1) {
+  throw new Error("loop stayed on the C engine");
 }
+const afterLoop = wasm.qg_expr_evals();
 const live = wasm.qg_heap_used();
 if (live === 0) {
   throw new Error("heap stayed empty while a runtime was alive");
@@ -104,6 +121,9 @@ const syncLen = wasm.qg_result_len(id);
 const syncText = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + syncLen));
 if (syncState !== 1 || syncText !== '"ok:ping"') {
   throw new Error(`hostSync ${syncState} ${syncText}`);
+}
+if (wasm.qg_expr_evals() !== afterLoop) {
+  throw new Error("hostSync was taken by the Rust core");
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
