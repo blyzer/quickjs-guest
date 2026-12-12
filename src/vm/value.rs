@@ -25,6 +25,7 @@ pub enum Value {
 pub enum HostFn {
     Sync,
     Print,
+    Call,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

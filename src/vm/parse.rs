@@ -1,5 +1,6 @@
-//! Parser for the statement subset. Loose `==` / `!=` and anything with a
-//! call or member access is `Unsupported`, so QuickJS handles it.
+//! Parser for the statement subset. Loose `==` / `!=`, object literals, and
+//! the keywords in [`Parser::unsupported_word`] are `Unsupported`, so QuickJS
+//! handles them. Member access and calls run here.
 
 use super::token::{LexFail, Lexer, Tok};
 use super::value::Kind;
@@ -50,9 +51,26 @@ pub enum Expr {
     Not(Box<Expr>),
     Assign(String, Box<Expr>),
     AssignOp(Bin, String, Box<Expr>),
-    Update { name: String, inc: bool, pre: bool },
+    Update {
+        name: String,
+        inc: bool,
+        pre: bool,
+    },
     ReTest(String, Box<Expr>),
-    Call { callee: Box<Expr>, args: Vec<Expr> },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Get {
+        object: Box<Expr>,
+        name: String,
+    },
+    Set {
+        object: Box<Expr>,
+        name: String,
+        value: Box<Expr>,
+    },
+    Void(Box<Expr>),
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +266,18 @@ impl<'a> Parser<'a> {
             Tok::PercentEq => Some(Bin::Rem),
             _ => return Ok(left),
         };
+        if let Expr::Get { object, name } = left {
+            if op.is_some() {
+                return Err(Fail::Unsupported);
+            }
+            self.advance(true)?;
+            let right = self.assignment()?;
+            return Ok(Expr::Set {
+                object,
+                name,
+                value: Box::new(right),
+            });
+        }
         let Expr::Ident(name) = left else {
             return Err(Fail::Unsupported);
         };
@@ -338,12 +368,14 @@ impl<'a> Parser<'a> {
     }
 
     fn unary(&mut self) -> Result<Expr, Fail> {
+        if self.kw("void") {
+            self.advance(true)?;
+            return Ok(Expr::Void(Box::new(self.unary()?)));
+        }
         if matches!(self.cur, Tok::PlusPlus | Tok::MinusMinus) {
             let inc = matches!(self.cur, Tok::PlusPlus);
             self.advance(true)?;
-            let Expr::Ident(name) = self.unary()? else {
-                return Err(Fail::Unsupported);
-            };
+            let name = update_target(self.unary()?, true)?;
             return Ok(Expr::Update {
                 name,
                 inc,
@@ -358,62 +390,91 @@ impl<'a> Parser<'a> {
             self.advance(true)?;
             return Ok(Expr::Neg(Box::new(self.unary()?)));
         }
-        let expr = self.primary()?;
-        if matches!(self.cur, Tok::PlusPlus | Tok::MinusMinus) {
-            let inc = matches!(self.cur, Tok::PlusPlus);
-            let Expr::Ident(name) = expr else {
-                return Err(Fail::Unsupported);
-            };
-            self.advance(false)?;
-            return Ok(Expr::Update {
-                name,
-                inc,
-                pre: false,
-            });
-        }
-        Ok(expr)
+        self.primary()
     }
 
     fn primary(&mut self) -> Result<Expr, Fail> {
         let expr = match self.cur.clone() {
-            Tok::Num(number) => Expr::Num(number),
-            Tok::Str(text) => Expr::Str(text),
+            Tok::Num(number) => {
+                self.advance(false)?;
+                Expr::Num(number)
+            }
+            Tok::Str(text) => {
+                self.advance(false)?;
+                Expr::Str(text)
+            }
             Tok::Regex(pattern) => {
                 self.advance(false)?;
-                return self.regex_test(pattern);
+                self.regex_test(pattern)?
             }
-            Tok::Ident(name) if name == "true" => Expr::Bool(true),
-            Tok::Ident(name) if name == "false" => Expr::Bool(false),
-            Tok::Ident(name) if name == "null" => Expr::Null,
-            Tok::Ident(name) if name == "undefined" => Expr::Undef,
-            Tok::Ident(name) => Expr::Ident(name),
+            Tok::Ident(name) if name == "true" => {
+                self.advance(false)?;
+                Expr::Bool(true)
+            }
+            Tok::Ident(name) if name == "false" => {
+                self.advance(false)?;
+                Expr::Bool(false)
+            }
+            Tok::Ident(name) if name == "null" => {
+                self.advance(false)?;
+                Expr::Null
+            }
+            Tok::Ident(name) if name == "undefined" => {
+                self.advance(false)?;
+                Expr::Undef
+            }
+            Tok::Ident(name) => {
+                self.advance(false)?;
+                Expr::Ident(name)
+            }
             Tok::LParen => {
                 self.advance(true)?;
-                let mut expr = self.expr()?;
+                let expr = self.expr()?;
                 if !matches!(self.cur, Tok::RParen) {
                     return Err(Fail::Unsupported);
                 }
                 self.advance(false)?;
-                while matches!(self.cur, Tok::LParen) {
-                    expr = self.call(expr)?;
-                }
-                if matches!(self.cur, Tok::Dot | Tok::LBrace) {
-                    return Err(Fail::Unsupported);
-                }
-                return Ok(expr);
+                expr
             }
-            Tok::Dot => return Err(Fail::Unsupported),
+            Tok::Dot | Tok::LBrace => return Err(Fail::Unsupported),
             _ => return Err(Fail::Unsupported),
         };
-        self.advance(false)?;
-        let mut expr = expr;
-        while matches!(self.cur, Tok::LParen) {
-            expr = self.call(expr)?;
+        self.postfix(expr)
+    }
+
+    fn postfix(&mut self, mut expr: Expr) -> Result<Expr, Fail> {
+        loop {
+            if matches!(self.cur, Tok::Dot) {
+                self.advance(false)?;
+                let Tok::Ident(name) = self.cur.clone() else {
+                    return Err(Fail::Unsupported);
+                };
+                self.advance(false)?;
+                expr = Expr::Get {
+                    object: Box::new(expr),
+                    name,
+                };
+                continue;
+            }
+            if matches!(self.cur, Tok::LParen) {
+                expr = self.call(expr)?;
+                continue;
+            }
+            if matches!(self.cur, Tok::PlusPlus | Tok::MinusMinus) {
+                let inc = matches!(self.cur, Tok::PlusPlus);
+                let name = update_target(expr, false)?;
+                self.advance(false)?;
+                return Ok(Expr::Update {
+                    name,
+                    inc,
+                    pre: false,
+                });
+            }
+            if matches!(self.cur, Tok::LBrace) {
+                return Err(Fail::Unsupported);
+            }
+            return Ok(expr);
         }
-        if matches!(self.cur, Tok::Dot | Tok::LBrace) {
-            return Err(Fail::Unsupported);
-        }
-        Ok(expr)
     }
 
     fn call(&mut self, callee: Expr) -> Result<Expr, Fail> {
@@ -537,7 +598,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(name)
                 if matches!(
                     name.as_str(),
-                    "new" | "class" | "this" | "typeof" | "void" | "delete"
+                    "new" | "class" | "this" | "typeof" | "delete"
                         | "in" | "instanceof" | "switch" | "break" | "continue" | "try" | "throw"
                         | "import" | "export" | "with" | "debugger" | "yield" | "await"
                 )
@@ -547,4 +608,17 @@ impl<'a> Parser<'a> {
 
 fn fail_lex(_: LexFail) -> Fail {
     Fail::Unsupported
+}
+
+fn update_target(expr: Expr, prefix: bool) -> Result<String, Fail> {
+    match expr {
+        Expr::Ident(name) => Ok(name),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undef => {
+            let which = if prefix { "prefix" } else { "postfix" };
+            Err(Fail::Error(format!(
+                "SyntaxError: Invalid left-hand side expression in {which} operation"
+            )))
+        }
+        _ => Err(Fail::Unsupported),
+    }
 }

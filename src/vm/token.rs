@@ -1,4 +1,4 @@
-//! Lexer. `++` and `--` are one token, so `1--2` is not two minuses.
+//! Lexer. `++` and `--` are one token, so `1--2` is a postfix update.
 //! A raw newline inside a string is rejected and the program falls back.
 
 use crate::unicode;

@@ -42,6 +42,12 @@ int fg_is_callable(JSContext *ctx, JSValue value) {
     return JS_IsFunction(ctx, value) ? 1 : 0;
 }
 
+/* JS_CLASS_DATE in quickjs.c: OBJECT=1, ARRAY, ERROR, NUMBER, STRING,
+   BOOLEAN, SYMBOL, ARGUMENTS, MAPPED_ARGUMENTS, DATE. */
+int fg_is_date(JSValue value) {
+    return JS_GetClassID(value) == 10 ? 1 : 0;
+}
+
 /* 0 missing, 1 data value in *out, 2 accessor (not invoked), -1 exception. */
 int fg_own_kind(JSContext *ctx, JSValue obj, const char *name, JSValue *out) {
     JSAtom atom = JS_NewAtom(ctx, name);

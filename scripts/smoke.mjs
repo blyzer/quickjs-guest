@@ -10,7 +10,9 @@ const memory = new WebAssembly.Memory({ initial: 64, maximum: 256 });
 const { instance } = await WebAssembly.instantiate(bytes, {
   env: {
     memory,
-    qg_host_call() {},
+    qg_host_call() {
+      hostCalls += 1;
+    },
     qg_host_sync(_session, opPtr, opLen, _argPtr, _argLen, outPtr, outCap) {
       const view = new Uint8Array(memory.buffer);
       const op = new TextDecoder().decode(view.subarray(opPtr, opPtr + opLen));
@@ -34,6 +36,7 @@ const { instance } = await WebAssembly.instantiate(bytes, {
 });
 
 let syncEffects = 0;
+let hostCalls = 0;
 let printEffects = 0;
 let interruptChecks = 0;
 let interruptAfter = 1e15;
@@ -188,8 +191,10 @@ if (hidden.status === 1 || !hidden.body.includes("ReferenceError") || wasm.qg_la
   throw new Error(`let scope: ${hidden.body}`);
 }
 const stuck = finish("1--2", wasm.qg_eval);
-if (wasm.qg_last_engine(id) !== 2) {
-  throw new Error(`1--2 stayed on engine ${wasm.qg_last_engine(id)}: ${stuck.body}`);
+const stuckEngine = wasm.qg_last_engine(id);
+const stuckC = finish("1--2", wasm.qg_eval_c);
+if (stuck.status === 1 || stuckEngine !== 1 || !stuck.body.includes("SyntaxError") || stuckC.status === 1 || !stuckC.body.includes("SyntaxError")) {
+  throw new Error(`1--2 ${stuck.status} ${stuck.body} engine ${stuckEngine} c ${stuckC.status} ${stuckC.body}`);
 }
 const raw = finish('"a\nb"', wasm.qg_eval);
 if (wasm.qg_last_engine(id) !== 2) {
@@ -250,14 +255,18 @@ if (run("let closed = 1; function readClosed() { return closed; } readClosed()")
   throw new Error("closure over let should fall back to QuickJS");
 }
 const beforeMix = syncEffects;
-const mixed = finish("hostSync('ping', 'x'); (0)()", wasm.qg_eval);
+const mixed = finish("hostSync('ping', 'x'); /a/.test(1)", wasm.qg_eval);
 if (mixed.status === 1 || syncEffects !== beforeMix + 1 || !mixed.body.includes("host effect")) {
   throw new Error(`host effect restarted: status ${mixed.status} effects ${syncEffects - beforeMix} ${mixed.body}`);
 }
+const notFn = finish("(0)()", wasm.qg_eval);
+if (notFn.status === 1 || wasm.qg_last_engine(id) !== 1 || !notFn.body.includes("TypeError")) {
+  throw new Error(`call on a number ${notFn.status} ${notFn.body} engine ${wasm.qg_last_engine(id)}`);
+}
 const beforeDot = syncEffects;
-const dotted = finish("hostSync('ping', 'z'); a.b", wasm.qg_eval);
-if (syncEffects !== beforeDot + 1) {
-  throw new Error(`unsupported program doubled hostSync: ${syncEffects - beforeDot} ${dotted.body}`);
+const dotted = finish("hostSync('ping', 'z'); noSuchMember.b", wasm.qg_eval);
+if (dotted.status === 1 || syncEffects !== beforeDot + 1 || wasm.qg_last_engine(id) !== 1 || !dotted.body.includes("ReferenceError")) {
+  throw new Error(`member after hostSync ${dotted.status} ${dotted.body} effects ${syncEffects - beforeDot} engine ${wasm.qg_last_engine(id)}`);
 }
 const beforeShadow = syncEffects;
 if (run("function hostSync(a, b) { return a + b; } hostSync(1, 2)") !== "3" || syncEffects !== beforeShadow) {
@@ -449,6 +458,43 @@ const sameCall = finish("var obj = {}; globalThis.same(obj, obj)", wasm.qg_eval_
 const diffCall = finish("globalThis.same({}, {})", wasm.qg_eval_c);
 if (sameDef.status !== 1 || sameCall.body !== "true" || diffCall.body !== "false") {
   throw new Error(`object identity ${sameCall.body} distinct ${diffCall.body}`);
+}
+if (run("void 0") !== "" || wasm.qg_last_engine(id) !== 1 || runC("void 0") !== "") {
+  throw new Error("void 0");
+}
+if (run("void 1") !== "" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("void left QuickJS");
+}
+runC("globalThis.box = { n: 3, inc(x) { return this.n + x; } }");
+if (run("box.n") !== "3" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("member read left the Rust machine");
+}
+if (run("box.inc(4)") !== "7" || wasm.qg_last_engine(id) !== 1) {
+  throw new Error("method call");
+}
+if (run("box.n = 9") !== "9" || runC("box.n") !== "9") {
+  throw new Error("member write");
+}
+runC("globalThis.hits = 0; Object.defineProperty(globalThis, 'fresh', { configurable: true, get() { hits++; return { n: 1 }; } });");
+const freshBefore = finish("hits", wasm.qg_eval_c);
+const freshRead = finish("var i = 0; var last = 0; while (i < 20) { last = fresh.n; i = i + 1 } last", wasm.qg_eval);
+const freshEngine = wasm.qg_last_engine(id);
+const freshHits = finish("hits", wasm.qg_eval_c);
+if (freshRead.status !== 1 || freshRead.body !== "1" || freshEngine !== 1 || Number(freshHits.body) - Number(freshBefore.body) !== 20) {
+  throw new Error(`member getter before ${freshBefore.body} read ${freshRead.status} ${freshRead.body} engine ${freshEngine} hits ${freshHits.body}`);
+}
+const beforeHost = hostCalls;
+const called = finish("hostCall('ping')", wasm.qg_eval);
+if (called.status !== 0 || wasm.qg_last_engine(id) !== 1 || hostCalls !== beforeHost + 1) {
+  throw new Error(`hostCall ${called.status} ${called.body} engine ${wasm.qg_last_engine(id)} calls ${hostCalls - beforeHost}`);
+}
+const beforeShadowCall = hostCalls;
+if (run("function hostCall() { return 4; } hostCall()") !== "4" || hostCalls !== beforeShadowCall) {
+  throw new Error("hostCall shadow called the host");
+}
+const hijack = finish("Date[Symbol.hasInstance] = function () { return false }; globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
+if (hijack.status !== 1 || hijack.body !== dateJs.body) {
+  throw new Error(`date class ${hijack.status} ${hijack.body} vs ${dateJs.body}`);
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
