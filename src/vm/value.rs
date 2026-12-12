@@ -266,7 +266,7 @@ pub fn to_number(heap: &Heap, value: Value) -> f64 {
     }
 }
 
-fn to_number_string(text: &str) -> f64 {
+pub(crate) fn to_number_string(text: &str) -> f64 {
     let trimmed = text.trim_matches(|ch: char| ch.is_whitespace());
     if trimmed.is_empty() {
         return 0.0;

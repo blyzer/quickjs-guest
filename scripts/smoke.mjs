@@ -344,6 +344,38 @@ const hits = finish("globalThis.hits", wasm.qg_eval_c);
 if (watched.status !== 1 || getter.status !== 1 || plus.body !== "2" || hits.body !== "0") {
   throw new Error(`getter ran during refresh ${plus.body} hits ${hits.body}`);
 }
+const readWatch = finish("watch", wasm.qg_eval);
+const hitsOnce = finish("globalThis.hits", wasm.qg_eval_c);
+if (readWatch.status !== 1 || readWatch.body !== "1" || hitsOnce.body !== "1") {
+  throw new Error(`getter read ${readWatch.status} ${readWatch.body} hits ${hitsOnce.body}`);
+}
+const valDef = finish("var val = 0", wasm.qg_eval);
+const valArm = finish("globalThis.calls = 0; globalThis.val = { valueOf() { calls++; return 1 } }; 0", wasm.qg_eval_c);
+const replayed = finish("val * 2; /1/.test(1)", wasm.qg_eval);
+const callCount = finish("globalThis.calls", wasm.qg_eval_c);
+if (valDef.status !== 1 || valArm.status !== 1 || callCount.body !== "1") {
+  throw new Error(`valueOf replayed ${callCount.body} status ${replayed.status} ${replayed.body}`);
+}
+const boxDef = finish("var box = 0", wasm.qg_eval);
+const boxSet = finish("globalThis.box = Promise.resolve(42); 0", wasm.qg_eval_c);
+const boxRead = finish("box", wasm.qg_eval);
+if (boxDef.status !== 1 || boxSet.status !== 1 || boxRead.status !== 0) {
+  throw new Error(`promise was ${boxRead.status} ${boxRead.body}`);
+}
+let boxState = boxRead.status;
+for (let i = 0; i < 50 && boxState === 0; i++) boxState = wasm.qg_poll(id);
+const boxLen = wasm.qg_result_len(id);
+const boxBody = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(id), wasm.qg_result_ptr(id) + boxLen));
+if (boxState !== 1 || boxBody !== "42") {
+  throw new Error(`promise result ${boxState} ${boxBody}`);
+}
+const convDef = finish("function plus(x) { return x + 1; } function less(x) { return x < 4; } function sub(a, b) { return a - b; }", wasm.qg_eval);
+const plusArr = finish("globalThis.plus([3])", wasm.qg_eval_c);
+const lessArr = finish("globalThis.less([3])", wasm.qg_eval_c);
+const order = finish('var order = ""; globalThis.sub({ valueOf() { order += "L"; return 5 } }, { valueOf() { order += "R"; return 2 } }); order', wasm.qg_eval_c);
+if (convDef.status !== 1 || plusArr.body !== '"31"' || lessArr.body !== "true" || order.body !== '"LR"') {
+  throw new Error(`coercion plus ${plusArr.body} less ${lessArr.body} order ${order.body}`);
+}
 const mulDef = finish("function mul(a) { return a * 2; }", wasm.qg_eval);
 const mulCall = finish("globalThis.mul([3])", wasm.qg_eval_c);
 if (mulDef.status !== 1 || mulCall.status !== 1 || mulCall.body !== "6") {

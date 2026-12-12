@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
+    fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
     fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
 
@@ -306,6 +307,89 @@ unsafe fn adopt(
         return Ok(Sync::Keep);
     }
     Ok(Sync::Set(vm::Value::Opaque(hold_js(session, value))))
+}
+
+pub(crate) enum JsPrim {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+}
+
+/// Ordinary `ToPrimitive`. `string_hint` tries `toString` before `valueOf`.
+/// Addition and numeric comparison use the default order, `valueOf` first.
+pub(crate) unsafe fn to_primitive(
+    session_id: u32,
+    id: u32,
+    string_hint: bool,
+) -> Result<JsPrim, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let object = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if object == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    let names: [&str; 2] = if string_hint {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for name in names {
+        let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+        let method = JS_GetPropertyStr(ctx, object, c_name.as_ptr());
+        if fg_is_exception(method) != 0 {
+            JS_FreeValue(ctx, method);
+            return Err(vm::Fail::Error(take_exception_text(ctx)));
+        }
+        if fg_is_callable(ctx, method) == 0 {
+            JS_FreeValue(ctx, method);
+            continue;
+        }
+        let result = JS_Call(ctx, method, object, 0, std::ptr::null_mut());
+        JS_FreeValue(ctx, method);
+        if fg_is_exception(result) != 0 {
+            JS_FreeValue(ctx, result);
+            return Err(vm::Fail::Error(take_exception_text(ctx)));
+        }
+        if let Some(prim) = js_prim(ctx, result) {
+            JS_FreeValue(ctx, result);
+            return Ok(prim);
+        }
+        JS_FreeValue(ctx, result);
+    }
+    Err(vm::Fail::Error(
+        "TypeError: Cannot convert object to primitive value".to_string(),
+    ))
+}
+
+unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
+    if fg_is_undefined(value) != 0 {
+        return Some(JsPrim::Undef);
+    }
+    if fg_is_null(value) != 0 {
+        return Some(JsPrim::Null);
+    }
+    if fg_is_bool(value) != 0 {
+        return Some(JsPrim::Bool(fg_to_bool(ctx, value) != 0));
+    }
+    if fg_is_number(value) != 0 {
+        let mut number = 0.0;
+        if fg_to_float64(ctx, &mut number, value) != 0 {
+            return None;
+        }
+        return Some(JsPrim::Num(number));
+    }
+    if fg_is_string(value) != 0 {
+        return Some(JsPrim::Str(js_to_string(ctx, value)));
+    }
+    None
 }
 
 pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, vm::Fail> {
@@ -865,6 +949,13 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
                 return (*session).state;
             }
             let owned = JS_DupValue((*session).ctx, held);
+            if fg_is_promise(owned) != 0 {
+                (*session).top = owned;
+                (*session).top_live = true;
+                (*session).state = STATE_PENDING;
+                publish_vars(session);
+                return STATE_PENDING;
+            }
             capture_success(session, owned);
             publish_vars(session);
             return (*session).state;

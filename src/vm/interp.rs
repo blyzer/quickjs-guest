@@ -94,17 +94,30 @@ fn drive(
                 machine.frames[index].stack.push(value);
             }
             Op::Load(slot) => {
-                let binding = machine.frames[index]
-                    .bindings
-                    .get(slot as usize)
-                    .ok_or_else(oom)?;
-                if !binding.init {
-                    return Err(Fail::Error(format!(
-                        "ReferenceError: Cannot access '{}' before initialization",
-                        binding.name
-                    )));
-                }
-                let value = binding.value;
+                let loaded = {
+                    let binding = machine.frames[index]
+                        .bindings
+                        .get(slot as usize)
+                        .ok_or_else(oom)?;
+                    if !binding.init {
+                        return Err(Fail::Error(format!(
+                            "ReferenceError: Cannot access '{}' before initialization",
+                            binding.name
+                        )));
+                    }
+                    if binding.live {
+                        None
+                    } else {
+                        Some(binding.value)
+                    }
+                };
+                let value = if let Some(value) = loaded {
+                    value
+                } else {
+                    let name = machine.frames[index].bindings[slot as usize].name.clone();
+                    machine.budget.effects = true;
+                    from_js(machine, session, &name)?
+                };
                 machine.frames[index].stack.push(value);
             }
             Op::Store(slot) => {
@@ -170,10 +183,10 @@ fn drive(
                 let bit = !truthy(&machine.heap, value);
                 machine.frames[index].stack.push(Value::Bool(bit));
             }
-            Op::Lt => rel(machine, index, RelOp::Lt)?,
-            Op::Gt => rel(machine, index, RelOp::Gt)?,
-            Op::Le => rel(machine, index, RelOp::Le)?,
-            Op::Ge => rel(machine, index, RelOp::Ge)?,
+            Op::Lt => rel(machine, index, session, RelOp::Lt)?,
+            Op::Gt => rel(machine, index, session, RelOp::Gt)?,
+            Op::Le => rel(machine, index, session, RelOp::Le)?,
+            Op::Ge => rel(machine, index, session, RelOp::Ge)?,
             Op::Eq => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
@@ -298,20 +311,101 @@ fn arg_text(machine: &Machine, value: Option<Value>) -> Result<String, Fail> {
 }
 
 fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
-    if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
-        let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
-        text.push_str(&display(&machine.heap, right).map_err(|_| Fail::Unsupported)?);
+    if !matches!(left, Value::Opaque(_)) && !matches!(right, Value::Opaque(_)) {
+        if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
+            let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
+            text.push_str(&display(&machine.heap, right).map_err(|_| Fail::Unsupported)?);
+            return machine
+                .alloc_text(text, &[left, right])
+                .map_err(|_| Fail::Error("out of memory".to_string()));
+        }
+        return Ok(Value::Num(
+            number(machine, session, left)? + number(machine, session, right)?,
+        ));
+    }
+    machine.budget.effects = true;
+    let left_p = primitive(machine, session, left, false)?;
+    let right_p = primitive(machine, session, right, false)?;
+    if matches!(left_p, crate::JsPrim::Str(_)) || matches!(right_p, crate::JsPrim::Str(_)) {
+        let mut text = prim_text(&left_p);
+        text.push_str(&prim_text(&right_p));
         return machine
-            .alloc_text(text, &[left, right])
+            .alloc_text(text, &[])
             .map_err(|_| Fail::Error("out of memory".to_string()));
     }
-    Ok(Value::Num(
-        number(machine, session, left)? + number(machine, session, right)?,
-    ))
+    Ok(Value::Num(prim_number(&left_p) + prim_number(&right_p)))
 }
 
-fn number(machine: &Machine, session: u32, value: Value) -> Result<f64, Fail> {
+fn primitive(
+    machine: &Machine,
+    session: u32,
+    value: Value,
+    string_hint: bool,
+) -> Result<crate::JsPrim, Fail> {
+    match value {
+        Value::Opaque(id) => unsafe { crate::to_primitive(session, id, string_hint) },
+        Value::Undef => Ok(crate::JsPrim::Undef),
+        Value::Null => Ok(crate::JsPrim::Null),
+        Value::Bool(bit) => Ok(crate::JsPrim::Bool(bit)),
+        Value::Num(number) => Ok(crate::JsPrim::Num(number)),
+        Value::Str(id) => Ok(crate::JsPrim::Str(machine.heap.text(id).to_string())),
+        _ => Err(Fail::Unsupported),
+    }
+}
+
+fn prim_text(value: &crate::JsPrim) -> String {
+    match value {
+        crate::JsPrim::Str(text) => text.clone(),
+        crate::JsPrim::Num(number) => display_number(*number),
+        crate::JsPrim::Bool(bit) => {
+            if *bit {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        crate::JsPrim::Null => "null".to_string(),
+        crate::JsPrim::Undef => "undefined".to_string(),
+    }
+}
+
+fn display_number(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_string();
+    }
+    if number.is_infinite() {
+        return if number.is_sign_negative() {
+            "-Infinity".to_string()
+        } else {
+            "Infinity".to_string()
+        };
+    }
+    let text = format!("{number}");
+    if text.contains(['e', 'E']) {
+        return text;
+    }
+    text
+}
+
+fn prim_number(value: &crate::JsPrim) -> f64 {
+    match value {
+        crate::JsPrim::Num(number) => *number,
+        crate::JsPrim::Bool(bit) => {
+            if *bit {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        crate::JsPrim::Null => 0.0,
+        crate::JsPrim::Undef => f64::NAN,
+        crate::JsPrim::Str(text) => super::value::to_number_string(text),
+    }
+}
+
+fn number(machine: &mut Machine, session: u32, value: Value) -> Result<f64, Fail> {
     if let Value::Opaque(id) = value {
+        machine.budget.effects = true;
         return unsafe { crate::opaque_to_number(session, id) };
     }
     Ok(to_number(&machine.heap, value))
@@ -325,20 +419,57 @@ fn bin_num(
 ) -> Result<(), Fail> {
     let right_raw = pop(machine, index)?;
     let left_raw = pop(machine, index)?;
-    let right = number(machine, session, right_raw)?;
     let left = number(machine, session, left_raw)?;
+    let right = number(machine, session, right_raw)?;
     machine.frames[index]
         .stack
         .push(Value::Num(op(left, right)));
     Ok(())
 }
 
-fn rel(machine: &mut Machine, index: usize, op: RelOp) -> Result<(), Fail> {
+fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(), Fail> {
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
-    let bit = relate(&machine.heap, left, right, op);
+    let bit = if matches!(left, Value::Opaque(_)) || matches!(right, Value::Opaque(_)) {
+        machine.budget.effects = true;
+        let left_p = primitive(machine, session, left, false)?;
+        let right_p = primitive(machine, session, right, false)?;
+        match (&left_p, &right_p) {
+            (crate::JsPrim::Str(left_text), crate::JsPrim::Str(right_text)) => {
+                let order = cmp_text(left_text, right_text);
+                match op {
+                    RelOp::Lt => order.is_lt(),
+                    RelOp::Gt => order.is_gt(),
+                    RelOp::Le => order.is_le(),
+                    RelOp::Ge => order.is_ge(),
+                }
+            }
+            _ => {
+                let left_n = prim_number(&left_p);
+                let right_n = prim_number(&right_p);
+                if left_n.is_nan() || right_n.is_nan() {
+                    false
+                } else {
+                    match op {
+                        RelOp::Lt => left_n < right_n,
+                        RelOp::Gt => left_n > right_n,
+                        RelOp::Le => left_n <= right_n,
+                        RelOp::Ge => left_n >= right_n,
+                    }
+                }
+            }
+        }
+    } else {
+        relate(&machine.heap, left, right, op)
+    };
     machine.frames[index].stack.push(Value::Bool(bit));
     Ok(())
+}
+
+fn cmp_text(left: &str, right: &str) -> std::cmp::Ordering {
+    let left: Vec<u16> = left.encode_utf16().collect();
+    let right: Vec<u16> = right.encode_utf16().collect();
+    left.cmp(&right)
 }
 
 fn load_global(
@@ -355,6 +486,10 @@ fn load_global(
             return Ok(value);
         }
     }
+    from_js(machine, session, name)
+}
+
+fn from_js(machine: &mut Machine, session: u32, name: &str) -> Result<Value, Fail> {
     match unsafe { crate::lookup_global(session, name) } {
         Ok(crate::HostPrim::Undef) => Ok(Value::Undef),
         Ok(crate::HostPrim::Null) => Ok(Value::Null),
@@ -390,7 +525,11 @@ fn session_var(machine: &Machine, name: &str) -> Option<Value> {
         .bindings
         .iter()
         .find(|binding| {
-            binding.name == name && binding.kind == Kind::Var && binding.init && !binding.opaque
+            binding.name == name
+                && binding.kind == Kind::Var
+                && binding.init
+                && !binding.opaque
+                && !binding.live
         })
         .map(|binding| binding.value)
 }

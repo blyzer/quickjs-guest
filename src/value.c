@@ -36,6 +36,10 @@ int fg_same(JSContext *ctx, JSValue a, JSValue b) {
     return JS_IsStrictEqual(ctx, a, b) ? 1 : 0;
 }
 
+int fg_is_callable(JSContext *ctx, JSValue value) {
+    return JS_IsFunction(ctx, value) ? 1 : 0;
+}
+
 /* 0 missing, 1 data value in *out, 2 accessor (not invoked), -1 exception. */
 int fg_own_kind(JSContext *ctx, JSValue obj, const char *name, JSValue *out) {
     JSAtom atom = JS_NewAtom(ctx, name);
