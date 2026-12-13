@@ -76,6 +76,8 @@ pub struct Heap {
 pub struct Frame {
     pub stack: Vec<Value>,
     pub bindings: Vec<Binding>,
+    /// The receiver as the caller passed it. `Op::This` coerces it.
+    pub this: Value,
 }
 
 pub enum Rendered {

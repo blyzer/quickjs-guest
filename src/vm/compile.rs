@@ -4,7 +4,7 @@
 //! and `const` live only for the evaluation (and for their block). Reading a
 //! name that was never declared is a `ReferenceError`.
 
-use super::parse::{Bin, Expr, Stmt};
+use super::parse::{Bin, Expr, Prop, PropKey, Stmt};
 use super::value::{Binding, Cell, Heap, Kind, Value};
 use super::Fail;
 
@@ -69,6 +69,14 @@ pub enum Op {
     LooseNe,
     NewObject,
     InitProp(u16),
+    /// Object, key, value on the stack. The key is a string.
+    InitDyn,
+    InitGet(u16),
+    InitSet(u16),
+    /// Turn the value on the stack into a property-key string.
+    ToKey,
+    /// Push the receiver of the running function, coerced as sloppy code does.
+    This,
     Return,
 }
 
@@ -100,6 +108,9 @@ struct Compiler<'a> {
     known: Vec<Lexical>,
     cell_base: usize,
     pending_cells: Vec<Cell>,
+    /// Loops around the code being compiled. A function value made inside one
+    /// would be shared by every pass, which JavaScript does not do.
+    loops: usize,
 }
 
 pub fn compile(
@@ -126,6 +137,7 @@ pub fn compile(
         known: known.to_vec(),
         cell_base,
         pending_cells: Vec::new(),
+        loops: 0,
     };
     for (index, _binding) in existing.iter().enumerate() {
         compiler.scopes[0].push(index);
@@ -295,11 +307,15 @@ impl<'a> Compiler<'a> {
                 }
             }
             Stmt::While { cond, body } => {
+                // The compiler is dropped on any error, so the count needs no
+                // unwinding.
+                self.loops += 1;
                 let start = self.code.len() as i32;
                 self.expression(cond)?;
                 let jump_end = self.emit(Op::JumpIfFalse(0));
                 self.statement(body, false)?;
                 self.code.push(Op::Jump(start));
+                self.loops -= 1;
                 self.patch(jump_end);
                 if keep {
                     self.emit_const(Value::Undef);
@@ -315,6 +331,7 @@ impl<'a> Compiler<'a> {
                 if let Some(init) = init {
                     self.statement(init, false)?;
                 }
+                self.loops += 1;
                 let start = self.code.len() as i32;
                 let jump_end = if let Some(cond) = cond {
                     self.expression(cond)?;
@@ -328,6 +345,7 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Pop);
                 }
                 self.code.push(Op::Jump(start));
+                self.loops -= 1;
                 if let Some(jump_end) = jump_end {
                     self.patch(jump_end);
                 }
@@ -415,16 +433,53 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Pop);
                 }
             }
-            Expr::Object(props) => {
-                if props.iter().any(|(key, _)| key == "__proto__") {
+            Expr::This => {
+                if !self.in_function {
+                    // At script level `this` is the global object, and a
+                    // function called later may see a different receiver.
                     return Err(Fail::Unsupported);
                 }
+                self.code.push(Op::This);
+            }
+            Expr::Object(props) => {
                 self.code.push(Op::NewObject);
-                for (key, value) in props {
+                for prop in props {
                     self.code.push(Op::Dup);
-                    self.expression(value)?;
-                    let id = self.intern(key)?;
-                    self.code.push(Op::InitProp(id));
+                    match prop {
+                        Prop::Data(PropKey::Name(key), value) => {
+                            self.expression(value)?;
+                            let id = self.intern(key)?;
+                            self.code.push(Op::InitProp(id));
+                        }
+                        Prop::Data(PropKey::Computed(key), value) => {
+                            self.expression(key)?;
+                            self.code.push(Op::ToKey);
+                            self.expression(value)?;
+                            self.code.push(Op::InitDyn);
+                        }
+                        Prop::Method { name, params, body } => {
+                            let id = self.literal_function(name, params, body)?;
+                            self.emit_const(Value::Fun(id));
+                            let key = self.intern(name)?;
+                            self.code.push(Op::InitProp(key));
+                        }
+                        Prop::Get { name, body } => {
+                            let id = self.literal_function(&format!("get {name}"), &[], body)?;
+                            self.emit_const(Value::Fun(id));
+                            let key = self.intern(name)?;
+                            self.code.push(Op::InitGet(key));
+                        }
+                        Prop::Set { name, param, body } => {
+                            let id = self.literal_function(
+                                &format!("set {name}"),
+                                std::slice::from_ref(param),
+                                body,
+                            )?;
+                            self.emit_const(Value::Fun(id));
+                            let key = self.intern(name)?;
+                            self.code.push(Op::InitSet(key));
+                        }
+                    }
                 }
             }
             Expr::Call { callee, args } => {
@@ -536,6 +591,36 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
     ) -> Result<(), Fail> {
+        let id = self.build_function(name, params, body)?;
+        let slot = self.ensure_var(name)?;
+        self.emit_const(Value::Fun(id));
+        self.code.push(Op::Store(slot as u16));
+        self.code.push(Op::Pop);
+        Ok(())
+    }
+
+    /// A function value written inside an object literal. JavaScript makes a
+    /// new function object each time the literal runs. Here the value is fixed
+    /// at compile time, so the literal must run at most once per compile: not
+    /// inside a function body or a loop, and not in a nested block.
+    fn literal_function(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+    ) -> Result<u16, Fail> {
+        if self.in_function || self.loops > 0 {
+            return Err(Fail::Unsupported);
+        }
+        self.build_function(name, params, body)
+    }
+
+    fn build_function(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+    ) -> Result<u16, Fail> {
         if self.scopes.len() != 1 {
             return Err(Fail::Unsupported);
         }
@@ -572,11 +657,7 @@ impl<'a> Compiler<'a> {
         }
         let id = self.store.len() as u16;
         self.store.push(func);
-        let slot = self.ensure_var(name)?;
-        self.emit_const(Value::Fun(id));
-        self.code.push(Op::Store(slot as u16));
-        self.code.push(Op::Pop);
-        Ok(())
+        Ok(id)
     }
 
     fn predeclare(&mut self, stmts: &[Stmt]) -> Result<Vec<usize>, Fail> {
@@ -915,9 +996,20 @@ fn free_expr(expr: &Expr, locals: &[String], lexical: &[String], out: &mut Vec<S
             free_expr(object, locals, lexical, out);
             free_expr(value, locals, lexical, out);
         }
+        Expr::This => {}
         Expr::Object(props) => {
-            for (_, value) in props {
-                free_expr(value, locals, lexical, out);
+            for prop in props {
+                match prop {
+                    Prop::Data(key, value) => {
+                        if let PropKey::Computed(key) = key {
+                            free_expr(key, locals, lexical, out);
+                        }
+                        free_expr(value, locals, lexical, out);
+                    }
+                    // A method body naming a script `let` is compiled as
+                    // `Unsupported`, so it needs no cell.
+                    Prop::Method { .. } | Prop::Get { .. } | Prop::Set { .. } => {}
+                }
             }
         }
     }
@@ -949,6 +1041,7 @@ fn compile_function(
         known,
         cell_base: 0,
         pending_cells: Vec::new(),
+        loops: 0,
     };
     let mut param_slots = Vec::with_capacity(params.len());
     for param in params {

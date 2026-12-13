@@ -58,6 +58,15 @@ unsafe extern "C" {
     fn fg_is_date(value: u64) -> i32;
     fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
+    fn fg_is_object(value: u64) -> i32;
+    fn fg_to_object(ctx: *mut JsContext, value: u64) -> u64;
+    fn fg_define_accessor(
+        ctx: *mut JsContext,
+        obj: u64,
+        name: *const c_char,
+        function: u64,
+        setter: i32,
+    ) -> i32;
     fn fg_throw_named(ctx: *mut JsContext, name: *const c_char, msg: *const c_char) -> u64;
     fn fg_assign_kind(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_set_sloppy(ctx: *mut JsContext, obj: u64, name: *const c_char, val: u64) -> i32;
@@ -360,7 +369,9 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
         let table = &(*session).js_held;
         table.get(id as usize).copied().unwrap_or(0)
     };
-    if object == 0 {
+    // A symbol or BigInt has no `valueOf`/`toString` walk. Its conversion
+    // throws or differs by operator, so QuickJS keeps it.
+    if object == 0 || fg_is_object(object) == 0 {
         return Err(vm::Fail::Unsupported);
     }
     if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
@@ -496,7 +507,9 @@ pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, v
         let table = &(*session).js_held;
         table.get(id as usize).copied().unwrap_or(0)
     };
-    if held == 0 {
+    // `-1n` is valid and `Number(Symbol())` throws; neither is a plain object
+    // conversion, so a non-object belongs to QuickJS.
+    if held == 0 || fg_is_object(held) == 0 {
         return Err(vm::Fail::Unsupported);
     }
     let mut number = 0.0;
@@ -546,6 +559,76 @@ pub(crate) unsafe fn define_own(
     Ok(())
 }
 
+/// The receiver as sloppy-mode code sees `this`: the global object for
+/// `undefined` and `null`, a wrapper object for a primitive.
+pub(crate) unsafe fn this_object(
+    session_id: u32,
+    value: vm::Value,
+) -> Result<vm::Value, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let object = match value {
+        vm::Value::Undef | vm::Value::Null => JS_GetGlobalObject(ctx),
+        vm::Value::Bool(_) | vm::Value::Num(_) | vm::Value::Str(_) => {
+            let primitive = materialize(session, value);
+            let object = fg_to_object(ctx, primitive);
+            JS_FreeValue(ctx, primitive);
+            object
+        }
+        vm::Value::Opaque(id) => {
+            let held = {
+                let table = &(*session).js_held;
+                table.get(id as usize).copied().unwrap_or(0)
+            };
+            if held == 0 {
+                return Err(vm::Fail::Unsupported);
+            }
+            if fg_is_object(held) != 0 {
+                return Ok(value);
+            }
+            // A symbol or BigInt receiver is wrapped like any primitive.
+            fg_to_object(ctx, held)
+        }
+        _ => return Ok(value),
+    };
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(vm::Value::Opaque(hold_js(session, object)))
+}
+
+/// Define a getter or setter the way an object literal does.
+pub(crate) unsafe fn define_accessor(
+    session_id: u32,
+    base: vm::Value,
+    name: &str,
+    function: vm::Value,
+    setter: bool,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
+    let object = materialize(session, base);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let js = materialize(session, function);
+    let defined = fg_define_accessor(ctx, object, c_name.as_ptr(), js, i32::from(setter));
+    JS_FreeValue(ctx, object);
+    if defined < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(())
+}
+
 pub(crate) unsafe fn hold_owned(session_id: u32, value: u64) -> u32 {
     let session = raw_session(session_id);
     hold_js(session, value)
@@ -565,11 +648,20 @@ pub(crate) unsafe fn store_global(
     let global = JS_GetGlobalObject(ctx);
     let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
     let has = fg_has_property(ctx, global, c_name.as_ptr());
-    if has <= 0 {
+    if has < 0 {
         JS_FreeValue(ctx, global);
-        return Err(vm::Fail::Error(format!(
-            "ReferenceError: {name} is not defined"
-        )));
+        return Err(capture_thrown(session, ctx));
+    }
+    if has == 0 {
+        // Sloppy code creates the global. A program that opens with
+        // "use strict" never reaches this machine.
+        let js = value_to_js(session, name, value, text);
+        let wrote = fg_set_sloppy(ctx, global, c_name.as_ptr(), js);
+        JS_FreeValue(ctx, global);
+        if wrote < 0 {
+            return Err(capture_thrown(session, ctx));
+        }
+        return Ok(wrote > 0);
     }
     let kind = fg_assign_kind(ctx, global, c_name.as_ptr());
     if kind < 0 {
@@ -584,7 +676,7 @@ pub(crate) unsafe fn store_global(
         JS_FreeValue(ctx, global);
         return Ok(false);
     }
-    let js = vm_to_js(ctx, value, text);
+    let js = value_to_js(session, name, value, text);
     let wrote = fg_set_sloppy(ctx, global, c_name.as_ptr(), js);
     JS_FreeValue(ctx, global);
     if wrote < 0 {
@@ -1067,7 +1159,7 @@ pub(crate) unsafe fn number_text(session_id: u32, number: f64) -> String {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fg_rust_fun(
     ctx: *mut JsContext,
-    _this: u64,
+    this: u64,
     argc: i32,
     argv: *mut u64,
     magic: i32,
@@ -1077,6 +1169,15 @@ pub unsafe extern "C" fn fg_rust_fun(
         return fg_throw_type(ctx, c"function is gone".as_ptr());
     }
     let mut args = Vec::new();
+    // The receiver goes first so the arguments' roots cover it.
+    let receiver = match js_arg(session, this, &[]) {
+        Ok(value) => value,
+        Err(()) => {
+            release_unbound(session);
+            return fg_throw_type(ctx, c"unsupported receiver".as_ptr());
+        }
+    };
+    args.push(receiver);
     let count = argc.max(0) as usize;
     for index in 0..count {
         match js_arg(session, *argv.add(index), &args) {
@@ -1088,9 +1189,10 @@ pub unsafe extern "C" fn fg_rust_fun(
             }
         }
     }
+    let receiver = args.remove(0);
     match (*session)
         .machine
-        .call_fun((*session).id, magic as u16, &args)
+        .call_fun((*session).id, magic as u16, receiver, &args)
     {
         Ok(value) => {
             let js = value_to_js(session, "function", value, None);

@@ -24,6 +24,7 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings: program.slots.clone(),
+        this: Value::Undef,
     });
     let index = machine.frames.len() - 1;
     let value = drive(machine, Source::Script(program), index, session, false);
@@ -35,14 +36,26 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
     }
 }
 
-pub fn call(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
+pub fn call(
+    machine: &mut Machine,
+    session: u32,
+    id: u16,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Fail> {
     if machine.frames.is_empty() {
         machine.budget.steps = 0;
     }
-    invoke(machine, session, id, args)
+    invoke(machine, session, id, this, args)
 }
 
-fn invoke(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
+fn invoke(
+    machine: &mut Machine,
+    session: u32,
+    id: u16,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Fail> {
     let Some(func) = machine.functions.get(id as usize) else {
         return Err(Fail::Unsupported);
     };
@@ -63,6 +76,7 @@ fn invoke(machine: &mut Machine, session: u32, id: u16, args: &[Value]) -> Resul
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings,
+        this,
     });
     let index = machine.frames.len() - 1;
     let value = drive(machine, Source::Fun(id), index, session, true);
@@ -259,6 +273,38 @@ fn drive(
                 let object = unsafe { crate::new_object(session) }?;
                 machine.frames[index].stack.push(object);
             }
+            Op::This => {
+                let received = machine.frames[index].this;
+                let value = unsafe { crate::this_object(session, received) }?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::ToKey => {
+                // The value stays on the stack while user code may run.
+                let raw = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                let text = property_key(machine, session, raw)?;
+                let key = machine
+                    .alloc_text(text, &[])
+                    .map_err(|_| Fail::Error("out of memory".to_string()))?;
+                pop(machine, index)?;
+                machine.frames[index].stack.push(key);
+            }
+            Op::InitDyn => {
+                let value = pop(machine, index)?;
+                let key = pop(machine, index)?;
+                let base = pop(machine, index)?;
+                let Value::Str(id) = key else {
+                    return Err(Fail::Unsupported);
+                };
+                let name = machine.heap.text(id).to_string();
+                unsafe { crate::define_own(session, base, &name, value) }?;
+            }
+            Op::InitGet(slot) | Op::InitSet(slot) => {
+                let name = name_at(machine, &source, slot)?;
+                let function = pop(machine, index)?;
+                let base = pop(machine, index)?;
+                let setter = matches!(op, Op::InitSet(_));
+                unsafe { crate::define_accessor(session, base, &name, function, setter) }?;
+            }
             Op::InitProp(slot) => {
                 let name = name_at(machine, &source, slot)?;
                 let value = pop(machine, index)?;
@@ -430,7 +476,7 @@ fn dispatch(
     args: &[Value],
 ) -> Result<Value, Fail> {
     match callee {
-        Value::Fun(id) => invoke(machine, session, id, args),
+        Value::Fun(id) => invoke(machine, session, id, this.unwrap_or(Value::Undef), args),
         Value::Host(HostFn::Sync) => host_sync(machine, session, args),
         Value::Host(HostFn::Print) => host_print(machine, session, args),
         Value::Host(HostFn::Call) => host_call(machine, session, args),
@@ -650,6 +696,21 @@ fn primitive(
         Value::Str(id) => Ok(crate::JsPrim::Str(machine.heap.text(id).to_string())),
         _ => Err(Fail::Unsupported),
     }
+}
+
+/// `ToPropertyKey` for the values this machine can convert without guessing.
+/// A symbol key is not a string, so it stays with QuickJS.
+fn property_key(machine: &mut Machine, session: u32, value: Value) -> Result<String, Fail> {
+    let prim = match value {
+        Value::Opaque(_) => {
+            let prim = primitive(machine, session, value, 2)?;
+            machine.budget.effects = true;
+            prim
+        }
+        Value::Fun(_) | Value::Host(_) => return Err(Fail::Unsupported),
+        _ => primitive(machine, session, value, 2)?,
+    };
+    Ok(prim_text(session, &prim))
 }
 
 fn prim_text(session: u32, value: &crate::JsPrim) -> String {

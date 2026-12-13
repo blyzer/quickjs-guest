@@ -159,3 +159,25 @@ int fg_set_sloppy(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
 int fg_define_data(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
     return JS_DefinePropertyValueStr(ctx, obj, name, val, JS_PROP_C_W_E);
 }
+
+int fg_is_object(JSValue v) { return JS_IsObject(v) ? 1 : 0; }
+
+JSValue fg_to_object(JSContext *ctx, JSValue v) { return JS_ToObject(ctx, v); }
+
+/* An accessor defined as an object literal does: enumerable and configurable.
+ * A getter keeps an existing setter and the other way round. Takes `fn`. */
+int fg_define_accessor(JSContext *ctx, JSValue obj, const char *name, JSValue fn, int setter) {
+    JSAtom atom = JS_NewAtom(ctx, name);
+    int flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE |
+                JS_PROP_ENUMERABLE | (setter ? JS_PROP_HAS_SET : JS_PROP_HAS_GET);
+    int ret;
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, fn);
+        return -1;
+    }
+    ret = JS_DefineProperty(ctx, obj, atom, JS_UNDEFINED, setter ? JS_UNDEFINED : fn,
+                            setter ? fn : JS_UNDEFINED, flags);
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, fn);
+    return ret;
+}

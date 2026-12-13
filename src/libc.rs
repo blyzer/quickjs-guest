@@ -129,17 +129,23 @@ pub unsafe extern "C" fn strtod(start: *const c_char, end: *mut *mut c_char) -> 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn acosh(value: f64) -> f64 {
-    value.acosh()
+    // Spelled out. Newer std forwards `f64::acosh` to the C symbol of the same
+    // name, which is this function.
+    (value + ((value - 1.0).sqrt() * (value + 1.0).sqrt())).ln()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn asinh(value: f64) -> f64 {
-    value.asinh()
+    let magnitude = value.abs();
+    let inverse = 1.0 / magnitude;
+    (magnitude + (magnitude / (1.0f64.hypot(inverse) + inverse)))
+        .ln_1p()
+        .copysign(value)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn atanh(value: f64) -> f64 {
-    value.atanh()
+    0.5 * ((2.0 * value) / (1.0 - value)).ln_1p()
 }
 
 #[unsafe(no_mangle)]

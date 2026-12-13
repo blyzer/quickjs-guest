@@ -263,7 +263,7 @@ if (run("var bag = {a: 1, b: 2}; bag.a + bag.b") !== "3" || wasm.qg_last_engine(
   throw new Error("object literal");
 }
 const methodLit = finish("({ f() { return 1 } })", wasm.qg_eval);
-if (wasm.qg_last_engine(id) !== 2 || methodLit.status !== 1) {
+if (wasm.qg_last_engine(id) !== 1 || methodLit.status !== 1 || methodLit.body !== "{}") {
   throw new Error(`method literal ${methodLit.status} ${methodLit.body} engine ${wasm.qg_last_engine(id)}`);
 }
 const beforeMix = syncEffects;
@@ -598,6 +598,28 @@ if (protoLit.status !== 1 || protoLit.body !== "1" || wasm.qg_last_engine(id) !=
 const hijack = finish("Date[Symbol.hasInstance] = function () { return false }; globalThis.plusDate(new Date(0))", wasm.qg_eval_c);
 if (hijack.status !== 1 || hijack.body !== dateJs.body) {
   throw new Error(`date class ${hijack.status} ${hijack.body} vs ${dateJs.body}`);
+}
+const objCases = [
+  ["({a: 1, get b() { return this.a + 1; }}).b", "2"],
+  ["({n: 3, twice() { return this.n * 2; }}).twice()", "6"],
+  ["var kk = 'x'; var oo = {[kk + 'y']: 5}; oo.xy", "5"],
+  ["var sh = 7; ({sh}).sh", "7"],
+  ["var st = {v: 1, set w(x) { this.v = x; }}; st.w = 9; st.v", "9"],
+  ["var self = this; self === globalThis", "true"],
+  ["undeclaredSloppy = 4; undeclaredSloppy", "4"],
+  ["var holder = {q: 1}; var copy = holder; copy === holder", "true"],
+  ["Math.acosh(1) + Math.asinh(0) + Math.atanh(0)", "0"],
+];
+for (const [code, want] of objCases) {
+  const got = finish(code, wasm.qg_eval);
+  const ref = finish(code, wasm.qg_eval_c);
+  if (got.status !== 1 || got.body !== want || ref.body !== want) {
+    throw new Error(`object literal ${code}: ${got.status} ${got.body} vs ${ref.status} ${ref.body}, want ${want}`);
+  }
+}
+const strictLit = finish('"use strict"; ({a: 1}).a', wasm.qg_eval);
+if (strictLit.status !== 1 || strictLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`use strict ${strictLit.status} ${strictLit.body} engine ${wasm.qg_last_engine(id)}`);
 }
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
