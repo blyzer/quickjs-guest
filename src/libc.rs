@@ -131,12 +131,19 @@ pub unsafe extern "C" fn strtod(start: *const c_char, end: *mut *mut c_char) -> 
 pub extern "C" fn acosh(value: f64) -> f64 {
     // Spelled out. Newer std forwards `f64::acosh` to the C symbol of the same
     // name, which is this function.
+    if value > 268435456.0 {
+        // x + sqrt(x*x - 1) overflows long before the logarithm does.
+        return value.ln() + core::f64::consts::LN_2;
+    }
     (value + ((value - 1.0).sqrt() * (value + 1.0).sqrt())).ln()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn asinh(value: f64) -> f64 {
     let magnitude = value.abs();
+    if magnitude > 268435456.0 {
+        return (magnitude.ln() + core::f64::consts::LN_2).copysign(value);
+    }
     let inverse = 1.0 / magnitude;
     (magnitude + (magnitude / (1.0f64.hypot(inverse) + inverse)))
         .ln_1p()
@@ -145,7 +152,16 @@ pub extern "C" fn asinh(value: f64) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn atanh(value: f64) -> f64 {
-    0.5 * ((2.0 * value) / (1.0 - value)).ln_1p()
+    // Work on the magnitude so `1 - x` never grows toward 2 and loses the
+    // distance to 1 that matters near the ends.
+    let magnitude = value.abs();
+    let half = if magnitude < 0.5 {
+        let twice = magnitude + magnitude;
+        0.5 * (twice + twice * magnitude / (1.0 - magnitude)).ln_1p()
+    } else {
+        0.5 * ((magnitude + magnitude) / (1.0 - magnitude)).ln_1p()
+    };
+    half.copysign(value)
 }
 
 #[unsafe(no_mangle)]

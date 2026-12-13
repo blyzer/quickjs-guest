@@ -276,6 +276,10 @@ fn drive(
             Op::This => {
                 let received = machine.frames[index].this;
                 let value = unsafe { crate::this_object(session, received) }?;
+                // Box a primitive receiver once per call, so `this.x = 7`
+                // and a later `this.x` see the same wrapper. The frame
+                // traces `this`, so the wrapper stays alive.
+                machine.frames[index].this = value;
                 machine.frames[index].stack.push(value);
             }
             Op::ToKey => {

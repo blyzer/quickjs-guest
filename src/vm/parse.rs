@@ -587,6 +587,13 @@ impl<'a> Parser<'a> {
                 return Err(Fail::Unsupported);
             }
             let (params, body) = self.function_rest()?;
+            // Method parameters must be unique even in sloppy code. QuickJS
+            // reports the SyntaxError, so leave the program to it.
+            for (at, param) in params.iter().enumerate() {
+                if params[..at].contains(param) {
+                    return Err(Fail::Unsupported);
+                }
+            }
             return Ok(Prop::Method { name, params, body });
         }
         if matches!(self.cur, Tok::Comma | Tok::RBrace) {

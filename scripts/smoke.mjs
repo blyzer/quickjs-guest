@@ -609,6 +609,9 @@ const objCases = [
   ["undeclaredSloppy = 4; undeclaredSloppy", "4"],
   ["var holder = {q: 1}; var copy = holder; copy === holder", "true"],
   ["Math.acosh(1) + Math.asinh(0) + Math.atanh(0)", "0"],
+  ["function mark() { this.x = 7; return this.x; } mark.call(3)", "7"],
+  ["Math.asinh(1e308) === Math.acosh(1e308) && Math.asinh(1e308) > 709.78 && Math.asinh(-1e308) < -709.78", "true"],
+  ["Math.atanh(-0.9999999999999999).toFixed(3)", '"-18.715"'],
 ];
 for (const [code, want] of objCases) {
   const got = finish(code, wasm.qg_eval);
@@ -616,6 +619,12 @@ for (const [code, want] of objCases) {
   if (got.status !== 1 || got.body !== want || ref.body !== want) {
     throw new Error(`object literal ${code}: ${got.status} ${got.body} vs ${ref.status} ${ref.body}, want ${want}`);
   }
+}
+finish("print('dupcheck'); ({ m(a, a) { return a; } })", wasm.qg_eval);
+const dupDone = wasm.qg_last_engine(id);
+const dupErr = finish("({ m(a, a) { return a; } })", wasm.qg_eval);
+if (dupDone !== 2 || dupErr.status === 1 || wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`duplicate method params engine ${dupDone} ${dupErr.status} ${dupErr.body}`);
 }
 const strictLit = finish('"use strict"; ({a: 1}).a', wasm.qg_eval);
 if (strictLit.status !== 1 || strictLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {
