@@ -60,6 +60,7 @@ unsafe extern "C" {
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
     fn fg_is_object(value: u64) -> i32;
     fn fg_is_symbol(value: u64) -> i32;
+    fn fg_define_source(ctx: *mut JsContext, fun: u64, text: *const c_char, len: usize);
     fn fg_define_symbol(ctx: *mut JsContext, obj: u64, key: u64, val: u64) -> i32;
     fn fg_to_object(ctx: *mut JsContext, value: u64) -> u64;
     fn fg_define_accessor(
@@ -360,6 +361,26 @@ pub(crate) enum JsPrim {
     Str(String),
 }
 
+/// `ToPrimitive` of a function made on this machine: its `toString` runs in
+/// QuickJS, so the source text it carries, or an override, is what comes back.
+pub(crate) unsafe fn fun_primitive(
+    session_id: u32,
+    value: vm::Value,
+    hint: u8,
+) -> Result<JsPrim, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let js = materialize(session, value);
+    if fg_is_exception(js) != 0 {
+        JS_FreeValue((*session).ctx, js);
+        return Err(vm::Fail::Unsupported);
+    }
+    let id = hold_js(session, js);
+    to_primitive(session_id, id, hint)
+}
+
 /// Ordinary `ToPrimitive`. `string_hint` tries `toString` before `valueOf`.
 /// Addition and numeric comparison use the default order, `valueOf` first.
 pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<JsPrim, vm::Fail> {
@@ -375,9 +396,6 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
     // A symbol or BigInt has no `valueOf`/`toString` walk. Its conversion
     // throws or differs by operator, so QuickJS keeps it.
     if object == 0 || fg_is_object(object) == 0 {
-        return Err(vm::Fail::Unsupported);
-    }
-    if is_rust_function(session, object) {
         return Err(vm::Fail::Unsupported);
     }
     if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
@@ -913,6 +931,12 @@ unsafe fn cached_fun(session: *mut Session, id: u16, name: &str) -> u64 {
     };
     let c_name = CString::new(declared).unwrap_or_else(|_| c"function".into());
     let fun = fg_bind_rust_fun(ctx, c_name.as_ptr(), len, id as i32);
+    {
+        let machine = &(*session).machine;
+        if let Some(text) = machine.function_source(id) {
+            fg_define_source(ctx, fun, text.as_ptr() as *const c_char, text.len());
+        }
+    }
     let kept = JS_DupValue(ctx, fun);
     {
         let table = &mut (*session).fun_js;
@@ -1053,16 +1077,6 @@ pub(crate) unsafe fn call_opaque(
     adopt_result(session, result)
 }
 
-/// Whether a QuickJS value is a function this machine published. QuickJS can
-/// only show `[native code]` for it, where JavaScript shows the source.
-unsafe fn is_rust_function(session: *mut Session, object: u64) -> bool {
-    if object == 0 || fg_is_object(object) == 0 {
-        return false;
-    }
-    let table = &(*session).fun_js;
-    table.iter().any(|published| *published == object)
-}
-
 pub(crate) struct MemberRead {
     pub value: vm::Value,
     /// A getter or proxy trap ran. A data read leaves this false.
@@ -1084,11 +1098,6 @@ pub(crate) unsafe fn get_member(
     if fg_is_exception(object) != 0 {
         JS_FreeValue(ctx, object);
         return Err(capture_thrown(session, ctx));
-    }
-    if name == "toString" && is_rust_function(session, object) {
-        // Its source text is not kept here; QuickJS has it.
-        JS_FreeValue(ctx, object);
-        return Err(vm::Fail::Unsupported);
     }
     let kind = fg_assign_kind(ctx, object, c_name.as_ptr());
     if kind < 0 {

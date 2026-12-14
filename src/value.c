@@ -160,6 +160,31 @@ int fg_define_data(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
     return JS_DefinePropertyValueStr(ctx, obj, name, val, JS_PROP_C_W_E);
 }
 
+static JSValue source_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+                           int magic, JSValueConst *data) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    return JS_DupValue(ctx, data[0]);
+}
+
+/* Gives a function made on the Rust machine the source text it was written
+ * with. An own, non-enumerable `toString`, so `String(fn)` and `fn.toString()`
+ * show it. `Function.prototype.toString.call(fn)` still shows native code. */
+void fg_define_source(JSContext *ctx, JSValue fun, const char *text, size_t len) {
+    JSValue str = JS_NewStringLen(ctx, text, len);
+    JSValue method;
+    if (JS_IsException(str)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    method = JS_NewCFunctionData(ctx, source_text, 0, 0, 1, &str);
+    JS_FreeValue(ctx, str);
+    if (JS_IsException(method)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    JS_DefinePropertyValueStr(ctx, fun, "toString", method, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+}
+
 int fg_is_symbol(JSValue v) { return JS_IsSymbol(v) ? 1 : 0; }
 
 /* A data property under a symbol key, as an object literal defines it. Takes `val`. */

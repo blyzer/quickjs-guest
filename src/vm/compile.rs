@@ -91,6 +91,8 @@ pub struct Function {
     pub consts: Vec<Value>,
     pub names: Vec<String>,
     pub slots: Vec<Binding>,
+    /// The text `toString()` shows. Empty when there is none.
+    pub source: String,
 }
 
 struct Compiler<'a> {
@@ -457,23 +459,35 @@ impl<'a> Compiler<'a> {
                             self.expression(value)?;
                             self.code.push(Op::InitDyn);
                         }
-                        Prop::Method { name, params, body } => {
-                            let id = self.literal_function(name, params, body)?;
+                        Prop::Method {
+                            name,
+                            params,
+                            body,
+                            source,
+                        } => {
+                            let id = self.literal_function(name, params, body, source)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitProp(key));
                         }
-                        Prop::Get { name, body } => {
-                            let id = self.literal_function(&format!("get {name}"), &[], body)?;
+                        Prop::Get { name, body, source } => {
+                            let id =
+                                self.literal_function(&format!("get {name}"), &[], body, source)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitGet(key));
                         }
-                        Prop::Set { name, param, body } => {
+                        Prop::Set {
+                            name,
+                            param,
+                            body,
+                            source,
+                        } => {
                             let id = self.literal_function(
                                 &format!("set {name}"),
                                 std::slice::from_ref(param),
                                 body,
+                                source,
                             )?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
@@ -578,8 +592,14 @@ impl<'a> Compiler<'a> {
 
     fn emit_functions(&mut self, stmts: &[Stmt]) -> Result<(), Fail> {
         for stmt in stmts {
-            if let Stmt::Function { name, params, body } = stmt {
-                self.install_function(name, params, body)?;
+            if let Stmt::Function {
+                name,
+                params,
+                body,
+                source,
+            } = stmt
+            {
+                self.install_function(name, params, body, source)?;
             }
         }
         Ok(())
@@ -590,8 +610,10 @@ impl<'a> Compiler<'a> {
         name: &str,
         params: &[String],
         body: &[Stmt],
+        source: &str,
     ) -> Result<(), Fail> {
         let id = self.build_function(name, params, body)?;
+        self.store[id as usize].source = source.to_string();
         let slot = self.ensure_var(name)?;
         self.emit_const(Value::Fun(id));
         self.code.push(Op::Store(slot as u16));
@@ -608,11 +630,14 @@ impl<'a> Compiler<'a> {
         name: &str,
         params: &[String],
         body: &[Stmt],
+        source: &str,
     ) -> Result<u16, Fail> {
         if self.in_function || self.loops > 0 {
             return Err(Fail::Unsupported);
         }
-        self.build_function(name, params, body)
+        let id = self.build_function(name, params, body)?;
+        self.store[id as usize].source = source.to_string();
+        Ok(id)
     }
 
     fn build_function(
@@ -1077,6 +1102,7 @@ fn compile_function(
         consts: compiler.consts,
         names: compiler.names,
         slots: compiler.slots,
+        source: String::new(),
     })
 }
 

@@ -630,8 +630,20 @@ if (dupDone !== 2 || dupErr.status === 1 || wasm.qg_last_engine(id) !== 2) {
 }
 const methodText = finish("var tsObj = { m() { return 1; } }; tsObj.m.toString()", wasm.qg_eval);
 const methodTextEngine = wasm.qg_last_engine(id);
-if (methodText.status !== 1 || !methodText.body.includes("return 1") || methodText.body.includes("native code") || methodTextEngine !== 2) {
+if (methodText.status !== 1 || methodText.body !== '"m() { return 1; }"' || methodTextEngine !== 1) {
   throw new Error(`method toString ${methodText.status} ${methodText.body} engine ${methodTextEngine}`);
+}
+for (const [code, want] of [
+  ["function srcFn(a, b) {\n  return a + b; // sum\n}\nsrcFn.toString()", '"function srcFn(a, b) {\\n  return a + b; // sum\\n}"'],
+  ["var gs = { get g() { return 2; }, set g(v) {} }; Object.getOwnPropertyDescriptor(gs, 'g').get.toString()", '"get g() { return 2; }"'],
+  ["function plusFn() { return 1; } plusFn + 1", '"function plusFn() { return 1; }1"'],
+  ["function strFn() { return 5; } String(strFn) + ('' + strFn)", '"function strFn() { return 5; }function strFn() { return 5; }"'],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  const ref = finish(code, wasm.qg_eval_c);
+  if (got.status !== 1 || got.body !== want || ref.body !== want) {
+    throw new Error(`source text ${code}: ${got.status} ${got.body} vs ${ref.body}, want ${want}`);
+  }
 }
 const strictLit = finish('"use strict"; ({a: 1}).a', wasm.qg_eval);
 if (strictLit.status !== 1 || strictLit.body !== "1" || wasm.qg_last_engine(id) !== 2) {

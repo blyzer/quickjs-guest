@@ -316,6 +316,13 @@ impl Machine {
             .map(|func| func.name.as_str())
     }
 
+    pub fn function_source(&self, id: u16) -> Option<&str> {
+        self.functions
+            .get(id as usize)
+            .map(|func| func.source.as_str())
+            .filter(|text| !text.is_empty())
+    }
+
     pub fn function_len(&self, id: u16) -> Option<i32> {
         self.functions
             .get(id as usize)

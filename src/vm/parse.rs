@@ -37,6 +37,8 @@ pub enum Stmt {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        /// The declaration as written, for `toString()`.
+        source: String,
     },
     Return(Option<Expr>),
 }
@@ -91,15 +93,18 @@ pub enum Prop {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        source: String,
     },
     Get {
         name: String,
         body: Vec<Stmt>,
+        source: String,
     },
     Set {
         name: String,
         param: String,
         body: Vec<Stmt>,
+        source: String,
     },
 }
 
@@ -123,7 +128,11 @@ pub enum Bin {
 }
 
 pub struct Parser<'a> {
+    text: &'a str,
     lex: Lexer<'a>,
+    /// Where `cur` began, and where the token before it ended.
+    start: usize,
+    prev_end: usize,
     cur: Tok,
     nl: bool,
 }
@@ -156,11 +165,21 @@ impl<'a> Parser<'a> {
         let mut lex = Lexer::new(text);
         let cur = lex.next(true).map_err(fail_lex)?;
         let nl = lex.newline_before();
-        Ok(Self { lex, cur, nl })
+        let start = lex.start();
+        Ok(Self {
+            text,
+            lex,
+            start,
+            prev_end: 0,
+            cur,
+            nl,
+        })
     }
 
     fn advance(&mut self, regex_ok: bool) -> Result<(), Fail> {
+        self.prev_end = self.lex.end();
         self.cur = self.lex.next(regex_ok).map_err(fail_lex)?;
+        self.start = self.lex.start();
         self.nl = self.lex.newline_before();
         Ok(())
     }
@@ -521,6 +540,7 @@ impl<'a> Parser<'a> {
     /// One property of an object literal. `get` and `set` are ordinary names
     /// unless a key follows them.
     fn property(&mut self) -> Result<Prop, Fail> {
+        let from = self.start;
         let accessor = if self.kw("get") {
             Some(false)
         } else if self.kw("set") {
@@ -538,7 +558,7 @@ impl<'a> Parser<'a> {
                 self.cur,
                 Tok::Colon | Tok::LParen | Tok::Comma | Tok::RBrace
             ) {
-                return self.property_tail(PropKey::Name(word), true);
+                return self.property_tail(PropKey::Name(word), true, from);
             }
             let name = match self.property_key()? {
                 (PropKey::Name(name), _) => name,
@@ -557,19 +577,24 @@ impl<'a> Parser<'a> {
                     name,
                     param: param.clone(),
                     body,
+                    source: self.slice_from(from),
                 });
             }
             if !params.is_empty() {
                 return Err(Fail::Unsupported);
             }
-            return Ok(Prop::Get { name, body });
+            return Ok(Prop::Get {
+                name,
+                body,
+                source: self.slice_from(from),
+            });
         }
         let (key, plain) = self.property_key()?;
-        self.property_tail(key, plain)
+        self.property_tail(key, plain, from)
     }
 
     /// What follows a key: a value, a method body, or a shorthand name.
-    fn property_tail(&mut self, key: PropKey, ident: bool) -> Result<Prop, Fail> {
+    fn property_tail(&mut self, key: PropKey, ident: bool, from: usize) -> Result<Prop, Fail> {
         if matches!(self.cur, Tok::Colon) {
             self.advance(true)?;
             let value = self.expr()?;
@@ -594,7 +619,12 @@ impl<'a> Parser<'a> {
                     return Err(Fail::Unsupported);
                 }
             }
-            return Ok(Prop::Method { name, params, body });
+            return Ok(Prop::Method {
+                name,
+                params,
+                body,
+                source: self.slice_from(from),
+            });
         }
         if matches!(self.cur, Tok::Comma | Tok::RBrace) {
             let PropKey::Name(name) = key else {
@@ -703,7 +733,13 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The source from `from` to the end of the last token consumed.
+    fn slice_from(&self, from: usize) -> String {
+        self.text[from..self.prev_end].to_string()
+    }
+
     fn function_decl(&mut self) -> Result<Stmt, Fail> {
+        let from = self.start;
         self.advance(false)?;
         let Tok::Ident(name) = self.cur.clone() else {
             return Err(Fail::Unsupported);
@@ -713,7 +749,13 @@ impl<'a> Parser<'a> {
         }
         self.advance(false)?;
         let (params, body) = self.function_rest()?;
-        Ok(Stmt::Function { name, params, body })
+        let source = self.slice_from(from);
+        Ok(Stmt::Function {
+            name,
+            params,
+            body,
+            source,
+        })
     }
 
     /// `(params) { body }` after a function name or a method key.

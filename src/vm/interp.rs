@@ -673,8 +673,14 @@ fn arg_text(machine: &Machine, value: Option<Value>) -> Result<String, Fail> {
     }
 }
 
+/// A value whose `+` or comparison runs `ToPrimitive`: an object, or a function
+/// whose `toString` is its source text.
+fn converts(value: Value) -> bool {
+    matches!(value, Value::Opaque(_) | Value::Fun(_))
+}
+
 fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
-    if !matches!(left, Value::Opaque(_)) && !matches!(right, Value::Opaque(_)) {
+    if !converts(left) && !converts(right) {
         if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
             let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
             text.push_str(&display(&machine.heap, right).map_err(|_| Fail::Unsupported)?);
@@ -715,6 +721,7 @@ fn primitive(
 ) -> Result<crate::JsPrim, Fail> {
     match value {
         Value::Opaque(id) => unsafe { crate::to_primitive(session, id, hint) },
+        Value::Fun(_) => unsafe { crate::fun_primitive(session, value, hint) },
         Value::Undef => Ok(crate::JsPrim::Undef),
         Value::Null => Ok(crate::JsPrim::Null),
         Value::Bool(bit) => Ok(crate::JsPrim::Bool(bit)),
@@ -818,7 +825,7 @@ fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
     let frame = machine.frames.len() - 1;
-    let bit = if matches!(left, Value::Opaque(_)) || matches!(right, Value::Opaque(_)) {
+    let bit = if converts(left) || converts(right) {
         let compared = rooted(machine, frame, left, right, |machine| {
             let left_p = primitive(machine, session, left, 1)?;
             if matches!(left, Value::Opaque(_)) {
