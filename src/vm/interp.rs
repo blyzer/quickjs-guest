@@ -27,9 +27,10 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
         this: Value::Undef,
         boxes: Vec::new(),
         env: Vec::new(),
+        promise: None,
     });
     let index = machine.frames.len() - 1;
-    let value = drive(machine, Source::Script(program), index, session, false);
+    let value = drive(machine, Source::Script(program), index, session, false, 0);
     machine.live_consts.clear();
     let frame = machine.frames.pop().expect("script frame");
     Executed {
@@ -87,6 +88,7 @@ fn invoke_with(
     let Some(func) = machine.functions.get(id as usize) else {
         return Err(Fail::Unsupported);
     };
+    let is_async = func.is_async;
     if machine.frames.len() <= 1 {
         machine.stack_base = stack_address();
     }
@@ -114,17 +116,112 @@ fn invoke_with(
         .iter()
         .map(|constant| machine.new_box(*constant))
         .collect();
+    // An `async` call returns a promise, made before the body runs.
+    let promise = if is_async {
+        Some(unsafe { crate::promise_new(session) }?)
+    } else {
+        None
+    };
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings,
         this,
         boxes,
         env,
+        promise: promise.map(|(_, ids)| ids),
     });
     let index = machine.frames.len() - 1;
-    let value = drive(machine, Source::Fun(id), index, session, true);
+    let value = drive(machine, Source::Fun(id), index, session, true, 0);
+    let Some((result, (_, resolve, reject))) = promise else {
+        machine.frames.pop();
+        return value;
+    };
+    if matches!(value, Err(Fail::Suspended)) {
+        // The frame is saved. The caller gets the promise.
+        return Ok(result);
+    }
     machine.frames.pop();
-    value
+    finish_async(session, resolve, reject, value)?;
+    Ok(result)
+}
+
+/// Suspend the running `async` call on the value on top of its stack. The
+/// frame is saved to continue at `next`. Gives `Suspended` when it worked, so
+/// the call that was running unwinds, or the error that stopped it.
+#[inline(never)]
+fn await_step(machine: &mut Machine, index: usize, session: u32, func: u16, next: usize) -> Fail {
+    let Ok(value) = pop(machine, index) else {
+        return oom();
+    };
+    if machine.frames[index].promise.is_none() || index + 1 != machine.frames.len() {
+        return Fail::Unsupported;
+    }
+    // Whatever runs after this cannot be undone, or run again.
+    machine.budget.effects = true;
+    let Some(frame) = machine.frames.pop() else {
+        return oom();
+    };
+    let id = machine.park(frame, next, func);
+    match unsafe { crate::await_register(session, id, value) } {
+        Ok(()) => Fail::Suspended,
+        Err(error) => {
+            if let Some(item) = machine.unpark(id) {
+                machine.frames.push(item.frame);
+            }
+            error
+        }
+    }
+}
+
+/// Settle an `async` call's promise with how its body ended. A script error
+/// rejects it. Anything else, such as a budget limit, is not the script's to
+/// catch.
+fn finish_async(
+    session: u32,
+    resolve: u32,
+    reject: u32,
+    result: Result<Value, Fail>,
+) -> Result<(), Fail> {
+    match result {
+        Ok(value) => unsafe { crate::promise_resolve(session, resolve, value) },
+        Err(Fail::Thrown(id)) => unsafe { crate::promise_reject_held(session, reject, id) },
+        Err(Fail::Error(text)) if script_error(&text) => unsafe {
+            crate::promise_reject_text(session, reject, &text)
+        },
+        Err(other) => Err(other),
+    }
+}
+
+fn script_error(text: &str) -> bool {
+    ["TypeError", "RangeError", "ReferenceError", "SyntaxError"]
+        .iter()
+        .any(|name| text.starts_with(&format!("{name}: ")))
+}
+
+/// Continue a call suspended at an `await`, with the value it produced.
+pub fn resume(machine: &mut Machine, session: u32, id: u32, value: Value) -> Result<(), Fail> {
+    let Some(item) = machine.unpark(id) else {
+        return Ok(());
+    };
+    let Some((_, resolve, reject)) = item.frame.promise else {
+        return Ok(());
+    };
+    if machine.frames.is_empty() {
+        machine.budget.steps = 0;
+    }
+    if machine.frames.len() <= 1 {
+        machine.stack_base = stack_address();
+    }
+    let mut frame = item.frame;
+    frame.stack.push(value);
+    machine.frames.push(frame);
+    let index = machine.frames.len() - 1;
+    let result = drive(machine, Source::Fun(item.func), index, session, true, item.ip);
+    if matches!(result, Err(Fail::Suspended)) {
+        return Ok(());
+    }
+    machine.frames.pop();
+    finish_async(session, resolve, reject, result)
 }
 
 const MAX_FRAMES: usize = 1024;
@@ -155,8 +252,9 @@ fn drive(
     index: usize,
     session: u32,
     function_body: bool,
+    start_ip: usize,
 ) -> Result<Value, Fail> {
-    let mut ip = 0usize;
+    let mut ip = start_ip;
     loop {
         // Drop held QuickJS values that no frame still names. The operand
         // stack and bindings are traced, so this is safe between instructions.
@@ -296,6 +394,13 @@ fn drive(
             Op::ToNumeric => numeric_step(machine, index, session, 14, 0.0)?,
             Op::Inc => numeric_step(machine, index, session, 12, 1.0)?,
             Op::Dec => numeric_step(machine, index, session, 13, -1.0)?,
+            Op::Await => {
+                let func = match source {
+                    Source::Fun(func) => func,
+                    Source::Script(_) => return Err(Fail::Unsupported),
+                };
+                return Err(await_step(machine, index, session, func, ip + 1));
+            }
             Op::SetTop => {
                 let value = pop(machine, index)?;
                 match machine.frames[index].stack.last_mut() {

@@ -908,6 +908,46 @@ for (const [code, want] of [
     throw new Error(`completion value ${code}: ${got.status} ${got.body} engine ${engine}, want ${want}`);
   }
 }
+// An `async` function runs here and `await` suspends it. QuickJS's own queue
+// resumes it, so the order of effects is QuickJS's. Each program runs once on
+// QuickJS and once here, and the logs must match.
+run("var alog = [];");
+function asyncLog(code, onQuickJs) {
+  run("alog = [];");
+  const first = finish((onQuickJs ? "var _aq = 0 ?? 0;" : "") + code, wasm.qg_eval);
+  const engine = wasm.qg_last_engine(id);
+  if (first.status === 0) {
+    for (let k = 0; k < 200 && wasm.qg_poll(id) === 0; k++);
+  }
+  // Jobs run while a pending promise is polled, so poll one to run what is left.
+  finish("Promise.resolve(0)", wasm.qg_eval);
+  for (let k = 0; k < 200 && wasm.qg_poll(id) === 0; k++);
+  return { engine, log: run("alog.join(',')") };
+}
+for (const code of [
+  "function cb(v) { alog.push('then ' + v); } async function f() { alog.push('f1'); var x = await 1; alog.push('f2'); return x + 1; } f().then(cb); alog.push('sync');",
+  "async function a() { alog.push('a1'); await 0; alog.push('a2'); await 0; alog.push('a3'); } async function b() { alog.push('b1'); await 0; alog.push('b2'); await 0; alog.push('b3'); } a(); b(); alog.push('sync');",
+  "function cb(v) { alog.push('then ' + v); } async function f() { return Promise.resolve(5); } async function g() { alog.push('g1'); await 0; alog.push('g2'); await 0; alog.push('g3'); await 0; alog.push('g4'); } f().then(cb); g(); alog.push('sync');",
+  "function ok() { alog.push('ok'); } function bad(e) { alog.push('rejected ' + e); } async function f(p) { alog.push('f1'); await p; alog.push('not reached'); } f(Promise.reject('boom')).then(ok, bad); alog.push('sync');",
+  "function bad(e) { alog.push('rejected ' + e); } async function inner() { await 0; var n = 1; n(); } async function outer() { alog.push('o1'); await inner(); alog.push('not reached'); } outer().then(null, bad); alog.push('sync');",
+  "function bad(e) { alog.push('rejected ' + e); } async function f() { await 0; return missing + 1; } f().then(null, bad);",
+  "function cb(v) { alog.push('done ' + v); } async function inner(n) { await 0; return n * 2; } async function outer() { var a = await inner(2); var b = await inner(a); alog.push(a + ',' + b); return b; } outer().then(cb);",
+  "var ot = { then(ok) { alog.push('thenable'); ok(9); } }; async function f() { var x = await ot; alog.push('x=' + x); } f(); alog.push('sync');",
+  "async function f() { var i = 0; var s = 0; while (i < 2000) { s = s + await i; i = i + 1; } alog.push('s=' + s); } f();",
+  "async function f() { var a = 'x' + 1; var o = alog; await 0; var junk = ''; var i = 0; while (i < 3000) { junk = junk + 'abc' + i; i = i + 1; } await 0; alog.push(a + junk.length + (o === alog)); } f(); var aj = ''; var ak = 0; while (ak < 3000) { aj = aj + 'q' + ak; ak = ak + 1; }",
+  "var ao = { async m(x) { alog.push('m1'); await 0; alog.push('m2'); return x; } }; function cb(v) { alog.push('m=' + v); } ao.m(4).then(cb); alog.push('sync');",
+  "function add(a, b) { return a + b; } async function f() { return add(await 1, await 2); } function cb(v) { alog.push('v' + v); } f().then(cb);",
+]) {
+  const want = asyncLog(code, true);
+  const got = asyncLog(code, false);
+  if (want.engine !== 2 || got.engine !== 1 || got.log === "" || got.log !== want.log) {
+    throw new Error(`async ${code.slice(0, 50)}: got ${got.log} on ${got.engine}, want ${want.log}`);
+  }
+}
+// `await` stays an ordinary name outside an `async` function.
+if (run("var await = 3; await + 1") !== "4") {
+  throw new Error("await as a name");
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
     fn fg_bind_closure(ctx: *mut JsContext, name: *const c_char, length: i32, id: i32) -> u64;
+    fn fg_bind_resume(ctx: *mut JsContext, id: i32, rejected: i32) -> u64;
     fn fg_refcount(value: u64) -> i32;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
@@ -209,6 +210,9 @@ struct Session {
     /// The QuickJS function that runs one operator on BigInt or Symbol
     /// operands. Zero until first needed.
     op_fn: u64,
+    /// `(value, onFulfilled, onRejected) => PromiseResolve(value).then(...)`
+    /// over the intrinsics as they were at startup. Zero if it could not be made.
+    await_fn: u64,
 }
 
 struct Slots {
@@ -630,6 +634,204 @@ unsafe fn capture_intrinsics(ctx: *mut JsContext) -> u32 {
     let atom = JS_ValueToAtom(ctx, key);
     JS_FreeValue(ctx, key);
     atom
+}
+
+const AWAIT_SOURCE: &std::ffi::CStr = c"(function () { var P = Promise, resolve = P.resolve, then = P.prototype.then; return function (v, f, g) { return then.call(resolve.call(P, v), f, g); }; })()";
+
+/// The function an `await` calls, built before a script can change `Promise`.
+unsafe fn capture_await(ctx: *mut JsContext) -> u64 {
+    let made = JS_Eval(
+        ctx,
+        AWAIT_SOURCE.as_ptr(),
+        AWAIT_SOURCE.to_bytes().len(),
+        c"await".as_ptr(),
+        0,
+    );
+    if fg_is_exception(made) != 0 {
+        JS_FreeValue(ctx, made);
+        clear_exception(ctx);
+        return 0;
+    }
+    made
+}
+
+/// A new promise for an `async` call: its held id, and the ids of its resolve
+/// and reject functions.
+pub(crate) unsafe fn promise_new(
+    session_id: u32,
+) -> Result<(vm::Value, (u32, u32, u32)), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let mut funcs = [0u64; 2];
+    let promise = JS_NewPromiseCapability(ctx, funcs.as_mut_ptr());
+    if fg_is_exception(promise) != 0 {
+        JS_FreeValue(ctx, promise);
+        return Err(capture_thrown(session, ctx));
+    }
+    let promise_id = hold_js(session, promise);
+    let resolve = hold_js(session, funcs[0]);
+    let reject = hold_js(session, funcs[1]);
+    Ok((vm::Value::Opaque(promise_id), (promise_id, resolve, reject)))
+}
+
+unsafe fn held_function(session: *mut Session, id: u32) -> Option<u64> {
+    let table = &(*session).js_held;
+    let held = table.get(id as usize).copied().unwrap_or(0);
+    if held == 0 {
+        None
+    } else {
+        Some(held)
+    }
+}
+
+unsafe fn call_settler(session: *mut Session, id: u32, arg: u64) -> Result<(), vm::Fail> {
+    let ctx = (*session).ctx;
+    let Some(func) = held_function(session, id) else {
+        JS_FreeValue(ctx, arg);
+        return Ok(());
+    };
+    let mut argv = [arg];
+    let ret = JS_Call(ctx, func, fg_undefined(), 1, argv.as_mut_ptr());
+    JS_FreeValue(ctx, arg);
+    if fg_is_exception(ret) != 0 {
+        JS_FreeValue(ctx, ret);
+        return Err(capture_thrown(session, ctx));
+    }
+    JS_FreeValue(ctx, ret);
+    Ok(())
+}
+
+/// Resolve an `async` call's promise. QuickJS's own resolve function follows a
+/// thenable, as the language says.
+pub(crate) unsafe fn promise_resolve(
+    session_id: u32,
+    resolve: u32,
+    value: vm::Value,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let arg = value_to_js(session, "function", value, None);
+    call_settler(session, resolve, arg)
+}
+
+pub(crate) unsafe fn promise_reject_held(
+    session_id: u32,
+    reject: u32,
+    reason: u32,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let arg = dup_held(session, reason);
+    let arg = if arg == 0 { fg_undefined() } else { arg };
+    call_settler(session, reject, arg)
+}
+
+pub(crate) unsafe fn promise_reject_text(
+    session_id: u32,
+    reject: u32,
+    text: &str,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let thrown = throw_named(ctx, text);
+    JS_FreeValue(ctx, thrown);
+    let error = JS_GetException(ctx);
+    call_settler(session, reject, error)
+}
+
+/// `await value`: wait on it with QuickJS's own promise machinery, then run the
+/// suspended call `id` again from a job.
+pub(crate) unsafe fn await_register(
+    session_id: u32,
+    id: u32,
+    value: vm::Value,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let func = (*session).await_fn;
+    if func == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    let mut args = [
+        value_to_js(session, "function", value, None),
+        fg_bind_resume(ctx, id as i32, 0),
+        fg_bind_resume(ctx, id as i32, 1),
+    ];
+    let ret = JS_Call(ctx, func, fg_undefined(), 3, args.as_mut_ptr());
+    for arg in args {
+        JS_FreeValue(ctx, arg);
+    }
+    if fg_is_exception(ret) != 0 {
+        JS_FreeValue(ctx, ret);
+        return Err(capture_thrown(session, ctx));
+    }
+    JS_FreeValue(ctx, ret);
+    Ok(())
+}
+
+/// A job found the value an `await` was waiting on. `rejected` says it is the
+/// reason of a rejection, which ends the function: this machine has no
+/// `catch`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fg_rust_resume(
+    ctx: *mut JsContext,
+    argc: i32,
+    argv: *mut u64,
+    id: i32,
+    rejected: i32,
+) -> u64 {
+    let session = session_of(ctx);
+    if session.is_null() || id < 0 {
+        return fg_undefined();
+    }
+    let arg = if argc > 0 { *argv } else { fg_undefined() };
+    let session_id = (*session).id;
+    if rejected != 0 {
+        if let Some(reject) = (*session).machine.abandon(id as u32) {
+            let _ = call_settler(session, reject, JS_DupValue(ctx, arg));
+        }
+        release_unbound(session);
+        return fg_undefined();
+    }
+    let value = match js_arg(session, arg, &[]) {
+        Ok(value) => value,
+        Err(()) => {
+            set_error(session, "out of memory");
+            return fg_undefined();
+        }
+    };
+    // A program running on QuickJS may have changed a `let` this call reads.
+    let synced = !(*session).tracked.is_empty();
+    if synced {
+        sync_lexicals_to_rust(session);
+    }
+    let outcome = (*session).machine.resume(session_id, id as u32, value);
+    if synced {
+        sync_lexicals_to_quickjs(session);
+    }
+    match outcome {
+        Ok(()) => {}
+        Err(vm::Fail::Error(text)) => set_error(session, &text),
+        Err(vm::Fail::Unsupported) => {
+            set_error(session, "cannot fall back after a host effect");
+        }
+        Err(vm::Fail::Thrown(_)) | Err(vm::Fail::Suspended) => {}
+    }
+    release_unbound(session);
+    fg_undefined()
 }
 
 unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
@@ -1598,7 +1800,9 @@ unsafe fn rust_call(
             JS_Throw(ctx, exception)
         }
         Err(vm::Fail::Error(text)) => throw_named(ctx, &text),
-        Err(vm::Fail::Unsupported) => fg_throw_type(ctx, c"unsupported".as_ptr()),
+        Err(vm::Fail::Unsupported | vm::Fail::Suspended) => {
+            fg_throw_type(ctx, c"unsupported".as_ptr())
+        }
     }
 }
 
@@ -2430,6 +2634,7 @@ unsafe fn free_js(session: *mut Session) {
     }
     for slot in [
         &mut (*session).op_fn,
+        &mut (*session).await_fn,
         &mut (*session).host_sync,
         &mut (*session).host_print,
         &mut (*session).host_call,
@@ -2482,6 +2687,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
         JS_SetMemoryLimit(rt, memory_limit as usize);
         JS_SetMaxStackSize(rt, STACK_BYTES);
         let to_primitive = capture_intrinsics(ctx);
+        let await_fn = capture_await(ctx);
         let session = Box::new(Session {
             id: 0,
             rt,
@@ -2507,6 +2713,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             tracked: Vec::new(),
             qjs_ran: false,
             op_fn: 0,
+            await_fn,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);

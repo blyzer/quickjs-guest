@@ -1,6 +1,6 @@
 # Promises on the Rust machine: design proposal
 
-Status: proposal. Nothing here is built. It needs a decision before work starts.
+Status: option A is approved and built (first-version scope). This note records the design.
 
 ## What exists now
 

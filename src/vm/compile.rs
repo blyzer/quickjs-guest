@@ -87,6 +87,9 @@ pub enum Op {
     InitSet(u16),
     /// Turn the value on the stack into a property-key string.
     ToKey,
+    /// Suspend an `async` function on the popped value. The result of the
+    /// `await` is pushed when it resumes.
+    Await,
     /// Pop a value and put it in place of the one now on top: the completion
     /// value of a script, which each value-producing statement replaces.
     SetTop,
@@ -113,6 +116,8 @@ pub struct Function {
     pub slots: Vec<Binding>,
     /// The text `toString()` shows. Empty when there is none.
     pub source: String,
+    /// An `async` function: a call returns a promise, and `await` suspends.
+    pub is_async: bool,
     /// Whether each box of this call is a `const`. Boxes are created per call.
     pub boxes: Vec<bool>,
     /// Nested functions this one makes, with the boxes each captures.
@@ -441,6 +446,10 @@ impl<'a> Compiler<'a> {
                 self.expression(inner)?;
                 self.code.push(Op::Neg);
             }
+            Expr::Await(inner) => {
+                self.expression(inner)?;
+                self.code.push(Op::Await);
+            }
             Expr::Not(inner) => {
                 self.expression(inner)?;
                 self.code.push(Op::Not);
@@ -537,15 +546,17 @@ impl<'a> Compiler<'a> {
                             params,
                             body,
                             source,
+                            is_async,
                         } => {
-                            let id = self.literal_function(name, params, body, source)?;
+                            let id =
+                                self.literal_function(name, params, body, source, *is_async)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitProp(key));
                         }
                         Prop::Get { name, body, source } => {
                             let id =
-                                self.literal_function(&format!("get {name}"), &[], body, source)?;
+                                self.literal_function(&format!("get {name}"), &[], body, source, false)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitGet(key));
@@ -561,6 +572,7 @@ impl<'a> Compiler<'a> {
                                 std::slice::from_ref(param),
                                 body,
                                 source,
+                                false,
                             )?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
@@ -670,9 +682,10 @@ impl<'a> Compiler<'a> {
                 params,
                 body,
                 source,
+                is_async,
             } = stmt
             {
-                self.install_function(name, params, body, source)?;
+                self.install_function(name, params, body, source, *is_async)?;
             }
         }
         Ok(())
@@ -684,12 +697,14 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<(), Fail> {
         if self.in_function {
-            return self.install_nested(name, params, body, source);
+            return self.install_nested(name, params, body, source, is_async);
         }
         let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         let slot = self.ensure_var(name)?;
         self.emit_const(Value::Fun(id));
         self.emit_store_slot(slot);
@@ -706,6 +721,7 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<(), Fail> {
         let mut locals = params.to_vec();
         bind_locals(body, &mut locals);
@@ -737,6 +753,7 @@ impl<'a> Compiler<'a> {
         }
         let id = self.build_function(name, params, body, &needed)?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         let slot = self.ensure_var(name)?;
         if env.is_empty() {
             self.emit_const(Value::Fun(id));
@@ -763,12 +780,14 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<u16, Fail> {
         if self.in_function || self.loops > 0 {
             return Err(Fail::Unsupported);
         }
         let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         Ok(id)
     }
 
@@ -1162,7 +1181,7 @@ fn free_expr(expr: &Expr, locals: &[String], lexical: &[String], out: &mut Vec<S
     match expr {
         Expr::Ident(name) | Expr::Update { name, .. } => note_free(name, locals, lexical, out),
         Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undef => {}
-        Expr::Neg(inner) | Expr::Not(inner) | Expr::Void(inner) => {
+        Expr::Neg(inner) | Expr::Not(inner) | Expr::Void(inner) | Expr::Await(inner) => {
             free_expr(inner, locals, lexical, out)
         }
         Expr::Binary(_, left, right) => {
@@ -1317,6 +1336,7 @@ fn compile_function(
         names: compiler.names,
         slots: compiler.slots,
         source: String::new(),
+        is_async: false,
         boxes: compiler.box_consts,
         closures: compiler.closures,
     })

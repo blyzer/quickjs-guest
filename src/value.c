@@ -30,6 +30,7 @@ int fg_to_float64(JSContext *ctx, double *out, JSValue v) { return JS_ToFloat64(
 
 extern JSValue fg_rust_fun(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic);
 extern JSValue fg_rust_closure(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int id);
+extern JSValue fg_rust_resume(JSContext *ctx, int argc, JSValue *argv, int id, int rejected);
 
 /* QuickJS keeps a C function's magic in 16 bits, so a closure's id travels in
  * the function's data instead. */
@@ -63,6 +64,28 @@ JSValue fg_bind_closure(JSContext *ctx, const char *name, int length, int id) {
         return fun;
     }
     JS_DefinePropertyValueStr(ctx, fun, "name", JS_NewString(ctx, name), JS_PROP_CONFIGURABLE);
+    return fun;
+}
+
+/* The reactions an `await` registers: they carry the suspended call's id. */
+static JSValue resume_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+                           int magic, JSValue *data) {
+    int32_t id = 0, rejected = 0;
+    (void)this_val;
+    (void)magic;
+    if (JS_ToInt32(ctx, &id, data[0]) || JS_ToInt32(ctx, &rejected, data[1])) {
+        return JS_EXCEPTION;
+    }
+    return fg_rust_resume(ctx, argc, (JSValue *)argv, (int)id, (int)rejected);
+}
+
+JSValue fg_bind_resume(JSContext *ctx, int id, int rejected) {
+    JSValue data[2];
+    data[0] = JS_NewInt32(ctx, id);
+    data[1] = JS_NewInt32(ctx, rejected);
+    JSValue fun = JS_NewCFunctionData(ctx, resume_call, 1, 0, 2, data);
+    JS_FreeValue(ctx, data[0]);
+    JS_FreeValue(ctx, data[1]);
     return fun;
 }
 

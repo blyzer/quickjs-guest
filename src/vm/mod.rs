@@ -8,7 +8,7 @@ mod value;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use value::{Binding, Cell, Frame, Kind};
+use value::{Binding, Cell, Coroutine, Frame, Kind};
 pub use value::{HostFn, Value};
 
 static EVALS: AtomicU32 = AtomicU32::new(0);
@@ -32,6 +32,9 @@ pub enum Fail {
     Error(String),
     /// A QuickJS exception kept in the held-value table.
     Thrown(u32),
+    /// An `async` call parked at an `await`. Only the call that suspended sees
+    /// it, and its frame is already saved.
+    Suspended,
 }
 
 pub struct Budget {
@@ -72,6 +75,9 @@ pub struct Machine {
     bindings: Vec<Binding>,
     functions: Vec<compile::Function>,
     frames: Vec<Frame>,
+    /// `async` calls waiting on an `await`, by id. A free entry is `None`.
+    coroutines: Vec<Option<Coroutine>>,
+    free_coroutines: Vec<u32>,
     live_consts: Vec<Value>,
     cells: Vec<Cell>,
     /// Script `let` and `const` names that later evaluations still resolve.
@@ -97,6 +103,8 @@ impl Machine {
             bindings: Vec::new(),
             functions: Vec::new(),
             frames: Vec::new(),
+            coroutines: Vec::new(),
+            free_coroutines: Vec::new(),
             live_consts: Vec::new(),
             cells: Vec::new(),
             lexicals: Vec::new(),
@@ -151,7 +159,7 @@ impl Machine {
         };
         let stmts = match parse::parse(text) {
             Ok(stmts) => stmts,
-            Err(Fail::Unsupported) => return EvalResult::Unsupported,
+            Err(Fail::Unsupported | Fail::Suspended) => return EvalResult::Unsupported,
             Err(Fail::Error(text)) => return EvalResult::Error(text),
             Err(Fail::Thrown(id)) => {
                 return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
@@ -183,7 +191,7 @@ impl Machine {
             Err(error) => {
                 self.functions.truncate(mark);
                 return match error {
-                    Fail::Unsupported => EvalResult::Unsupported,
+                    Fail::Unsupported | Fail::Suspended => EvalResult::Unsupported,
                     Fail::Error(text) => EvalResult::Error(text),
                     Fail::Thrown(id) => {
                         EvalResult::Error(unsafe { crate::describe_thrown(session, id) })
@@ -211,6 +219,11 @@ impl Machine {
                 self.cells.clone_from(&saved_cells);
                 self.rollback.clear();
                 return EvalResult::Unsupported;
+            }
+            Err(Fail::Suspended) => {
+                self.rollback.clear();
+                self.keep_vars(executed.bindings);
+                return EvalResult::Error("a script cannot wait here".to_string());
             }
             Err(Fail::Error(text)) => {
                 self.rollback.clear();
@@ -334,7 +347,7 @@ impl Machine {
         for binding in &self.bindings {
             roots.push(binding.value);
         }
-        for frame in &self.frames {
+        for frame in self.all_frames() {
             roots.push(frame.this);
             roots.extend_from_slice(&frame.stack);
             for binding in &frame.bindings {
@@ -361,7 +374,10 @@ impl Machine {
                 ids.push(id);
             }
         }
-        for frame in &self.frames {
+        for frame in self.all_frames() {
+            if let Some((promise, resolve, reject)) = frame.promise {
+                ids.extend([promise, resolve, reject]);
+            }
             if let Value::Opaque(id) = frame.this {
                 ids.push(id);
             }
@@ -511,7 +527,7 @@ impl Machine {
         values.extend_from_slice(&self.live_consts);
         values.extend_from_slice(&self.rollback);
         let mut boxes: Vec<u32> = extra_boxes.to_vec();
-        for frame in &self.frames {
+        for frame in self.all_frames() {
             values.push(frame.this);
             values.extend_from_slice(&frame.stack);
             values.extend(frame.bindings.iter().map(|binding| binding.value));
@@ -576,6 +592,42 @@ impl Machine {
     }
 
     /// Whether enough boxes and closures were made to be worth a collection.
+    /// Every frame that holds values: the running ones and the suspended ones.
+    fn all_frames(&self) -> impl Iterator<Item = &Frame> {
+        self.frames
+            .iter()
+            .chain(self.coroutines.iter().flatten().map(|item| &item.frame))
+    }
+
+    /// Save a frame that is waiting on an `await`.
+    pub fn park(&mut self, frame: Frame, ip: usize, func: u16) -> u32 {
+        let item = Some(Coroutine { frame, ip, func });
+        if let Some(id) = self.free_coroutines.pop() {
+            self.coroutines[id as usize] = item;
+            return id;
+        }
+        self.coroutines.push(item);
+        (self.coroutines.len() - 1) as u32
+    }
+
+    pub fn unpark(&mut self, id: u32) -> Option<Coroutine> {
+        let item = self.coroutines.get_mut(id as usize)?.take()?;
+        self.free_coroutines.push(id);
+        Some(item)
+    }
+
+    /// The reject function of a suspended call, which is dropped. A rejected
+    /// `await` has no `catch` to run here, so it ends the function.
+    pub fn abandon(&mut self, id: u32) -> Option<u32> {
+        let item = self.unpark(id)?;
+        item.frame.promise.map(|(_, _, reject)| reject)
+    }
+
+    /// Continue a suspended call with the value its `await` produced.
+    pub fn resume(&mut self, session: u32, id: u32, value: Value) -> Result<(), Fail> {
+        interp::resume(self, session, id, value)
+    }
+
     pub fn collection_due(&self) -> bool {
         self.allocs > self.box_limit
     }
