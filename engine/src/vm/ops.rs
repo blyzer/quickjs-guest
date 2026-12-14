@@ -168,7 +168,12 @@ impl Vm {
 
     /// An atom is an array index when its text is a canonical one.
     pub fn key_of_atom(&self, a: crate::atom::Atom) -> Key {
-        match array_index(&self.heap.atom_chars(a).to_units()) {
+        let c = self.heap.atom_chars(a);
+        // Almost every name starts with a non-digit: answer without copying it.
+        if c.is_empty() || !(b'0' as u16..=b'9' as u16).contains(&c.unit(0)) || c.len() > 10 {
+            return Key::Atom(a);
+        }
+        match array_index(&c.to_units()) {
             Some(i) => Key::Index(i),
             None => Key::Atom(a),
         }

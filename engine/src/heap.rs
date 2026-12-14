@@ -461,6 +461,30 @@ impl Heap {
         self.shapes.get(h).unwrap_or_else(|| panic!("stale shape handle {h:?}"))
     }
 
+    /// Slot index and flags of an own property: one hash lookup.
+    #[inline]
+    pub fn find_own(&self, h: Handle<Obj>, a: Atom) -> Option<(usize, PropFlags)> {
+        let o = self.obj(h);
+        let sh = self.shape(o.shape);
+        sh.find(a).map(|i| (i, sh.keys[i].1))
+    }
+
+    #[inline]
+    pub fn slot(&self, h: Handle<Obj>, idx: usize) -> Value {
+        self.obj(h).slots[idx]
+    }
+
+    #[inline]
+    pub fn set_slot(&mut self, h: Handle<Obj>, idx: usize, v: Value) {
+        self.objs.get_mut(h).expect("live").slots[idx] = v;
+    }
+
+    /// True when the object has no own properties at all.
+    #[inline]
+    pub fn has_no_own(&self, h: Handle<Obj>) -> bool {
+        self.shape(self.obj(h).shape).keys.is_empty()
+    }
+
     pub fn get_own(&self, h: Handle<Obj>, a: Atom) -> Option<(Value, PropFlags)> {
         let o = self.obj(h);
         let sh = self.shape(o.shape);
@@ -482,12 +506,11 @@ impl Heap {
 
     pub fn set(&mut self, h: Handle<Obj>, a: Atom, v: Value) -> Result<SetResult, Trap> {
         self.budget.charge(1)?;
-        if let Some((_, flags)) = self.get_own(h, a) {
+        if let Some((idx, flags)) = self.find_own(h, a) {
             if !flags.writable() {
                 return Ok(SetResult::ReadOnly);
             }
-            let idx = self.shape(self.obj(h).shape).find(a).expect("own key");
-            self.objs.get_mut(h).expect("live").slots[idx] = v;
+            self.set_slot(h, idx, v);
             return Ok(SetResult::Done);
         }
         let mut cur = self.obj(h).proto;

@@ -234,12 +234,20 @@ impl Vm {
 
     /// A global binding: `Ok(None)` when there is none.
     fn global_get(&mut self, a: Atom) -> R<Option<Value>> {
-        if let Some((v, _)) = self.heap.get_own(self.global_lex, a) {
-            if v.is_empty() {
-                let n = self.heap.atom_chars(a).to_rust_string();
-                return Err(self.reference_error(&format!("{n} is not initialized")));
+        if !self.heap.has_no_own(self.global_lex) {
+            if let Some((v, _)) = self.heap.get_own(self.global_lex, a) {
+                if v.is_empty() {
+                    let n = self.heap.atom_chars(a).to_rust_string();
+                    return Err(self.reference_error(&format!("{n} is not initialized")));
+                }
+                return Ok(Some(v));
             }
-            return Ok(Some(v));
+        }
+        // The common case: a data property of the global object itself.
+        if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
+            if !flags.accessor() {
+                return Ok(Some(self.heap.slot(self.global, idx)));
+            }
         }
         let key = self.key_of_atom(a);
         let g = self.global;
@@ -250,16 +258,25 @@ impl Vm {
     }
 
     fn global_set(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
-        if let Some((old, flags)) = self.heap.get_own(self.global_lex, a) {
-            if old.is_empty() {
-                let n = self.heap.atom_chars(a).to_rust_string();
-                return Err(self.reference_error(&format!("{n} is not initialized")));
+        if !self.heap.has_no_own(self.global_lex) {
+            if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
+                if self.heap.slot(self.global_lex, idx).is_empty() {
+                    let n = self.heap.atom_chars(a).to_rust_string();
+                    return Err(self.reference_error(&format!("{n} is not initialized")));
+                }
+                if !flags.writable() {
+                    return Err(self.type_error("Assignment to constant variable."));
+                }
+                self.heap.set_slot(self.global_lex, idx, v);
+                return Ok(());
             }
-            if !flags.writable() {
-                return Err(self.type_error("Assignment to constant variable."));
+        }
+        // The common case: overwrite a writable data property of the global object.
+        if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
+            if flags.writable() && !flags.accessor() {
+                self.heap.set_slot(self.global, idx, v);
+                return Ok(());
             }
-            self.heap.set(self.global_lex, a, v)?;
-            return Ok(());
         }
         let key = self.key_of_atom(a);
         let g = self.global;
