@@ -689,6 +689,39 @@ const redeclVar = finish("var redeclA = 2", wasm.qg_eval);
 if (redeclLet.status !== 2 || !redeclLet.body.includes("SyntaxError") || redeclVar.status !== 2 || !redeclVar.body.includes("SyntaxError")) {
   throw new Error(`redeclare quickjs let ${redeclLet.status} ${redeclLet.body} / ${redeclVar.status} ${redeclVar.body}`);
 }
+// Functions made inside a call share the call's let and const, and each call of
+// the maker gets its own.
+const closureCases = [
+  ["function mkCount(i) { let n = i; function next() { n = n + 1; return n; } return next; } var c1 = mkCount(10); var c2 = mkCount(0); c1(); c1(); c2() + c1()", "14"],
+  ["function pairC() { let v = 0; function inc() { v = v + 1; return v; } function get() { return v; } inc(); inc(); return get(); } pairC()", "2"],
+  ["function constC() { const k = 4; function twice() { return k * 2; } return twice() + twice(); } constC()", "16"],
+  ["function writeConst() { const k = 4; function bad() { k = 5; } bad(); } writeConst()", "TypeError"],
+  ["function nestedC() { let a = 1; function mid() { function deep() { a = a + 10; return a; } return deep(); } return mid() + mid(); } nestedC()", "32"],
+  ["function selfRec() { let f = 0; function fact(n) { if (n < 2) { return 1; } return n * fact(n - 1); } return fact(5); } selfRec()", "120"],
+  ["function mutual() { function ping(n) { if (n === 0) { return 0; } return pong(n - 1); } function pong(n) { if (n === 0) { return 1; } return ping(n - 1); } return ping(4); } mutual()", "0"],
+  ["function passArg(p) { let a = p; function g() { return a + p; } return g(); } passArg(3)", "6", false],
+  ["function tdz() { function g() { return late; } let late = 3; return g(); } tdz()", "3"],
+];
+for (const [code, want, onRust = true] of closureCases) {
+  const got = finish(code, wasm.qg_eval);
+  if (want === "TypeError") {
+    if (got.status !== 2 || !got.body.includes("TypeError")) {
+      throw new Error(`closure ${code}: ${got.status} ${got.body}`);
+    }
+    continue;
+  }
+  const engine = wasm.qg_last_engine(id);
+  if (got.status !== 1 || got.body !== want || (onRust && engine !== 1)) {
+    throw new Error(`closure ${code}: ${got.status} ${got.body} engine ${engine}, want ${want}`);
+  }
+}
+// A closure kept across many calls survives collection of the garbage it made.
+finish("function mkKeep(i) { let n = i; function next() { n = n + 1; return n; } return next; } var keepC = mkKeep(100)", wasm.qg_eval);
+finish("var churn = 0; for (let j = 0; j < 3000; j++) { var g = mkKeep(j); churn = g(); }", wasm.qg_eval);
+const keptRes = finish("keepC() + keepC()", wasm.qg_eval);
+if (keptRes.status !== 1 || keptRes.body !== "203") {
+  throw new Error(`kept closure ${keptRes.status} ${keptRes.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

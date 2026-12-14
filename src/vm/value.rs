@@ -13,6 +13,9 @@ pub enum Value {
     Num(f64),
     Str(u32),
     Fun(u16),
+    /// A function made inside a call, with the boxes it captured. The id is
+    /// an index in the machine's closure table.
+    Closure(u32),
     Host(HostFn),
     /// A QuickJS value the Rust machine does not inspect. The id is an index
     /// in the session's held-value table.
@@ -78,6 +81,11 @@ pub struct Frame {
     pub bindings: Vec<Binding>,
     /// The receiver as the caller passed it. `Op::This` coerces it.
     pub this: Value,
+    /// Boxes for this call's `let`, `const` and function names that a nested
+    /// function captures. Indexed as the function's `boxes` list.
+    pub boxes: Vec<u32>,
+    /// The boxes a closure captured from its enclosing call.
+    pub env: Vec<u32>,
 }
 
 pub enum Rendered {
@@ -158,7 +166,7 @@ pub fn display(heap: &Heap, value: Value) -> Result<String, ()> {
         Value::Bool(value) => Ok(if value { "true" } else { "false" }.to_string()),
         Value::Null => Ok("null".to_string()),
         Value::Undef => Ok("undefined".to_string()),
-        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => Err(()),
+        Value::Fun(_) | Value::Closure(_) | Value::Host(_) | Value::Opaque(_) => Err(()),
         Value::Num(number) => {
             if number.is_nan() {
                 return Ok("NaN".to_string());
@@ -192,7 +200,7 @@ pub fn render(heap: &Heap, value: Value) -> Rendered {
             JsonNumber::Unsupported => Rendered::Unsupported,
         },
         Value::Str(id) => Rendered::Json(json_string(heap.text(id))),
-        Value::Fun(_) | Value::Host(_) => Rendered::Undefined,
+        Value::Fun(_) | Value::Closure(_) | Value::Host(_) => Rendered::Undefined,
         Value::Opaque(_) => Rendered::Unsupported,
     }
 }
@@ -258,7 +266,7 @@ pub fn truthy(heap: &Heap, value: Value) -> bool {
         Value::Bool(value) => value,
         Value::Num(number) => number != 0.0 && !number.is_nan(),
         Value::Str(id) => !heap.text(id).is_empty(),
-        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => true,
+        Value::Fun(_) | Value::Closure(_) | Value::Host(_) | Value::Opaque(_) => true,
     }
 }
 
@@ -275,7 +283,7 @@ pub fn to_number(heap: &Heap, value: Value) -> f64 {
         Value::Null => 0.0,
         Value::Undef => f64::NAN,
         Value::Str(id) => to_number_string(heap.text(id)),
-        Value::Fun(_) | Value::Host(_) | Value::Opaque(_) => f64::NAN,
+        Value::Fun(_) | Value::Closure(_) | Value::Host(_) | Value::Opaque(_) => f64::NAN,
     }
 }
 
@@ -374,6 +382,7 @@ pub fn strict_equal(heap: &Heap, left: Value, right: Value) -> bool {
         (Value::Num(a), Value::Num(b)) => a == b,
         (Value::Str(a), Value::Str(b)) => heap.text(a) == heap.text(b),
         (Value::Fun(a), Value::Fun(b)) => a == b,
+        (Value::Closure(a), Value::Closure(b)) => a == b,
         (Value::Host(a), Value::Host(b)) => a == b,
         (Value::Opaque(a), Value::Opaque(b)) => a == b,
         _ => false,

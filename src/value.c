@@ -29,6 +29,30 @@ JSValue fg_bool(JSContext *ctx, int v) { return JS_NewBool(ctx, v); }
 int fg_to_float64(JSContext *ctx, double *out, JSValue v) { return JS_ToFloat64(ctx, out, v); }
 
 extern JSValue fg_rust_fun(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic);
+extern JSValue fg_rust_closure(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int id);
+
+/* QuickJS keeps a C function's magic in 16 bits, so a closure's id travels in
+ * the function's data instead. */
+static JSValue closure_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+                            int magic, JSValue *data) {
+    int32_t id = 0;
+    (void)magic;
+    if (JS_ToInt32(ctx, &id, data[0])) {
+        return JS_EXCEPTION;
+    }
+    return fg_rust_closure(ctx, this_val, argc, (JSValue *)argv, (int)id);
+}
+
+JSValue fg_bind_closure(JSContext *ctx, const char *name, int length, int id) {
+    JSValue data = JS_NewInt32(ctx, id);
+    JSValue fun = JS_NewCFunctionData(ctx, closure_call, length, 0, 1, &data);
+    JS_FreeValue(ctx, data);
+    if (JS_IsException(fun)) {
+        return fun;
+    }
+    JS_DefinePropertyValueStr(ctx, fun, "name", JS_NewString(ctx, name), JS_PROP_CONFIGURABLE);
+    return fun;
+}
 
 JSValue fg_bind_rust_fun(JSContext *ctx, const char *name, int length, int magic) {
     return JS_NewCFunctionMagic(ctx, fg_rust_fun, name, length, JS_CFUNC_generic_magic, magic);

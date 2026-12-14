@@ -53,6 +53,7 @@ unsafe extern "C" {
     fn fg_to_float64(ctx: *mut JsContext, out: *mut f64, value: u64) -> i32;
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
+    fn fg_bind_closure(ctx: *mut JsContext, name: *const c_char, length: i32, id: i32) -> u64;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
     fn fg_is_date(value: u64) -> i32;
@@ -389,6 +390,29 @@ pub(crate) enum JsPrim {
     Bool(bool),
     Num(f64),
     Str(String),
+}
+
+/// A JavaScript function for a closure. Each call makes one; the closure is
+/// pinned because QuickJS may keep the function past the call.
+unsafe fn closure_js(session: *mut Session, id: u32) -> u64 {
+    let ctx = (*session).ctx;
+    let Some(func) = (*session).machine.closure_function(id) else {
+        return fg_undefined();
+    };
+    (*session).machine.pin_closure(id);
+    let (name, length) = {
+        let machine = &(*session).machine;
+        (
+            machine.function_name(func).unwrap_or("function").to_string(),
+            machine.function_len(func).unwrap_or(0),
+        )
+    };
+    let c_name = CString::new(name).unwrap_or_else(|_| c"function".into());
+    let fun = fg_bind_closure(ctx, c_name.as_ptr(), length, id as i32);
+    if let Some(text) = (*session).machine.function_source(func) {
+        fg_define_source(ctx, fun, text.as_ptr() as *const c_char, text.len());
+    }
+    fun
 }
 
 /// `ToPrimitive` of a function made on this machine: its `toString` runs in
@@ -925,6 +949,9 @@ unsafe fn value_to_js(
     if let vm::Value::Fun(id) = value {
         return cached_fun(session, id, name);
     }
+    if let vm::Value::Closure(id) = value {
+        return closure_js(session, id);
+    }
     if let vm::Value::Opaque(id) = value {
         let held = {
             let table = &(*session).js_held;
@@ -1308,8 +1335,31 @@ pub unsafe extern "C" fn fg_rust_fun(
     argv: *mut u64,
     magic: i32,
 ) -> u64 {
+    rust_call(ctx, this, argc, argv, magic, false)
+}
+
+/// A closure's JavaScript function, called with the closure's id.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fg_rust_closure(
+    ctx: *mut JsContext,
+    this: u64,
+    argc: i32,
+    argv: *mut u64,
+    id: i32,
+) -> u64 {
+    rust_call(ctx, this, argc, argv, id, true)
+}
+
+unsafe fn rust_call(
+    ctx: *mut JsContext,
+    this: u64,
+    argc: i32,
+    argv: *mut u64,
+    target: i32,
+    closure: bool,
+) -> u64 {
     let session = session_of(ctx);
-    if session.is_null() || magic < 0 {
+    if session.is_null() || target < 0 {
         return fg_throw_type(ctx, c"function is gone".as_ptr());
     }
     let mut args = Vec::new();
@@ -1340,9 +1390,15 @@ pub unsafe extern "C" fn fg_rust_fun(
     if synced {
         sync_lexicals_to_rust(session);
     }
-    let outcome = (*session)
-        .machine
-        .call_fun((*session).id, magic as u16, receiver, &args);
+    let outcome = if closure {
+        (*session)
+            .machine
+            .call_closure((*session).id, target as u32, receiver, &args)
+    } else {
+        (*session)
+            .machine
+            .call_fun((*session).id, target as u16, receiver, &args)
+    };
     if synced {
         sync_lexicals_to_quickjs(session);
     }
@@ -1401,7 +1457,8 @@ unsafe fn vm_to_js(ctx: *mut JsContext, value: vm::Value, text: Option<&str>) ->
         vm::Value::Bool(value) => fg_bool(ctx, i32::from(value)),
         vm::Value::Num(value) => fg_float64(ctx, value),
         vm::Value::Fun(id) => fg_bind_rust_fun(ctx, c"function".as_ptr(), 0, id as i32),
-        vm::Value::Host(_) | vm::Value::Opaque(_) => fg_undefined(),
+        // value_to_js makes closures, since they need the session.
+        vm::Value::Closure(_) | vm::Value::Host(_) | vm::Value::Opaque(_) => fg_undefined(),
         vm::Value::Str(_) => {
             let bytes = text.unwrap_or("");
             JS_NewStringLen(ctx, bytes.as_ptr() as *const c_char, bytes.len())

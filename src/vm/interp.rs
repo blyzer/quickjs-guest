@@ -4,7 +4,7 @@
 //! unsupported operation is an error: the program is not started again on
 //! QuickJS. Function calls use the session function store.
 
-use super::compile::{Compiled, Op};
+use super::compile::{Compiled, EnvSrc, Op};
 use super::value::{
     display, relate, strict_equal, to_number, to_number_string, truthy, Frame, HostFn, Kind, RelOp,
     Value,
@@ -25,6 +25,8 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
         stack: Vec::new(),
         bindings: program.slots.clone(),
         this: Value::Undef,
+        boxes: Vec::new(),
+        env: Vec::new(),
     });
     let index = machine.frames.len() - 1;
     let value = drive(machine, Source::Script(program), index, session, false);
@@ -56,6 +58,32 @@ fn invoke(
     this: Value,
     args: &[Value],
 ) -> Result<Value, Fail> {
+    invoke_with(machine, session, id, Vec::new(), this, args)
+}
+
+/// Call a function made by a `MakeClosure`, over the boxes it captured.
+pub fn call_closure_id(
+    machine: &mut Machine,
+    session: u32,
+    closure: u32,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Fail> {
+    let Some(func) = machine.closure_function(closure) else {
+        return Err(Fail::Error("TypeError: function is gone".to_string()));
+    };
+    let env = machine.closure_env(closure);
+    invoke_with(machine, session, func, env, this, args)
+}
+
+fn invoke_with(
+    machine: &mut Machine,
+    session: u32,
+    id: u16,
+    env: Vec<u32>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Fail> {
     let Some(func) = machine.functions.get(id as usize) else {
         return Err(Fail::Unsupported);
     };
@@ -66,6 +94,7 @@ fn invoke(
     }
     let param_slots = func.param_slots.clone();
     let mut bindings = func.slots.clone();
+    let box_consts = func.boxes.clone();
     for (index, arg) in args.iter().enumerate().take(param_slots.len()) {
         let slot = param_slots[index];
         if let Some(binding) = bindings.get_mut(slot) {
@@ -73,10 +102,21 @@ fn invoke(
             binding.init = true;
         }
     }
+    if machine.collection_due() {
+        let mut values = args.to_vec();
+        values.push(this);
+        machine.collect(&values, &env);
+    }
+    let boxes: Vec<u32> = box_consts
+        .iter()
+        .map(|constant| machine.new_box(*constant))
+        .collect();
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings,
         this,
+        boxes,
+        env,
     });
     let index = machine.frames.len() - 1;
     let value = drive(machine, Source::Fun(id), index, session, true);
@@ -337,6 +377,47 @@ fn drive(
                 let base = pop(machine, index)?;
                 unsafe { crate::define_own(session, base, &name, value) }?;
             }
+            Op::LoadBox(slot) => {
+                let id = frame_box(machine, index, slot, false)?;
+                let value = read_box(machine, id)?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::StoreBox(slot) => {
+                let id = frame_box(machine, index, slot, false)?;
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                write_box(machine, id, value)?;
+            }
+            Op::LoadEnv(slot) => {
+                let id = frame_box(machine, index, slot, true)?;
+                let value = read_box(machine, id)?;
+                machine.frames[index].stack.push(value);
+            }
+            Op::StoreEnv(slot) => {
+                let id = frame_box(machine, index, slot, true)?;
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                write_box(machine, id, value)?;
+            }
+            Op::MakeClosure(spec) => {
+                let Source::Fun(fid) = source else {
+                    return Err(oom());
+                };
+                let closure = machine
+                    .functions
+                    .get(fid as usize)
+                    .and_then(|func| func.closures.get(spec as usize))
+                    .cloned()
+                    .ok_or_else(oom)?;
+                let mut env = Vec::with_capacity(closure.env.len());
+                for source_of in &closure.env {
+                    let id = match *source_of {
+                        EnvSrc::Box(slot) => frame_box(machine, index, slot, false)?,
+                        EnvSrc::Env(slot) => frame_box(machine, index, slot, true)?,
+                    };
+                    env.push(id);
+                }
+                let closure = machine.new_closure(closure.func, env);
+                machine.frames[index].stack.push(Value::Closure(closure));
+            }
             Op::LoadCell(id) => {
                 let cell = *machine.cells.get(id as usize).ok_or_else(oom)?;
                 if !cell.init {
@@ -503,6 +584,7 @@ fn dispatch(
 ) -> Result<Value, Fail> {
     match callee {
         Value::Fun(id) => invoke(machine, session, id, this.unwrap_or(Value::Undef), args),
+        Value::Closure(id) => call_closure_id(machine, session, id, this.unwrap_or(Value::Undef), args),
         Value::Host(HostFn::Sync) => host_sync(machine, session, args),
         Value::Host(HostFn::Print) => host_print(machine, session, args),
         Value::Host(HostFn::Call) => host_call(machine, session, args),
@@ -624,7 +706,10 @@ fn loose_equal(
                     right = value;
                 }
             }
-            (Value::Fun(_), _) | (_, Value::Fun(_)) | (Value::Host(_), _) | (_, Value::Host(_)) => {
+            (Value::Fun(_) | Value::Closure(_), _)
+            | (_, Value::Fun(_) | Value::Closure(_))
+            | (Value::Host(_), _)
+            | (_, Value::Host(_)) => {
                 return Err(Fail::Unsupported);
             }
             _ => return Ok(false),
@@ -675,8 +760,37 @@ fn arg_text(machine: &Machine, value: Option<Value>) -> Result<String, Fail> {
 
 /// A value whose `+` or comparison runs `ToPrimitive`: an object, or a function
 /// whose `toString` is its source text.
+/// The box a frame names: one of its own (`env` false) or one it captured.
+fn frame_box(machine: &Machine, index: usize, at: u16, env: bool) -> Result<u32, Fail> {
+    let frame = &machine.frames[index];
+    let list = if env { &frame.env } else { &frame.boxes };
+    list.get(at as usize).copied().ok_or_else(oom)
+}
+
+fn read_box(machine: &mut Machine, id: u32) -> Result<Value, Fail> {
+    let cell = machine.box_cell(id).ok_or_else(oom)?;
+    if !cell.init {
+        return Err(Fail::Error(
+            "ReferenceError: Cannot access lexical binding before initialization".to_string(),
+        ));
+    }
+    Ok(cell.value.unwrap_or(Value::Undef))
+}
+
+fn write_box(machine: &mut Machine, id: u32, value: Value) -> Result<(), Fail> {
+    let cell = machine.box_cell(id).ok_or_else(oom)?;
+    if cell.constant && cell.init {
+        return Err(Fail::Error(
+            "TypeError: Assignment to constant variable.".to_string(),
+        ));
+    }
+    cell.value = Some(value);
+    cell.init = true;
+    Ok(())
+}
+
 fn converts(value: Value) -> bool {
-    matches!(value, Value::Opaque(_) | Value::Fun(_))
+    matches!(value, Value::Opaque(_) | Value::Fun(_) | Value::Closure(_))
 }
 
 fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
@@ -721,7 +835,7 @@ fn primitive(
 ) -> Result<crate::JsPrim, Fail> {
     match value {
         Value::Opaque(id) => unsafe { crate::to_primitive(session, id, hint) },
-        Value::Fun(_) => unsafe { crate::fun_primitive(session, value, hint) },
+        Value::Fun(_) | Value::Closure(_) => unsafe { crate::fun_primitive(session, value, hint) },
         Value::Undef => Ok(crate::JsPrim::Undef),
         Value::Null => Ok(crate::JsPrim::Null),
         Value::Bool(bit) => Ok(crate::JsPrim::Bool(bit)),
@@ -740,7 +854,7 @@ fn property_key(machine: &mut Machine, session: u32, value: Value) -> Result<Str
             machine.budget.effects = true;
             prim
         }
-        Value::Fun(_) | Value::Host(_) => return Err(Fail::Unsupported),
+        Value::Fun(_) | Value::Closure(_) | Value::Host(_) => return Err(Fail::Unsupported),
         _ => primitive(machine, session, value, 2)?,
     };
     Ok(prim_text(session, &prim))
@@ -975,7 +1089,7 @@ fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -
         binding.dirty = true;
         return Ok(());
     }
-    if matches!(value, Value::Host(_) | Value::Fun(_)) {
+    if matches!(value, Value::Host(_) | Value::Fun(_) | Value::Closure(_)) {
         return Err(Fail::Unsupported);
     }
     let text;
