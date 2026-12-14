@@ -192,6 +192,11 @@ struct Session {
     host_call: u64,
     /// Script `let` and `const` names already declared in QuickJS's global scope.
     mirrored: Vec<String>,
+    /// While a program runs on QuickJS: each mirrored binding with the value
+    /// both sides last agreed on. Empty otherwise.
+    tracked: Vec<(String, u64)>,
+    /// Whether any program has run on QuickJS, so it may declare globals.
+    qjs_ran: bool,
 }
 
 struct Slots {
@@ -1329,10 +1334,19 @@ pub unsafe extern "C" fn fg_rust_fun(
         }
     }
     let receiver = args.remove(0);
-    match (*session)
+    // A program running on QuickJS may have changed a `let` the Rust function
+    // reads, or the function may change one the program goes on to read.
+    let synced = !(*session).tracked.is_empty();
+    if synced {
+        sync_lexicals_to_rust(session);
+    }
+    let outcome = (*session)
         .machine
-        .call_fun((*session).id, magic as u16, receiver, &args)
-    {
+        .call_fun((*session).id, magic as u16, receiver, &args);
+    if synced {
+        sync_lexicals_to_quickjs(session);
+    }
+    match outcome {
         Ok(value) => {
             let js = value_to_js(session, "function", value, None);
             // Frame stacks and bindings are traced, so a nested call can drop
@@ -1687,7 +1701,9 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
 
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
-    match (*session).machine.eval((*session).id, source) {
+    let quickjs_ran = (*session).qjs_ran;
+    let foreign = move |name: &str| quickjs_ran && quickjs_global_lexical(session, name);
+    match (*session).machine.eval((*session).id, source, &foreign) {
         vm::EvalResult::Done(vm::Outcome::Undefined) => {
             (*session).engine = 1;
             (*session).state = STATE_OK;
@@ -1733,6 +1749,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
         }
         vm::EvalResult::Unsupported => {
             (*session).engine = 2;
+            (*session).qjs_ran = true;
             publish_vars(session);
         }
     }
@@ -1741,7 +1758,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
     src.extend_from_slice(source);
     src.push(0);
     let file = CString::new(filename.to_vec()).unwrap_or_else(|_| c"eval.js".into());
-    let pushed = mirror_lexicals_in(session);
+    (*session).tracked = mirror_lexicals_in(session);
     let value = JS_Eval(
         ctx,
         src.as_ptr() as *const c_char,
@@ -1749,7 +1766,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
         file.as_ptr(),
         0,
     );
-    mirror_lexicals_out(session, pushed);
+    mirror_lexicals_out(session);
     if fg_is_exception(value) != 0 {
         let text = take_exception_text(ctx);
         JS_FreeValue(ctx, value);
@@ -1764,6 +1781,104 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
     }
     capture_success(session, value);
     (*session).state
+}
+
+/// Whether QuickJS declares a global `let` or `const` of this name. A name that
+/// is a property of the global object, including an inherited one, is not.
+unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
+    let ctx = (*session).ctx;
+    let code = format!(
+        "(function(n){{ if (n in globalThis) return false; \
+         try {{ (0, eval)(n); return true; }} catch (e) {{ \
+         return !(e instanceof ReferenceError && /is not defined/.test(e.message)); }} }})(\"{name}\")"
+    );
+    let Ok(text) = CString::new(code.clone()) else {
+        return false;
+    };
+    let value = JS_Eval(ctx, text.as_ptr(), code.len(), c"lexical".as_ptr(), 0);
+    if fg_is_exception(value) != 0 {
+        clear_exception(ctx);
+        JS_FreeValue(ctx, value);
+        return false;
+    }
+    let found = fg_to_bool(ctx, value) != 0;
+    JS_FreeValue(ctx, value);
+    found
+}
+
+/// Before a Rust function runs for QuickJS: take in each tracked `let` that
+/// QuickJS changed since both sides last agreed.
+unsafe fn sync_lexicals_to_rust(session: *mut Session) {
+    let ctx = (*session).ctx;
+    for index in 0..(*session).tracked.len() {
+        let (name, before) = {
+            let tracked = &(*session).tracked;
+            tracked[index].clone()
+        };
+        let Ok(c_name) = CString::new(name.clone()) else {
+            continue;
+        };
+        let now = JS_Eval(ctx, c_name.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
+        if fg_is_exception(now) != 0 {
+            clear_exception(ctx);
+            JS_FreeValue(ctx, now);
+            continue;
+        }
+        if fg_same(ctx, before, now) != 0 {
+            JS_FreeValue(ctx, now);
+            continue;
+        }
+        {
+            let tracked = &mut (*session).tracked;
+            tracked[index].1 = JS_DupValue(ctx, now);
+        }
+        JS_FreeValue(ctx, before);
+        if let Ok(value) = adopt_result(session, now) {
+            let _ = (*session).machine.store_lexical(&name, value);
+        }
+    }
+}
+
+/// After a Rust function runs for QuickJS: write each tracked `let` the
+/// function changed back, so the rest of the program reads the new value.
+unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
+    let ctx = (*session).ctx;
+    let current = {
+        let machine = &(*session).machine;
+        machine.lexical_values()
+    };
+    let global = JS_GetGlobalObject(ctx);
+    for index in 0..(*session).tracked.len() {
+        let (name, before) = {
+            let tracked = &(*session).tracked;
+            tracked[index].clone()
+        };
+        let Some(value) = current
+            .iter()
+            .find(|item| item.0 == name)
+            .and_then(|item| item.2)
+        else {
+            continue;
+        };
+        let js = materialize(session, value);
+        if fg_same(ctx, before, js) != 0 {
+            JS_FreeValue(ctx, js);
+            continue;
+        }
+        let keep = JS_DupValue(ctx, js);
+        JS_SetPropertyStr(ctx, global, c"__qg_lex".as_ptr(), js);
+        if run_global(session, &format!("{name} = globalThis.__qg_lex;")) {
+            {
+                let tracked = &mut (*session).tracked;
+                tracked[index].1 = keep;
+            }
+            JS_FreeValue(ctx, before);
+        } else {
+            JS_FreeValue(ctx, keep);
+        }
+    }
+    run_global(session, "delete globalThis.__qg_lex;");
+    JS_FreeValue(ctx, global);
 }
 
 /// Run a snippet in QuickJS's global scope and drop its result.
@@ -1830,8 +1945,9 @@ unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
 /// After a program ran on QuickJS, take back any `let` it changed. A binding
 /// QuickJS left alone keeps the value the machine has, which a Rust function
 /// called from the program may have written.
-unsafe fn mirror_lexicals_out(session: *mut Session, pushed: Vec<(String, u64)>) {
+unsafe fn mirror_lexicals_out(session: *mut Session) {
     let ctx = (*session).ctx;
+    let pushed = std::mem::take(&mut (*session).tracked);
     for (name, before) in pushed {
         let code = CString::new(name.clone()).unwrap_or_default();
         let now = JS_Eval(ctx, code.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
@@ -2026,6 +2142,9 @@ unsafe fn install_functions(session: *mut Session) {
 
 unsafe fn free_js(session: *mut Session) {
     let ctx = (*session).ctx;
+    for (_, value) in (*session).tracked.drain(..) {
+        JS_FreeValue(ctx, value);
+    }
     {
         let promises = &mut (*session).promises;
         for slot in promises.iter_mut() {
@@ -2133,6 +2252,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             host_print: 0,
             host_call: 0,
             mirrored: Vec::new(),
+            tracked: Vec::new(),
+            qjs_ran: false,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);

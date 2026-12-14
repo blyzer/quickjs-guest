@@ -110,6 +110,9 @@ struct Compiler<'a> {
     known: Vec<Lexical>,
     cell_base: usize,
     pending_cells: Vec<Cell>,
+    /// Top-level names QuickJS already declares as a global `let` or `const`.
+    /// Only the script's own top level can conflict with them.
+    foreign: Vec<String>,
     /// Loops around the code being compiled. A function value made inside one
     /// would be shared by every pass, which JavaScript does not do.
     loops: usize,
@@ -123,8 +126,10 @@ pub fn compile(
     cell_base: usize,
     live_cells: &[Value],
     known: &[Lexical],
+    foreign: &[String],
 ) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
+        foreign: foreign.to_vec(),
         heap,
         slots: existing.to_vec(),
         scopes: vec![Vec::new()],
@@ -189,7 +194,9 @@ impl<'a> Compiler<'a> {
     /// `const` an earlier evaluation declared. Inside a function it is a new
     /// local, which is fine.
     fn reject_known_lexical(&self, name: &str) -> Result<(), Fail> {
-        if !self.in_function && self.known.iter().any(|item| item.name == name) {
+        let taken = self.known.iter().any(|item| item.name == name)
+            || self.foreign.iter().any(|item| item == name);
+        if !self.in_function && taken {
             return Err(declared(name));
         }
         Ok(())
@@ -706,7 +713,9 @@ impl<'a> Compiler<'a> {
             if *kind == Kind::Var {
                 continue;
             }
-            if self.known.iter().any(|item| item.name == *name) {
+            if self.known.iter().any(|item| item.name == *name)
+                || (!self.in_function && self.foreign.iter().any(|item| item == name))
+            {
                 return Err(declared(name));
             }
             if stmts.iter().any(|item| {
@@ -1076,6 +1085,7 @@ fn compile_function(
         extra: parent.to_vec(),
         captures,
         known,
+        foreign: Vec::new(),
         cell_base: 0,
         pending_cells: Vec::new(),
         loops: 0,

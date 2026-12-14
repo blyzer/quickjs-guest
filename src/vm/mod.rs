@@ -98,7 +98,14 @@ impl Machine {
         true
     }
 
-    pub fn eval(&mut self, session: u32, source: &[u8]) -> EvalResult {
+    /// `foreign` says whether QuickJS already declares a global lexical of that
+    /// name. A top-level declaration of one is a SyntaxError here too.
+    pub fn eval(
+        &mut self,
+        session: u32,
+        source: &[u8],
+        foreign: &dyn Fn(&str) -> bool,
+    ) -> EvalResult {
         if let Err(Fail::Error(text)) = self.refresh(session) {
             return EvalResult::Error(text);
         }
@@ -113,6 +120,15 @@ impl Machine {
                 return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
+        let mut foreign_names: Vec<String> = Vec::new();
+        for stmt in &stmts {
+            let (parse::Stmt::Var { name, .. } | parse::Stmt::Function { name, .. }) = stmt else {
+                continue;
+            };
+            if !foreign_names.contains(name) && foreign(name) {
+                foreign_names.push(name.clone());
+            }
+        }
         let mark = self.functions.len();
         let cell_mark = self.cells.len();
         let live_cells: Vec<Value> = self.cells.iter().filter_map(|cell| cell.value).collect();
@@ -124,6 +140,7 @@ impl Machine {
             cell_mark,
             &live_cells,
             &self.lexicals,
+            &foreign_names,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {

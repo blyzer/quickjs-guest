@@ -671,6 +671,24 @@ const lexTypeof = finish("typeof lexA", wasm.qg_eval);
 if (lexTypeof.body !== '"number"') {
   throw new Error(`typeof let ${lexTypeof.body}`);
 }
+// A Rust function and a program that falls through see each other's writes to a
+// script let during the same run, in both directions.
+finish("let syncK = 1; function syncInc() { syncK = syncK + 1; return syncK; }", wasm.qg_eval);
+const syncOut = finish("/1/.test(1); syncInc() + syncK", wasm.qg_eval);
+if (syncOut.status !== 1 || syncOut.body !== "4" || wasm.qg_last_engine(id) !== 2) {
+  throw new Error(`same-run write from rust ${syncOut.status} ${syncOut.body} engine ${wasm.qg_last_engine(id)}`);
+}
+const syncIn = finish("/1/.test(1); syncK = 10; syncInc()", wasm.qg_eval);
+if (syncIn.status !== 1 || syncIn.body !== "11") {
+  throw new Error(`same-run write from quickjs ${syncIn.status} ${syncIn.body}`);
+}
+// A let QuickJS declared cannot be declared again by a Rust program.
+finish("/1/.test(1); let redeclA = 1", wasm.qg_eval);
+const redeclLet = finish("let redeclA = 2", wasm.qg_eval);
+const redeclVar = finish("var redeclA = 2", wasm.qg_eval);
+if (redeclLet.status !== 2 || !redeclLet.body.includes("SyntaxError") || redeclVar.status !== 2 || !redeclVar.body.includes("SyntaxError")) {
+  throw new Error(`redeclare quickjs let ${redeclLet.status} ${redeclLet.body} / ${redeclVar.status} ${redeclVar.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {
