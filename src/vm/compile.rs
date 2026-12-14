@@ -87,6 +87,9 @@ pub enum Op {
     InitSet(u16),
     /// Turn the value on the stack into a property-key string.
     ToKey,
+    /// Pop a value and put it in place of the one now on top: the completion
+    /// value of a script, which each value-producing statement replaces.
+    SetTop,
     /// `ToNumeric` of the top of the stack: a number, or a BigInt as is.
     ToNumeric,
     /// Add one to, or subtract one from, the top of the stack.
@@ -208,8 +211,11 @@ pub fn compile(
     if stmts.is_empty() {
         compiler.emit_const(Value::Undef);
     } else {
-        for (index, stmt) in stmts.iter().enumerate() {
-            compiler.statement(stmt, index + 1 == stmts.len())?;
+        // The completion value lives on the stack under each statement, and
+        // the statements that have a value replace it.
+        compiler.emit_const(Value::Undef);
+        for stmt in stmts {
+            compiler.statement(stmt, true)?;
         }
     }
     let lexicals = compiler
@@ -298,9 +304,6 @@ impl<'a> Compiler<'a> {
                     self.declare(name, *kind)?
                 };
                 if *kind == Kind::Var && init.is_none() {
-                    if keep {
-                        self.emit_load_slot(slot);
-                    }
                 } else {
                     if let Some(init) = init {
                         self.expression(init)?;
@@ -309,17 +312,11 @@ impl<'a> Compiler<'a> {
                     }
                     self.emit_store_slot(slot);
                     self.code.push(Op::Pop);
-                    if keep {
-                        self.emit_const(Value::Undef);
-                    }
                 }
             }
             Stmt::Function { .. } => {
                 if self.scopes.len() != 1 {
                     return Err(Fail::Unsupported);
-                }
-                if keep {
-                    self.emit_const(Value::Undef);
                 }
             }
             Stmt::Return(expr) => {
@@ -337,9 +334,7 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Expr(expr) => {
                 self.expression(expr)?;
-                if !keep {
-                    self.code.push(Op::Pop);
-                }
+                self.code.push(if keep { Op::SetTop } else { Op::Pop });
             }
             Stmt::Block(items) => {
                 self.scopes.push(Vec::new());
@@ -347,11 +342,8 @@ impl<'a> Compiler<'a> {
                 for slot in lexical {
                     self.code.push(Op::Uninit(slot as u16));
                 }
-                if items.is_empty() && keep {
-                    self.emit_const(Value::Undef);
-                }
-                for (index, item) in items.iter().enumerate() {
-                    self.statement(item, keep && index + 1 == items.len())?;
+                for item in items {
+                    self.statement(item, keep)?;
                 }
                 self.scopes.pop();
             }
@@ -360,6 +352,9 @@ impl<'a> Compiler<'a> {
                 then_b,
                 else_b,
             } => {
+                // An `if` has the value of its branch, or undefined: it replaces
+                // whatever came before.
+                self.reset_completion(keep);
                 self.expression(cond)?;
                 let jump_else = self.emit(Op::JumpIfFalse(0));
                 self.statement(then_b, keep)?;
@@ -367,8 +362,6 @@ impl<'a> Compiler<'a> {
                 self.patch(jump_else);
                 if let Some(else_b) = else_b {
                     self.statement(else_b, keep)?;
-                } else if keep {
-                    self.emit_const(Value::Undef);
                 }
                 if let Some(jump_end) = jump_end {
                     self.patch(jump_end);
@@ -377,17 +370,15 @@ impl<'a> Compiler<'a> {
             Stmt::While { cond, body } => {
                 // The compiler is dropped on any error, so the count needs no
                 // unwinding.
+                self.reset_completion(keep);
                 self.loops += 1;
                 let start = self.code.len() as i32;
                 self.expression(cond)?;
                 let jump_end = self.emit(Op::JumpIfFalse(0));
-                self.statement(body, false)?;
+                self.statement(body, keep)?;
                 self.code.push(Op::Jump(start));
                 self.loops -= 1;
                 self.patch(jump_end);
-                if keep {
-                    self.emit_const(Value::Undef);
-                }
             }
             Stmt::For {
                 init,
@@ -395,6 +386,7 @@ impl<'a> Compiler<'a> {
                 step,
                 body,
             } => {
+                self.reset_completion(keep);
                 self.scopes.push(Vec::new());
                 if let Some(init) = init {
                     self.statement(init, false)?;
@@ -407,7 +399,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                self.statement(body, false)?;
+                self.statement(body, keep)?;
                 if let Some(step) = step {
                     self.expression(step)?;
                     self.code.push(Op::Pop);
@@ -418,12 +410,17 @@ impl<'a> Compiler<'a> {
                     self.patch(jump_end);
                 }
                 self.scopes.pop();
-                if keep {
-                    self.emit_const(Value::Undef);
-                }
             }
         }
         Ok(())
+    }
+
+    /// Set the completion value to undefined, for a statement that has one.
+    fn reset_completion(&mut self, keep: bool) {
+        if keep {
+            self.emit_const(Value::Undef);
+            self.code.push(Op::SetTop);
+        }
     }
 
     fn expression(&mut self, expr: &Expr) -> Result<(), Fail> {

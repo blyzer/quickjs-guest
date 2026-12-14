@@ -885,6 +885,29 @@ for (const [code, want] of [
     throw new Error(`bigint error ${code}: ${got.status} ${got.body}, want ${want}`);
   }
 }
+// The value of a program is the last value-producing statement, so a loop has
+// the value of its last body, and `if`, a loop or a block can leave undefined.
+for (const [code, want] of [
+  ["var cs = 0; for (let cj = 0; cj < 3; cj++) { cs = cs + cj; }", "3"],
+  ["var ci = 0; while (ci < 3) { ci = ci + 1; }", "3"],
+  ["var ci = 0; while (ci < 3) ci = ci + 1;", "3"],
+  ["var ci = 0; 5; while (ci < 2) { ci = ci + 1; }", "2"],
+  ["for (let cj = 0; cj < 3; cj++) { var cq = cj; }", ""],
+  ["7; for (let cj = 0; cj < 0; cj++) { }", ""],
+  ["1; var cx = 2;", "1"],
+  ["1; if (false) { 2; }", ""],
+  ["1; if (true) { var cz = 3; }", ""],
+  ["var ct = 0; for (let ca = 0; ca < 2; ca++) { for (let cb = 0; cb < 2; cb++) { ct = ct + 1; } }", "4"],
+  ["var ci = 0; while (ci < 3) { ci = ci + 1; if (ci == 2) { 'two'; } else { 'other'; } }", '"other"'],
+  ["var ci = 0; while (ci < 2) { 'x'; ci = ci + 1; var cv = 9; }", "2"],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  const engine = wasm.qg_last_engine(id);
+  const want2 = finish(code, wasm.qg_eval_c);
+  if (got.status !== 1 || got.body !== want || got.body !== want2.body || engine !== 1) {
+    throw new Error(`completion value ${code}: ${got.status} ${got.body} engine ${engine}, want ${want}`);
+  }
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

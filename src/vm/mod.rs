@@ -79,6 +79,9 @@ pub struct Machine {
     /// Cell values from before this evaluation. Kept live until it commits or rolls back.
     rollback: Vec<Value>,
     budget: Budget,
+    /// Address of the native stack when the outermost call began, to tell how
+    /// much of it nested calls have used.
+    stack_base: usize,
 }
 
 impl Machine {
@@ -98,6 +101,7 @@ impl Machine {
             cells: Vec::new(),
             lexicals: Vec::new(),
             rollback: Vec::new(),
+            stack_base: 0,
             budget: Budget {
                 steps: 0,
                 limit: 50_000_000,
