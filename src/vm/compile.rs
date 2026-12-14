@@ -185,6 +185,16 @@ pub fn compile(
 }
 
 impl<'a> Compiler<'a> {
+    /// A script-level `var` or function may not reuse the name of a `let` or
+    /// `const` an earlier evaluation declared. Inside a function it is a new
+    /// local, which is fine.
+    fn reject_known_lexical(&self, name: &str) -> Result<(), Fail> {
+        if !self.in_function && self.known.iter().any(|item| item.name == name) {
+            return Err(declared(name));
+        }
+        Ok(())
+    }
+
     fn hoist(&mut self, stmt: &Stmt) -> Result<(), Fail> {
         match stmt {
             Stmt::Var {
@@ -192,6 +202,7 @@ impl<'a> Compiler<'a> {
                 kind: Kind::Var,
                 ..
             } => {
+                self.reject_known_lexical(name)?;
                 self.ensure_var(name)?;
             }
             Stmt::Var { .. } => {}
@@ -215,6 +226,7 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Expr(_) | Stmt::Return(_) => {}
             Stmt::Function { name, .. } => {
+                self.reject_known_lexical(name)?;
                 self.ensure_var(name)?;
             }
         }

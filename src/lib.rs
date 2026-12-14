@@ -190,6 +190,8 @@ struct Session {
     host_sync: u64,
     host_print: u64,
     host_call: u64,
+    /// Script `let` and `const` names already declared in QuickJS's global scope.
+    mirrored: Vec<String>,
 }
 
 struct Slots {
@@ -218,6 +220,20 @@ pub(crate) enum Sync {
     Text(String),
 }
 
+/// Whether QuickJS has a global `let` or `const` of this name.
+unsafe fn quickjs_lexical_exists(ctx: *mut JsContext, name: &str) -> bool {
+    let Ok(c_name) = CString::new(name) else {
+        return false;
+    };
+    let found = JS_Eval(ctx, c_name.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
+    let exists = fg_is_exception(found) == 0;
+    if !exists {
+        clear_exception(ctx);
+    }
+    JS_FreeValue(ctx, found);
+    exists
+}
+
 pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPrim, vm::Fail> {
     let session = raw_session(session_id);
     if session.is_null() {
@@ -227,13 +243,22 @@ pub(crate) unsafe fn lookup_global(session_id: u32, name: &str) -> Result<HostPr
     let global = JS_GetGlobalObject(ctx);
     let c_name = CString::new(name).map_err(|_| vm::Fail::Unsupported)?;
     let has = fg_has_property(ctx, global, c_name.as_ptr());
-    if has <= 0 {
-        JS_FreeValue(ctx, global);
-        return Err(vm::Fail::Error(format!(
-            "ReferenceError: {name} is not defined"
-        )));
-    }
-    let value = JS_GetPropertyStr(ctx, global, c_name.as_ptr());
+    let value = if has <= 0 {
+        // Not a property. A `let` a program run on QuickJS declared is still
+        // visible by name.
+        let found = JS_Eval(ctx, c_name.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
+        if fg_is_exception(found) != 0 {
+            clear_exception(ctx);
+            JS_FreeValue(ctx, found);
+            JS_FreeValue(ctx, global);
+            return Err(vm::Fail::Error(format!(
+                "ReferenceError: {name} is not defined"
+            )));
+        }
+        found
+    } else {
+        JS_GetPropertyStr(ctx, global, c_name.as_ptr())
+    };
     JS_FreeValue(ctx, global);
     if fg_is_exception(value) != 0 {
         JS_FreeValue(ctx, value);
@@ -754,6 +779,11 @@ pub(crate) unsafe fn store_global(
     if has < 0 {
         JS_FreeValue(ctx, global);
         return Err(capture_thrown(session, ctx));
+    }
+    if has == 0 && quickjs_lexical_exists(ctx, name) {
+        // A `let` a program run on QuickJS declared. Its owner writes it.
+        JS_FreeValue(ctx, global);
+        return Err(vm::Fail::Unsupported);
     }
     if has == 0 {
         // Sloppy code creates the global. A program that opens with
@@ -1711,6 +1741,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
     src.extend_from_slice(source);
     src.push(0);
     let file = CString::new(filename.to_vec()).unwrap_or_else(|_| c"eval.js".into());
+    let pushed = mirror_lexicals_in(session);
     let value = JS_Eval(
         ctx,
         src.as_ptr() as *const c_char,
@@ -1718,6 +1749,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
         file.as_ptr(),
         0,
     );
+    mirror_lexicals_out(session, pushed);
     if fg_is_exception(value) != 0 {
         let text = take_exception_text(ctx);
         JS_FreeValue(ctx, value);
@@ -1732,6 +1764,94 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
     }
     capture_success(session, value);
     (*session).state
+}
+
+/// Run a snippet in QuickJS's global scope and drop its result.
+unsafe fn run_global(session: *mut Session, code: &str) -> bool {
+    let ctx = (*session).ctx;
+    let Ok(text) = CString::new(code) else {
+        return false;
+    };
+    let value = JS_Eval(ctx, text.as_ptr(), code.len(), c"lexical".as_ptr(), 0);
+    let failed = fg_is_exception(value) != 0;
+    if failed {
+        clear_exception(ctx);
+    }
+    JS_FreeValue(ctx, value);
+    !failed
+}
+
+/// Before a program runs on QuickJS, give it the script `let` and `const`
+/// bindings this machine owns, so it sees and can change them. Returns what was
+/// pushed, to tell later which ones QuickJS changed.
+unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
+    let ctx = (*session).ctx;
+    let lexicals = {
+        let machine = &(*session).machine;
+        machine.lexical_values()
+    };
+    let mut pushed = Vec::new();
+    if lexicals.is_empty() {
+        return pushed;
+    }
+    let global = JS_GetGlobalObject(ctx);
+    for (name, constant, value) in lexicals {
+        let Some(value) = value else {
+            continue;
+        };
+        let first = !(*session).mirrored.contains(&name);
+        if !first && constant {
+            continue;
+        }
+        let js = materialize(session, value);
+        let keep = JS_DupValue(ctx, js);
+        JS_SetPropertyStr(ctx, global, c"__qg_lex".as_ptr(), js);
+        let code = if first {
+            let word = if constant { "const" } else { "let" };
+            format!("{word} {name} = globalThis.__qg_lex;")
+        } else {
+            format!("{name} = globalThis.__qg_lex;")
+        };
+        if run_global(session, &code) {
+            if first {
+                let mirrored = &mut (*session).mirrored;
+                mirrored.push(name.clone());
+            }
+            pushed.push((name, keep));
+        } else {
+            JS_FreeValue(ctx, keep);
+        }
+    }
+    run_global(session, "delete globalThis.__qg_lex;");
+    JS_FreeValue(ctx, global);
+    pushed
+}
+
+/// After a program ran on QuickJS, take back any `let` it changed. A binding
+/// QuickJS left alone keeps the value the machine has, which a Rust function
+/// called from the program may have written.
+unsafe fn mirror_lexicals_out(session: *mut Session, pushed: Vec<(String, u64)>) {
+    let ctx = (*session).ctx;
+    for (name, before) in pushed {
+        let code = CString::new(name.clone()).unwrap_or_default();
+        let now = JS_Eval(ctx, code.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
+        if fg_is_exception(now) != 0 {
+            clear_exception(ctx);
+            JS_FreeValue(ctx, now);
+            JS_FreeValue(ctx, before);
+            continue;
+        }
+        let unchanged = fg_same(ctx, before, now) != 0;
+        JS_FreeValue(ctx, before);
+        if unchanged {
+            JS_FreeValue(ctx, now);
+            continue;
+        }
+        if let Ok(value) = adopt_result(session, now) {
+            let machine = &mut (*session).machine;
+            let _ = machine.store_lexical(&name, value);
+        }
+    }
 }
 
 unsafe fn stringify_args(ctx: *mut JsContext, value: u64) -> Result<String, String> {
@@ -2012,6 +2132,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             host_sync: 0,
             host_print: 0,
             host_call: 0,
+            mirrored: Vec::new(),
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);

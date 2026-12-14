@@ -211,6 +211,34 @@ impl Machine {
             .collect();
     }
 
+    /// Script `let` and `const` bindings: name, whether constant, and the value
+    /// when the binding is initialized.
+    pub fn lexical_values(&self) -> Vec<(String, bool, Option<Value>)> {
+        self.lexicals
+            .iter()
+            .filter_map(|lexical| {
+                let cell = self.cells.get(lexical.cell as usize)?;
+                let value = if cell.init { cell.value } else { None };
+                Some((lexical.name.clone(), lexical.constant, value))
+            })
+            .collect()
+    }
+
+    /// Store a value QuickJS wrote into a script `let`. `Err` when the name is
+    /// not a binding here or the value does not fit the heap.
+    pub fn store_lexical(&mut self, name: &str, value: Value) -> Result<(), ()> {
+        let cell = self
+            .lexicals
+            .iter()
+            .find(|lexical| lexical.name == name && !lexical.constant)
+            .map(|lexical| lexical.cell as usize)
+            .ok_or(())?;
+        let slot = self.cells.get_mut(cell).ok_or(())?;
+        slot.value = Some(value);
+        slot.init = true;
+        Ok(())
+    }
+
     pub fn mark_opaque(&mut self, name: &str) {
         self.set_binding(name, Value::Undef, true);
     }
