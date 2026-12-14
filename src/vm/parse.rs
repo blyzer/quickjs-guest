@@ -76,6 +76,8 @@ pub enum Expr {
         value: Box<Expr>,
     },
     Void(Box<Expr>),
+    /// `cond ? then : other`.
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     This,
     Object(Vec<Prop>),
 }
@@ -321,7 +323,7 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(&mut self) -> Result<Expr, Fail> {
-        let left = self.or()?;
+        let left = self.conditional()?;
         let op = match self.cur {
             Tok::Assign => None,
             Tok::PlusEq => Some(Bin::Add),
@@ -352,6 +354,23 @@ impl<'a> Parser<'a> {
             None => Expr::Assign(name, Box::new(right)),
             Some(bin) => Expr::AssignOp(bin, name, Box::new(right)),
         })
+    }
+
+    /// `a ? b : c ? d : e` groups to the right, and each branch is a full
+    /// assignment expression.
+    fn conditional(&mut self) -> Result<Expr, Fail> {
+        let cond = self.or()?;
+        if !matches!(self.cur, Tok::Question) {
+            return Ok(cond);
+        }
+        self.advance(true)?;
+        let then = self.assignment()?;
+        if !matches!(self.cur, Tok::Colon) {
+            return Err(Fail::Unsupported);
+        }
+        self.advance(true)?;
+        let other = self.assignment()?;
+        Ok(Expr::Cond(Box::new(cond), Box::new(then), Box::new(other)))
     }
 
     fn or(&mut self) -> Result<Expr, Fail> {

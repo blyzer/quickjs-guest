@@ -13,6 +13,7 @@ pub enum Tok {
     Semi,
     Comma,
     Colon,
+    Question,
     LParen,
     RParen,
     LBrace,
@@ -107,6 +108,15 @@ impl<'a> Lexer<'a> {
             ';' => Tok::Semi,
             ',' => Tok::Comma,
             ':' => Tok::Colon,
+            // `??` and `?.` are other operators, so they stay with QuickJS. A `.`
+            // before a digit is a number, as in `a ?.5 : 1`.
+            '?' => match self.peek_at(0) {
+                Some(b'?') => return Err(LexFail::Unsupported),
+                Some(b'.') if !self.peek_at(1).is_some_and(|byte| byte.is_ascii_digit()) => {
+                    return Err(LexFail::Unsupported);
+                }
+                _ => Tok::Question,
+            },
             '(' => Tok::LParen,
             ')' => Tok::RParen,
             '{' => Tok::LBrace,

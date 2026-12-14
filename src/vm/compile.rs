@@ -443,6 +443,15 @@ impl<'a> Compiler<'a> {
                 self.expression(inner)?;
                 self.code.push(Op::Not);
             }
+            Expr::Cond(cond, then, other) => {
+                self.expression(cond)?;
+                let jump_else = self.emit(Op::JumpIfFalse(0));
+                self.expression(then)?;
+                let jump_end = self.emit(Op::Jump(0));
+                self.patch(jump_else);
+                self.expression(other)?;
+                self.patch(jump_end);
+            }
             Expr::Binary(Bin::And, left, right) => {
                 self.expression(left)?;
                 self.code.push(Op::Dup);
@@ -1156,6 +1165,11 @@ fn free_expr(expr: &Expr, locals: &[String], lexical: &[String], out: &mut Vec<S
         Expr::Binary(_, left, right) => {
             free_expr(left, locals, lexical, out);
             free_expr(right, locals, lexical, out);
+        }
+        Expr::Cond(cond, then, other) => {
+            free_expr(cond, locals, lexical, out);
+            free_expr(then, locals, lexical, out);
+            free_expr(other, locals, lexical, out);
         }
         Expr::Assign(name, right) | Expr::AssignOp(_, name, right) => {
             note_free(name, locals, lexical, out);
