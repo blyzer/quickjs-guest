@@ -27,7 +27,7 @@ function f(x) { switch (x) { case 1: return 'a'; case 2: case 3: return 'b'; def
 //// switch fallthrough
 function f(x) { var s = ''; switch (x) { case 1: s += 'a'; case 2: s += 'b'; break; case 3: s += 'c'; } return s; } f(1) + '/' + f(2) + '/' + f(3)
 //// comparisons mixed types
-function f(a, b) { return [a < b, a > b, a <= b, a >= b, a === b, a !== b, a == b, a != b].join ? 1 : (a < b) + ':' + (a > b) + ':' + (a <= b) + ':' + (a >= b) + ':' + (a === b); } f(1, '2') + f('a', 'b') + f(null, 0) + f(undefined, undefined)
+function f(a, b) { return (a < b) + ':' + (a > b) + ':' + (a <= b) + ':' + (a >= b) + ':' + (a === b) + ':' + (a !== b) + ':' + (a == b) + ':' + (a != b) + '|'; } f(1, '2') + f('a', 'b') + f(null, 0) + f(undefined, undefined)
 //// NaN comparisons
 function f() { var n = 0 / 0; return (n < 1) + ':' + (n > 1) + ':' + (n <= 1) + ':' + (n >= 1) + ':' + (n === n) + ':' + (n !== n); } f()
 //// jump on NaN compare

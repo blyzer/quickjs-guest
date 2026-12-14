@@ -235,6 +235,48 @@ caches on property access, which come after the built-ins. Fuel for global acces
 is lower than before because the fast path no longer charges each lookup; the
 model is per instruction and per allocation, and is identical on every platform.
 
+**Stage 3a: `Object` statics and `Function.prototype` (done).** Property
+descriptors with the full validate-and-apply rules (`desc.rs`), `Object.defineProperty`,
+`defineProperties`, `getOwnPropertyDescriptor(s)`, `getOwnPropertyNames`, `keys`,
+`values`, `entries`, `create`, `assign`, `setPrototypeOf`, `preventExtensions`,
+`freeze`/`seal` and their tests, `is`, `hasOwn`, `fromEntries` (arrays only), the
+`__proto__` accessor, and `Function.prototype.bind` (a bound-function class that works
+through `call`, `new` and `instanceof`) and `toString` (source text kept per module).
+A built-in can now end a run as `Unsupported` (`Ex::Unsupported`), which script cannot
+catch: arrays keep dense elements with default attributes, so a non-default element,
+an accessor element, a read-only `length`, or freezing an array is declared unsupported
+instead of guessed. test262: **5,030 pass** (was 3,530). 118 new differential cases
+agree with QuickJS; the engine deliberately differs in two places and follows the
+specification there: `defineProperties` validates every descriptor before defining any
+(QuickJS defines as it goes), and a native or bound function's `toString` is
+`function name() { [native code] }`, which matches the grammar.
+
+Eleven tests that "passed" before no longer do, and the baseline was regenerated on
+purpose: they passed by accident because `Object.defineProperty` was `undefined`, so
+`assert.throws(TypeError, ...)` was satisfied by calling it. Ten now reach the honest
+array limit above (they come back with the Array stage), and one needs indirect `eval`.
+
+Review follow-ups for this stage, all fixed with tests:
+- A long chain of bound functions (about 7,000 deep) overflowed the native stack, because
+  each layer recursed. `call_at` now peels the whole chain in a loop.
+- `Object.prototype` has an immutable prototype: `Object.setPrototypeOf` and the
+  `__proto__` setter throw a `TypeError` instead of changing it (setting the same value
+  succeeds).
+- Atoms held in Rust locals across a getter call (`assign`, `values`/`entries`,
+  `defineProperties`) are now rooted. Names built at run time are collected and their ids
+  reused, so an unrooted one could resolve to a name added later.
+- Source text (4 bytes a character) and compiled code are never freed, but now count
+  against the memory limit (`Budget::reserve_external`), so a long-lived session cannot grow
+  outside the budget. `mem_used` still counts heap bytes only.
+- `Object.assign` skips a key that an earlier getter deleted, as the specification says.
+  QuickJS still copies it (as `undefined`), so this is a second deliberate difference
+  and is not in the differential corpus; `entries` and `values` agree and are.
+
+Constraint to remember when the engine becomes the default: a built-in that ends a run as
+`Unsupported` may do so after side effects, so the run cannot be replayed on QuickJS.
+Either every such case must be made supported first, or the fallback has to check that
+the run had no effects, as the current hybrid does.
+
 **Register bytecode spike (measured, not adopted).** `docs/reg-spike.md`: a register interpreter lowered from
 this bytecode, against the stack machine with the cheap fixes applied. On the benchmark set it is 3% faster
 than the fused stack machine (wasm32), nowhere near the 15% rule, and it does not help the three programs
@@ -242,8 +284,7 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
-**Next:** the standard library, in the order test262 rewards: `Object` statics and
-`Function.prototype`, `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+**Next:** the standard library, in the order test262 rewards: `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the
 regexp engine. Each stage keeps the differential corpus and both ratchets green.
 

@@ -6,7 +6,7 @@
 //   node tools/diff.mjs [--matrix] [--verbose] [file-or-dir ...]
 //
 // Case files hold programs separated by lines starting with "//// name". With no
-// file argument the committed corpus (corpus/cases.js) is used. --matrix adds a
+// file argument every file in the committed corpus directory (corpus/) is used. --matrix adds a
 // generated operator-by-operand table. A case the engine reports as unsupported
 // is counted, not failed; a case where they disagree is a mismatch and the exit
 // status is 1.
@@ -118,7 +118,7 @@ function readCases(path) {
 }
 
 let cases = [];
-for (const t of targets.length ? targets : [join(engineRoot, "corpus/cases.js")]) cases.push(...readCases(t));
+for (const t of targets.length ? targets : [join(engineRoot, "corpus")]) cases.push(...readCases(t));
 
 if (matrix) {
   const operands = ["0", "-0", "1", "-1", "1.5", "0.1", "1e21", "'0'", "'1'", "''", "' '", "'a'", "'1.5'", "'0x10'", "'1e3'", "'Infinity'", "null", "undefined", "true", "false", "(0/0)", "(1/0)", "({})"];

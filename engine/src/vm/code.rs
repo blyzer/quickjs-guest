@@ -245,6 +245,8 @@ pub struct Code {
     pub is_method: bool,
     /// Index of this module's first code in the machine's code table.
     pub base: u32,
+    /// Which source text (an index into the machine's sources) `src` points into.
+    pub source: u32,
     pub ops: Vec<Op>,
     pub strs: Vec<Chars>,
     pub fin_tables: Vec<Vec<FinAction>>,

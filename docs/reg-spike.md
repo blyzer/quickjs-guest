@@ -11,16 +11,16 @@ stack machine. Delete the directory and the `#[cfg(feature = "spike")]` lines to
 
 | Condition | Result |
 |---|---|
-| Register at least 15% faster than the **optimized** stack machine, geometric mean, wasm32 | **No.** On the shipped benchmark set 3.1% faster (0.969). On the same programs rewritten with locals inside a function, 14.5% faster (0.855): close to the line, not over it, and that set is not the one the 2x bar is measured on. |
-| Gain holds on dynamic-keys, gc-live-set, prop-access | **No.** Shipped set: 0.992, 1.041, 1.024 (the register machine is slower than the fused stack machine on two of the three). With locals: 1.028, 0.972, 0.830. |
-| Differential and determinism checks pass | **Yes.** 13,577 programs agree in three modes; native and wasm32 are identical in all three. |
+| Register at least 15% faster than the **optimized** stack machine, geometric mean, wasm32 | **No.** On the shipped benchmark set 4.6% faster (0.954). On the same programs rewritten with locals inside a function, 13.1% faster (0.869): close to the line, not over it, and that set is not the one the 2x bar is measured on. An earlier run on the tree before the upstream merge gave 0.969 and 0.855. |
+| Gain holds on dynamic-keys, gc-live-set, prop-access | **No.** Register/fused on the shipped set: 0.998, 0.971, 1.001, that is 0% to 3% faster, noise level. With locals: 1.035, 1.082, 0.841 (slower on two of the three, 16% faster on prop-access). |
+| Differential and determinism checks pass | **Yes.** 13,700 programs agree in three modes; native and wasm32 give identical values, errors, fuel and collection counts in all three. Peak memory differs between native and wasm32 by a constant per function in every mode, including the shipped path; see "Found along the way". |
 
 The result is not close on the shipped benchmarks, and close but short on locals-heavy code.
-Do not read the 14.5% as a pass: it is one set of nine programs on a noisy shared machine
+Do not read the 13.1% as a pass: it is one set of nine programs on a noisy shared machine
 (one program moves by up to 10% between runs), and three of its nine show no gain.
 
-What the cheap fixes bought, by themselves: fused stack ops are 7% faster than the
-unoptimized stack machine on the shipped set and 22% faster on the locals set (wasm32).
+What the cheap fixes bought, by themselves: fused stack ops are 6.5% faster than the
+unoptimized stack machine on the shipped set and 21% faster on the locals set (wasm32).
 They are worth landing whatever else happens (see "What to do next").
 
 ## What was built
@@ -33,7 +33,7 @@ They are worth landing whatever else happens (see "What to do next").
 | `src/vm/reg/fuse.rs` | 68 | The control: superinstructions for the stack machine. |
 | `src/vm/reg/ops.rs`, `mod.rs` | 163 | Shared operator semantics, mode switch, counters, `--dump`. |
 | patches to the shipped files | 245 added, 3 changed | `code.rs` (fused `Op`s), `interp.rs` (frame kinds, delivery, unwind, fused arms), `mod.rs`, `realm.rs`; all `#[cfg(feature = "spike")]`. |
-| `examples/vmrun.rs`, `tests/reg_diff.rs`, `tools/regdet.mjs`, `bench/regbench.mjs`, `bench/programs-fn/`, `corpus/spike-cases.js` | | Runner, differential test, determinism check, benchmark, locals variants, 91 extra programs. |
+| `examples/vmrun.rs`, `tests/reg_diff.rs`, `tools/regdet.mjs`, `bench/regbench.mjs`, `bench/programs-fn/`, `tests/spike-cases.js` | | Runner, differential test, determinism check, benchmark, locals variants, 91 extra programs. |
 
 Three modes, chosen per machine with `reg::set_mode` (`--mode stack|fused|reg` on `vmrun`, `t262`, `ebench`;
 `probe_set_mode` in the wasm probe):
@@ -62,7 +62,7 @@ one unit each. Stated relationship, checked by `tests/reg_diff.rs` on every prog
 
 `fuel(reg) <= fuel(stack)` and `fuel(fused) <= fuel(stack)`; the difference is exactly the instructions the
 machine did not dispatch. Programs that end in a limit trap with the same trap in every mode, at different
-points. Over the 13,577 programs: stack 271.7M, fused 186.4M, register 160.9M units. On the shipped benchmarks
+points. Over the 13,700 programs: stack 277.0M, fused 191.6M, register 166.0M units. On the shipped benchmarks
 register fuel is 0.82x stack fuel; on the locals set 0.47x.
 
 This is a product-visible change if the engine switched: every budget a host chose against the stack
@@ -81,14 +81,14 @@ so wasm32 is wall time only. "Ratio" columns are `register / other`, below 1 mea
 
 | program | QuickJS | stack | fused | reg | reg/stack | reg/fused | stack/QJS | fused/QJS | reg/QJS |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| branchy | 101.1 | 149.5 | 138.4 | 121.2 | 0.811 | 0.876 | 1.48x | 1.37x | 1.20x |
-| dynamic-keys | 14.2 | 39.3 | 37.3 | 37.0 | 0.940 | 0.992 | 2.77x | 2.63x | 2.61x |
-| gc-live-set | 57.1 | 141.8 | 131.6 | 136.9 | 0.966 | 1.041 | 2.48x | 2.30x | 2.40x |
-| loop-sum | 222.0 | 403.4 | 378.6 | 351.2 | 0.871 | 0.928 | 1.82x | 1.70x | 1.58x |
-| object-alloc | 91.8 | 120.1 | 115.4 | 109.5 | 0.912 | 0.949 | 1.31x | 1.26x | 1.19x |
-| prop-access | 122.7 | 308.2 | 273.1 | 279.7 | 0.907 | 1.024 | 2.51x | 2.23x | 2.28x |
-| string-concat | 44.2 | 50.0 | 45.3 | 44.5 | 0.890 | 0.983 | 1.13x | 1.02x | 1.01x |
-| **geometric mean** | | | | | **0.898** | **0.969** | 1.83x | 1.70x | 1.64x |
+| branchy | 82.8 | 138.3 | 113.6 | 106.1 | 0.768 | 0.935 | 1.67x | 1.37x | 1.28x |
+| dynamic-keys | 16.7 | 44.1 | 39.4 | 39.3 | 0.893 | 0.998 | 2.64x | 2.36x | 2.36x |
+| gc-live-set | 65.7 | 162.0 | 161.5 | 156.8 | 0.968 | 0.971 | 2.46x | 2.46x | 2.39x |
+| loop-sum | 222.7 | 382.3 | 356.1 | 305.2 | 0.798 | 0.857 | 1.72x | 1.60x | 1.37x |
+| object-alloc | 93.5 | 124.8 | 120.1 | 115.3 | 0.924 | 0.960 | 1.34x | 1.28x | 1.23x |
+| prop-access | 121.2 | 304.5 | 283.0 | 283.3 | 0.930 | 1.001 | 2.51x | 2.34x | 2.34x |
+| string-concat | 41.1 | 46.9 | 47.9 | 46.0 | 0.981 | 0.961 | 1.14x | 1.17x | 1.12x |
+| **geometric mean** | | | | | **0.891** | **0.954** | 1.84x | 1.72x | 1.64x |
 
 ### wasm32, wall ms, same programs with the variables inside a function (`bench/programs-fn`: frame slots)
 
@@ -97,16 +97,16 @@ frame slot, which is the one thing registers speed up. `fn/calls` and `fn/fib` a
 
 | program | QuickJS | stack | fused | reg | reg/stack | reg/fused | stack/QJS | fused/QJS | reg/QJS |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| fn/branchy | 60.1 | 120.8 | 60.1 | 40.2 | 0.333 | 0.669 | 2.01x | 1.00x | 0.67x |
-| fn/calls | 27.3 | 66.0 | 56.7 | 44.6 | 0.676 | 0.787 | 2.42x | 2.07x | 1.63x |
-| fn/dynamic-keys | 12.2 | 37.4 | 33.2 | 34.2 | 0.915 | 1.028 | 3.05x | 2.72x | 2.79x |
-| fn/fib | 34.8 | 64.9 | 52.6 | 56.5 | 0.871 | 1.075 | 1.86x | 1.51x | 1.62x |
-| fn/gc-live-set | 49.9 | 150.6 | 136.5 | 132.7 | 0.881 | 0.972 | 3.02x | 2.73x | 2.66x |
-| fn/loop-sum | 128.9 | 272.6 | 172.4 | 110.6 | 0.406 | 0.642 | 2.11x | 1.34x | 0.86x |
-| fn/object-alloc | 78.5 | 99.5 | 91.5 | 85.1 | 0.855 | 0.930 | 1.27x | 1.16x | 1.08x |
-| fn/prop-access | 72.6 | 242.4 | 185.4 | 153.9 | 0.635 | 0.830 | 3.34x | 2.56x | 2.12x |
-| fn/string-concat | 32.8 | 41.6 | 35.5 | 30.9 | 0.743 | 0.871 | 1.27x | 1.08x | 0.94x |
-| **geometric mean** | | | | | **0.666** | **0.855** | 2.14x | 1.67x | 1.43x |
+| fn/branchy | 62.2 | 117.8 | 60.5 | 42.2 | 0.358 | 0.698 | 1.90x | 0.97x | 0.68x |
+| fn/calls | 29.7 | 76.1 | 63.9 | 52.2 | 0.685 | 0.817 | 2.56x | 2.15x | 1.75x |
+| fn/dynamic-keys | 12.3 | 37.5 | 36.5 | 37.8 | 1.009 | 1.035 | 3.04x | 2.96x | 3.07x |
+| fn/fib | 51.7 | 101.6 | 80.3 | 88.3 | 0.870 | 1.100 | 1.96x | 1.55x | 1.71x |
+| fn/gc-live-set | 54.7 | 150.5 | 127.7 | 138.2 | 0.918 | 1.082 | 2.75x | 2.33x | 2.52x |
+| fn/loop-sum | 121.0 | 269.8 | 169.1 | 102.7 | 0.381 | 0.607 | 2.23x | 1.40x | 0.85x |
+| fn/object-alloc | 81.9 | 93.5 | 91.5 | 79.6 | 0.851 | 0.870 | 1.14x | 1.12x | 0.97x |
+| fn/prop-access | 56.5 | 232.8 | 189.4 | 159.2 | 0.684 | 0.841 | 4.12x | 3.35x | 2.82x |
+| fn/string-concat | 29.4 | 37.6 | 32.2 | 29.2 | 0.778 | 0.908 | 1.28x | 1.09x | 0.99x |
+| **geometric mean** | | | | | **0.687** | **0.869** | 2.17x | 1.72x | 1.49x |
 
 ### Native: wall time, instructions retired, fuel, dispatches
 
@@ -114,29 +114,29 @@ Shipped programs:
 
 | program | native ms stack / fused / reg | Ir (M) stack / fused / reg | Ir reg/stack | Ir reg/fused | fuel stack / fused / reg | dispatches stack → reg | per iteration |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| branchy | 161 / 137 / 130 | 1891 / 1461 / 1359 | 0.718 | 0.930 | 25,750,313 / 18,250,308 / 17,250,305 | 25,750,024 → 17,250,016 | 25.8 → 17.3 |
-| dynamic-keys | 46 / 47 / 46 | 355 / 348 / 346 | 0.973 | 0.992 | 1,001,265 / 881,259 / 881,258 | 680,022 → 560,015 | 17.0 → 14.0 |
-| gc-live-set | 154 / 148 / 150 | 1721 / 1682 / 1673 | 0.972 | 0.995 | 5,400,345 / 4,740,337 / 4,740,334 | 4,140,032 → 3,480,021 | 18.8 → 15.8 |
-| loop-sum | 352 / 351 / 333 | 4225 / 3547 / 3370 | 0.798 | 0.950 | 51,000,296 / 39,000,292 / 39,000,289 | 51,000,018 → 39,000,011 | 17.0 → 13.0 |
-| object-alloc | 104 / 100 / 97 | 1312 / 1258 / 1243 | 0.948 | 0.989 | 8,400,313 / 7,500,308 / 7,500,306 | 6,300,020 → 5,400,013 | 21.0 → 18.0 |
-| prop-access | 262 / 243 / 250 | 3312 / 2907 / 2925 | 0.883 | 1.006 | 31,000,354 / 24,000,348 / 27,000,346 | 26,000,037 → 22,000,029 | 26.0 → 22.0 |
-| string-concat | 53 / 53 / 53 | 465 / 429 / 423 | 0.909 | 0.985 | 3,400,300 / 2,800,295 / 2,800,293 | 3,000,019 → 2,400,012 | 15.0 → 12.0 |
-| **geometric mean** | native reg/stack 0.943, reg/fused 0.983 | | **0.881** | **0.978** | | | |
+| branchy | 154 / 131 / 107 | 1888 / 1463 / 1363 | 0.722 | 0.932 | 25,750,666 / 18,250,661 / 17,250,658 | 25,750,024 → 17,250,016 | 25.8 → 17.3 |
+| dynamic-keys | 48 / 46 / 48 | 354 / 348 / 346 | 0.975 | 0.995 | 1,001,618 / 881,612 / 881,611 | 680,022 → 560,015 | 17.0 → 14.0 |
+| gc-live-set | 153 / 137 / 153 | 1716 / 1678 / 1669 | 0.973 | 0.995 | 5,400,698 / 4,740,690 / 4,740,687 | 4,140,032 → 3,480,021 | 18.8 → 15.8 |
+| loop-sum | 361 / 342 / 293 | 4204 / 3532 / 3382 | 0.804 | 0.958 | 51,000,649 / 39,000,645 / 39,000,642 | 51,000,018 → 39,000,011 | 17.0 → 13.0 |
+| object-alloc | 111 / 110 / 102 | 1321 / 1268 / 1254 | 0.950 | 0.989 | 8,400,666 / 7,500,661 / 7,500,659 | 6,300,020 → 5,400,013 | 21.0 → 18.0 |
+| prop-access | 251 / 240 / 228 | 3287 / 2887 / 2929 | 0.891 | 1.015 | 31,000,707 / 24,000,701 / 27,000,699 | 26,000,037 → 22,000,029 | 26.0 → 22.0 |
+| string-concat | 52 / 52 / 48 | 466 / 431 / 425 | 0.912 | 0.987 | 3,400,653 / 2,800,648 / 2,800,646 | 3,000,019 → 2,400,012 | 15.0 → 12.0 |
+| **geometric mean** | native reg/stack 0.886, reg/fused 0.945 | | **0.885** | **0.981** | | | |
 
 With locals:
 
 | program | native ms stack / fused / reg | Ir (M) stack / fused / reg | Ir reg/stack | Ir reg/fused | fuel stack / fused / reg | dispatches stack → reg | per iteration |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| fn/branchy | 102 / 62 / 50 | 1335 / 710 / 493 | 0.369 | 0.695 | 23,750,302 / 11,750,300 / 8,250,293 | 23,750,022 → 8,250,013 | 23.8 → 8.3 |
-| fn/calls | 52 / 43 / 38 | 694 / 585 / 484 | 0.697 | 0.827 | 10,000,316 / 7,600,314 / 4,800,309 | 10,000,020 → 4,800,013 | 25.0 → 12.0 |
-| fn/dynamic-keys | 50 / 46 / 46 | 338 / 327 / 312 | 0.924 | 0.954 | 1,001,266 / 801,262 / 561,258 | 680,022 → 240,014 | 17.0 → 6.0 |
-| fn/fib | 53 / 46 / 51 | 640 / 507 / 561 | 0.876 | 1.107 | 7,627,732 / 5,085,250 / 4,131,817 | 7,627,455 → 4,131,540 | n/a (recursion) |
-| fn/gc-live-set | 143 / 138 / 137 | 1627 / 1562 / 1510 | 0.928 | 0.967 | 5,400,321 / 4,080,316 / 3,200,309 | 4,140,027 → 1,940,015 | 18.8 → 8.8 |
-| fn/loop-sum | 226 / 142 / 110 | 2941 / 1753 / 1006 | 0.342 | 0.574 | 51,000,297 / 27,000,295 / 15,000,290 | 51,000,018 → 15,000,011 | 17.0 → 5.0 |
-| fn/object-alloc | 89 / 81 / 74 | 1183 / 1094 / 1021 | 0.863 | 0.934 | 8,400,314 / 6,600,311 / 5,400,307 | 6,300,020 → 3,300,013 | 21.0 → 11.0 |
-| fn/prop-access | 182 / 149 / 124 | 2658 / 2083 / 1730 | 0.651 | 0.831 | 31,000,343 / 20,000,340 / 15,000,335 | 26,000,035 → 10,000,027 | 26.0 → 10.0 |
-| fn/string-concat | 48 / 45 / 41 | 394 / 334 / 289 | 0.734 | 0.865 | 3,400,301 / 2,200,298 / 1,400,294 | 3,000,019 → 1,000,012 | 15.0 → 5.0 |
-| **geometric mean** | native reg/stack 0.745, reg/fused 0.908 | | **0.670** | **0.848** | | | |
+| fn/branchy | 100 / 58 / 49 | 1332 / 718 / 499 | 0.375 | 0.696 | 23,750,655 / 11,750,653 / 8,250,646 | 23,750,022 → 8,250,013 | 23.8 → 8.3 |
+| fn/calls | 44 / 39 / 36 | 691 / 584 / 487 | 0.705 | 0.834 | 10,000,669 / 7,600,667 / 4,800,662 | 10,000,020 → 4,800,013 | 25.0 → 12.0 |
+| fn/dynamic-keys | 50 / 42 / 44 | 337 / 327 / 314 | 0.931 | 0.960 | 1,001,619 / 801,615 / 561,611 | 680,022 → 240,014 | 17.0 → 6.0 |
+| fn/fib | 49 / 46 / 41 | 639 / 506 / 565 | 0.886 | 1.118 | 7,628,085 / 5,085,603 / 4,132,170 | 7,627,455 → 4,131,540 | n/a (recursion) |
+| fn/gc-live-set | 118 / 127 / 122 | 1623 / 1558 / 1507 | 0.929 | 0.967 | 5,400,674 / 4,080,669 / 3,200,662 | 4,140,027 → 1,940,015 | 18.8 → 8.8 |
+| fn/loop-sum | 199 / 108 / 97 | 2920 / 1756 / 1024 | 0.351 | 0.583 | 51,000,650 / 27,000,648 / 15,000,643 | 51,000,018 → 15,000,011 | 17.0 → 5.0 |
+| fn/object-alloc | 94 / 85 / 81 | 1192 / 1105 / 1032 | 0.866 | 0.934 | 8,400,667 / 6,600,664 / 5,400,660 | 6,300,020 → 3,300,013 | 21.0 → 11.0 |
+| fn/prop-access | 142 / 121 / 123 | 2633 / 2075 / 1736 | 0.659 | 0.837 | 31,000,696 / 20,000,693 / 15,000,688 | 26,000,035 → 10,000,027 | 26.0 → 10.0 |
+| fn/string-concat | 44 / 43 / 41 | 395 / 337 / 292 | 0.740 | 0.867 | 3,400,654 / 2,200,651 / 1,400,647 | 3,000,019 → 1,000,012 | 15.0 → 5.0 |
+| **geometric mean** | native reg/stack 0.777, reg/fused 0.943 | | **0.677** | **0.853** | | | |
 
 ## Where the gain comes from
 
@@ -155,7 +155,7 @@ Dispatch counts per instruction kind (`vmrun --hist`, `spike_count` build) for t
 * **Fused compare-and-branch** is the second largest single piece, and the fused stack machine already
   gets it, which is why register/fused is so much closer than register/stack.
 * **Fewer push/pop bounds checks**: not visible. Instructions retired per dispatch go *up* in the register
-  machine (loop-sum with locals: 57.7 for stack, 64.9 fused, 67.0 register), because a three-operand
+  machine (loop-sum with locals: 57.3 for stack, 65.0 fused, 68.3 register), because a three-operand
   instruction does three bounds-checked register accesses (`self.stack[base + r]`) where a stack op does
   one push or pop. Registers win by dispatching less, not by dispatching cheaper. Under
   `#![forbid(unsafe_code)]` an unchecked access is not available to either machine.
@@ -163,37 +163,39 @@ Dispatch counts per instruction kind (`vmrun --hist`, `spike_count` build) for t
 
 ### Profile before and after (callgrind, native, inclusive of callees)
 
-`prop-access` (shipped), stack `3,312M` Ir, register `2,925M` Ir:
+`prop-access` (shipped), stack `3,287M` Ir, register `2,929M` Ir:
 
 | function | stack | register |
 |---|--:|--:|
-| `run_loop` / `run_reg` | 1,531M (46%) | 1,240M (42%) |
-| `global_get` | 448M | 448M |
-| `own_prop` | 308M | 308M |
-| `Heap::get_own` | 224M | 224M |
+| `run_loop` / `run_reg` | 1,527M (46%) | 1,261M (43%) |
+| `global_get` | 441M | 441M |
+| `own_prop` | 304M | 304M |
+| `Heap::get_own` | 220M | 220M |
 | `get_obj` | 147M | 147M |
 | `Shape::find` | 125M | 125M |
-| `global_set` | 116M | 116M |
-| `put_value` | 99M | 99M |
+| `global_set` | 114M | 114M |
+| `put_value` | 101M | 101M |
 
-The register machine removes about 290M instructions from the loop itself and none from the 1,470M
+The register machine removes about 270M instructions from the loop itself and none from the 1,450M
 spent in global and property lookup. That is the bar-missing cost.
 
-`dynamic-keys` (stack 355M Ir): `malloc`/`free` 28%, the interpreter loop 11%, hashing a key 4%,
-`number_to_string` 3%. `gc-live-set` (stack 1,721M): loop 14%, `malloc`/`free` 27%, `collect` 7%,
-`number_to_string` 4%. In both, dispatch is a small part, so no bytecode format moves them.
+`dynamic-keys` (stack 354M Ir): `malloc`/`free` 31%, formatting the number into the key string 12%
+(`number_to_string`, `flt2dec`, `fmt`), the interpreter loop 11%, hashing a key 4%. `gc-live-set`
+(stack 1,716M): `malloc`/`free` 32%, loop 14%, number formatting 13%, `collect` 7%. In both, dispatch
+is a small part, so no bytecode format moves them.
 
-`fn/loop-sum` is the opposite: 95% of the stack machine's 2,941M Ir is `run_loop` itself.
+`fn/loop-sum` is the opposite: 95% of the stack machine's instructions are `run_loop` itself.
 
 Measured upper bound on another lever, by deleting the per-instruction `budget.charge(1)` and
-`should_collect()` in a throwaway build (not kept, it breaks fuel): `fn/loop-sum` 2,941M to 2,422M Ir on
-the stack machine (-18%) and 1,006M to 862M on the register machine (-14%). Per-instruction bookkeeping
-costs about as much as the whole difference between the machines on the shipped set.
+`should_collect()` in a throwaway build (not kept, it breaks fuel; measured before merging the upstream
+commits, which do not touch the loops): `fn/loop-sum` 2,941M to 2,422M Ir on the stack machine (-18%)
+and 1,006M to 862M on the register machine (-14%). Per-instruction bookkeeping costs about as much as the
+whole difference between the machines on the shipped set.
 
 ## Cost side: what each machine needs
 
 Lines: the spike adds about 1,700 lines of code in `reg/` and 245 in patches, to an engine whose
-`compile.rs` is 1,605 lines and `interp.rs` 1,239. This is a *lowering*; a real switch would delete the
+`compile.rs` is 1,606 lines and `interp.rs` 1,265. This is a *lowering*; a real switch would delete the
 stack interpreter and make `compile.rs` emit registers directly, which means writing register allocation
 there instead of lowering after the fact. The lowering sidesteps that by giving every operand depth a
 fixed register, so the spike says nothing about the cost of a real allocator (more registers shared,
@@ -204,7 +206,7 @@ What was hard, in the order I hit it:
 1. **Copy elimination needs an invalidation rule.** Treating `GetLocal` as an alias instead of a copy is
    where the gain is, and it is wrong if the local is written before the alias is read (`a + (a = 5)`,
    `g(a, (a = 2, a))`). Every write to a local, and every move of a depth register (`Swap`, `Insert1/2`)
-   has to materialize live aliases first. Two cases in `corpus/spike-cases.js` pin this.
+   has to materialize live aliases first. Two cases in `tests/spike-cases.js` pin this.
 2. **Call windows.** `fn this arg...` must be contiguous registers, so arguments are copied into the
    window (`Mov` per argument). The stack machine gets this for free because the operands are already
    adjacent. Method calls (`Dup; GetProp; Swap`) took a special case to avoid five moves.
@@ -218,7 +220,7 @@ What was hard, in the order I hit it:
    `finally`, not port it.
 5. **GC roots and live ranges.** Registers above the live depth hold dead values and are still scanned,
    so garbage stays reachable until overwritten. Measured: no effect here (peak memory differs on 2 of
-   13,577 programs, by under 0.1%; collection counts identical), but there is no liveness analysis, and
+   13,700 programs, by under 0.1%; collection counts identical), but there is no liveness analysis, and
    the heap-accounting determinism the plan promises depends on it staying that way. Precise roots would
    need a per-safepoint live map.
 6. **Two frame kinds.** Mixed mode needs `deliver`, a register-aware `unwind` and `push_frame`. That code
@@ -235,10 +237,10 @@ What was hard, in the order I hit it:
 
 In order of measured value for the bar (`dynamic-keys`, `gc-live-set`, `prop-access`):
 
-1. **Land the fused stack ops** (`fuse.rs`, about 70 lines plus nine small interpreter arms): 7% on the
-   shipped set, 22% with locals, wasm32. Cheapest result in this report. Fuel numbers change; regenerate
+1. **Land the fused stack ops** (`fuse.rs`, about 70 lines plus nine small interpreter arms): 6.5% on the
+   shipped set, 21% with locals, wasm32. Cheapest result in this report. Fuel numbers change; regenerate
    `baseline.json`.
-2. **Property and global access** (the plan's inline caches): 1,470M of prop-access's 3,312M Ir is
+2. **Property and global access** (the plan's inline caches): 1,450M of prop-access's 3,287M Ir is
    `global_get`/`own_prop`/`get_own`/`Shape::find`/`put_value`, identical in every mode. A cache keyed on
    (shape, atom) at the access site, and a global slot cached in the instruction, address the one program
    family where both machines lose 2.3x to 2.6x to QuickJS.
@@ -251,7 +253,7 @@ In order of measured value for the bar (`dynamic-keys`, `gc-live-set`, `prop-acc
    It changes the fuel numbers, so it should happen once, with item 1.
 
 Revisit registers only after those, and only if the target is code that is mostly locals and arithmetic:
-there the register machine is a real 1.5x over the unoptimized stack machine and about 1.17x over the fused one.
+there the register machine is a real 1.45x over the unoptimized stack machine and about 1.15x over the fused one.
 
 ## What was not tested
 
@@ -269,22 +271,39 @@ there the register machine is a real 1.5x over the unoptimized stack machine and
   only. Likewise `GetLocal; GetLocal` pair fusion and specialising each operator per instruction (both
   machines dispatch arithmetic through one `match` on an operator tag).
 * **Wasm instruction counts.** Not available; wall time only.
-* **test262 with the register machine**: run with `t262 --mode reg|fused|stack`; the 3,530 passing tests
+* **test262 with the register machine**: run with `t262 --mode reg|fused|stack`; the 5,030 passing tests
   are the same set in all three modes, but tests that fail or are unsupported were not compared.
 * Statistical significance: five to nine repetitions, best-of; no confidence intervals.
 
 ## Checks
 
+All run on the merged tree (this branch plus the two upstream commits for `Object` statics and
+`Function.prototype`, which landed while the spike was being written).
+
 * `TEST262=<path> bash engine/tools/check.sh` with the feature off: all green (unit tests, native vs wasm32,
-  8,180/8,180 against QuickJS, test262 ratchet 0 regressions, parse ratchet 0 regressions).
-* `cargo test --release --features spike --test reg_diff`: 13,577 programs (7 shipped, 9 locals variants,
-  8,180 corpus, 91 spike cases, 5,290 generated function-scoped operator cases): identical value or error in
+  8,303/8,303 against QuickJS, test262 ratchet 0 regressions, parse ratchet 0 regressions).
+* `cargo test --release --features spike --test reg_diff`: 13,700 programs (7 shipped, 9 locals variants,
+  8,303 corpus, 91 spike cases, 5,290 generated function-scoped operator cases): identical value or error in
   all three modes; `fuel(reg) <= fuel(stack)` and `fuel(fused) <= fuel(stack)`; register mode repeatable;
-  functions lowered 18,975, not lowered 3 (`finally`).
-* `node engine/tools/regdet.mjs`: 13,462 programs, native vs wasm32, three modes: identical value, fuel,
-  peak memory and collection count.
-* `t262 --mode reg|fused|stack --baseline baselines/test262-passing.tsv`: 0 regressions in each; the
-  passing set is identical across modes.
+  functions lowered 19,138, not lowered 3 (`finally`).
+* `node engine/tools/regdet.mjs`: 13,585 programs, native vs wasm32, three modes: identical value or error,
+  fuel and collection count. Peak memory is not identical; see below.
+* `t262 --mode reg|fused|stack --baseline baselines/test262-passing.tsv`: 0 regressions in each; 5,030 tests
+  pass in each mode and the passing sets are identical.
+
+## Found along the way
+
+**Peak memory differs between native and wasm32, in every mode, on the shipped path.** `regdet.mjs`
+compares `mem_peak` as well as value, fuel and collections: the difference is a multiple of 40 bytes
+(40 on 8,152 programs, 80 on 5,397, 120 on 20, and a few other multiples), so it is per function, not
+per allocation. The charge for a module's code in `Vm::exec_module` uses `size_of::<Op>()`, `size_of::<Code>()`
+and `size_of::<char>()` (`reserve_external`, from the `Object` statics commit), and `size_of::<Code>()` is not the
+same on a 64-bit and a 32-bit target. The plan says the heap must be the same on any platform, and
+`tools/determinism.mjs` does not see this because it runs the M0 evaluator's workload, not the VM.
+I did not change it. I did not check a clean checkout of that commit, but the stack mode here is the shipped
+path with the spike's `cfg` lines inactive, and the register mode charges the same bytes (its code is not
+counted), so the spike cannot be the cause. A fixed per-function constant in place of `size_of::<Code>()`
+would close it; `regdet.mjs` would then report zero.
 
 ## Reproduce
 

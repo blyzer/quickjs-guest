@@ -266,15 +266,33 @@ fn remainder_matches_javascript() {
 fn global_cache_follows_every_change() {
     // Reads and writes through the cache see redefinition, deletion, accessors and shadowing.
     assert_eq!(ok("var a = 1; function g() { return a; } g(); a = 2; g()"), "2");
-    assert_eq!(ok("a1 = 1; function g() { return a1; } g(); delete globalThis.a1; try { g() } catch (e) { e.name }"), "\"ReferenceError\"");
+    assert_eq!(
+        ok("a1 = 1; function g() { return a1; } g(); delete globalThis.a1; try { g() } catch (e) { e.name }"),
+        "\"ReferenceError\""
+    );
     assert_eq!(
         ok("var b = 1; function g() { return b; } g(); Object.defineProperty ? 0 : 0; globalThis.b = 5; g()"),
         "5"
     );
-    assert_eq!(ok("c1 = 1; function g() { return c1; } g(); let c1b = 9; g() + c1b"), "10");
-    assert_eq!(ok("function g() { return d1; } d1 = 4; var r = g(); delete globalThis.d1; d1 = 7; r + g()"), "11");
-    assert_eq!(ok("var e1 = 1; function g() { return e1; } g(); let e2 = 2; e1 = 3; g() + e2"), "5");
-    assert_eq!(err("function g() { return t; } try { g(); } catch (x) {} g(); let t = 1;"), "ReferenceError");
+    assert_eq!(
+        ok("c1 = 1; function g() { return c1; } g(); let c1b = 9; g() + c1b"),
+        "10"
+    );
+    assert_eq!(
+        ok("function g() { return d1; } d1 = 4; var r = g(); delete globalThis.d1; d1 = 7; r + g()"),
+        "11"
+    );
+    assert_eq!(
+        ok("var e1 = 1; function g() { return e1; } g(); let e2 = 2; e1 = 3; g() + e2"),
+        "5"
+    );
+    assert_eq!(
+        err("function g() { return t; } try { g(); } catch (x) {} g(); let t = 1;"),
+        "ReferenceError"
+    );
     assert_eq!(err("const k = 1; function s() { k = 2; } s();"), "TypeError");
-    assert_eq!(ok("var s1 = 0; function inc() { s1 = s1 + 1; } inc(); inc(); inc(); s1"), "3");
+    assert_eq!(
+        ok("var s1 = 0; function inc() { s1 = s1 + 1; } inc(); inc(); inc(); s1"),
+        "3"
+    );
 }

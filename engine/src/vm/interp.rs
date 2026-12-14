@@ -122,6 +122,26 @@ impl Vm {
                     (None, _) => Ok(r),
                 }
             }
+            Class::Bound { .. } => {
+                // Peel the chain in a loop: a long chain of bound functions must cost
+                // time, never native stack. Each layer puts its target in the callee
+                // slot, its `this` in place (a `new` keeps the object it made), and its
+                // arguments in front of the ones already there.
+                let mut argc = argc;
+                while let Value::Object(h) = self.stack[f_idx] {
+                    let Class::Bound { target, this, args } = self.heap.class(h) else {
+                        break;
+                    };
+                    let (target, this, args) = (*target, *this, args.clone());
+                    self.stack[f_idx] = Value::Object(target);
+                    if construct.is_none() {
+                        self.stack[f_idx + 1] = this;
+                    }
+                    self.stack.splice(f_idx + 2..f_idx + 2, args.iter().copied());
+                    argc += args.len();
+                }
+                self.call_at(f_idx, argc, construct)
+            }
             _ => Err(self.not_callable(callee)),
         }
     }
@@ -152,6 +172,12 @@ impl Vm {
             let what = self.describe(f);
             return Err(self.type_error(&format!("{what} is not a constructor")));
         };
+        // A bound function constructs through its target.
+        let (mut h, mut f) = (h, f);
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            h = *target;
+            f = Value::Object(h);
+        }
         let ok = match self.heap.class(h) {
             Class::Function { code, .. } => !self.codes[*code as usize].is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,

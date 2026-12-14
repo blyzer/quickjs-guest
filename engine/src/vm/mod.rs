@@ -7,10 +7,13 @@
 
 pub mod code;
 pub mod compile;
+mod desc;
 mod free;
+mod function;
 mod interp;
 #[cfg(feature = "spike")]
 pub use interp::reg;
+mod object;
 mod ops;
 mod props;
 mod realm;
@@ -31,6 +34,9 @@ use std::rc::Rc;
 pub enum Ex {
     Throw(Value),
     Trap(Trap),
+    /// A built-in met a case it does not implement yet. Like a trap, script
+    /// cannot catch it: the run ends as `Outcome::Unsupported`, never a guess.
+    Unsupported(&'static str),
 }
 
 impl From<Trap> for Ex {
@@ -64,6 +70,7 @@ pub(crate) struct NativeEntry {
     pub ctor: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct Atoms {
     pub length: Atom,
     pub prototype: Atom,
@@ -134,6 +141,9 @@ pub struct Vm {
     pub atoms: Atoms,
     /// Values a native keeps alive across a call back into script.
     pub temp_roots: Vec<Value>,
+    /// Property-name atoms a native keeps across a call back into script: a
+    /// collection must not free them, or the id could name something else.
+    pub(crate) temp_atoms: Vec<Atom>,
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
@@ -150,6 +160,8 @@ pub struct Vm {
     pub(crate) hist: std::collections::HashMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
     pub(crate) rhist: std::collections::HashMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    /// Source texts, kept for `Function.prototype.toString`.
+    pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
 
 /// Where a global name was last found: `which` 1 is the global object, 2 the
@@ -223,7 +235,7 @@ impl Vm {
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
         drop(program);
-        let result = self.exec_module(module).and_then(|v| {
+        let result = self.exec_module(module, source).and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -233,13 +245,29 @@ impl Vm {
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
+            Err(Ex::Unsupported(what)) => Outcome::Unsupported { what: what.to_string() },
             Err(Ex::Throw(v)) => self.describe_thrown(v),
         }
     }
 
     /// Add the module's code to the table and run its script.
-    pub fn exec_module(&mut self, module: code::Module) -> R<Value> {
+    pub fn exec_module(&mut self, module: code::Module, source: &str) -> R<Value> {
         let base = self.codes.len() as u32;
+        let source_id = self.sources.len() as u32;
+        // Source text and compiled code live as long as the machine; count them.
+        let code_bytes: u64 = module
+            .codes
+            .iter()
+            .map(|c| {
+                (c.ops.len() * std::mem::size_of::<code::Op>()
+                    + c.strs.iter().map(|s| s.byte_size() as usize).sum::<usize>()
+                    + std::mem::size_of::<code::Code>()) as u64
+            })
+            .sum();
+        let source_chars: Vec<char> = source.chars().collect();
+        let source_bytes = (source_chars.len() * std::mem::size_of::<char>()) as u64;
+        self.heap.budget.reserve_external(code_bytes + source_bytes)?;
+        self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
             c.base = base;
             #[cfg(feature = "spike")]
@@ -256,6 +284,7 @@ impl Vm {
                     self.rcodes.push(None);
                 }
             }
+            c.source = source_id;
             self.codes.push(Rc::new(c));
         }
         let code = self.codes[base as usize].clone();
@@ -293,7 +322,7 @@ impl Vm {
         ] {
             roots.push(Value::Object(h));
         }
-        self.heap.collect(&roots, &[]);
+        self.heap.collect(&roots, &self.temp_atoms);
     }
 
     /// The name and message of a thrown value, for the outcome.

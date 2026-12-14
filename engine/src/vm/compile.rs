@@ -456,6 +456,7 @@ impl Compiler<'_> {
             is_program: f.is_program,
             is_method: false,
             base: 0,
+            source: 0,
             ops,
             strs: f.strs,
             fin_tables,

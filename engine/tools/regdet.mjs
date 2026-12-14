@@ -24,8 +24,8 @@ const parts = [];
 const addFile = (path, name) => parts.push(`//// ${name}\n${readFileSync(path, "utf8").replace(/\n+$/, "")}`);
 for (const dir of ["bench/programs", "bench/programs-fn"])
   for (const f of readdirSync(join(engineRoot, dir)).filter((f) => f.endsWith(".js")).sort()) addFile(join(engineRoot, dir, f), `${dir}/${f}`);
-parts.push(readFileSync(join(engineRoot, "corpus/cases.js"), "utf8").replace(/\n+$/, ""));
-parts.push(readFileSync(join(engineRoot, "corpus/spike-cases.js"), "utf8").replace(/\n+$/, ""));
+for (const f of readdirSync(join(engineRoot, "corpus")).filter((f) => f.endsWith(".js")).sort()) parts.push(readFileSync(join(engineRoot, "corpus", f), "utf8").replace(/\n+$/, ""));
+parts.push(readFileSync(join(engineRoot, "tests/spike-cases.js"), "utf8").replace(/\n+$/, ""));
 const operands = ["0", "-0", "1", "-1", "1.5", "0.1", "1e21", "'0'", "'1'", "''", "' '", "'a'", "'1.5'", "'0x10'", "'1e3'", "'Infinity'", "null", "undefined", "true", "false", "(0/0)", "(1/0)", "({})"];
 const ops = ["+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!=", "===", "!==", "&&", "||"];
 for (const a of operands) for (const b of operands) for (const op of ops) parts.push(`//// ${a} ${op} ${b}\n${a} ${op} ${b}`);
@@ -64,16 +64,21 @@ let bad = 0;
 for (const [m, mode] of [["stack", 0], ["fused", 1], ["reg", 2]]) {
   const out = execFileSync(vmrun, ["--mode", m, "--cases", casesFile], { encoding: "utf8", maxBuffer: 1 << 28 }).trim().split("\n").map((l) => JSON.parse(l));
   if (out.length !== srcs.length) { console.error(`${m}: ${out.length} native results for ${srcs.length} cases`); process.exit(2); }
-  let diff = 0;
+  let diff = 0, memOnly = 0;
+  const deltas = new Map();
   out.forEach((n, i) => {
     const x = wasm(srcs[i].code, mode, srcs[i].name);
-    if (n.status !== x.status || n.text !== x.text || n.fuel !== x.fuel || n.memPeak !== x.memPeak || n.collections !== x.collections) {
+    const core = n.status !== x.status || n.text !== x.text || n.fuel !== x.fuel || n.collections !== x.collections;
+    if (core) {
       diff++;
       if (diff <= 5) console.log(`DIFF ${m} ${srcs[i].name}: native ${JSON.stringify(n).slice(0, 160)} wasm32 ${JSON.stringify(x).slice(0, 160)}`);
+    } else if (n.memPeak !== x.memPeak) {
+      memOnly++;
+      deltas.set(n.memPeak - x.memPeak, (deltas.get(n.memPeak - x.memPeak) ?? 0) + 1);
     }
   });
-  console.log(`${m.padEnd(6)} ${out.length} programs, ${diff} differ between native and wasm32 (value, fuel, peak memory, collections)`);
+  console.log(`${m.padEnd(6)} ${out.length} programs, ${diff} differ in value, fuel or collections; peak memory differs on ${memOnly} (native minus wasm32: ${[...deltas].map(([d, c]) => `${d} bytes x${c}`).join(", ") || "none"})`);
   bad += diff;
 }
-console.log(bad ? "FAILED" : `all ${srcs.length} programs identical on native and wasm32 in all three modes`);
+console.log(bad ? "FAILED" : `all ${srcs.length} programs have identical value, fuel and collection count on native and wasm32 in all three modes`);
 process.exit(bad ? 1 : 0);

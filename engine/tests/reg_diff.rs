@@ -4,8 +4,8 @@
 //!
 //!   cargo test --release --features spike --test reg_diff -- --nocapture
 //!
-//! Programs: `bench/programs`, `bench/programs-fn`, `corpus/cases.js`,
-//! `corpus/spike-cases.js`, and the generated operator matrix that
+//! Programs: `bench/programs`, `bench/programs-fn`, every file in `corpus/`,
+//! `tests/spike-cases.js`, and the generated operator matrix that
 //! `tools/diff.mjs --matrix` adds (together 8,180 cases from the first and last).
 //!
 //! The fuel relationship (see `vm/reg/run.rs`): both the fused and the register
@@ -168,8 +168,16 @@ fn stack_fused_and_register_agree() {
     let mut cases = Vec::new();
     cases.extend(read_dir(&root.join("bench/programs")));
     cases.extend(read_dir(&root.join("bench/programs-fn")));
-    cases.extend(read_cases(&root.join("corpus/cases.js")));
-    cases.extend(read_cases(&root.join("corpus/spike-cases.js")));
+    let mut corpus: Vec<_> = std::fs::read_dir(root.join("corpus"))
+        .expect("corpus")
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    corpus.sort();
+    for f in corpus.iter().filter(|p| p.extension().is_some_and(|e| e == "js")) {
+        cases.extend(read_cases(f));
+    }
+    cases.extend(read_cases(&root.join("tests/spike-cases.js")));
     cases.extend(matrix());
     let total = cases.len();
 
