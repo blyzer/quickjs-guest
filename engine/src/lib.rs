@@ -18,3 +18,4 @@ pub mod selftest;
 pub mod shape;
 pub mod syntax;
 pub mod value;
+pub mod vm;

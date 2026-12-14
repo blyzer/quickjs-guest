@@ -1,0 +1,269 @@
+//! The M1 engine: bytecode compiler and interpreter.
+//!
+//! The value stack is the root set: every value an operation holds is on it, in
+//! a frame, or in a registered root, so the collector can run between any two
+//! instructions. Natives that call back into scripts keep their live values on
+//! the stack (arguments) or in `temp_roots`.
+
+pub mod code;
+pub mod compile;
+mod free;
+mod interp;
+mod ops;
+mod props;
+mod realm;
+mod render;
+
+use crate::arena::Handle;
+use crate::atom::Atom;
+use crate::budget::{Budget, Trap};
+use crate::heap::Heap;
+use crate::lang::{Limits, Outcome, Report};
+use crate::syntax::{parse_script, ErrKind};
+use crate::value::{Obj, Value};
+use code::Code;
+use std::rc::Rc;
+
+/// A script-visible exception, or a resource limit.
+#[derive(Clone, Copy, Debug)]
+pub enum Ex {
+    Throw(Value),
+    Trap(Trap),
+}
+
+impl From<Trap> for Ex {
+    fn from(t: Trap) -> Ex {
+        Ex::Trap(t)
+    }
+}
+
+pub type R<T> = Result<T, Ex>;
+
+/// A property key: an array index, or an atom for everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Atom(Atom),
+    Index(u32),
+}
+
+/// Where a native's arguments are on the value stack.
+#[derive(Clone, Copy, Debug)]
+pub struct Argv {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// A built-in function: `this`, its arguments, and whether it was called with `new`.
+pub type NativeFn = fn(&mut Vm, Value, Argv, bool) -> R<Value>;
+
+pub(crate) struct NativeEntry {
+    pub f: NativeFn,
+    /// May be called with `new`.
+    pub ctor: bool,
+}
+
+pub struct Atoms {
+    pub length: Atom,
+    pub prototype: Atom,
+    pub constructor: Atom,
+    pub name: Atom,
+    pub message: Atom,
+    pub to_string: Atom,
+    pub value_of: Atom,
+    pub proto: Atom,
+    pub get: Atom,
+    pub set: Atom,
+    pub value: Atom,
+    pub writable: Atom,
+    pub enumerable: Atom,
+    pub configurable: Atom,
+}
+
+pub struct Realm {
+    pub object_proto: Handle<Obj>,
+    pub function_proto: Handle<Obj>,
+    pub array_proto: Handle<Obj>,
+    pub string_proto: Handle<Obj>,
+    pub number_proto: Handle<Obj>,
+    pub boolean_proto: Handle<Obj>,
+    pub error_proto: Handle<Obj>,
+    pub type_error_proto: Handle<Obj>,
+    pub range_error_proto: Handle<Obj>,
+    pub reference_error_proto: Handle<Obj>,
+    pub syntax_error_proto: Handle<Obj>,
+    pub eval_error_proto: Handle<Obj>,
+    pub uri_error_proto: Handle<Obj>,
+}
+
+pub(crate) struct Handler {
+    pub pc: u32,
+    pub sp: usize,
+    pub env: Option<Handle<Obj>>,
+}
+
+pub(crate) struct Frame {
+    pub code: Rc<Code>,
+    pub pc: usize,
+    /// Stack index of local slot 0.
+    pub base: usize,
+    /// Stack length to restore when this frame returns.
+    pub ret_sp: usize,
+    pub env: Option<Handle<Obj>>,
+    pub this: Value,
+    pub callee: Value,
+    pub handlers: Vec<Handler>,
+    /// Called with `new`: a non-object result is replaced by `this`.
+    pub construct: bool,
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub(crate) codes: Vec<Rc<Code>>,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) natives: Vec<NativeEntry>,
+    pub global: Handle<Obj>,
+    /// Top-level `let` and `const`, as properties of a hidden object.
+    pub(crate) global_lex: Handle<Obj>,
+    pub realm: Realm,
+    pub atoms: Atoms,
+    /// Values a native keeps alive across a call back into script.
+    pub temp_roots: Vec<Value>,
+    pub(crate) native_depth: u32,
+}
+
+/// Script call depth, and native (re-entrant) depth.
+pub const MAX_FRAMES: usize = 1000;
+pub const MAX_NATIVE_DEPTH: u32 = 120;
+
+impl Vm {
+    /// Run `source` as a script under `limits`.
+    pub fn run(source: &str, limits: Limits) -> Report {
+        let budget = Budget::new(limits.fuel, limits.memory);
+        let mut vm = match Vm::new(budget) {
+            Ok(vm) => vm,
+            Err(t) => {
+                return Report {
+                    outcome: Outcome::Trap(t),
+                    fuel_used: 0,
+                    mem_peak: 0,
+                    collections: 0,
+                    fingerprint: 0,
+                }
+            }
+        };
+        let outcome = vm.run_source(source);
+        Report {
+            outcome,
+            fuel_used: vm.heap.budget.fuel_used(),
+            mem_peak: vm.heap.budget.mem_peak(),
+            collections: vm.heap.stats.collections,
+            fingerprint: vm.heap.fingerprint(),
+        }
+    }
+
+    pub fn run_source(&mut self, source: &str) -> Outcome {
+        let program = match parse_script(source, false) {
+            Ok(p) => p,
+            Err(e) => {
+                return match e.kind {
+                    ErrKind::Syntax => Outcome::SyntaxError { message: e.msg },
+                    ErrKind::Unsupported => Outcome::Unsupported { what: e.msg },
+                    ErrKind::TooDeep => Outcome::Trap(Trap::TooDeep),
+                }
+            }
+        };
+        let module = match compile::compile_program(&mut self.heap, &program) {
+            Ok(m) => m,
+            Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
+            Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
+            Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
+        };
+        drop(program);
+        let result = self.exec_module(module).and_then(|v| {
+            let keep = self.temp_roots.len();
+            self.temp_roots.push(v);
+            let r = self.render(v);
+            self.temp_roots.truncate(keep);
+            r
+        });
+        match result {
+            Ok(value) => Outcome::Ok { value },
+            Err(Ex::Trap(t)) => Outcome::Trap(t),
+            Err(Ex::Throw(v)) => self.describe_thrown(v),
+        }
+    }
+
+    /// Add the module's code to the table and run its script.
+    pub fn exec_module(&mut self, module: code::Module) -> R<Value> {
+        let base = self.codes.len() as u32;
+        for mut c in module.codes {
+            c.base = base;
+            self.codes.push(Rc::new(c));
+        }
+        let code = self.codes[base as usize].clone();
+        self.run_code(code)
+    }
+
+    /// Everything the collector must keep.
+    pub(crate) fn collect(&mut self) {
+        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
+        roots.extend_from_slice(&self.stack);
+        roots.extend_from_slice(&self.temp_roots);
+        for f in &self.frames {
+            roots.push(f.this);
+            roots.push(f.callee);
+            roots.extend(f.env.map(Value::Object));
+            roots.extend(f.handlers.iter().filter_map(|h| h.env).map(Value::Object));
+        }
+        roots.push(Value::Object(self.global));
+        roots.push(Value::Object(self.global_lex));
+        let r = &self.realm;
+        for h in [
+            r.object_proto,
+            r.function_proto,
+            r.array_proto,
+            r.string_proto,
+            r.number_proto,
+            r.boolean_proto,
+            r.error_proto,
+            r.type_error_proto,
+            r.range_error_proto,
+            r.reference_error_proto,
+            r.syntax_error_proto,
+            r.eval_error_proto,
+            r.uri_error_proto,
+        ] {
+            roots.push(Value::Object(h));
+        }
+        self.heap.collect(&roots, &[]);
+    }
+
+    /// The name and message of a thrown value, for the outcome.
+    fn describe_thrown(&mut self, v: Value) -> Outcome {
+        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error));
+        let (name, message) = if is_error {
+            let n = self.get_text(v, self.atoms.name);
+            let m = self.get_text(v, self.atoms.message);
+            match (n, m) {
+                (Ok(n), Ok(m)) => (n, m),
+                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => return Outcome::Trap(t),
+                _ => ("Error".to_string(), String::new()),
+            }
+        } else {
+            let m = self.to_string(v).and_then(|s| Ok(self.heap.to_rust_string(s)?));
+            match m {
+                Ok(m) => ("Uncaught".to_string(), m),
+                Err(Ex::Trap(t)) => return Outcome::Trap(t),
+                Err(_) => ("Uncaught".to_string(), "?".to_string()),
+            }
+        };
+        Outcome::Error { name, message }
+    }
+
+    fn get_text(&mut self, v: Value, key: Atom) -> R<String> {
+        let x = self.get_value(v, Key::Atom(key))?;
+        let s = self.to_string(x)?;
+        Ok(self.heap.to_rust_string(s)?)
+    }
+}

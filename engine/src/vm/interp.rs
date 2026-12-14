@@ -1,0 +1,1047 @@
+//! The interpreter loop. A script-to-script call pushes a [`Frame`] and
+//! continues in the same loop, so call depth is a counter, not native stack.
+
+use super::code::*;
+use super::ops::{js_pow, to_int32, to_uint32, Hint};
+use super::{Argv, Ex, Frame, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
+use crate::arena::Handle;
+use crate::atom::Atom;
+use crate::budget::Trap;
+use crate::chars::Chars;
+use crate::shape::PropFlags;
+use crate::value::{Class, Obj, Value};
+use std::collections::HashSet;
+use std::rc::Rc;
+
+impl Vm {
+    // ---- entry points -----------------------------------------------------------
+
+    /// Run a program's top-level code.
+    pub(super) fn run_code(&mut self, code: Rc<Code>) -> R<Value> {
+        let base = self.stack.len();
+        let nlocals = code.nlocals as usize;
+        self.stack.resize(base + nlocals, Value::Undefined);
+        let frames_before = self.frames.len();
+        self.frames.push(Frame {
+            code,
+            pc: 0,
+            base,
+            ret_sp: base,
+            env: None,
+            this: Value::Object(self.global),
+            callee: Value::Undefined,
+            handlers: Vec::new(),
+            construct: false,
+        });
+        let entry = self.frames.len();
+        let r = self.run_loop(entry);
+        if r.is_err() {
+            self.frames.truncate(frames_before);
+            self.stack.truncate(base);
+        }
+        r
+    }
+
+    /// Call `f` with `this` and `args` from native code.
+    pub fn call_value(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(this);
+        self.stack.extend_from_slice(args);
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, args.len(), None);
+        self.native_depth -= 1;
+        self.stack.truncate(f_idx);
+        r
+    }
+
+    /// `new f(...args)` from native code.
+    pub fn construct_value(&mut self, f: Value, args: &[Value]) -> R<Value> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let this = self.new_this_for(f)?;
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(this);
+        self.stack.extend_from_slice(args);
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, args.len(), Some(this));
+        self.native_depth -= 1;
+        self.stack.truncate(f_idx);
+        r
+    }
+
+    /// Run the call whose callee is at `f_idx` to completion.
+    fn call_at(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
+        let callee = self.stack[f_idx];
+        let Value::Object(h) = callee else {
+            return Err(self.not_callable(callee));
+        };
+        match self.heap.class(h) {
+            Class::Function { code, env } => {
+                let (code, env) = (*code, *env);
+                let frames_before = self.frames.len();
+                self.push_frame(f_idx, argc, code, env, construct.is_some())?;
+                let entry = self.frames.len();
+                let r = self.run_loop(entry);
+                if r.is_err() {
+                    self.frames.truncate(frames_before);
+                }
+                r
+            }
+            Class::Native(i) => {
+                let f = self.natives[*i as usize].f;
+                let this = self.stack[f_idx + 1];
+                let r = f(
+                    self,
+                    this,
+                    Argv {
+                        base: f_idx + 2,
+                        len: argc,
+                    },
+                    construct.is_some(),
+                )?;
+                match (construct, r) {
+                    (Some(_), Value::Object(_)) => Ok(r),
+                    (Some(t), _) => Ok(t),
+                    (None, _) => Ok(r),
+                }
+            }
+            _ => Err(self.not_callable(callee)),
+        }
+    }
+
+    fn not_callable(&mut self, v: Value) -> Ex {
+        let what = self.describe(v);
+        self.type_error(&format!("{what} is not a function"))
+    }
+
+    /// A short description of a value for an error message.
+    pub fn describe(&mut self, v: Value) -> String {
+        match v {
+            Value::Undefined | Value::Empty => "undefined".into(),
+            Value::Null => "null".into(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => crate::num::number_to_string(n),
+            Value::String(s) => {
+                let t = self.heap.to_rust_string(s).unwrap_or_default();
+                format!("\"{t}\"")
+            }
+            Value::Object(_) => "object".into(),
+        }
+    }
+
+    /// The object a constructor call starts with.
+    fn new_this_for(&mut self, f: Value) -> R<Value> {
+        let Value::Object(h) = f else {
+            let what = self.describe(f);
+            return Err(self.type_error(&format!("{what} is not a constructor")));
+        };
+        let ok = match self.heap.class(h) {
+            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Native(i) => self.natives[*i as usize].ctor,
+            _ => false,
+        };
+        if !ok {
+            return Err(self.type_error("not a constructor"));
+        }
+        let proto = match self.get_obj(h, Key::Atom(self.atoms.prototype), f)? {
+            Value::Object(p) => p,
+            _ => self.realm.object_proto,
+        };
+        Ok(Value::Object(self.heap.new_object(Some(proto))?))
+    }
+
+    /// Push the frame for a call whose callee, `this` and arguments are on the stack.
+    fn push_frame(
+        &mut self,
+        f_idx: usize,
+        argc: usize,
+        code_idx: u32,
+        env: Option<Handle<Obj>>,
+        construct: bool,
+    ) -> R<()> {
+        if self.frames.len() >= MAX_FRAMES {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let code = self.codes[code_idx as usize].clone();
+        let base = f_idx + 2;
+        let np = code.nparams as usize;
+        if argc > np {
+            self.stack.truncate(base + np);
+        }
+        self.stack.resize(base + code.nlocals as usize, Value::Undefined);
+        let mut this = self.stack[f_idx + 1];
+        if !construct && !code.strict {
+            this = match this {
+                Value::Undefined | Value::Null | Value::Empty => Value::Object(self.global),
+                Value::Object(_) => this,
+                other => Value::Object(self.to_object(other)?),
+            };
+        }
+        let callee = self.stack[f_idx];
+        self.frames.push(Frame {
+            code,
+            pc: 0,
+            base,
+            ret_sp: f_idx,
+            env,
+            this,
+            callee,
+            handlers: Vec::new(),
+            construct,
+        });
+        Ok(())
+    }
+
+    // ---- exceptions -------------------------------------------------------------------
+
+    /// Find a handler for `ex`, unwinding frames down to (not below) the entry frame.
+    fn unwind(&mut self, ex: Ex, entry: usize) -> R<()> {
+        let Ex::Throw(v) = ex else { return Err(ex) };
+        loop {
+            let f = self.frames.last_mut().expect("a frame is running");
+            if let Some(h) = f.handlers.pop() {
+                f.env = h.env;
+                f.pc = h.pc as usize;
+                self.stack.truncate(h.sp);
+                self.stack.push(v);
+                return Ok(());
+            }
+            if self.frames.len() <= entry {
+                return Err(Ex::Throw(v));
+            }
+            let f = self.frames.pop().expect("a frame");
+            self.stack.truncate(f.ret_sp);
+        }
+    }
+
+    // ---- scopes ---------------------------------------------------------------------
+
+    fn env_at(&self, env: Option<Handle<Obj>>, hops: u16) -> Handle<Obj> {
+        let mut e = env.expect("a scope exists");
+        for _ in 0..hops {
+            e = self.heap.env_parent(e).expect("the scope chain is deep enough");
+        }
+        e
+    }
+
+    // ---- globals ----------------------------------------------------------------------
+
+    /// A global binding: `Ok(None)` when there is none.
+    fn global_get(&mut self, a: Atom) -> R<Option<Value>> {
+        if let Some((v, _)) = self.heap.get_own(self.global_lex, a) {
+            if v.is_empty() {
+                let n = self.heap.atom_chars(a).to_rust_string();
+                return Err(self.reference_error(&format!("{n} is not initialized")));
+            }
+            return Ok(Some(v));
+        }
+        let key = self.key_of_atom(a);
+        let g = self.global;
+        if self.has_property(g, key)? {
+            return Ok(Some(self.get_obj(g, key, Value::Object(g))?));
+        }
+        Ok(None)
+    }
+
+    fn global_set(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
+        if let Some((old, flags)) = self.heap.get_own(self.global_lex, a) {
+            if old.is_empty() {
+                let n = self.heap.atom_chars(a).to_rust_string();
+                return Err(self.reference_error(&format!("{n} is not initialized")));
+            }
+            if !flags.writable() {
+                return Err(self.type_error("Assignment to constant variable."));
+            }
+            self.heap.set(self.global_lex, a, v)?;
+            return Ok(());
+        }
+        let key = self.key_of_atom(a);
+        let g = self.global;
+        if strict && !self.has_property(g, key)? {
+            let n = self.heap.atom_chars(a).to_rust_string();
+            return Err(self.reference_error(&format!("{n} is not defined")));
+        }
+        self.put_value(Value::Object(g), key, v, strict)
+    }
+
+    fn atom_text(&self, a: Atom) -> String {
+        self.heap.atom_chars(a).to_rust_string()
+    }
+
+    // ---- for-in -----------------------------------------------------------------------
+
+    fn for_in_prep(&mut self, v: Value) -> R<Value> {
+        let mut elems: Vec<Value> = vec![Value::Number(0.0), Value::Undefined];
+        if !matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+            let obj = self.to_object(v)?;
+            elems[1] = Value::Object(obj);
+            let mut seen: HashSet<Atom> = HashSet::new();
+            let mut cur = Some(obj);
+            while let Some(o) = cur {
+                for (k, enumerable) in self.own_keys(o)? {
+                    let a = self.key_atom(k)?;
+                    if seen.insert(a) && enumerable {
+                        let c = self.heap.atom_chars(a).clone();
+                        elems.push(Value::String(self.heap.new_str(c)?));
+                    }
+                }
+                cur = self.heap.proto_of(o);
+            }
+        }
+        let it = self.new_array(elems)?;
+        Ok(Value::Object(it))
+    }
+
+    /// The next key of a `for-in` iterator that is still present.
+    fn for_in_next(&mut self, it: Handle<Obj>) -> R<Option<Value>> {
+        loop {
+            let idx = match self.heap.array_get(it, 0) {
+                Value::Number(n) => n as usize,
+                _ => 0,
+            };
+            if 2 + idx >= self.heap.array_len(it) {
+                return Ok(None);
+            }
+            let key = self.heap.array_get(it, 2 + idx);
+            self.heap.array_set(it, 0, Value::Number((idx + 1) as f64))?;
+            if let (Value::Object(o), Value::String(_)) = (self.heap.array_get(it, 1), key) {
+                let k = self.to_key(key)?;
+                if !self.has_property(o, k)? {
+                    continue;
+                }
+            }
+            return Ok(Some(key));
+        }
+    }
+
+    // ---- the loop ----------------------------------------------------------------------
+
+    fn run_loop(&mut self, entry: usize) -> R<Value> {
+        macro_rules! pop {
+            () => {
+                self.stack.pop().expect("the operand stack is not empty")
+            };
+        }
+        'frames: loop {
+            let (code, mut pc, base) = {
+                let f = self.frames.last().expect("a frame is running");
+                (f.code.clone(), f.pc, f.base)
+            };
+            let strict = code.strict;
+            macro_rules! tri {
+                ($e:expr) => {
+                    match $e {
+                        Ok(v) => v,
+                        Err(ex) => {
+                            self.frames.last_mut().expect("a frame").pc = pc;
+                            match self.unwind(ex, entry) {
+                                Ok(()) => continue 'frames,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                };
+            }
+            loop {
+                tri!(self.heap.budget.charge(1).map_err(Ex::from));
+                if self.heap.should_collect() {
+                    self.frames.last_mut().expect("a frame").pc = pc;
+                    self.collect();
+                }
+                let op = code.ops[pc];
+                pc += 1;
+                match op {
+                    Op::Undef => self.stack.push(Value::Undefined),
+                    Op::Null => self.stack.push(Value::Null),
+                    Op::True => self.stack.push(Value::Bool(true)),
+                    Op::False => self.stack.push(Value::Bool(false)),
+                    Op::Num(n) => self.stack.push(Value::Number(n)),
+                    Op::Str(i) => {
+                        let c: Chars = code.strs[i as usize].clone();
+                        let s = tri!(self.heap.new_str(c).map_err(Ex::from));
+                        self.stack.push(Value::String(s));
+                    }
+                    Op::Pop => {
+                        pop!();
+                    }
+                    Op::Dup => {
+                        let v = *self.stack.last().expect("a value");
+                        self.stack.push(v);
+                    }
+                    Op::Dup2 => {
+                        let n = self.stack.len();
+                        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+                        self.stack.push(a);
+                        self.stack.push(b);
+                    }
+                    Op::Swap => {
+                        let n = self.stack.len();
+                        self.stack.swap(n - 1, n - 2);
+                    }
+                    Op::Insert1 => {
+                        let n = self.stack.len();
+                        let top = self.stack[n - 1];
+                        self.stack.insert(n - 2, top);
+                    }
+                    Op::Insert2 => {
+                        let n = self.stack.len();
+                        let top = self.stack[n - 1];
+                        self.stack.insert(n - 3, top);
+                    }
+                    Op::This => {
+                        let t = self.frames.last().expect("a frame").this;
+                        self.stack.push(t);
+                    }
+                    Op::Callee => {
+                        let c = self.frames.last().expect("a frame").callee;
+                        self.stack.push(c);
+                    }
+
+                    // ---- variables
+                    Op::GetLocal(s) => {
+                        let v = self.stack[base + s as usize];
+                        self.stack.push(v);
+                    }
+                    Op::GetLocalChk(s, a) => {
+                        let v = self.stack[base + s as usize];
+                        if v.is_empty() {
+                            let n = self.atom_text(a);
+                            let e = self.reference_error(&format!("{n} is not initialized"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        self.stack.push(v);
+                    }
+                    Op::SetLocal(s) => {
+                        let v = *self.stack.last().expect("a value");
+                        self.stack[base + s as usize] = v;
+                    }
+                    Op::SetLocalChk(s, a) => {
+                        if self.stack[base + s as usize].is_empty() {
+                            let n = self.atom_text(a);
+                            let e = self.reference_error(&format!("{n} is not initialized"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        let v = *self.stack.last().expect("a value");
+                        self.stack[base + s as usize] = v;
+                    }
+                    Op::InitLocal(s) => {
+                        let v = pop!();
+                        self.stack[base + s as usize] = v;
+                    }
+                    Op::ClearLocal(s) => self.stack[base + s as usize] = Value::Empty,
+                    Op::GetEnv(h, i) => {
+                        let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                        let v = self.heap.env_get(env, i as usize);
+                        self.stack.push(v);
+                    }
+                    Op::GetEnvChk(h, i, a) => {
+                        let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                        let v = self.heap.env_get(env, i as usize);
+                        if v.is_empty() {
+                            let n = self.atom_text(a);
+                            let e = self.reference_error(&format!("{n} is not initialized"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        self.stack.push(v);
+                    }
+                    Op::SetEnv(h, i) => {
+                        let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                        let v = *self.stack.last().expect("a value");
+                        self.heap.env_set(env, i as usize, v);
+                    }
+                    Op::SetEnvChk(h, i, a) => {
+                        let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                        if self.heap.env_get(env, i as usize).is_empty() {
+                            let n = self.atom_text(a);
+                            let e = self.reference_error(&format!("{n} is not initialized"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        let v = *self.stack.last().expect("a value");
+                        self.heap.env_set(env, i as usize, v);
+                    }
+                    Op::InitEnv(h, i) => {
+                        let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                        let v = pop!();
+                        self.heap.env_set(env, i as usize, v);
+                    }
+                    Op::PushEnv(n) => {
+                        let parent = self.frames.last().expect("a frame").env;
+                        let e = tri!(self.heap.new_env(parent, n as usize).map_err(Ex::from));
+                        self.frames.last_mut().expect("a frame").env = Some(e);
+                    }
+                    Op::PopEnv => {
+                        let f = self.frames.last_mut().expect("a frame");
+                        let e = f.env.expect("a scope is open");
+                        f.env = self.heap.env_parent(e);
+                    }
+                    Op::CloneEnv => {
+                        let e = self.frames.last().expect("a frame").env.expect("a scope is open");
+                        let c = tri!(self.heap.clone_env(e).map_err(Ex::from));
+                        self.frames.last_mut().expect("a frame").env = Some(c);
+                    }
+                    Op::ConstAssign(_) => {
+                        let e = self.type_error("Assignment to constant variable.");
+                        tri!(Err::<(), Ex>(e));
+                    }
+                    Op::GetGlobal(a) => match tri!(self.global_get(a)) {
+                        Some(v) => self.stack.push(v),
+                        None => {
+                            let n = self.atom_text(a);
+                            let e = self.reference_error(&format!("{n} is not defined"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                    },
+                    Op::TypeofGlobal(a) => {
+                        let v = tri!(self.global_get(a)).unwrap_or(Value::Undefined);
+                        let t = self.typeof_str(v);
+                        let s = tri!(self.new_str(t));
+                        self.stack.push(s);
+                    }
+                    Op::SetGlobal(a, strict) => {
+                        let v = *self.stack.last().expect("a value");
+                        tri!(self.global_set(a, v, strict));
+                    }
+                    Op::DeleteGlobal(a) => {
+                        let r = if self.heap.get_own(self.global_lex, a).is_some() {
+                            false
+                        } else {
+                            let key = self.key_of_atom(a);
+                            let g = self.global;
+                            tri!(self.delete_property(g, key))
+                        };
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::DeclGlobalVar(a) => {
+                        if self.heap.get_own(self.global_lex, a).is_some() {
+                            let n = self.atom_text(a);
+                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        let g = self.global;
+                        if self.heap.get_own(g, a).is_none() {
+                            let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
+                            tri!(self.heap.define(g, a, Value::Undefined, flags).map_err(Ex::from));
+                        }
+                    }
+                    Op::DeclGlobalFn(a) => {
+                        let f = pop!();
+                        if self.heap.get_own(self.global_lex, a).is_some() {
+                            let n = self.atom_text(a);
+                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        let g = self.global;
+                        let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
+                        match self.heap.get_own(g, a) {
+                            Some((_, old)) if !old.configurable() && !old.writable() => {
+                                let n = self.atom_text(a);
+                                let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
+                                tri!(Err::<(), Ex>(e));
+                            }
+                            Some((_, old)) if !old.configurable() => {
+                                tri!(self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from));
+                            }
+                            _ => tri!(self.heap.define(g, a, f, flags).map_err(Ex::from)),
+                        }
+                    }
+                    Op::DeclGlobalLex(a, is_const) => {
+                        let g = self.global;
+                        let clash = self.heap.get_own(self.global_lex, a).is_some()
+                            || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
+                        if clash {
+                            let n = self.atom_text(a);
+                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                            tri!(Err::<(), Ex>(e));
+                        }
+                        let flags = if is_const {
+                            PropFlags(0)
+                        } else {
+                            PropFlags(PropFlags::WRITABLE)
+                        };
+                        tri!(self
+                            .heap
+                            .define(self.global_lex, a, Value::Empty, flags)
+                            .map_err(Ex::from));
+                    }
+                    Op::InitGlobalLex(a) => {
+                        let v = pop!();
+                        let flags = self
+                            .heap
+                            .get_own(self.global_lex, a)
+                            .map_or(PropFlags(PropFlags::WRITABLE), |(_, f)| f);
+                        tri!(self.heap.define(self.global_lex, a, v, flags).map_err(Ex::from));
+                    }
+
+                    // ---- properties
+                    Op::GetProp(a) => {
+                        let base = pop!();
+                        let v = tri!(self.get_value(base, Key::Atom(a)));
+                        self.stack.push(v);
+                    }
+                    Op::SetProp(a) => {
+                        let v = pop!();
+                        let base = pop!();
+                        tri!(self.put_value(base, Key::Atom(a), v, strict));
+                        self.stack.push(v);
+                    }
+                    Op::GetElem => {
+                        let k = pop!();
+                        let base = pop!();
+                        let v = match (base, k) {
+                            (Value::Object(h), Value::Number(n))
+                                if (0.0..4294967295.0).contains(&n) && n.fract() == 0.0 =>
+                            {
+                                tri!(self.get_obj(h, Key::Index(n as u32), base))
+                            }
+                            (Value::Undefined | Value::Null | Value::Empty, _) => {
+                                let key = tri!(self.key_lenient(k));
+                                tri!(self.get_value(base, key))
+                            }
+                            _ => {
+                                let key = tri!(self.to_key(k));
+                                tri!(self.get_value(base, key))
+                            }
+                        };
+                        self.stack.push(v);
+                    }
+                    Op::SetElem => {
+                        let v = pop!();
+                        let k = pop!();
+                        let base = pop!();
+                        if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
+                            let key = tri!(self.key_lenient(k));
+                            tri!(self.put_value(base, key, v, strict));
+                        } else {
+                            let key = tri!(self.to_key(k));
+                            tri!(self.put_value(base, key, v, strict));
+                        }
+                        self.stack.push(v);
+                    }
+                    Op::DeleteProp(a) => {
+                        let base = pop!();
+                        let r = tri!(self.delete_op(base, Key::Atom(a), strict));
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::DeleteElem => {
+                        let k = pop!();
+                        let base = pop!();
+                        let key = tri!(self.to_key(k));
+                        let r = tri!(self.delete_op(base, key, strict));
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::NewObject => {
+                        let o = tri!(self.heap.new_object(Some(self.realm.object_proto)).map_err(Ex::from));
+                        self.stack.push(Value::Object(o));
+                    }
+                    Op::NewArray => {
+                        let o = tri!(self.new_array(Vec::new()));
+                        self.stack.push(Value::Object(o));
+                    }
+                    Op::ArrayPush => {
+                        let v = pop!();
+                        let Some(Value::Object(arr)) = self.stack.last().copied() else {
+                            unreachable!("an array")
+                        };
+                        let n = self.heap.array_len(arr);
+                        tri!(self.heap.array_set(arr, n, v).map_err(Ex::from));
+                    }
+                    Op::ArrayHole => {
+                        let Some(Value::Object(arr)) = self.stack.last().copied() else {
+                            unreachable!("an array")
+                        };
+                        let n = self.heap.array_len(arr);
+                        tri!(self.heap.array_resize(arr, n + 1).map_err(Ex::from));
+                    }
+                    Op::InitProp(a) => {
+                        let v = pop!();
+                        let Some(Value::Object(o)) = self.stack.last().copied() else {
+                            unreachable!("an object")
+                        };
+                        let key = self.key_of_atom(a);
+                        tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
+                    }
+                    Op::InitElem => {
+                        let v = pop!();
+                        let k = pop!();
+                        let Some(Value::Object(o)) = self.stack.last().copied() else {
+                            unreachable!("an object")
+                        };
+                        let key = tri!(self.to_key(k));
+                        tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
+                    }
+                    Op::InitProto => {
+                        let v = pop!();
+                        let Some(Value::Object(o)) = self.stack.last().copied() else {
+                            unreachable!("an object")
+                        };
+                        match v {
+                            Value::Object(p) => self.heap.set_proto(o, Some(p)),
+                            Value::Null => self.heap.set_proto(o, None),
+                            _ => {}
+                        }
+                    }
+                    Op::InitGetter(a) | Op::InitSetter(a) => {
+                        let f = pop!();
+                        let Some(Value::Object(o)) = self.stack.last().copied() else {
+                            unreachable!("an object")
+                        };
+                        let Value::Object(fo) = f else {
+                            unreachable!("a function")
+                        };
+                        let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
+                        if matches!(op, Op::InitGetter(_)) {
+                            get = Some(fo);
+                        } else {
+                            set = Some(fo);
+                        }
+                        let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
+                        tri!(self.heap.define_accessor(o, a, get, set, flags).map_err(Ex::from));
+                    }
+                    Op::Closure(i) => {
+                        let env = self.frames.last().expect("a frame").env;
+                        let f = tri!(self.make_closure(code.base + i, env));
+                        self.stack.push(f);
+                    }
+
+                    // ---- calls
+                    Op::Call(argc) => {
+                        let f_idx = self.stack.len() - argc as usize - 2;
+                        let callee = self.stack[f_idx];
+                        let cls = match callee {
+                            Value::Object(h) => match self.heap.class(h) {
+                                Class::Function { code, env } => Some((*code, *env)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((ci, env)) = cls {
+                            self.frames.last_mut().expect("a frame").pc = pc;
+                            if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, false) {
+                                match self.unwind(e, entry) {
+                                    Ok(()) => continue 'frames,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            continue 'frames;
+                        }
+                        let r = tri!(self.call_at(f_idx, argc as usize, None));
+                        self.stack.truncate(f_idx);
+                        self.stack.push(r);
+                    }
+                    Op::New(argc) => {
+                        let f_idx = self.stack.len() - argc as usize - 1;
+                        let callee = self.stack[f_idx];
+                        let this = tri!(self.new_this_for(callee));
+                        self.stack.insert(f_idx + 1, this);
+                        let cls = match callee {
+                            Value::Object(h) => match self.heap.class(h) {
+                                Class::Function { code, env } => Some((*code, *env)),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some((ci, env)) = cls {
+                            self.frames.last_mut().expect("a frame").pc = pc;
+                            if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, true) {
+                                match self.unwind(e, entry) {
+                                    Ok(()) => continue 'frames,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            continue 'frames;
+                        }
+                        let r = tri!(self.call_at(f_idx, argc as usize, Some(this)));
+                        self.stack.truncate(f_idx);
+                        self.stack.push(r);
+                    }
+                    Op::Return => {
+                        let v = pop!();
+                        let f = self.frames.pop().expect("a frame");
+                        let v = if f.construct && !matches!(v, Value::Object(_)) {
+                            f.this
+                        } else {
+                            v
+                        };
+                        self.stack.truncate(f.ret_sp);
+                        if self.frames.len() < entry {
+                            return Ok(v);
+                        }
+                        self.stack.push(v);
+                        continue 'frames;
+                    }
+                    Op::Throw => {
+                        let v = pop!();
+                        tri!(Err::<(), Ex>(Ex::Throw(v)));
+                    }
+
+                    // ---- operators
+                    Op::Add => {
+                        let b = pop!();
+                        let a = pop!();
+                        let r = tri!(self.add(a, b));
+                        self.stack.push(r);
+                    }
+                    Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
+                        let b = pop!();
+                        let a = pop!();
+                        let (x, y) = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => (x, y),
+                            _ => {
+                                let x = tri!(self.to_number(a));
+                                let y = tri!(self.to_number(b));
+                                (x, y)
+                            }
+                        };
+                        let r = match op {
+                            Op::Sub => x - y,
+                            Op::Mul => x * y,
+                            Op::Div => x / y,
+                            Op::Rem => x % y,
+                            _ => js_pow(x, y),
+                        };
+                        self.stack.push(Value::Number(r));
+                    }
+                    Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
+                        let b = pop!();
+                        let a = pop!();
+                        let x = tri!(self.to_number(a));
+                        let y = tri!(self.to_number(b));
+                        let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
+                        let r = match op {
+                            Op::Shl => (xi << yu) as f64,
+                            Op::Shr => (xi >> yu) as f64,
+                            Op::UShr => (to_uint32(x) >> yu) as f64,
+                            Op::BitAnd => (xi & to_int32(y)) as f64,
+                            Op::BitOr => (xi | to_int32(y)) as f64,
+                            _ => (xi ^ to_int32(y)) as f64,
+                        };
+                        self.stack.push(Value::Number(r));
+                    }
+                    Op::Lt | Op::Gt | Op::Le | Op::Ge => {
+                        let b = pop!();
+                        let a = pop!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => match op {
+                                Op::Lt => x < y,
+                                Op::Gt => x > y,
+                                Op::Le => x <= y,
+                                _ => x >= y,
+                            },
+                            _ => match op {
+                                Op::Lt => tri!(self.less_than(a, b, true)) == Some(true),
+                                Op::Gt => tri!(self.less_than(b, a, false)) == Some(true),
+                                Op::Le => tri!(self.less_than(b, a, false)) == Some(false),
+                                _ => tri!(self.less_than(a, b, true)) == Some(false),
+                            },
+                        };
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::Eq | Op::Ne => {
+                        let b = pop!();
+                        let a = pop!();
+                        let r = tri!(self.loose_equals(a, b));
+                        self.stack.push(Value::Bool(r == matches!(op, Op::Eq)));
+                    }
+                    Op::StrictEq | Op::StrictNe => {
+                        let b = pop!();
+                        let a = pop!();
+                        let r = tri!(self.strict_equals(a, b));
+                        self.stack.push(Value::Bool(r == matches!(op, Op::StrictEq)));
+                    }
+                    Op::In => {
+                        let o = pop!();
+                        let k = pop!();
+                        let r = tri!(self.in_operator(k, o));
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::Instanceof => {
+                        let c = pop!();
+                        let v = pop!();
+                        let r = tri!(self.instance_of(v, c));
+                        self.stack.push(Value::Bool(r));
+                    }
+                    Op::Neg => {
+                        let a = pop!();
+                        let n = tri!(self.to_number(a));
+                        self.stack.push(Value::Number(-n));
+                    }
+                    Op::Plus | Op::ToNumeric => {
+                        let a = pop!();
+                        let n = tri!(self.to_number(a));
+                        self.stack.push(Value::Number(n));
+                    }
+                    Op::Not => {
+                        let a = pop!();
+                        let b = self.to_boolean(a);
+                        self.stack.push(Value::Bool(!b));
+                    }
+                    Op::BitNot => {
+                        let a = pop!();
+                        let n = tri!(self.to_number(a));
+                        self.stack.push(Value::Number(!to_int32(n) as f64));
+                    }
+                    Op::Typeof => {
+                        let a = pop!();
+                        let t = self.typeof_str(a);
+                        let s = tri!(self.new_str(t));
+                        self.stack.push(s);
+                    }
+                    Op::Inc | Op::Dec => {
+                        let a = pop!();
+                        let n = tri!(self.to_number(a));
+                        self.stack
+                            .push(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
+                    }
+
+                    // ---- control
+                    Op::Jump(t) => pc = t as usize,
+                    Op::JumpIfFalse(t) => {
+                        let v = pop!();
+                        if !self.to_boolean(v) {
+                            pc = t as usize;
+                        }
+                    }
+                    Op::JumpIfTrue(t) => {
+                        let v = pop!();
+                        if self.to_boolean(v) {
+                            pc = t as usize;
+                        }
+                    }
+                    Op::JumpIfFalseKeep(t) => {
+                        let v = *self.stack.last().expect("a value");
+                        if !self.to_boolean(v) {
+                            pc = t as usize;
+                        } else {
+                            pop!();
+                        }
+                    }
+                    Op::JumpIfTrueKeep(t) => {
+                        let v = *self.stack.last().expect("a value");
+                        if self.to_boolean(v) {
+                            pc = t as usize;
+                        } else {
+                            pop!();
+                        }
+                    }
+                    Op::JumpIfNotNullishKeep(t) => {
+                        let v = *self.stack.last().expect("a value");
+                        if !matches!(v, Value::Undefined | Value::Null) {
+                            pc = t as usize;
+                        } else {
+                            pop!();
+                        }
+                    }
+                    Op::TryEnter(t) => {
+                        let sp = self.stack.len();
+                        let f = self.frames.last_mut().expect("a frame");
+                        let env = f.env;
+                        f.handlers.push(Handler { pc: t, sp, env });
+                    }
+                    Op::TryLeave => {
+                        self.frames.last_mut().expect("a frame").handlers.pop();
+                    }
+                    Op::EndFinally(table) => {
+                        let kind = match pop!() {
+                            Value::Number(n) => n as u32,
+                            _ => unreachable!("a completion kind"),
+                        };
+                        let value = pop!();
+                        match kind {
+                            KIND_NORMAL => {}
+                            KIND_THROW => tri!(Err::<(), Ex>(Ex::Throw(value))),
+                            _ => {
+                                let action = code.fin_tables[table as usize].iter().find(|a| a.kind == kind).copied();
+                                let action = action.unwrap_or(FinAction {
+                                    kind,
+                                    leave: 0,
+                                    drop: 0,
+                                    envs: 0,
+                                    goto: GOTO_RETURN,
+                                    keep: false,
+                                });
+                                let f = self.frames.last_mut().expect("a frame");
+                                for _ in 0..action.leave {
+                                    f.handlers.pop();
+                                }
+                                for _ in 0..action.envs {
+                                    let e = f.env.expect("a scope is open");
+                                    f.env = self.heap.env_parent(e);
+                                }
+                                let n = self.stack.len();
+                                self.stack.truncate(n - action.drop as usize);
+                                if action.keep {
+                                    self.stack.push(value);
+                                    self.stack.push(Value::Number(kind as f64));
+                                }
+                                if action.goto == GOTO_RETURN {
+                                    let f = self.frames.pop().expect("a frame");
+                                    let v = if f.construct && !matches!(value, Value::Object(_)) {
+                                        f.this
+                                    } else {
+                                        value
+                                    };
+                                    self.stack.truncate(f.ret_sp);
+                                    if self.frames.len() < entry {
+                                        return Ok(v);
+                                    }
+                                    self.stack.push(v);
+                                    continue 'frames;
+                                }
+                                pc = action.goto as usize;
+                            }
+                        }
+                    }
+                    Op::ForInPrep => {
+                        let v = pop!();
+                        let it = tri!(self.for_in_prep(v));
+                        self.stack.push(it);
+                    }
+                    Op::ForInNext(t) => {
+                        let Some(Value::Object(it)) = self.stack.last().copied() else {
+                            unreachable!("an iterator")
+                        };
+                        match tri!(self.for_in_next(it)) {
+                            Some(k) => self.stack.push(k),
+                            None => pc = t as usize,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A key for an operation on `undefined`/`null`, where the key only appears in the message.
+    fn key_lenient(&mut self, k: Value) -> R<Key> {
+        match k {
+            Value::Object(_) => Ok(Key::Atom(self.atoms.name)),
+            other => self.to_key(other),
+        }
+    }
+
+    fn delete_op(&mut self, base: Value, key: Key, strict: bool) -> R<bool> {
+        match base {
+            Value::Undefined | Value::Null | Value::Empty => {
+                let k = self.key_text(key);
+                Err(self.type_error(&format!("Cannot convert undefined or null to object (deleting '{k}')")))
+            }
+            Value::Object(h) => {
+                let ok = self.delete_property(h, key)?;
+                if !ok && strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot delete property '{k}'")));
+                }
+                Ok(ok)
+            }
+            _ => Ok(true),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn unused(&mut self, _: Hint, _: Trap) {}
+}

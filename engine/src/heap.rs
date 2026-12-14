@@ -261,6 +261,12 @@ impl Heap {
         self.atoms.intern(&c, true, &mut self.budget)
     }
 
+    /// A permanent atom for arbitrary text (a string literal used as a property name).
+    pub fn intern_chars_permanent(&mut self, c: &Chars) -> Result<Atom, Trap> {
+        self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
+        self.atoms.intern(c, true, &mut self.budget)
+    }
+
     pub fn atom_of_str(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
         let c = self.flat(h)?;
         self.intern_chars(&c)
@@ -302,8 +308,24 @@ impl Heap {
             .unwrap_or_else(|| panic!("stale object handle {h:?}"))
     }
 
+    /// Change an object's class. Only for payload-free classes: the accounting of
+    /// the old and new payload must agree.
+    pub fn set_class(&mut self, h: Handle<Obj>, class: Class) {
+        let o = self.obj_mut(h);
+        assert_eq!(
+            o.class.extra_size(),
+            class.extra_size(),
+            "set_class must not change the object's size"
+        );
+        o.class = class;
+    }
+
     pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
         self.obj_mut(h).proto = proto;
+    }
+
+    pub fn is_extensible(&self, h: Handle<Obj>) -> bool {
+        self.obj(h).extensible
     }
 
     pub fn set_extensible(&mut self, h: Handle<Obj>, on: bool) {
