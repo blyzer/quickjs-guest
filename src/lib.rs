@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn fg_has_property(ctx: *mut JsContext, obj: u64, name: *const c_char) -> i32;
     fn fg_bind_rust_fun(ctx: *mut JsContext, name: *const c_char, length: i32, magic: i32) -> u64;
     fn fg_bind_closure(ctx: *mut JsContext, name: *const c_char, length: i32, id: i32) -> u64;
+    fn fg_refcount(value: u64) -> i32;
     fn fg_same(ctx: *mut JsContext, left: u64, right: u64) -> i32;
     fn fg_is_callable(ctx: *mut JsContext, value: u64) -> i32;
     fn fg_is_date(value: u64) -> i32;
@@ -185,6 +186,13 @@ struct Session {
     fun_js: Vec<u64>,
     /// QuickJS values held for [`vm::Value::Opaque`] ids. Zero means vacant.
     js_held: Vec<u64>,
+    /// The QuickJS function made for each closure id that QuickJS may hold, so
+    /// one closure is one function object. Zero means vacant. An entry pins
+    /// its closure.
+    closure_funs: Vec<u64>,
+    /// Entries of `closure_funs` in use, and the count that triggers a sweep.
+    closure_cached: usize,
+    closure_limit: usize,
     /// `Symbol.toPrimitive` captured at startup, not from the mutable global.
     to_primitive: u32,
     /// The original host functions. A script replacement is a different object.
@@ -392,14 +400,72 @@ pub(crate) enum JsPrim {
     Str(String),
 }
 
-/// A JavaScript function for a closure. Each call makes one; the closure is
-/// pinned because QuickJS may keep the function past the call.
+/// Closure functions cached before the first sweep.
+const CLOSURE_FUN_LIMIT: usize = 1024;
+
+/// Whether `fg_refcount` reads a real count in this QuickJS build: a fresh
+/// object has one reference, and a duplicate makes two.
+unsafe fn refcount_readable(ctx: *mut JsContext) -> bool {
+    let probe = JS_NewObject(ctx);
+    let one = fg_refcount(probe);
+    let copy = JS_DupValue(ctx, probe);
+    let two = fg_refcount(probe);
+    JS_FreeValue(ctx, copy);
+    JS_FreeValue(ctx, probe);
+    one == 1 && two == 2
+}
+
+/// Drop the cached function of every closure that only the cache still
+/// references, and unpin the closure so the machine can collect it.
+unsafe fn sweep_closure_funs(session: *mut Session) {
+    let ctx = (*session).ctx;
+    if !refcount_readable(ctx) {
+        // Without a trusted count nothing is dropped; the cache only grows.
+        (*session).closure_limit = (*session).closure_limit.saturating_mul(2);
+        return;
+    }
+    let mut live = 0;
+    let mut dropped: Vec<u32> = Vec::new();
+    {
+        let funs = &mut (*session).closure_funs;
+        for (index, slot) in funs.iter_mut().enumerate() {
+            if *slot == 0 {
+                continue;
+            }
+            if fg_refcount(*slot) == 1 {
+                JS_FreeValue(ctx, *slot);
+                *slot = 0;
+                dropped.push(index as u32);
+            } else {
+                live += 1;
+            }
+        }
+    }
+    for index in dropped {
+        (*session).machine.unpin_closure(index);
+    }
+    (*session).closure_cached = live;
+    (*session).closure_limit = CLOSURE_FUN_LIMIT.max(live.saturating_mul(2));
+}
+
+/// The JavaScript function for a closure, one object per closure. The closure
+/// stays pinned while the function is cached, which is until QuickJS holds no
+/// other reference to it and a sweep finds that.
 unsafe fn closure_js(session: *mut Session, id: u32) -> u64 {
     let ctx = (*session).ctx;
     let Some(func) = (*session).machine.closure_function(id) else {
         return fg_undefined();
     };
-    (*session).machine.pin_closure(id);
+    let existing = {
+        let funs = &(*session).closure_funs;
+        funs.get(id as usize).copied().unwrap_or(0)
+    };
+    if existing != 0 {
+        return JS_DupValue(ctx, existing);
+    }
+    if (*session).closure_cached >= (*session).closure_limit {
+        sweep_closure_funs(session);
+    }
     let (name, length) = {
         let machine = &(*session).machine;
         (
@@ -412,6 +478,17 @@ unsafe fn closure_js(session: *mut Session, id: u32) -> u64 {
     if let Some(text) = (*session).machine.function_source(func) {
         fg_define_source(ctx, fun, text.as_ptr() as *const c_char, text.len());
     }
+    (*session).machine.pin_closure(id);
+    let slot = id as usize;
+    let kept = JS_DupValue(ctx, fun);
+    {
+        let funs = &mut (*session).closure_funs;
+        if funs.len() <= slot {
+            funs.resize(slot + 1, 0);
+        }
+        funs[slot] = kept;
+    }
+    (*session).closure_cached += 1;
     fun
 }
 
@@ -2233,6 +2310,15 @@ unsafe fn free_js(session: *mut Session) {
             }
         }
     }
+    {
+        let funs = &mut (*session).closure_funs;
+        for slot in funs.iter_mut() {
+            if *slot != 0 {
+                JS_FreeValue(ctx, *slot);
+                *slot = 0;
+            }
+        }
+    }
     if (*session).to_primitive != 0 {
         JS_FreeAtom(ctx, (*session).to_primitive);
         (*session).to_primitive = 0;
@@ -2304,6 +2390,9 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             engine: 0,
             fun_js: Vec::new(),
             js_held: Vec::new(),
+            closure_funs: Vec::new(),
+            closure_cached: 0,
+            closure_limit: CLOSURE_FUN_LIMIT,
             to_primitive,
             host_sync: 0,
             host_print: 0,

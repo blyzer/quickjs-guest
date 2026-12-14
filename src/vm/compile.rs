@@ -42,6 +42,8 @@ pub enum Op {
     /// A box of this call, by its index in the function's `boxes`.
     LoadBox(u16),
     StoreBox(u16),
+    /// The first write of a declaration, which a store before it may not do.
+    InitBox(u16),
     /// A box the closure captured, by its index in the closure's environment.
     LoadEnv(u16),
     StoreEnv(u16),
@@ -863,7 +865,7 @@ impl<'a> Compiler<'a> {
         if let Some(cell) = self.slots[slot].cell {
             self.code.push(Op::StoreCell(cell));
         } else if let Some(index) = self.box_of(slot) {
-            self.code.push(Op::StoreBox(index));
+            self.code.push(Op::InitBox(index));
         } else {
             self.code.push(Op::Store(slot as u16));
         }

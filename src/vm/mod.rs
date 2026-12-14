@@ -63,6 +63,9 @@ pub struct Machine {
     /// Boxes for captured bindings, by id. A free entry has `used` false.
     boxes: Vec<BoxCell>,
     closures: Vec<ClosureRec>,
+    /// Free entries of `boxes` and `closures`, so a new one needs no scan.
+    free_boxes: Vec<u32>,
+    free_closures: Vec<u32>,
     /// Boxes and closures made since the last collection.
     allocs: usize,
     box_limit: usize,
@@ -84,6 +87,8 @@ impl Machine {
             heap: value::Heap::new(limit),
             boxes: Vec::new(),
             closures: Vec::new(),
+            free_boxes: Vec::new(),
+            free_closures: Vec::new(),
             allocs: 0,
             box_limit: BOX_LIMIT,
             bindings: Vec::new(),
@@ -422,9 +427,9 @@ impl Machine {
             constant,
             init: false,
         };
-        if let Some(index) = self.boxes.iter().position(|item| !item.used) {
-            self.boxes[index] = BoxCell { cell, used: true };
-            return index as u32;
+        if let Some(index) = self.free_boxes.pop() {
+            self.boxes[index as usize] = BoxCell { cell, used: true };
+            return index;
         }
         self.boxes.push(BoxCell { cell, used: true });
         (self.boxes.len() - 1) as u32
@@ -442,9 +447,9 @@ impl Machine {
             used: true,
             pinned: false,
         };
-        if let Some(index) = self.closures.iter().position(|item| !item.used) {
-            self.closures[index] = rec;
-            return index as u32;
+        if let Some(index) = self.free_closures.pop() {
+            self.closures[index as usize] = rec;
+            return index;
         }
         self.closures.push(rec);
         (self.closures.len() - 1) as u32
@@ -480,6 +485,14 @@ impl Machine {
     pub fn pin_closure(&mut self, id: u32) {
         if let Some(rec) = self.closures.get_mut(id as usize) {
             rec.pinned = true;
+        }
+    }
+
+    /// QuickJS no longer holds the closure's function. The next collection may
+    /// free the closure when nothing else reaches it.
+    pub fn unpin_closure(&mut self, id: u32) {
+        if let Some(rec) = self.closures.get_mut(id as usize) {
+            rec.pinned = false;
         }
     }
 
@@ -548,6 +561,12 @@ impl Machine {
             }
         }
         let live = self.boxes.iter().filter(|item| item.used).count();
+        self.free_boxes = (0..self.boxes.len() as u32)
+            .filter(|index| !self.boxes[*index as usize].used)
+            .collect();
+        self.free_closures = (0..self.closures.len() as u32)
+            .filter(|index| !self.closures[*index as usize].used)
+            .collect();
         self.allocs = 0;
         self.box_limit = BOX_LIMIT.max(live * 2);
     }
@@ -557,7 +576,8 @@ impl Machine {
         self.allocs > self.box_limit
     }
 
-    pub fn call_fun(        &mut self,
+    pub fn call_fun(
+        &mut self,
         session: u32,
         id: u16,
         this: Value,

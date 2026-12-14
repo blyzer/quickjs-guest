@@ -722,6 +722,26 @@ const keptRes = finish("keepC() + keepC()", wasm.qg_eval);
 if (keptRes.status !== 1 || keptRes.body !== "203") {
   throw new Error(`kept closure ${keptRes.status} ${keptRes.body}`);
 }
+// One closure is one function object on the QuickJS side, however often it
+// crosses over.
+finish("function mkId() { let n = 0; function g() { return n; } return g; }", wasm.qg_eval);
+const sameFn = finish("var idA = mkId(); var idO = {f: idA, g: idA}; idO.f === idO.g", wasm.qg_eval);
+if (sameFn.status !== 1 || sameFn.body !== "true") {
+  throw new Error(`closure identity ${sameFn.status} ${sameFn.body}`);
+}
+// A write to a binding before its declaration runs is a ReferenceError.
+const tdzWrite = finish("function tdzW() { function g() { late = 5; } g(); let late = 1; return late; } tdzW()", wasm.qg_eval);
+if (tdzWrite.status !== 2 || !tdzWrite.body.includes("ReferenceError")) {
+  throw new Error(`write before declaration ${tdzWrite.status} ${tdzWrite.body}`);
+}
+// Closures QuickJS still holds survive the sweeps that free the ones it dropped.
+finish("function mkH(i) { let n = i; function g(x) { return n + x; } return g; }", wasm.qg_eval);
+finish("var heldFns = []; var hj = 0; while (hj < 3000) { heldFns.push(mkH(hj)); hj = hj + 1; }", wasm.qg_eval);
+finish("var dj = 0; while (dj < 5000) { [1].map(mkH(dj)); dj = dj + 1; }", wasm.qg_eval);
+const heldRes = finish("heldFns[0](1) + heldFns[1500](1) + heldFns[2999](1)", wasm.qg_eval);
+if (heldRes.status !== 1 || heldRes.body !== "4502") {
+  throw new Error(`held closures ${heldRes.status} ${heldRes.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

@@ -385,7 +385,12 @@ fn drive(
             Op::StoreBox(slot) => {
                 let id = frame_box(machine, index, slot, false)?;
                 let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
-                write_box(machine, id, value)?;
+                write_box(machine, id, value, false)?;
+            }
+            Op::InitBox(slot) => {
+                let id = frame_box(machine, index, slot, false)?;
+                let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
+                write_box(machine, id, value, true)?;
             }
             Op::LoadEnv(slot) => {
                 let id = frame_box(machine, index, slot, true)?;
@@ -395,7 +400,7 @@ fn drive(
             Op::StoreEnv(slot) => {
                 let id = frame_box(machine, index, slot, true)?;
                 let value = *machine.frames[index].stack.last().ok_or_else(oom)?;
-                write_box(machine, id, value)?;
+                write_box(machine, id, value, false)?;
             }
             Op::MakeClosure(spec) => {
                 let Source::Fun(fid) = source else {
@@ -777,8 +782,15 @@ fn read_box(machine: &mut Machine, id: u32) -> Result<Value, Fail> {
     Ok(cell.value.unwrap_or(Value::Undef))
 }
 
-fn write_box(machine: &mut Machine, id: u32, value: Value) -> Result<(), Fail> {
+/// `init` is the declaration's own first write. Any other write needs the
+/// binding to be initialized already.
+fn write_box(machine: &mut Machine, id: u32, value: Value, init: bool) -> Result<(), Fail> {
     let cell = machine.box_cell(id).ok_or_else(oom)?;
+    if !init && !cell.init {
+        return Err(Fail::Error(
+            "ReferenceError: Cannot access lexical binding before initialization".to_string(),
+        ));
+    }
     if cell.constant && cell.init {
         return Err(Fail::Error(
             "TypeError: Assignment to constant variable.".to_string(),

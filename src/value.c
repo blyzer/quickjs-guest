@@ -43,6 +43,18 @@ static JSValue closure_call(JSContext *ctx, JSValueConst this_val, int argc, JSV
     return fg_rust_closure(ctx, this_val, argc, (JSValue *)argv, (int)id);
 }
 
+/* References QuickJS holds on an object, or 0 for a value with none. This
+ * build keeps the count in the block header before the object
+ * (JSMallocBlockHeader in quickjs.c: 4 bytes of arena fields, the int count,
+ * then the object at 8-byte alignment), so it sits 4 bytes before the object.
+ * The Rust side probes this on a fresh object before it trusts a count. */
+int fg_refcount(JSValue v) {
+    if (!JS_VALUE_HAS_REF_COUNT(v)) {
+        return 0;
+    }
+    return *(int *)((uint8_t *)JS_VALUE_GET_PTR(v) - 4);
+}
+
 JSValue fg_bind_closure(JSContext *ctx, const char *name, int length, int id) {
     JSValue data = JS_NewInt32(ctx, id);
     JSValue fun = JS_NewCFunctionData(ctx, closure_call, length, 0, 1, &data);
