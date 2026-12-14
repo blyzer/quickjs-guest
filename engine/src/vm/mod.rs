@@ -1,0 +1,361 @@
+//! The M1 engine: bytecode compiler and interpreter.
+//!
+//! The value stack is the root set: every value an operation holds is on it, in
+//! a frame, or in a registered root, so the collector can run between any two
+//! instructions. Natives that call back into scripts keep their live values on
+//! the stack (arguments) or in `temp_roots`.
+
+mod array;
+pub mod code;
+pub mod compile;
+mod desc;
+mod free;
+mod function;
+mod interp;
+#[cfg(feature = "spike")]
+pub use interp::reg;
+mod object;
+mod ops;
+mod props;
+mod realm;
+mod render;
+
+use crate::arena::Handle;
+use crate::atom::Atom;
+use crate::budget::{Budget, Trap};
+use crate::heap::Heap;
+use crate::lang::{Limits, Outcome, Report};
+use crate::syntax::{parse_script, ErrKind};
+use crate::value::{Obj, Value};
+use code::Code;
+use std::rc::Rc;
+
+/// A script-visible exception, or a resource limit.
+#[derive(Clone, Copy, Debug)]
+pub enum Ex {
+    Throw(Value),
+    Trap(Trap),
+    /// A built-in met a case it does not implement yet. Like a trap, script
+    /// cannot catch it: the run ends as `Outcome::Unsupported`, never a guess.
+    Unsupported(&'static str),
+}
+
+impl From<Trap> for Ex {
+    fn from(t: Trap) -> Ex {
+        Ex::Trap(t)
+    }
+}
+
+pub type R<T> = Result<T, Ex>;
+
+/// A property key: an array index, or an atom for everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Key {
+    Atom(Atom),
+    Index(u32),
+}
+
+/// Where a native's arguments are on the value stack.
+#[derive(Clone, Copy, Debug)]
+pub struct Argv {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// A built-in function: `this`, its arguments, and whether it was called with `new`.
+pub type NativeFn = fn(&mut Vm, Value, Argv, bool) -> R<Value>;
+
+pub(crate) struct NativeEntry {
+    pub f: NativeFn,
+    /// May be called with `new`.
+    pub ctor: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Atoms {
+    pub length: Atom,
+    pub prototype: Atom,
+    pub constructor: Atom,
+    pub name: Atom,
+    pub message: Atom,
+    pub to_string: Atom,
+    pub value_of: Atom,
+    pub proto: Atom,
+    pub get: Atom,
+    pub set: Atom,
+    pub value: Atom,
+    pub writable: Atom,
+    pub enumerable: Atom,
+    pub configurable: Atom,
+}
+
+pub struct Realm {
+    pub object_proto: Handle<Obj>,
+    pub function_proto: Handle<Obj>,
+    pub array_proto: Handle<Obj>,
+    pub string_proto: Handle<Obj>,
+    pub number_proto: Handle<Obj>,
+    pub boolean_proto: Handle<Obj>,
+    pub error_proto: Handle<Obj>,
+    pub type_error_proto: Handle<Obj>,
+    pub range_error_proto: Handle<Obj>,
+    pub reference_error_proto: Handle<Obj>,
+    pub syntax_error_proto: Handle<Obj>,
+    pub eval_error_proto: Handle<Obj>,
+    pub uri_error_proto: Handle<Obj>,
+}
+
+pub(crate) struct Handler {
+    pub pc: u32,
+    pub sp: usize,
+    pub env: Option<Handle<Obj>>,
+}
+
+pub(crate) struct Frame {
+    pub code: Rc<Code>,
+    pub pc: usize,
+    /// Stack index of local slot 0.
+    pub base: usize,
+    /// Stack length to restore when this frame returns.
+    pub ret_sp: usize,
+    pub env: Option<Handle<Obj>>,
+    pub this: Value,
+    pub callee: Value,
+    pub handlers: Vec<Handler>,
+    /// Called with `new`: a non-object result is replaced by `this`.
+    pub construct: bool,
+    /// The register code this frame runs, when the spike lowered its function.
+    #[cfg(feature = "spike")]
+    pub reg: Option<Rc<reg::RegCode>>,
+}
+
+pub struct Vm {
+    pub heap: Heap,
+    pub(crate) codes: Vec<Rc<Code>>,
+    pub(crate) stack: Vec<Value>,
+    pub(crate) frames: Vec<Frame>,
+    pub(crate) natives: Vec<NativeEntry>,
+    pub global: Handle<Obj>,
+    /// Top-level `let` and `const`, as properties of a hidden object.
+    pub(crate) global_lex: Handle<Obj>,
+    pub realm: Realm,
+    pub atoms: Atoms,
+    /// Values a native keeps alive across a call back into script.
+    pub temp_roots: Vec<Value>,
+    /// Property-name atoms a native keeps across a call back into script: a
+    /// collection must not free them, or the id could name something else.
+    pub(crate) temp_atoms: Vec<Atom>,
+    pub(crate) native_depth: u32,
+    /// Slot positions of global names, valid while `heap.layout_epoch` matches.
+    pub(crate) gcache: Vec<GlobalSlot>,
+    /// Register code per entry of `codes`, when the spike lowered it.
+    #[cfg(feature = "spike")]
+    pub(crate) rcodes: Vec<Option<Rc<reg::RegCode>>>,
+    #[cfg(feature = "spike")]
+    pub(crate) mode: reg::Mode,
+    /// Instructions dispatched (stack and register), for the spike's report.
+    #[cfg(feature = "spike")]
+    pub dispatched: u64,
+    /// Dispatch counts per instruction kind, for `vmrun --hist` (`spike_count` builds).
+    #[cfg(feature = "spike_count")]
+    pub(crate) hist: std::collections::HashMap<std::mem::Discriminant<code::Op>, (String, u64)>,
+    #[cfg(feature = "spike_count")]
+    pub(crate) rhist: std::collections::HashMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    /// Source texts, kept for `Function.prototype.toString`.
+    pub(crate) sources: Vec<Rc<Vec<char>>>,
+}
+
+/// Where a global name was last found: `which` 1 is the global object, 2 the
+/// lexical table, 0 means no entry.
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalSlot {
+    pub epoch: u32,
+    pub idx: u32,
+    pub which: u8,
+    pub writable: bool,
+}
+
+impl GlobalSlot {
+    pub const NONE: GlobalSlot = GlobalSlot {
+        epoch: 0,
+        idx: 0,
+        which: 0,
+        writable: false,
+    };
+}
+
+/// Script call depth, and native (re-entrant) depth.
+pub const MAX_FRAMES: usize = 1000;
+pub const MAX_NATIVE_DEPTH: u32 = 120;
+
+impl Vm {
+    /// Run `source` as a script under `limits`.
+    pub fn run(source: &str, limits: Limits) -> Report {
+        let budget = Budget::new(limits.fuel, limits.memory);
+        let mut vm = match Vm::new(budget) {
+            Ok(vm) => vm,
+            Err(t) => {
+                return Report {
+                    outcome: Outcome::Trap(t),
+                    fuel_used: 0,
+                    mem_peak: 0,
+                    collections: 0,
+                    fingerprint: 0,
+                }
+            }
+        };
+        let outcome = vm.run_source(source);
+        #[cfg(feature = "spike")]
+        reg::set_last_dispatches(vm.dispatched);
+        #[cfg(feature = "spike_count")]
+        reg::set_last_hist(&vm);
+        Report {
+            outcome,
+            fuel_used: vm.heap.budget.fuel_used(),
+            mem_peak: vm.heap.budget.mem_peak(),
+            collections: vm.heap.stats.collections,
+            fingerprint: vm.heap.fingerprint(),
+        }
+    }
+
+    pub fn run_source(&mut self, source: &str) -> Outcome {
+        let program = match parse_script(source, false) {
+            Ok(p) => p,
+            Err(e) => {
+                return match e.kind {
+                    ErrKind::Syntax => Outcome::SyntaxError { message: e.msg },
+                    ErrKind::Unsupported => Outcome::Unsupported { what: e.msg },
+                    ErrKind::TooDeep => Outcome::Trap(Trap::TooDeep),
+                }
+            }
+        };
+        let module = match compile::compile_program(&mut self.heap, &program) {
+            Ok(m) => m,
+            Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
+            Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
+            Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
+        };
+        drop(program);
+        let result = self.exec_module(module, source).and_then(|v| {
+            let keep = self.temp_roots.len();
+            self.temp_roots.push(v);
+            let r = self.render(v);
+            self.temp_roots.truncate(keep);
+            r
+        });
+        match result {
+            Ok(value) => Outcome::Ok { value },
+            Err(Ex::Trap(t)) => Outcome::Trap(t),
+            Err(Ex::Unsupported(what)) => Outcome::Unsupported { what: what.to_string() },
+            Err(Ex::Throw(v)) => self.describe_thrown(v),
+        }
+    }
+
+    /// Add the module's code to the table and run its script.
+    pub fn exec_module(&mut self, module: code::Module, source: &str) -> R<Value> {
+        let base = self.codes.len() as u32;
+        let source_id = self.sources.len() as u32;
+        // Source text and compiled code live as long as the machine; count them.
+        let code_bytes: u64 = module
+            .codes
+            .iter()
+            .map(|c| {
+                (c.ops.len() * std::mem::size_of::<code::Op>()
+                    + c.strs.iter().map(|s| s.byte_size() as usize).sum::<usize>()
+                    + std::mem::size_of::<code::Code>()) as u64
+            })
+            .sum();
+        let source_chars: Vec<char> = source.chars().collect();
+        let source_bytes = (source_chars.len() * std::mem::size_of::<char>()) as u64;
+        self.heap.budget.reserve_external(code_bytes + source_bytes)?;
+        self.sources.push(Rc::new(source_chars));
+        for mut c in module.codes {
+            c.base = base;
+            #[cfg(feature = "spike")]
+            {
+                match self.mode {
+                    reg::Mode::Fused => reg::fuse::fuse(&mut c),
+                    reg::Mode::Reg => {
+                        let r = reg::lower_code(&c);
+                        self.rcodes.push(r);
+                    }
+                    reg::Mode::Stack => {}
+                }
+                if self.mode != reg::Mode::Reg {
+                    self.rcodes.push(None);
+                }
+            }
+            c.source = source_id;
+            self.codes.push(Rc::new(c));
+        }
+        let code = self.codes[base as usize].clone();
+        self.run_code(code)
+    }
+
+    /// Everything the collector must keep.
+    pub(crate) fn collect(&mut self) {
+        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
+        roots.extend_from_slice(&self.stack);
+        roots.extend_from_slice(&self.temp_roots);
+        for f in &self.frames {
+            roots.push(f.this);
+            roots.push(f.callee);
+            roots.extend(f.env.map(Value::Object));
+            roots.extend(f.handlers.iter().filter_map(|h| h.env).map(Value::Object));
+        }
+        roots.push(Value::Object(self.global));
+        roots.push(Value::Object(self.global_lex));
+        let r = &self.realm;
+        for h in [
+            r.object_proto,
+            r.function_proto,
+            r.array_proto,
+            r.string_proto,
+            r.number_proto,
+            r.boolean_proto,
+            r.error_proto,
+            r.type_error_proto,
+            r.range_error_proto,
+            r.reference_error_proto,
+            r.syntax_error_proto,
+            r.eval_error_proto,
+            r.uri_error_proto,
+        ] {
+            roots.push(Value::Object(h));
+        }
+        self.heap.collect(&roots, &self.temp_atoms);
+    }
+
+    /// The name and message of a thrown value, for the outcome.
+    fn describe_thrown(&mut self, v: Value) -> Outcome {
+        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error));
+        let (name, message) = if is_error {
+            let n = self.get_text(v, self.atoms.name);
+            let m = self.get_text(v, self.atoms.message);
+            match (n, m) {
+                (Ok(n), Ok(m)) => (n, m),
+                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => return Outcome::Trap(t),
+                _ => ("Error".to_string(), String::new()),
+            }
+        } else {
+            let m = self.to_string(v).and_then(|s| Ok(self.heap.to_rust_string(s)?));
+            match m {
+                Ok(m) => ("Uncaught".to_string(), m),
+                Err(Ex::Trap(t)) => return Outcome::Trap(t),
+                Err(_) => ("Uncaught".to_string(), "?".to_string()),
+            }
+        };
+        Outcome::Error { name, message }
+    }
+
+    fn get_text(&mut self, v: Value, key: Atom) -> R<String> {
+        let x = self.get_value(v, Key::Atom(key))?;
+        let s = self.to_string(x)?;
+        Ok(self.heap.to_rust_string(s)?)
+    }
+}
+
+/// Run `source` on a fresh machine: the one entry point the harnesses use.
+pub fn run(source: &str, limits: Limits) -> Report {
+    Vm::run(source, limits)
+}

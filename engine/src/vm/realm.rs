@@ -1,0 +1,396 @@
+//! The realm: the global object, the intrinsic prototypes, and the built-ins.
+//! This is the minimal set the interpreter itself needs; the library grows in
+//! `builtins` as the test262 harness and tests demand it.
+
+use super::{Argv, Atoms, Key, NativeEntry, NativeFn, Realm, Vm, R};
+use crate::arena::Handle;
+use crate::budget::{Budget, Trap};
+use crate::heap::Heap;
+use crate::shape::PropFlags;
+use crate::value::{Class, Obj, Value};
+
+/// Non-enumerable, writable, configurable: the flags of built-in methods.
+pub const HIDDEN: PropFlags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
+
+impl Vm {
+    pub fn new(budget: Budget) -> Result<Vm, Trap> {
+        let mut heap = Heap::new(budget);
+        let atoms = Atoms {
+            length: heap.intern_permanent("length")?,
+            prototype: heap.intern_permanent("prototype")?,
+            constructor: heap.intern_permanent("constructor")?,
+            name: heap.intern_permanent("name")?,
+            message: heap.intern_permanent("message")?,
+            to_string: heap.intern_permanent("toString")?,
+            value_of: heap.intern_permanent("valueOf")?,
+            proto: heap.intern_permanent("__proto__")?,
+            get: heap.intern_permanent("get")?,
+            set: heap.intern_permanent("set")?,
+            value: heap.intern_permanent("value")?,
+            writable: heap.intern_permanent("writable")?,
+            enumerable: heap.intern_permanent("enumerable")?,
+            configurable: heap.intern_permanent("configurable")?,
+        };
+        let object_proto = heap.new_object(None)?;
+        let proto = |heap: &mut Heap, parent: Handle<Obj>| heap.new_object(Some(parent));
+        let function_proto = heap.new_object_of(Some(object_proto), Class::Native(0))?;
+        let array_proto = heap.new_object_of(Some(object_proto), Class::array(Vec::new()))?;
+        let string_proto = heap.new_object_of(Some(object_proto), Class::Primitive(Value::Undefined))?;
+        let number_proto = proto(&mut heap, object_proto)?;
+        let boolean_proto = proto(&mut heap, object_proto)?;
+        let error_proto = proto(&mut heap, object_proto)?;
+        let type_error_proto = proto(&mut heap, error_proto)?;
+        let range_error_proto = proto(&mut heap, error_proto)?;
+        let reference_error_proto = proto(&mut heap, error_proto)?;
+        let syntax_error_proto = proto(&mut heap, error_proto)?;
+        let eval_error_proto = proto(&mut heap, error_proto)?;
+        let uri_error_proto = proto(&mut heap, error_proto)?;
+        let global = heap.new_object(Some(object_proto))?;
+        let global_lex = heap.new_object(None)?;
+        let mut vm = Vm {
+            heap,
+            codes: Vec::new(),
+            stack: Vec::new(),
+            frames: Vec::new(),
+            natives: vec![NativeEntry {
+                f: native_noop,
+                ctor: false,
+            }],
+            global,
+            global_lex,
+            realm: Realm {
+                object_proto,
+                function_proto,
+                array_proto,
+                string_proto,
+                number_proto,
+                boolean_proto,
+                error_proto,
+                type_error_proto,
+                range_error_proto,
+                reference_error_proto,
+                syntax_error_proto,
+                eval_error_proto,
+                uri_error_proto,
+            },
+            atoms,
+            temp_roots: Vec::new(),
+            temp_atoms: Vec::new(),
+            native_depth: 0,
+            gcache: Vec::new(),
+            #[cfg(feature = "spike")]
+            rcodes: Vec::new(),
+            #[cfg(feature = "spike")]
+            mode: super::reg::mode(),
+            #[cfg(feature = "spike")]
+            dispatched: 0,
+            #[cfg(feature = "spike_count")]
+            hist: Default::default(),
+            #[cfg(feature = "spike_count")]
+            rhist: Default::default(),
+            sources: Vec::new(),
+        };
+        vm.heap.watch_layout(global, global_lex);
+        vm.install().map_err(|e| match e {
+            super::Ex::Trap(t) => t,
+            super::Ex::Throw(_) | super::Ex::Unsupported(_) => Trap::OutOfMemory,
+        })?;
+        Ok(vm)
+    }
+
+    /// A native function object, defined on `target` under `name` unless `target` is None.
+    pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
+        self.natives.push(NativeEntry { f, ctor });
+        let idx = (self.natives.len() - 1) as u32;
+        let o = self
+            .heap
+            .new_object_of(Some(self.realm.function_proto), Class::Native(idx))?;
+        let configurable = PropFlags(PropFlags::CONFIGURABLE);
+        self.heap
+            .define(o, self.atoms.length, Value::Number(len as f64), configurable)?;
+        let n = self.heap.new_str_from(name)?;
+        self.heap.define(o, self.atoms.name, Value::String(n), configurable)?;
+        Ok(o)
+    }
+
+    pub fn method(&mut self, target: Handle<Obj>, name: &str, len: u32, f: NativeFn) -> R<Handle<Obj>> {
+        let o = self.native(name, len, f, false)?;
+        let a = self.heap.intern_permanent(name)?;
+        self.heap.define(target, a, Value::Object(o), HIDDEN)?;
+        Ok(o)
+    }
+
+    /// A global constructor wired to its prototype.
+    pub(super) fn constructor(&mut self, name: &str, len: u32, f: NativeFn, proto: Handle<Obj>) -> R<Handle<Obj>> {
+        let c = self.native(name, len, f, true)?;
+        self.heap
+            .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
+        self.heap
+            .define(proto, self.atoms.constructor, Value::Object(c), HIDDEN)?;
+        let a = self.heap.intern_permanent(name)?;
+        self.heap.define(self.global, a, Value::Object(c), HIDDEN)?;
+        Ok(c)
+    }
+
+    pub fn arg(&self, args: Argv, i: usize) -> Value {
+        if i < args.len {
+            self.stack[args.base + i]
+        } else {
+            Value::Undefined
+        }
+    }
+
+    pub fn args_vec(&self, args: Argv) -> Vec<Value> {
+        self.stack[args.base..args.base + args.len].to_vec()
+    }
+
+    fn install(&mut self) -> R<()> {
+        let g = self.global;
+        for (name, v) in [
+            ("undefined", Value::Undefined),
+            ("NaN", Value::Number(f64::NAN)),
+            ("Infinity", Value::Number(f64::INFINITY)),
+        ] {
+            let a = self.heap.intern_permanent(name)?;
+            self.heap.define(g, a, v, PropFlags::FROZEN_HIDDEN)?;
+        }
+        let gt = self.heap.intern_permanent("globalThis")?;
+        self.heap.define(g, gt, Value::Object(g), HIDDEN)?;
+
+        // Object
+        let op = self.realm.object_proto;
+        let object = self.constructor("Object", 1, object_ctor, op)?;
+        self.method(op, "hasOwnProperty", 1, object_has_own)?;
+        self.method(op, "toString", 0, object_to_string)?;
+        self.method(op, "valueOf", 0, object_value_of)?;
+        self.method(op, "isPrototypeOf", 1, object_is_prototype_of)?;
+        self.method(object, "getPrototypeOf", 1, object_get_prototype_of)?;
+        self.install_object(object)?;
+
+        self.install_array()?;
+
+        // Function.prototype
+        let fp = self.realm.function_proto;
+        let fa = self.heap.intern_permanent("Function")?;
+        let function = self.native("Function", 1, native_noop, true)?;
+        self.heap.define(
+            function,
+            self.atoms.prototype,
+            Value::Object(fp),
+            PropFlags::FROZEN_HIDDEN,
+        )?;
+        self.heap
+            .define(fp, self.atoms.constructor, Value::Object(function), HIDDEN)?;
+        self.heap.define(g, fa, Value::Object(function), HIDDEN)?;
+        self.method(fp, "call", 1, function_call)?;
+        self.method(fp, "apply", 2, function_apply)?;
+        self.install_function(function)?;
+
+        // Errors
+        let ep = self.realm.error_proto;
+        let error = self.constructor("Error", 1, error_ctor, ep)?;
+        let empty = self.heap.new_str_from("")?;
+        for (proto, name, f) in [
+            (ep, "Error", error_ctor as NativeFn),
+            (self.realm.type_error_proto, "TypeError", type_error_ctor),
+            (self.realm.range_error_proto, "RangeError", range_error_ctor),
+            (self.realm.reference_error_proto, "ReferenceError", reference_error_ctor),
+            (self.realm.syntax_error_proto, "SyntaxError", syntax_error_ctor),
+            (self.realm.eval_error_proto, "EvalError", eval_error_ctor),
+            (self.realm.uri_error_proto, "URIError", uri_error_ctor),
+        ] {
+            if proto != ep {
+                let c = self.constructor(name, 1, f, proto)?;
+                self.heap.set_proto(c, Some(error));
+            }
+            let n = self.heap.new_str_from(name)?;
+            self.heap.define(proto, self.atoms.name, Value::String(n), HIDDEN)?;
+            self.heap
+                .define(proto, self.atoms.message, Value::String(empty), HIDDEN)?;
+        }
+        self.method(ep, "toString", 0, error_to_string)?;
+        Ok(())
+    }
+}
+
+fn native_noop(_: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
+    Ok(Value::Undefined)
+}
+
+// ---- Object ---------------------------------------------------------------------
+
+fn object_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let v = vm.arg(args, 0);
+    match v {
+        Value::Undefined | Value::Null => {
+            if construct {
+                Ok(this)
+            } else {
+                Ok(Value::Object(vm.heap.new_object(Some(vm.realm.object_proto))?))
+            }
+        }
+        other => Ok(Value::Object(vm.to_object(other)?)),
+    }
+}
+
+fn object_has_own(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let key = vm.to_key(vm.arg(args, 0))?;
+    let o = vm.to_object(this)?;
+    Ok(Value::Bool(vm.own_prop_exists(o, key)?))
+}
+
+fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    let tag = match this {
+        Value::Undefined => "Undefined",
+        Value::Null => "Null",
+        Value::Bool(_) => "Boolean",
+        Value::Number(_) => "Number",
+        Value::String(_) => "String",
+        Value::Empty => "Undefined",
+        Value::Object(h) => match vm.heap.class(h) {
+            Class::Array { .. } => "Array",
+            Class::Function { .. } | Class::Native(_) => "Function",
+            Class::Error => "Error",
+            Class::Primitive(Value::Bool(_)) => "Boolean",
+            Class::Primitive(Value::Number(_)) => "Number",
+            Class::Primitive(Value::String(_)) => "String",
+            _ => "Object",
+        },
+    };
+    vm.new_str(&format!("[object {tag}]"))
+}
+
+fn object_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    Ok(Value::Object(vm.to_object(this)?))
+}
+
+fn object_is_prototype_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let Value::Object(mut v) = vm.arg(args, 0) else {
+        return Ok(Value::Bool(false));
+    };
+    let o = vm.to_object(this)?;
+    while let Some(p) = vm.heap.proto_of(v) {
+        if p == o {
+            return Ok(Value::Bool(true));
+        }
+        v = p;
+    }
+    Ok(Value::Bool(false))
+}
+
+fn object_get_prototype_of(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let o = vm.to_object(vm.arg(args, 0))?;
+    Ok(vm.heap.proto_of(o).map_or(Value::Null, Value::Object))
+}
+
+impl Vm {
+    pub fn own_prop_exists(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        Ok(self.own_prop(h, key)?.is_some())
+    }
+}
+
+// ---- Function.prototype -----------------------------------------------------------
+
+fn function_call(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let all = vm.args_vec(args);
+    let this_arg = all.first().copied().unwrap_or(Value::Undefined);
+    vm.call_value(this, this_arg, all.get(1..).unwrap_or(&[]))
+}
+
+fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let this_arg = vm.arg(args, 0);
+    let list = vm.arg(args, 1);
+    let items = match list {
+        Value::Undefined | Value::Null => Vec::new(),
+        Value::Object(h) => {
+            let len = vm.get_obj(h, Key::Atom(vm.atoms.length), list)?;
+            let n = vm.to_number(len)?;
+            let n = if n.is_nan() || n < 0.0 {
+                0
+            } else {
+                n.min(65536.0) as u32
+            };
+            let mut v = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                v.push(vm.get_obj(h, Key::Index(i), list)?);
+            }
+            v
+        }
+        _ => return Err(vm.type_error("CreateListFromArrayLike called on non-object")),
+    };
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.extend_from_slice(&items);
+    let r = vm.call_value(this, this_arg, &items);
+    vm.temp_roots.truncate(keep);
+    r
+}
+
+// ---- Errors -----------------------------------------------------------------------
+
+fn make_error_object(vm: &mut Vm, this: Value, args: Argv, construct: bool, proto: Handle<Obj>) -> R<Value> {
+    let o = match (construct, this) {
+        (true, Value::Object(o)) => {
+            vm.heap.set_class(o, Class::Error);
+            o
+        }
+        _ => vm.heap.new_object_of(Some(proto), Class::Error)?,
+    };
+    let msg = vm.arg(args, 0);
+    if !msg.is_undefined() {
+        let s = vm.to_string(msg)?;
+        vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
+    }
+    Ok(Value::Object(o))
+}
+
+fn error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.error_proto)
+}
+fn type_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.type_error_proto)
+}
+fn range_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.range_error_proto)
+}
+fn reference_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.reference_error_proto)
+}
+fn syntax_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.syntax_error_proto)
+}
+fn eval_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.eval_error_proto)
+}
+fn uri_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    make_error_object(vm, this, args, construct, vm.realm.uri_error_proto)
+}
+
+fn error_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    let Value::Object(h) = this else {
+        return Err(vm.type_error("Error.prototype.toString called on a non-object"));
+    };
+    let name = vm.get_obj(h, Key::Atom(vm.atoms.name), this)?;
+    let name = if name.is_undefined() {
+        vm.new_str("Error")?
+    } else {
+        Value::String(vm.to_string(name)?)
+    };
+    let msg = vm.get_obj(h, Key::Atom(vm.atoms.message), this)?;
+    let msg = if msg.is_undefined() {
+        vm.new_str("")?
+    } else {
+        Value::String(vm.to_string(msg)?)
+    };
+    let (Value::String(n), Value::String(m)) = (name, msg) else {
+        unreachable!("strings")
+    };
+    if vm.heap.str_len(n) == 0 {
+        return Ok(Value::String(m));
+    }
+    if vm.heap.str_len(m) == 0 {
+        return Ok(Value::String(n));
+    }
+    let sep = vm.heap.new_str_from(": ")?;
+    let head = vm.heap.concat(n, sep)?;
+    Ok(Value::String(vm.heap.concat(head, m)?))
+}

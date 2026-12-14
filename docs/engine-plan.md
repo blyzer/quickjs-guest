@@ -1,6 +1,6 @@
 # A Rust JavaScript engine to replace QuickJS: plan
 
-Status: proposal. Nothing here is built. The decision it needs is at the end.
+Status: **M0 is built and measured** (see "M0 result"); **M1 is in progress** (see "M1 progress"). M2 onward is proposal. The decision it needs is at the end.
 
 ## The requirement
 
@@ -112,7 +112,231 @@ grows. Progress is the test262 pass rate and the fall-through rate.
   it avoids the work and loses the criteria above: determinism, snapshots and
   exact fuel are not what it is built for.
 
+## M0 result
+
+M0 is in `engine/` (its own Cargo workspace; the shipped wasm module does not
+depend on it yet). Gate: the harnesses run and report on a trivial engine. They do.
+
+| Item | Where | State |
+|---|---|---|
+| Arena heap, typed generational handles, mark-and-sweep | `src/arena.rs`, `src/heap.rs` | built; `#![forbid(unsafe_code)]` |
+| Atoms (interned, collected) | `src/atom.rs` | built |
+| Strings: Latin-1 / UTF-16 canonical, ropes, iterative flatten | `src/chars.rs`, `src/heap.rs` | built |
+| Shapes: transitions, weak, parent-held, dictionary mode past 64 keys | `src/shape.rs` | built |
+| Fuel and memory accounting, exact, from a cost model not `size_of` | `src/budget.rs` | built |
+| Number to string and string to number | `src/num.rs` | built, tested against QuickJS |
+| Trivial evaluator (the thing the harnesses drive; thrown away in M1) | `src/lang/` | built |
+| test262 runner with a baseline ratchet | `src/bin/t262.rs` | built; ran on the real suite |
+| Differential runner against QuickJS | `tools/diff.mjs`, `corpus/` | built; 8,180 cases |
+| Benchmarks, native and wasm32, against QuickJS | `src/bin/ebench.rs`, `bench/` | built |
+| Native and wasm32 determinism check | `tools/determinism.mjs`, `probe/` | built; they agree |
+
+Measured, not estimated:
+
+- **test262** (revision in `baselines/test262-passing.tsv`; `language` and
+  `built-ins`, 47,888 tests, 3 s on 4 cores): 72 pass, **0 wrong**,
+  40,048 unsupported, 7,768 skipped on purpose. The pass rate is 0.18%, and
+  that is the honest M0 number: nearly every test needs the harness's
+  `function`, which the evaluator does not have. The *wrong-result* rate is
+  0.00%: a test the engine claims to run, it runs correctly. The ratchet fails the
+  build if any of the 72 stops passing.
+- **Differential**: 8,180 programs (130 hand-written plus an operator-by-operand
+  matrix over 23 operands) give 8,178 agreements, 0 mismatches, and 2 reported
+  as unsupported (`--0` and `--1`, which the lexer reads as a decrement). A
+  deliberately wrong case is caught and fails the run.
+- **Determinism**: native (x86-64) and wasm32 give the same fuel, the same peak
+  memory and the same heap fingerprint for the same program. This is the first
+  evidence for the determinism criterion, and it holds because the cost model
+  uses fixed constants and the heap iterates in index order.
+- **Speed** (wasm32 in the same Node as QuickJS, naive tree-walker): geometric mean
+  **2.4x** QuickJS over seven programs, from 1.4x (allocation, ropes) to 3.7x
+  (property access). That is above the 2x bar, and it is a tree-walker with a
+  hash lookup per global access. Bytecode with slot-resolved locals is where
+  M1 earns the 2x. The number is recorded in `bench/baseline.json`.
+- **Size**: the engine core plus the evaluator is 230 KB of wasm (release). The
+  shipped `fabric-guest.wasm` is 1.3 MB with QuickJS and the Rust VM. These are not
+  comparable yet: the engine has no builtins, so the size criterion is
+  unmeasured until M2.
+
+What M0 found, so M1 starts informed:
+
+1. **Shapes must hold their parent.** With weak transitions only, a collection
+   freed the intermediate shapes and later objects with identical keys stopped
+   sharing a shape. Found by a test; fixed.
+2. **Collection needs a root discipline.** The evaluator collects only at
+   statement boundaries, where the one live temporary is the completion value.
+   That is safe and trivially checkable, and it does not scale to M1: the
+   interpreter must collect at allocation sites, so it needs a precise stack map
+   or a shadow stack of roots. That is the first M1 design decision.
+3. **Atoms need an owner.** An atom held only in a Rust local is dead after a
+   collection. Source-level names are permanent; computed keys are safe only
+   because no collection runs mid-statement. M1 must pin atoms on the shadow stack.
+4. **Property order and `-0`** needed explicit handling (array indices first;
+   `-0` prints `0`). The differential corpus caught both.
+5. **Early errors are real work.** Strict-mode reserved words and `eval = 1` are
+   the first failures the real suite showed. The long tail starts at the parser.
+
+Known limits of the M0 evaluator, all in scope for M1: no prototypes (so
+`({}).toString` is undefined, which the differential runner reports as a
+divergence if used), no functions, arrays, `new`, `try`, regular expressions, or
+template literals; `use strict` affects only assignment to undeclared names and
+read-only properties.
+
+## M1 progress
+
+Design approved: AST to stack bytecode, locals resolved to frame slots, and a
+shadow stack of roots. Work goes in stages; each ends with the checks green.
+
+**Stage 1, syntax layer (done).** `engine/src/syntax/`: lexer, AST and a
+recursive-descent parser for ES5 plus `let`/`const`, `**`, `??` and logical
+assignment, with strict-mode early errors, ASI, labels, and a nesting limit that
+returns `TooDeep` instead of overflowing the native stack. Constructs that
+belong to a later stage (classes, arrows, generators, async, destructuring,
+spread, templates, modules, private names, `new.target`) are reported as
+`Unsupported`, never misparsed. Measured with `t262 --parse-only` (the harness
+is parsed with each test): 19,573 pass, 102 fail, 20,034 unsupported, 0 crash of
+40,120 eligible tests. The remaining failures are known: 70 are scope early errors
+(lexical redeclaration) that the Stage 2 scope pass owns, and about 32 are the
+Unicode ID_Start/ID_Continue tables. The parser does not validate regular
+expression bodies, so a negative regexp test counts as unsupported. The ratchet is
+`baselines/test262-parse-passing.tsv`, run by `tools/check.sh`.
+
+**Stage 2 (done).** `engine/src/vm/`: a scope-aware compiler to stack bytecode
+(`compile.rs`, `code.rs`, `free.rs`) and the interpreter (`interp.rs`, `ops.rs`,
+`props.rs`, `realm.rs`). Locals are frame slots; variables captured by a closure
+live in heap scopes; `finally` uses completion records; JS calls never recurse
+natively, so call depth is a counter (`MAX_FRAMES`). The value stack is the
+collector's root set. Constructs that are not built yet (`with`, regexp, BigInt,
+`arguments`, direct `eval`, classes, arrows, generators, async, destructuring,
+spread, templates) are reported as `Unsupported`, never guessed. 16 compile and
+interpreter tests cover scoping, closures, exceptions, completion values, fuel and
+memory traps, collection under load, and run-to-run determinism.
+
+**Stage 3, first gate (done).** The real `harness/assert.js` and `sta.js` run and
+behave correctly, and `t262`, the wasm probe and `ebench` use the new interpreter.
+Measured on the full suite: **3,530 tests pass** (the M0 evaluator passed 72) with
+no regressions, 11,340 fail, 24,839 are unsupported, 0 crash, of 39,709 eligible.
+Most failures are missing built-ins (`Array`, `String`, `Number`, `Math`, `Date`,
+`Symbol`, typed arrays, `Proxy`), not interpreter bugs: the single largest bucket
+is `undefined is not a function`, and the next ones are `X is not defined`. The
+differential corpus still agrees with QuickJS on all 8,180 cases, and native and
+wasm32 results are identical.
+
+**Speed.** The first interpreter was 4.46x QuickJS (geometric mean, wasm32), worse
+than the M0 tree-walker, because a global name was copied into a fresh vector on
+every access, global reads did three hash lookups, and `%` fell into a software
+`fmod`. Profiling with callgrind found each; the fixes are an allocation-free
+index check, one lookup per global access, a slot cache for global names that is
+invalidated by a layout epoch on the global object and the lexical table, and an
+integer fast path for `%`. Now **1.74x** (loop-sum 1.60x, branchy 1.60x,
+object-alloc 1.28x, string-concat 0.88x), under the 2x bar. Still above it:
+dynamic-keys 2.81x, gc-live-set 2.55x, prop-access 2.37x. Those need inline
+caches on property access, which come after the built-ins. Fuel for global access
+is lower than before because the fast path no longer charges each lookup; the
+model is per instruction and per allocation, and is identical on every platform.
+
+**Stage 3a: `Object` statics and `Function.prototype` (done).** Property
+descriptors with the full validate-and-apply rules (`desc.rs`), `Object.defineProperty`,
+`defineProperties`, `getOwnPropertyDescriptor(s)`, `getOwnPropertyNames`, `keys`,
+`values`, `entries`, `create`, `assign`, `setPrototypeOf`, `preventExtensions`,
+`freeze`/`seal` and their tests, `is`, `hasOwn`, `fromEntries` (arrays only), the
+`__proto__` accessor, and `Function.prototype.bind` (a bound-function class that works
+through `call`, `new` and `instanceof`) and `toString` (source text kept per module).
+A built-in can now end a run as `Unsupported` (`Ex::Unsupported`), which script cannot
+catch: arrays keep dense elements with default attributes, so a non-default element,
+an accessor element, a read-only `length`, or freezing an array is declared unsupported
+instead of guessed. test262: **5,030 pass** (was 3,530). 118 new differential cases
+agree with QuickJS; the engine deliberately differs in two places and follows the
+specification there: `defineProperties` validates every descriptor before defining any
+(QuickJS defines as it goes), and a native or bound function's `toString` is
+`function name() { [native code] }`, which matches the grammar.
+
+Eleven tests that "passed" before no longer do, and the baseline was regenerated on
+purpose: they passed by accident because `Object.defineProperty` was `undefined`, so
+`assert.throws(TypeError, ...)` was satisfied by calling it. Ten now reach the honest
+array limit above (they come back with the Array stage), and one needs indirect `eval`.
+
+Review follow-ups for this stage, all fixed with tests:
+- A long chain of bound functions (about 7,000 deep) overflowed the native stack, because
+  each layer recursed. `call_at` now peels the whole chain in a loop.
+- `Object.prototype` has an immutable prototype: `Object.setPrototypeOf` and the
+  `__proto__` setter throw a `TypeError` instead of changing it (setting the same value
+  succeeds).
+- Atoms held in Rust locals across a getter call (`assign`, `values`/`entries`,
+  `defineProperties`) are now rooted. Names built at run time are collected and their ids
+  reused, so an unrooted one could resolve to a name added later.
+- Source text (4 bytes a character) and compiled code are never freed, but now count
+  against the memory limit (`Budget::reserve_external`), so a long-lived session cannot grow
+  outside the budget. `mem_used` still counts heap bytes only.
+- `Object.assign` skips a key that an earlier getter deleted, as the specification says.
+  QuickJS still copies it (as `undefined`), so this is a second deliberate difference
+  and is not in the differential corpus; `entries` and `values` agree and are.
+
+Constraint to remember when the engine becomes the default: a built-in that ends a run as
+`Unsupported` may do so after side effects, so the run cannot be replayed on QuickJS.
+Either every such case must be made supported first, or the fallback has to check that
+the run had no effects, as the current hybrid does.
+
+### Stage 3b: `Array`
+
+`Array` (the constructor, `isArray`, `of`, `from`) and every `Array.prototype` method in
+`vm/array.rs`: `at`, `concat`, `copyWithin`, `every`, `fill`, `filter`, `find*`, `flat`,
+`flatMap`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `pop`, `push`,
+`reduce`, `reduceRight`, `reverse`, `shift`, `slice`, `some`, `sort`, `splice`,
+`toLocaleString`, `toReversed`, `toSorted`, `toSpliced`, `toString`, `unshift` and `with`.
+They are written against `Get`/`Set`/`HasProperty`/`DeleteProperty`, as the specification
+is, so they work on any array-like. Every value held across a call back into script is
+rooted, and the stress cases in `corpus/arrays.js` allocate heavily inside callbacks, a sort
+comparator, a `toString` and getters. `sort` is a stable merge sort whose comparator may throw.
+
+The dense-array limit is gone. An array keeps its low indices in a dense vector (plain
+data, holes allowed) and every other index as an ordinary property, so it can hold accessor
+elements, read-only and non-configurable elements, a read-only `length`, and a length up to
+2^32 - 1 that costs nothing until elements exist. Defining attributes in the middle moves
+the elements after it into properties (the invariant: an index below the dense length lives
+in the dense vector, any other in the properties). `length` follows `ArraySetLength`,
+including its two conversions of the value and stopping a cut at a non-configurable element.
+`Object.freeze`, `seal` and `preventExtensions` now work on arrays.
+
+test262: **7,228 pass** (was 5,030); `built-ins/Array` alone went from 0 to 2,022. 8,368
+differential cases agree with QuickJS, 65 of them new.
+
+Not built, because they need other stages: `entries`/`keys`/`values` and `Array.from` over
+iterables (iterators), `Symbol.species` and `Symbol.isConcatSpreadable` (symbols; until then
+a species lookup always finds nothing, so results are plain arrays), `Array.fromAsync`.
+`Array.from` on a string with surrogates is `Unsupported`, because iterating by code point
+needs the iterator protocol. A generic method that must index past 2^32 - 2 is
+`Unsupported`, since keys stop there. A `join` over a cyclic array overflows to a
+`RangeError`, where QuickJS returns an empty string. `flat` follows nesting only 100 deep
+(it recurses natively) and then throws a `RangeError`; QuickJS goes deeper. `push` onto a
+length of 2^32 - 1 is `Unsupported`, where the specification makes a plain property and
+throws a `RangeError`.
+
+**Register bytecode spike (measured, not adopted).** `docs/reg-spike.md`: a register interpreter lowered from
+this bytecode, against the stack machine with the cheap fixes applied. On the benchmark set it is 3% faster
+than the fused stack machine (wasm32), nowhere near the 15% rule, and it does not help the three programs
+over the bar; the time there is in global and property lookup and allocation. With locals in functions it is
+15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
+the `spike` cargo feature and can be deleted.
+
+**Next:** the standard library, in the order test262 rewards: `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+classes, arrows, destructuring, spread, templates, generators and async, and the
+regexp engine. Each stage keeps the differential corpus and both ratchets green.
+
 ## Decision needed
 
-Approve M0 and its gate. M0 is small enough to judge: if the harness and the
-benchmark baseline look right, M1 begins. If not, the cost so far is one crate.
+Approve **M1** and its first decision. M1 is the real parser and interpreter. The
+proposal:
+
+- **Parse to an AST, compile to register-less stack bytecode**, with locals
+  resolved to frame slots at compile time. This is where the speed comes from.
+- **Roots: a shadow stack.** The interpreter's value stack lives in the heap and
+  is the root set; native frames hold handles only through it. Collection is then
+  allowed at any allocation, and `Atom`s are pinned the same way.
+- **First target:** make the real test262 `harness/assert.js` and `sta.js` run, which
+  unlocks the 35,101 tests now blocked on `function`, and measure the pass rate
+  from there. That is a concrete, checkable M1 gate.
+
+If you would rather start from a different interpreter design (register machine,
+or a closure-compiled tree), say so before M1 begins: it is the one decision that
+is expensive to change later.

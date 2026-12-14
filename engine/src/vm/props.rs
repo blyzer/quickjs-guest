@@ -1,0 +1,586 @@
+//! Objects: property lookup along the prototype chain with accessors, array and
+//! string exotics, key conversion, and the errors the engine itself throws.
+
+use super::desc::Desc;
+use super::{Ex, Key, Vm, R};
+use crate::arena::Handle;
+use crate::atom::Atom;
+use crate::heap::SetResult;
+use crate::shape::PropFlags;
+use crate::value::{Class, Obj, Value};
+
+/// An own property as seen through the exotic objects.
+pub(super) struct OwnProp {
+    pub value: Value,
+    pub getter: Option<Handle<Obj>>,
+    pub setter: Option<Handle<Obj>>,
+    pub flags: PropFlags,
+    pub accessor: bool,
+}
+
+impl OwnProp {
+    fn data(value: Value, flags: PropFlags) -> OwnProp {
+        OwnProp {
+            value,
+            getter: None,
+            setter: None,
+            flags,
+            accessor: false,
+        }
+    }
+}
+
+/// Largest array this engine builds densely.
+pub const MAX_DENSE_LEN: usize = 1 << 24;
+/// An element this far past the dense part is stored as a property instead, and a fresh
+/// `new Array(n)` of at most this many is materialized as holes.
+pub const DENSE_GAP: usize = 1 << 12;
+
+/// What an array element holds when it is defined with attributes.
+#[derive(Clone, Copy)]
+pub(super) enum ElemSlot {
+    Data(Value),
+    Accessor(Option<Handle<Obj>>, Option<Handle<Obj>>),
+}
+
+impl Vm {
+    // ---- errors -------------------------------------------------------------
+
+    pub fn make_error(&mut self, proto: Handle<Obj>, msg: &str) -> R<Value> {
+        let o = self.heap.new_object_of(Some(proto), Class::Error)?;
+        if !msg.is_empty() {
+            let m = self.heap.new_str_from(msg)?;
+            let flags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
+            self.heap.define(o, self.atoms.message, Value::String(m), flags)?;
+        }
+        Ok(Value::Object(o))
+    }
+
+    fn error(&mut self, proto: Handle<Obj>, msg: &str) -> Ex {
+        match self.make_error(proto, msg) {
+            Ok(v) => Ex::Throw(v),
+            Err(e) => e,
+        }
+    }
+
+    pub fn type_error(&mut self, msg: &str) -> Ex {
+        self.error(self.realm.type_error_proto, msg)
+    }
+
+    pub fn range_error(&mut self, msg: &str) -> Ex {
+        self.error(self.realm.range_error_proto, msg)
+    }
+
+    pub fn reference_error(&mut self, msg: &str) -> Ex {
+        self.error(self.realm.reference_error_proto, msg)
+    }
+
+    pub fn syntax_error(&mut self, msg: &str) -> Ex {
+        self.error(self.realm.syntax_error_proto, msg)
+    }
+
+    pub fn key_text(&self, key: Key) -> String {
+        match key {
+            Key::Index(i) => i.to_string(),
+            Key::Atom(a) => self.heap.atom_chars(a).to_rust_string(),
+        }
+    }
+
+    // ---- keys ---------------------------------------------------------------
+
+    pub fn key_atom(&mut self, key: Key) -> R<Atom> {
+        match key {
+            Key::Atom(a) => Ok(a),
+            Key::Index(i) => Ok(self.heap.intern(&i.to_string())?),
+        }
+    }
+
+    pub fn key_value(&mut self, key: Key) -> R<Value> {
+        let a = self.key_atom(key)?;
+        let c = self.heap.atom_chars(a).clone();
+        Ok(Value::String(self.heap.new_str(c)?))
+    }
+
+    // ---- own properties -------------------------------------------------------
+
+    pub(super) fn own_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
+        match self.heap.class(h) {
+            Class::Array {
+                elems,
+                len,
+                sparse,
+                len_ro,
+            } => match key {
+                Key::Index(i) if (i as usize) < elems.len() => {
+                    return Ok(match elems[i as usize] {
+                        v if !v.is_empty() => Some(OwnProp::data(v, PropFlags::DEFAULT)),
+                        _ => None,
+                    });
+                }
+                // Past the dense part and nothing is stored as a property: a hole.
+                Key::Index(_) if !*sparse => return Ok(None),
+                Key::Atom(a) if a == self.atoms.length => {
+                    let flags = if *len_ro {
+                        PropFlags::FROZEN_HIDDEN
+                    } else {
+                        PropFlags(PropFlags::WRITABLE)
+                    };
+                    return Ok(Some(OwnProp::data(Value::Number(*len as f64), flags)));
+                }
+                _ => {}
+            },
+            Class::Primitive(Value::String(s)) => {
+                let s = *s;
+                match key {
+                    Key::Index(i) if i < self.heap.str_len(s) => {
+                        let c = self.heap.flat(s)?;
+                        let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
+                        let v = Value::String(self.heap.new_str(ch)?);
+                        return Ok(Some(OwnProp::data(v, PropFlags(PropFlags::ENUMERABLE))));
+                    }
+                    Key::Atom(a) if a == self.atoms.length => {
+                        let n = Value::Number(self.heap.str_len(s) as f64);
+                        return Ok(Some(OwnProp::data(n, PropFlags::FROZEN_HIDDEN)));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let atom = match key {
+            Key::Atom(a) => a,
+            Key::Index(i) => match self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string())) {
+                Some(a) => a,
+                None => return Ok(None),
+            },
+        };
+        let Some((v, flags)) = self.heap.get_own(h, atom) else {
+            return Ok(None);
+        };
+        if !flags.accessor() {
+            return Ok(Some(OwnProp::data(v, flags)));
+        }
+        let (getter, setter) = match v {
+            Value::Object(p) => match self.heap.class(p) {
+                Class::Accessor { get, set } => (*get, *set),
+                _ => (None, None),
+            },
+            _ => (None, None),
+        };
+        Ok(Some(OwnProp {
+            value: Value::Undefined,
+            getter,
+            setter,
+            flags,
+            accessor: true,
+        }))
+    }
+
+    // ---- get ----------------------------------------------------------------
+
+    /// `[[Get]]` on an object, with `receiver` as `this` for getters.
+    pub fn get_obj(&mut self, h: Handle<Obj>, key: Key, receiver: Value) -> R<Value> {
+        let mut cur = h;
+        loop {
+            self.heap.budget.charge(1)?;
+            if let Some(p) = self.own_prop(cur, key)? {
+                if !p.accessor {
+                    return Ok(p.value);
+                }
+                return match p.getter {
+                    Some(g) => self.call_value(Value::Object(g), receiver, &[]),
+                    None => Ok(Value::Undefined),
+                };
+            }
+            match self.heap.proto_of(cur) {
+                Some(p) => cur = p,
+                None => return Ok(Value::Undefined),
+            }
+        }
+    }
+
+    /// `base[key]` for any base value.
+    pub fn get_value(&mut self, base: Value, key: Key) -> R<Value> {
+        let proto = match base {
+            Value::Object(h) => return self.get_obj(h, key, base),
+            Value::String(s) => {
+                match key {
+                    Key::Index(i) if i < self.heap.str_len(s) => {
+                        let c = self.heap.flat(s)?;
+                        let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
+                        return Ok(Value::String(self.heap.new_str(ch)?));
+                    }
+                    Key::Atom(a) if a == self.atoms.length => {
+                        return Ok(Value::Number(self.heap.str_len(s) as f64));
+                    }
+                    _ => {}
+                }
+                self.realm.string_proto
+            }
+            Value::Number(_) => self.realm.number_proto,
+            Value::Bool(_) => self.realm.boolean_proto,
+            Value::Undefined | Value::Null | Value::Empty => {
+                let what = if matches!(base, Value::Null) {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let k = self.key_text(key);
+                return Err(self.type_error(&format!("Cannot read properties of {what} (reading '{k}')")));
+            }
+        };
+        self.get_obj(proto, key, base)
+    }
+
+    // ---- set ----------------------------------------------------------------
+
+    fn write_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
+        if matches!(self.heap.class(h), Class::Array { .. }) {
+            match key {
+                Key::Index(i) => {
+                    self.array_store(h, i, v)?;
+                    return Ok(true);
+                }
+                Key::Atom(a) if a == self.atoms.length => return self.set_array_length(h, v),
+                _ => {}
+            }
+        }
+        let a = self.key_atom(key)?;
+        match self.heap.set(h, a, v)? {
+            SetResult::Done | SetResult::ReadOnly | SetResult::NotExtensible => Ok(true),
+        }
+    }
+
+    /// Store a plain element (writable, enumerable, configurable), which exists already or
+    /// may be created. The caller has checked `length` is writable if `i` is past it.
+    pub(super) fn array_store(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
+        let iu = i as usize;
+        let dense = self.heap.array_len(h);
+        if iu < dense {
+            self.heap.array_set(h, iu, v)?;
+            return Ok(());
+        }
+        let sparse = self.heap.array_is_sparse(h);
+        if sparse {
+            let a = self.key_atom(Key::Index(i))?;
+            if self.heap.find_own(h, a).is_some() {
+                self.heap.set(h, a, v)?;
+                return Ok(());
+            }
+        }
+        let near = iu == dense || (!sparse && iu - dense <= DENSE_GAP);
+        if near && iu < MAX_DENSE_LEN {
+            self.heap.array_set(h, iu, v)?;
+        } else {
+            self.heap.array_mark_sparse(h);
+            let a = self.key_atom(Key::Index(i))?;
+            self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+            if i >= self.heap.array_length(h) {
+                self.heap.array_set_length(h, i + 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Define element `i` with these attributes, keeping every index below the dense length
+    /// in the dense part and every other one in the properties.
+    pub(super) fn array_define_element(&mut self, h: Handle<Obj>, i: u32, slot: ElemSlot, flags: PropFlags) -> R<()> {
+        if let ElemSlot::Data(v) = slot {
+            if flags == PropFlags::DEFAULT {
+                return self.array_store(h, i, v);
+            }
+        }
+        let iu = i as usize;
+        if iu < self.heap.array_len(h) {
+            // Everything from here on leaves the dense part: its elements become properties.
+            let tail = self.heap.array_split_off(h, iu);
+            self.heap.array_mark_sparse(h);
+            for (off, v) in tail.into_iter().enumerate().skip(1) {
+                if !v.is_empty() {
+                    let a = self.key_atom(Key::Index(i + off as u32))?;
+                    self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+                }
+            }
+        }
+        self.heap.array_mark_sparse(h);
+        let a = self.key_atom(Key::Index(i))?;
+        match slot {
+            ElemSlot::Data(v) => self.heap.define(h, a, v, flags)?,
+            ElemSlot::Accessor(g, s) => self.heap.define_accessor(h, a, g, s, flags)?,
+        }
+        if i >= self.heap.array_length(h) {
+            self.heap.array_set_length(h, i + 1);
+        }
+        Ok(())
+    }
+
+    /// Cut or extend an array to `n`. False when a non-configurable element stopped the cut,
+    /// in which case `length` is left just above it.
+    pub(super) fn array_truncate(&mut self, h: Handle<Obj>, n: u32) -> R<bool> {
+        if n >= self.heap.array_length(h) {
+            self.heap.array_set_length(h, n);
+            return Ok(true);
+        }
+        if self.heap.array_is_sparse(h) {
+            let mut idx: Vec<(u32, Atom)> = Vec::new();
+            for a in self.heap.own_keys(h)? {
+                if let Key::Index(i) = self.key_of_atom(a) {
+                    if i >= n {
+                        idx.push((i, a));
+                    }
+                }
+            }
+            idx.sort_by_key(|x| std::cmp::Reverse(x.0));
+            for (i, a) in idx {
+                if !self.heap.delete(h, a)? {
+                    self.heap.array_set_length(h, i + 1);
+                    return Ok(false);
+                }
+            }
+        }
+        if (n as usize) < self.heap.array_len(h) {
+            self.heap.array_resize(h, n as usize)?;
+        }
+        self.heap.array_set_length(h, n);
+        Ok(true)
+    }
+
+    /// `array.length = v`: false when the change is refused.
+    pub(super) fn set_array_length(&mut self, h: Handle<Obj>, v: Value) -> R<bool> {
+        let d = Desc {
+            value: Some(v),
+            ..Desc::default()
+        };
+        self.array_define_length(h, &d)
+    }
+
+    /// `[[Set]]` with the object itself as receiver. False when it did not take.
+    pub fn set_obj(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
+        let mut cur = h;
+        loop {
+            self.heap.budget.charge(1)?;
+            match self.own_prop(cur, key)? {
+                Some(p) if p.accessor => {
+                    return match p.setter {
+                        Some(s) => {
+                            self.call_value(Value::Object(s), Value::Object(h), &[v])?;
+                            Ok(true)
+                        }
+                        None => Ok(false),
+                    };
+                }
+                Some(p) => {
+                    if !p.flags.writable() {
+                        return Ok(false);
+                    }
+                    if cur == h {
+                        return self.write_own(h, key, v);
+                    }
+                    break;
+                }
+                None => match self.heap.proto_of(cur) {
+                    Some(p) => cur = p,
+                    None => break,
+                },
+            }
+        }
+        if !self.heap.is_extensible(h) {
+            return Ok(false);
+        }
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            if i >= self.heap.array_length(h) && self.heap.array_len_ro(h) {
+                return Ok(false);
+            }
+        }
+        self.create_own(h, key, v)?;
+        Ok(true)
+    }
+
+    fn create_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            return self.array_store(h, i, v);
+        }
+        let a = self.key_atom(key)?;
+        self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+        Ok(())
+    }
+
+    /// `base[key] = v` for any base value.
+    pub fn put_value(&mut self, base: Value, key: Key, v: Value, strict: bool) -> R<()> {
+        match base {
+            Value::Object(h) => {
+                if !self.set_obj(h, key, v)? && strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot assign to read only property '{k}' of object")));
+                }
+                Ok(())
+            }
+            Value::Undefined | Value::Null | Value::Empty => {
+                let what = if matches!(base, Value::Null) {
+                    "null"
+                } else {
+                    "undefined"
+                };
+                let k = self.key_text(key);
+                Err(self.type_error(&format!("Cannot set properties of {what} (setting '{k}')")))
+            }
+            _ => {
+                if strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot create property '{k}' on a primitive value")));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // ---- define, delete, has, keys ------------------------------------------------
+
+    /// Create or replace an own data property (object literals, `defineProperty`).
+    pub fn define_data(&mut self, h: Handle<Obj>, key: Key, v: Value, flags: PropFlags) -> R<()> {
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            return self.array_define_element(h, i, ElemSlot::Data(v), flags);
+        }
+        let a = self.key_atom(key)?;
+        self.heap.define(h, a, v, flags)?;
+        Ok(())
+    }
+
+    /// Define an accessor property, on an array element too.
+    pub fn define_accessor_prop(
+        &mut self,
+        h: Handle<Obj>,
+        key: Key,
+        get: Option<Handle<Obj>>,
+        set: Option<Handle<Obj>>,
+        flags: PropFlags,
+    ) -> R<()> {
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            return self.array_define_element(h, i, ElemSlot::Accessor(get, set), flags);
+        }
+        let a = self.key_atom(key)?;
+        self.heap.define_accessor(h, a, get, set, flags)?;
+        Ok(())
+    }
+
+    pub fn has_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        let mut cur = h;
+        loop {
+            self.heap.budget.charge(1)?;
+            if self.own_prop(cur, key)?.is_some() {
+                return Ok(true);
+            }
+            match self.heap.proto_of(cur) {
+                Some(p) => cur = p,
+                None => return Ok(false),
+            }
+        }
+    }
+
+    pub fn delete_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        match (self.heap.class(h), key) {
+            (Class::Array { elems, sparse, .. }, Key::Index(i)) => {
+                if (i as usize) < elems.len() {
+                    self.heap.array_set(h, i as usize, Value::Empty)?;
+                    return Ok(true);
+                }
+                if !*sparse {
+                    return Ok(true);
+                }
+            }
+            (Class::Array { .. }, Key::Atom(a)) if a == self.atoms.length => return Ok(false),
+            (Class::Primitive(Value::String(_)), _) => {
+                if let Some(p) = self.own_prop(h, key)? {
+                    if !p.flags.configurable() {
+                        return Ok(false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let a = self.key_atom(key)?;
+        Ok(self.heap.delete(h, a)?)
+    }
+
+    /// Own keys in spec order (indices ascending, then names in creation order),
+    /// each with whether it is enumerable.
+    pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
+        let mut out: Vec<(Key, bool)> = Vec::new();
+        match self.heap.class(h) {
+            Class::Array { elems, .. } => {
+                for (i, v) in elems.iter().enumerate() {
+                    if !v.is_empty() {
+                        out.push((Key::Index(i as u32), true));
+                    }
+                }
+            }
+            Class::Primitive(Value::String(s)) => {
+                for i in 0..self.heap.str_len(*s) {
+                    out.push((Key::Index(i), true));
+                }
+            }
+            _ => {}
+        }
+        let is_array = matches!(self.heap.class(h), Class::Array { .. });
+        let is_string = matches!(self.heap.class(h), Class::Primitive(Value::String(_)));
+        let atoms = self.heap.own_keys(h)?;
+        let mut indexed: Vec<(u32, Atom)> = Vec::new();
+        let mut named: Vec<Atom> = Vec::new();
+        for a in atoms {
+            match self.key_of_atom(a) {
+                Key::Index(i) => indexed.push((i, a)),
+                Key::Atom(_) => named.push(a),
+            }
+        }
+        indexed.sort_by_key(|(i, _)| *i);
+        for (i, a) in indexed {
+            out.push((Key::Index(i), self.heap.is_enumerable(h, a)));
+        }
+        if is_array || is_string {
+            out.push((Key::Atom(self.atoms.length), false));
+        }
+        for a in named {
+            out.push((Key::Atom(a), self.heap.is_enumerable(h, a)));
+        }
+        Ok(out)
+    }
+
+    // ---- constructing -------------------------------------------------------------
+
+    pub fn new_array(&mut self, elems: Vec<Value>) -> R<Handle<Obj>> {
+        Ok(self
+            .heap
+            .new_object_of(Some(self.realm.array_proto), Class::array(elems))?)
+    }
+
+    /// A closure over `env` for the code at `idx` (a code-table index).
+    pub(super) fn make_closure(&mut self, idx: u32, env: Option<Handle<Obj>>) -> R<Value> {
+        let code = self.codes[idx as usize].clone();
+        let f = self
+            .heap
+            .new_object_of(Some(self.realm.function_proto), Class::Function { code: idx, env })?;
+        let configurable = PropFlags(PropFlags::CONFIGURABLE);
+        self.heap
+            .define(f, self.atoms.length, Value::Number(code.nparams as f64), configurable)?;
+        let name = match code.name {
+            Some(a) => self.heap.atom_chars(a).clone(),
+            None => crate::chars::Chars::empty(),
+        };
+        let name = self.heap.new_str(name)?;
+        self.heap
+            .define(f, self.atoms.name, Value::String(name), configurable)?;
+        if !code.is_method {
+            let proto = self.heap.new_object(Some(self.realm.object_proto))?;
+            let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
+            self.heap
+                .define(proto, self.atoms.constructor, Value::Object(f), hidden)?;
+            self.heap.define(
+                f,
+                self.atoms.prototype,
+                Value::Object(proto),
+                PropFlags(PropFlags::WRITABLE),
+            )?;
+        }
+        Ok(Value::Object(f))
+    }
+}

@@ -1,0 +1,1010 @@
+//! The heap: arenas for strings, objects and shapes, the atom table, resource
+//! accounting, and a precise non-moving mark and sweep collector.
+//!
+//! Collection happens only when the embedder calls [`Heap::collect`], at a point
+//! where it can name every root. That is the whole safety contract: anything not
+//! reachable from the roots passed in, the persistent roots, or the realm's base
+//! shape is freed.
+
+use crate::arena::{Arena, Handle};
+use crate::atom::{Atom, AtomTable};
+use crate::budget::{Budget, Trap};
+use crate::chars::{Chars, Fnv};
+use crate::num;
+use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
+use crate::value::{
+    Class, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+};
+use std::hash::Hasher;
+use std::rc::Rc;
+
+/// A shape with this many keys moves to a private "dictionary" shape that is
+/// edited in place, so building a large object is linear, not quadratic.
+pub const DICT_THRESHOLD: usize = 64;
+/// The collector does not run below this much live heap.
+pub const GC_MIN_SOFT: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootId(u32);
+
+#[derive(Clone, Debug, Default)]
+pub struct GcStats {
+    pub collections: u32,
+    pub freed_strings: u64,
+    pub freed_objects: u64,
+    pub freed_shapes: u64,
+    pub freed_atoms: u64,
+    pub freed_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetResult {
+    Done,
+    ReadOnly,
+    NotExtensible,
+}
+
+enum Edge {
+    Str(Handle<Str>),
+    Obj(Handle<Obj>),
+    Shape(Handle<Shape>),
+}
+
+/// The getter and setter of an accessor property.
+pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
+
+pub struct Heap {
+    pub budget: Budget,
+    strs: Arena<Str>,
+    objs: Arena<Obj>,
+    shapes: Arena<Shape>,
+    pub atoms: AtomTable,
+    /// Bumped whenever the property layout (keys, order or flags) of a watched
+    /// object changes, so a cache of slot positions can tell it is stale.
+    pub layout_epoch: u32,
+    watched: [Option<Handle<Obj>>; 2],
+    roots: Vec<Option<Value>>,
+    free_roots: Vec<u32>,
+    empty_shape: Handle<Shape>,
+    pub stats: GcStats,
+    soft_limit: u64,
+}
+
+impl Heap {
+    pub fn new(mut budget: Budget) -> Heap {
+        let mut shapes = Arena::new();
+        let base = Shape::empty();
+        budget.force_reserve(base.size());
+        let empty_shape = shapes.alloc(base);
+        let soft_limit = GC_MIN_SOFT.min(budget.mem_limit());
+        Heap {
+            budget,
+            strs: Arena::new(),
+            objs: Arena::new(),
+            shapes,
+            atoms: AtomTable::new(),
+            layout_epoch: 1,
+            watched: [None, None],
+            roots: Vec::new(),
+            free_roots: Vec::new(),
+            empty_shape,
+            stats: GcStats::default(),
+            soft_limit,
+        }
+    }
+
+    /// Track layout changes of these two objects (the global object and the
+    /// global lexical table) in `layout_epoch`.
+    pub fn watch_layout(&mut self, a: Handle<Obj>, b: Handle<Obj>) {
+        self.watched = [Some(a), Some(b)];
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn touch_layout(&mut self, h: Handle<Obj>) {
+        if self.watched[0] == Some(h) || self.watched[1] == Some(h) {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        }
+    }
+
+    fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
+        self.budget.charge(Budget::alloc_fuel(bytes))?;
+        self.budget.reserve(bytes)
+    }
+
+    // ---- roots ---------------------------------------------------------
+
+    pub fn add_root(&mut self, v: Value) -> RootId {
+        if let Some(i) = self.free_roots.pop() {
+            self.roots[i as usize] = Some(v);
+            RootId(i)
+        } else {
+            self.roots.push(Some(v));
+            RootId((self.roots.len() - 1) as u32)
+        }
+    }
+
+    pub fn set_root(&mut self, id: RootId, v: Value) {
+        self.roots[id.0 as usize] = Some(v);
+    }
+
+    pub fn root(&self, id: RootId) -> Value {
+        self.roots[id.0 as usize].unwrap_or(Value::Undefined)
+    }
+
+    pub fn remove_root(&mut self, id: RootId) {
+        self.roots[id.0 as usize] = None;
+        self.free_roots.push(id.0);
+    }
+
+    // ---- strings -------------------------------------------------------
+
+    pub fn new_str(&mut self, chars: Chars) -> Result<Handle<Str>, Trap> {
+        if chars.len() > MAX_STRING_LEN {
+            return Err(Trap::StringTooLong);
+        }
+        self.alloc_charge(STR_BASE + chars.byte_size())?;
+        let len = chars.len() as u32;
+        Ok(self.strs.alloc(Str {
+            len,
+            repr: StrRepr::Flat(Rc::new(chars)),
+        }))
+    }
+
+    pub fn new_str_from(&mut self, s: &str) -> Result<Handle<Str>, Trap> {
+        self.new_str(Chars::from_text(s))
+    }
+
+    pub fn str_len(&self, h: Handle<Str>) -> u32 {
+        self.strs.get(h).map_or(0, |s| s.len)
+    }
+
+    /// The flat contents of `h`, flattening a rope in place the first time.
+    pub fn flat(&mut self, h: Handle<Str>) -> Result<Rc<Chars>, Trap> {
+        match self.strs.get(h) {
+            Some(Str {
+                repr: StrRepr::Flat(c), ..
+            }) => return Ok(c.clone()),
+            Some(_) => {}
+            None => panic!("stale string handle {h:?}"),
+        }
+        // Gather the leaves left to right without recursion.
+        let mut leaves: Vec<Rc<Chars>> = Vec::new();
+        let mut stack = vec![h];
+        let mut wide = false;
+        while let Some(n) = stack.pop() {
+            match &self.strs.get(n).expect("live rope child").repr {
+                StrRepr::Flat(c) => {
+                    if matches!(**c, Chars::Utf16(_)) {
+                        wide = true;
+                    }
+                    leaves.push(c.clone());
+                }
+                StrRepr::Rope { left, right } => {
+                    stack.push(*right);
+                    stack.push(*left);
+                }
+            }
+        }
+        let total = self.strs.get(h).map_or(0, |s| s.len as usize);
+        self.budget.charge(Budget::copy_fuel(total as u64))?;
+        let flat = if wide {
+            let mut v: Vec<u16> = Vec::with_capacity(total);
+            for l in &leaves {
+                v.extend(l.units());
+            }
+            Chars::Utf16(v.into_boxed_slice())
+        } else {
+            let mut v: Vec<u8> = Vec::with_capacity(total);
+            for l in &leaves {
+                if let Chars::Latin1(b) = &**l {
+                    v.extend_from_slice(b);
+                }
+            }
+            Chars::Latin1(v.into_boxed_slice())
+        };
+        let grow = flat.byte_size().saturating_sub(ROPE_NODE);
+        self.budget.reserve(grow)?;
+        let rc = Rc::new(flat);
+        if let Some(s) = self.strs.get_mut(h) {
+            s.repr = StrRepr::Flat(rc.clone());
+        }
+        Ok(rc)
+    }
+
+    pub fn concat(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<Handle<Str>, Trap> {
+        let la = self.str_len(a) as usize;
+        let lb = self.str_len(b) as usize;
+        let total = la + lb;
+        if total > MAX_STRING_LEN {
+            return Err(Trap::StringTooLong);
+        }
+        if la == 0 {
+            return Ok(b);
+        }
+        if lb == 0 {
+            return Ok(a);
+        }
+        if total < ROPE_THRESHOLD {
+            // Short results are always flat parents, so these cannot allocate.
+            let ca = self.flat(a)?;
+            let cb = self.flat(b)?;
+            self.budget.charge(Budget::copy_fuel(total as u64))?;
+            return self.new_str(Chars::concat(&ca, &cb));
+        }
+        self.alloc_charge(STR_BASE + ROPE_NODE)?;
+        Ok(self.strs.alloc(Str {
+            len: total as u32,
+            repr: StrRepr::Rope { left: a, right: b },
+        }))
+    }
+
+    pub fn str_eq(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
+        if a == b {
+            return Ok(true);
+        }
+        if self.str_len(a) != self.str_len(b) {
+            return Ok(false);
+        }
+        let ca = self.flat(a)?;
+        let cb = self.flat(b)?;
+        self.budget.charge(Budget::copy_fuel(ca.len() as u64))?;
+        Ok(*ca == *cb)
+    }
+
+    pub fn str_cmp(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<std::cmp::Ordering, Trap> {
+        let ca = self.flat(a)?;
+        let cb = self.flat(b)?;
+        self.budget.charge(Budget::copy_fuel(ca.len().min(cb.len()) as u64))?;
+        Ok(ca.cmp_units(&cb))
+    }
+
+    pub fn to_rust_string(&mut self, h: Handle<Str>) -> Result<String, Trap> {
+        Ok(self.flat(h)?.to_rust_string())
+    }
+
+    // ---- atoms ---------------------------------------------------------
+
+    pub fn intern_chars(&mut self, c: &Chars) -> Result<Atom, Trap> {
+        self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
+        self.atoms.intern(c, false, &mut self.budget)
+    }
+
+    pub fn intern(&mut self, s: &str) -> Result<Atom, Trap> {
+        self.intern_chars(&Chars::from_text(s))
+    }
+
+    /// An atom that survives every collection (names the realm itself uses).
+    pub fn intern_permanent(&mut self, s: &str) -> Result<Atom, Trap> {
+        let c = Chars::from_text(s);
+        self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
+        self.atoms.intern(&c, true, &mut self.budget)
+    }
+
+    /// A permanent atom for arbitrary text (a string literal used as a property name).
+    pub fn intern_chars_permanent(&mut self, c: &Chars) -> Result<Atom, Trap> {
+        self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
+        self.atoms.intern(c, true, &mut self.budget)
+    }
+
+    pub fn atom_of_str(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
+        let c = self.flat(h)?;
+        self.intern_chars(&c)
+    }
+
+    pub fn atom_chars(&self, a: Atom) -> &Chars {
+        self.atoms.chars(a)
+    }
+
+    // ---- objects -------------------------------------------------------
+
+    pub fn new_object(&mut self, proto: Option<Handle<Obj>>) -> Result<Handle<Obj>, Trap> {
+        self.new_object_of(proto, Class::Ordinary)
+    }
+
+    /// A new object with a class payload. The payload's own bytes are charged too.
+    pub fn new_object_of(&mut self, proto: Option<Handle<Obj>>, class: Class) -> Result<Handle<Obj>, Trap> {
+        self.alloc_charge(OBJ_BASE + class.extra_size())?;
+        Ok(self.objs.alloc(Obj {
+            shape: self.empty_shape,
+            slots: Vec::new(),
+            proto,
+            extensible: true,
+            class,
+        }))
+    }
+
+    fn obj(&self, h: Handle<Obj>) -> &Obj {
+        self.objs.get(h).unwrap_or_else(|| panic!("stale object handle {h:?}"))
+    }
+
+    pub fn class(&self, h: Handle<Obj>) -> &Class {
+        &self.obj(h).class
+    }
+
+    fn obj_mut(&mut self, h: Handle<Obj>) -> &mut Obj {
+        self.objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"))
+    }
+
+    /// Change an object's class. Only for payload-free classes: the accounting of
+    /// the old and new payload must agree.
+    pub fn set_class(&mut self, h: Handle<Obj>, class: Class) {
+        let o = self.obj_mut(h);
+        assert_eq!(
+            o.class.extra_size(),
+            class.extra_size(),
+            "set_class must not change the object's size"
+        );
+        o.class = class;
+    }
+
+    pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
+        self.obj_mut(h).proto = proto;
+    }
+
+    pub fn is_extensible(&self, h: Handle<Obj>) -> bool {
+        self.obj(h).extensible
+    }
+
+    pub fn set_extensible(&mut self, h: Handle<Obj>, on: bool) {
+        self.obj_mut(h).extensible = on;
+    }
+
+    // ---- environments ----------------------------------------------------
+
+    /// A scope of `n` captured variables, all uninitialized.
+    pub fn new_env(&mut self, parent: Option<Handle<Obj>>, n: usize) -> Result<Handle<Obj>, Trap> {
+        self.new_object_of(
+            None,
+            Class::Env {
+                parent,
+                vars: vec![Value::Empty; n],
+            },
+        )
+    }
+
+    pub fn env_parent(&self, h: Handle<Obj>) -> Option<Handle<Obj>> {
+        match &self.obj(h).class {
+            Class::Env { parent, .. } => *parent,
+            _ => panic!("not an environment"),
+        }
+    }
+
+    pub fn env_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Env { vars, .. } => vars[i],
+            _ => panic!("not an environment"),
+        }
+    }
+
+    pub fn env_set(&mut self, h: Handle<Obj>, i: usize, v: Value) {
+        match &mut self.obj_mut(h).class {
+            Class::Env { vars, .. } => vars[i] = v,
+            _ => panic!("not an environment"),
+        }
+    }
+
+    /// A copy of a scope (a `for (let ...)` loop gets a fresh one per iteration).
+    pub fn clone_env(&mut self, h: Handle<Obj>) -> Result<Handle<Obj>, Trap> {
+        let (parent, vars) = match &self.obj(h).class {
+            Class::Env { parent, vars } => (*parent, vars.clone()),
+            _ => panic!("not an environment"),
+        };
+        self.budget.charge(Budget::copy_fuel(vars.len() as u64))?;
+        self.new_object_of(None, Class::Env { parent, vars })
+    }
+
+    // ---- arrays -----------------------------------------------------------
+
+    /// How many elements are stored densely (not the `length`: see `array_length`).
+    pub fn array_len(&self, h: Handle<Obj>) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.len(),
+            _ => panic!("not an array"),
+        }
+    }
+
+    /// The array's `length`.
+    pub fn array_length(&self, h: Handle<Obj>) -> u32 {
+        match &self.obj(h).class {
+            Class::Array { len, .. } => *len,
+            _ => panic!("not an array"),
+        }
+    }
+
+    pub fn array_is_sparse(&self, h: Handle<Obj>) -> bool {
+        matches!(&self.obj(h).class, Class::Array { sparse: true, .. })
+    }
+
+    pub fn array_len_ro(&self, h: Handle<Obj>) -> bool {
+        matches!(&self.obj(h).class, Class::Array { len_ro: true, .. })
+    }
+
+    /// Set the `length` field alone. The caller keeps the invariant that it covers the
+    /// dense elements and every index stored as a property.
+    pub fn array_set_length(&mut self, h: Handle<Obj>, n: u32) {
+        if let Class::Array { len, .. } = &mut self.obj_mut(h).class {
+            *len = n;
+        }
+    }
+
+    pub fn array_mark_sparse(&mut self, h: Handle<Obj>) {
+        if let Class::Array { sparse, .. } = &mut self.obj_mut(h).class {
+            *sparse = true;
+        }
+    }
+
+    pub fn array_make_len_ro(&mut self, h: Handle<Obj>) {
+        if let Class::Array { len_ro, .. } = &mut self.obj_mut(h).class {
+            *len_ro = true;
+        }
+    }
+
+    pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),
+            _ => panic!("not an array"),
+        }
+    }
+
+    /// Remove and return the dense elements from `from` on, releasing their cost.
+    pub fn array_split_off(&mut self, h: Handle<Obj>, from: usize) -> Vec<Value> {
+        let tail = match &mut self.obj_mut(h).class {
+            Class::Array { elems, .. } if from < elems.len() => elems.split_off(from),
+            _ => Vec::new(),
+        };
+        self.budget.release(SLOT_BYTES * tail.len() as u64);
+        tail
+    }
+
+    /// Resize the dense part to `n` elements (new ones are holes), charging the difference.
+    /// Growing also raises the `length` to cover them; shrinking leaves it alone.
+    pub fn array_resize(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
+        let old = self.array_len(h);
+        if n > old {
+            let bytes = SLOT_BYTES * (n - old) as u64;
+            self.budget.charge(Budget::copy_fuel((n - old) as u64))?;
+            self.alloc_charge(bytes)?;
+        }
+        if let Class::Array { elems, len, .. } = &mut self.obj_mut(h).class {
+            elems.resize(n, Value::Empty);
+            if n > *len as usize {
+                *len = n as u32;
+            }
+        }
+        if n < old {
+            self.budget.release(SLOT_BYTES * (old - n) as u64);
+        }
+        Ok(())
+    }
+
+    pub fn array_set(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<(), Trap> {
+        if i >= self.array_len(h) {
+            self.array_resize(h, i + 1)?;
+        }
+        if let Class::Array { elems, .. } = &mut self.obj_mut(h).class {
+            elems[i] = v;
+        }
+        Ok(())
+    }
+
+    // ---- accessors --------------------------------------------------------
+
+    /// Define (or replace) an accessor property.
+    pub fn define_accessor(
+        &mut self,
+        h: Handle<Obj>,
+        a: Atom,
+        get: Option<Handle<Obj>>,
+        set: Option<Handle<Obj>>,
+        flags: PropFlags,
+    ) -> Result<(), Trap> {
+        let pair = self.new_object_of(None, Class::Accessor { get, set })?;
+        self.define(h, a, Value::Object(pair), PropFlags(flags.0 | PropFlags::ACCESSOR))
+    }
+
+    /// The getter and setter of an own accessor property.
+    pub fn accessor_of(&self, h: Handle<Obj>, a: Atom) -> Option<AccessorPair> {
+        let (v, flags) = self.get_own(h, a)?;
+        if !flags.accessor() {
+            return None;
+        }
+        match v {
+            Value::Object(p) => match &self.obj(p).class {
+                Class::Accessor { get, set } => Some((*get, *set)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn proto_of(&self, h: Handle<Obj>) -> Option<Handle<Obj>> {
+        self.obj(h).proto
+    }
+
+    pub fn shape_of(&self, h: Handle<Obj>) -> Handle<Shape> {
+        self.obj(h).shape
+    }
+
+    pub fn shape(&self, h: Handle<Shape>) -> &Shape {
+        self.shapes.get(h).unwrap_or_else(|| panic!("stale shape handle {h:?}"))
+    }
+
+    /// Slot index and flags of an own property: one hash lookup.
+    #[inline]
+    pub fn find_own(&self, h: Handle<Obj>, a: Atom) -> Option<(usize, PropFlags)> {
+        let o = self.obj(h);
+        let sh = self.shape(o.shape);
+        sh.find(a).map(|i| (i, sh.keys[i].1))
+    }
+
+    #[inline]
+    pub fn slot(&self, h: Handle<Obj>, idx: usize) -> Value {
+        self.obj(h).slots[idx]
+    }
+
+    #[inline]
+    pub fn set_slot(&mut self, h: Handle<Obj>, idx: usize, v: Value) {
+        self.objs.get_mut(h).expect("live").slots[idx] = v;
+    }
+
+    /// True when the object has no own properties at all.
+    #[inline]
+    pub fn has_no_own(&self, h: Handle<Obj>) -> bool {
+        self.shape(self.obj(h).shape).keys.is_empty()
+    }
+
+    pub fn get_own(&self, h: Handle<Obj>, a: Atom) -> Option<(Value, PropFlags)> {
+        let o = self.obj(h);
+        let sh = self.shape(o.shape);
+        sh.find(a).map(|i| (o.slots[i], sh.keys[i].1))
+    }
+
+    /// Property lookup along the prototype chain. Charges fuel per hop.
+    pub fn get(&mut self, h: Handle<Obj>, a: Atom) -> Result<Option<Value>, Trap> {
+        let mut cur = Some(h);
+        while let Some(o) = cur {
+            self.budget.charge(1)?;
+            if let Some((v, _)) = self.get_own(o, a) {
+                return Ok(Some(v));
+            }
+            cur = self.obj(o).proto;
+        }
+        Ok(None)
+    }
+
+    pub fn set(&mut self, h: Handle<Obj>, a: Atom, v: Value) -> Result<SetResult, Trap> {
+        self.budget.charge(1)?;
+        if let Some((idx, flags)) = self.find_own(h, a) {
+            if !flags.writable() {
+                return Ok(SetResult::ReadOnly);
+            }
+            self.set_slot(h, idx, v);
+            return Ok(SetResult::Done);
+        }
+        let mut cur = self.obj(h).proto;
+        while let Some(p) = cur {
+            if let Some((_, flags)) = self.get_own(p, a) {
+                if !flags.writable() {
+                    return Ok(SetResult::ReadOnly);
+                }
+                break;
+            }
+            cur = self.obj(p).proto;
+        }
+        if !self.obj(h).extensible {
+            return Ok(SetResult::NotExtensible);
+        }
+        self.add_property(h, a, v, PropFlags::DEFAULT)?;
+        Ok(SetResult::Done)
+    }
+
+    /// Create or overwrite an own data property with explicit flags.
+    pub fn define(&mut self, h: Handle<Obj>, a: Atom, v: Value, flags: PropFlags) -> Result<(), Trap> {
+        self.budget.charge(1)?;
+        if let Some((_, old)) = self.get_own(h, a) {
+            if old == flags {
+                let idx = self.shape(self.obj(h).shape).find(a).expect("own key");
+                self.objs.get_mut(h).expect("live").slots[idx] = v;
+                return Ok(());
+            }
+            // Changing flags: give the object a private shape and edit it.
+            self.touch_layout(h);
+            self.make_private(h)?;
+            let sid = self.obj(h).shape;
+            let idx = self.shape(sid).find(a).expect("own key");
+            self.shapes.get_mut(sid).expect("live").keys[idx].1 = flags;
+            self.objs.get_mut(h).expect("live").slots[idx] = v;
+            return Ok(());
+        }
+        self.add_property(h, a, v, flags)
+    }
+
+    fn make_private(&mut self, h: Handle<Obj>) -> Result<(), Trap> {
+        self.touch_layout(h);
+        let sid = self.obj(h).shape;
+        if !self.shape(sid).shared {
+            return Ok(());
+        }
+        let keys = self.shape(sid).keys.clone();
+        let fresh = Shape::with_keys(keys, None, false);
+        let size = fresh.size();
+        self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
+        self.alloc_charge(size)?;
+        let nid = self.shapes.alloc(fresh);
+        self.objs.get_mut(h).expect("live").shape = nid;
+        Ok(())
+    }
+
+    fn add_property(&mut self, h: Handle<Obj>, a: Atom, v: Value, flags: PropFlags) -> Result<(), Trap> {
+        self.touch_layout(h);
+        let sid = self.obj(h).shape;
+        let shared = self.shape(sid).shared;
+        let nkeys = self.shape(sid).keys.len();
+        if shared && nkeys >= DICT_THRESHOLD {
+            self.make_private(h)?;
+            return self.add_property(h, a, v, flags);
+        }
+        if !shared {
+            // Private shape: edit in place.
+            let indexed_after = nkeys + 1 > INDEX_THRESHOLD;
+            let had_index = self.shape(sid).index.is_some();
+            let mut need = SHAPE_KEY + SLOT_BYTES;
+            if indexed_after {
+                need += SHAPE_INDEX_ENTRY * if had_index { 1 } else { (nkeys + 1) as u64 };
+            }
+            self.budget.charge(1)?;
+            self.budget.reserve(need)?;
+            let sh = self.shapes.get_mut(sid).expect("live");
+            sh.keys.push((a, flags));
+            if indexed_after {
+                if sh.index.is_none() {
+                    let mut m = std::collections::HashMap::default();
+                    for (i, (k, _)) in sh.keys.iter().enumerate() {
+                        m.insert(*k, i as u32);
+                    }
+                    sh.index = Some(m);
+                } else if let Some(m) = sh.index.as_mut() {
+                    m.insert(a, nkeys as u32);
+                }
+            }
+            self.objs.get_mut(h).expect("live").slots.push(v);
+            return Ok(());
+        }
+        let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
+            self.budget.reserve(SLOT_BYTES)?;
+            c
+        } else {
+            let mut keys = self.shape(sid).keys.clone();
+            keys.push((a, flags));
+            let fresh = Shape::with_keys(keys, Some(sid), true);
+            let size = fresh.size();
+            self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
+            self.alloc_charge(size + SHAPE_TRANSITION + SLOT_BYTES)?;
+            let cid = self.shapes.alloc(fresh);
+            self.shapes
+                .get_mut(sid)
+                .expect("live")
+                .transitions
+                .push((a, flags, cid));
+            cid
+        };
+        let o = self.objs.get_mut(h).expect("live");
+        o.shape = child;
+        o.slots.push(v);
+        Ok(())
+    }
+
+    /// `delete`: false when the property is not configurable.
+    pub fn delete(&mut self, h: Handle<Obj>, a: Atom) -> Result<bool, Trap> {
+        self.budget.charge(1)?;
+        let Some((_, flags)) = self.get_own(h, a) else {
+            return Ok(true);
+        };
+        if !flags.configurable() {
+            return Ok(false);
+        }
+        self.touch_layout(h);
+        self.make_private(h)?;
+        let sid = self.obj(h).shape;
+        let idx = self.shape(sid).find(a).expect("own key");
+        let sh = self.shapes.get_mut(sid).expect("live");
+        sh.keys.remove(idx);
+        let freed_index = sh.index.take().map_or(0, |m| m.len() as u64);
+        if sh.keys.len() > INDEX_THRESHOLD {
+            let mut m = std::collections::HashMap::default();
+            for (i, (k, _)) in sh.keys.iter().enumerate() {
+                m.insert(*k, i as u32);
+            }
+            let n = m.len() as u64;
+            sh.index = Some(m);
+            self.budget
+                .release((SHAPE_KEY + SLOT_BYTES).min(self.budget.mem_used()));
+            if n > freed_index {
+                self.budget.reserve(SHAPE_INDEX_ENTRY * (n - freed_index)).ok();
+            } else {
+                self.budget.release(SHAPE_INDEX_ENTRY * (freed_index - n));
+            }
+        } else {
+            self.budget
+                .release(SHAPE_KEY + SLOT_BYTES + SHAPE_INDEX_ENTRY * freed_index);
+        }
+        self.objs.get_mut(h).expect("live").slots.remove(idx);
+        Ok(true)
+    }
+
+    /// Own keys in language order: array indices ascending, then the rest in
+    /// insertion order.
+    pub fn own_keys(&mut self, h: Handle<Obj>) -> Result<Vec<Atom>, Trap> {
+        let keys: Vec<Atom> = self.shape(self.obj(h).shape).keys.iter().map(|(a, _)| *a).collect();
+        self.budget.charge(1 + Budget::copy_fuel(keys.len() as u64))?;
+        let mut indices: Vec<(u32, Atom)> = Vec::new();
+        let mut names: Vec<Atom> = Vec::new();
+        for a in keys {
+            match num::array_index(&self.atoms.chars(a).to_units()) {
+                Some(i) => indices.push((i, a)),
+                None => names.push(a),
+            }
+        }
+        indices.sort_by_key(|(i, _)| *i);
+        Ok(indices.into_iter().map(|(_, a)| a).chain(names).collect())
+    }
+
+    pub fn is_enumerable(&self, h: Handle<Obj>, a: Atom) -> bool {
+        self.get_own(h, a).is_some_and(|(_, f)| f.enumerable())
+    }
+
+    pub fn object_len(&self) -> u32 {
+        self.objs.len()
+    }
+    pub fn string_len(&self) -> u32 {
+        self.strs.len()
+    }
+    pub fn shape_len(&self) -> u32 {
+        self.shapes.len()
+    }
+
+    // ---- collection ----------------------------------------------------
+
+    pub fn should_collect(&self) -> bool {
+        self.budget.mem_used() >= self.soft_limit
+    }
+
+    /// Free everything not reachable from `roots`, `atom_roots`, the persistent
+    /// roots or the base shape.
+    pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
+        let mut work: Vec<Edge> = Vec::new();
+        fn push(work: &mut Vec<Edge>, v: &Value) {
+            match v {
+                Value::String(s) => work.push(Edge::Str(*s)),
+                Value::Object(o) => work.push(Edge::Obj(*o)),
+                _ => {}
+            }
+        }
+        work.push(Edge::Shape(self.empty_shape));
+        for v in roots {
+            push(&mut work, v);
+        }
+        for v in self.roots.iter().flatten() {
+            push(&mut work, v);
+        }
+        for a in atom_roots {
+            self.atoms.mark(*a);
+        }
+        while let Some(e) = work.pop() {
+            match e {
+                Edge::Str(h) => {
+                    if self.strs.mark(h) {
+                        if let Some(Str {
+                            repr: StrRepr::Rope { left, right },
+                            ..
+                        }) = self.strs.get(h)
+                        {
+                            work.push(Edge::Str(*left));
+                            work.push(Edge::Str(*right));
+                        }
+                    }
+                }
+                Edge::Obj(h) => {
+                    if self.objs.mark(h) {
+                        if let Some(o) = self.objs.get(h) {
+                            work.push(Edge::Shape(o.shape));
+                            if let Some(p) = o.proto {
+                                work.push(Edge::Obj(p));
+                            }
+                            for v in &o.slots {
+                                push(&mut work, v);
+                            }
+                            match &o.class {
+                                Class::Ordinary | Class::Native(_) | Class::Error => {}
+                                Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
+                                Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
+                                Class::Env { parent, vars } => {
+                                    work.extend(parent.map(Edge::Obj));
+                                    vars.iter().for_each(|v| push(&mut work, v));
+                                }
+                                Class::Accessor { get, set } => {
+                                    work.extend(get.map(Edge::Obj));
+                                    work.extend(set.map(Edge::Obj));
+                                }
+                                Class::Primitive(v) => push(&mut work, v),
+                                Class::Bound { target, this, args } => {
+                                    work.push(Edge::Obj(*target));
+                                    push(&mut work, this);
+                                    args.iter().for_each(|v| push(&mut work, v));
+                                }
+                            }
+                        }
+                    }
+                }
+                Edge::Shape(h) => {
+                    if self.shapes.mark(h) {
+                        if let Some(sh) = self.shapes.get(h) {
+                            for (a, _) in &sh.keys {
+                                self.atoms.mark(*a);
+                            }
+                            if let Some(p) = sh.parent {
+                                work.push(Edge::Shape(p));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Transitions are weak: forget the ones whose child did not survive.
+        let mut pruned = 0u64;
+        for h in self.shapes.handles() {
+            if !self.shapes.is_marked(h) {
+                continue;
+            }
+            let keep: Vec<_> = match self.shapes.get(h) {
+                Some(sh) => sh
+                    .transitions
+                    .iter()
+                    .filter(|(_, _, c)| self.shapes.is_marked(*c))
+                    .cloned()
+                    .collect(),
+                None => continue,
+            };
+            if let Some(sh) = self.shapes.get_mut(h) {
+                pruned += (sh.transitions.len() - keep.len()) as u64;
+                sh.transitions = keep;
+            }
+        }
+        let (fs, bs) = self.strs.sweep(|s| s.size());
+        let (fo, bo) = self.objs.sweep(|o| o.size());
+        let (fh, bh) = self.shapes.sweep(|s| s.size());
+        let (fa, ba) = self.atoms.sweep();
+        let freed = bs + bo + bh + ba + pruned * SHAPE_TRANSITION;
+        self.budget.release(freed);
+        self.stats.collections += 1;
+        self.stats.freed_strings += fs as u64;
+        self.stats.freed_objects += fo as u64;
+        self.stats.freed_shapes += fh as u64;
+        self.stats.freed_atoms += fa as u64;
+        self.stats.freed_bytes += freed;
+        let live = self.budget.mem_used();
+        // Room for the heap is what the limit leaves after the bytes held outside it.
+        let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
+        self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
+    }
+
+    /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`
+    /// at all times; tests check that.
+    pub fn recount(&self) -> u64 {
+        let s: u64 = self.strs.iter().map(|(_, s)| s.size()).sum();
+        let o: u64 = self.objs.iter().map(|(_, o)| o.size()).sum();
+        let h: u64 = self.shapes.iter().map(|(_, s)| s.size()).sum();
+        s + o + h + self.atoms.total_bytes()
+    }
+
+    /// A hash of observable heap state. Two runs of the same program give the
+    /// same value on any platform.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Fnv::default();
+        let mut put = |n: u64| h.write(&n.to_le_bytes());
+        put(self.strs.len() as u64);
+        put(self.objs.len() as u64);
+        put(self.shapes.len() as u64);
+        put(self.atoms.len() as u64);
+        put(self.budget.mem_used());
+        put(self.budget.fuel_used());
+        put(self.stats.collections as u64);
+        put(self.stats.freed_bytes);
+        for (hd, o) in self.objs.iter() {
+            put(hd.index() as u64);
+            put(o.shape.index() as u64);
+            put(o.slots.len() as u64);
+            for v in &o.slots {
+                match v {
+                    Value::Undefined => put(0),
+                    Value::Null => put(1),
+                    Value::Bool(b) => put(2 + *b as u64),
+                    Value::Number(n) => put(n.to_bits()),
+                    Value::String(s) => put(1 << 40 | s.index() as u64),
+                    Value::Object(p) => put(2 << 40 | p.index() as u64),
+                    Value::Empty => put(3 << 40),
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Check that no live cell points at a freed one. For tests.
+    pub fn verify(&self) -> Result<(), String> {
+        for (hd, o) in self.objs.iter() {
+            if self.shapes.get(o.shape).is_none() {
+                return Err(format!("object {hd:?} has a dead shape"));
+            }
+            if let Some(p) = o.proto {
+                if self.objs.get(p).is_none() {
+                    return Err(format!("object {hd:?} has a dead prototype"));
+                }
+            }
+            let dead_obj = |p: &Handle<Obj>| self.objs.get(*p).is_none();
+            match &o.class {
+                Class::Function { env: Some(p), .. } if dead_obj(p) => {
+                    return Err(format!("function {hd:?} has a dead scope"))
+                }
+                Class::Env { parent: Some(p), .. } if dead_obj(p) => {
+                    return Err(format!("environment {hd:?} has a dead parent"))
+                }
+                Class::Env { vars, .. } => {
+                    if vars.iter().any(|v| matches!(v, Value::Object(p) if dead_obj(p))) {
+                        return Err(format!("environment {hd:?} holds a dead object"));
+                    }
+                }
+                Class::Array { elems, .. } => {
+                    if elems.iter().any(|v| matches!(v, Value::Object(p) if dead_obj(p))) {
+                        return Err(format!("array {hd:?} holds a dead object"));
+                    }
+                }
+                Class::Accessor { get, set } if get.iter().chain(set.iter()).any(dead_obj) => {
+                    return Err(format!("accessor {hd:?} holds a dead function"));
+                }
+                _ => {}
+            }
+            for v in &o.slots {
+                match v {
+                    Value::String(s) if self.strs.get(*s).is_none() => {
+                        return Err(format!("object {hd:?} holds a dead string"))
+                    }
+                    Value::Object(p) if self.objs.get(*p).is_none() => {
+                        return Err(format!("object {hd:?} holds a dead object"))
+                    }
+                    _ => {}
+                }
+            }
+            if o.slots.len() != self.shape(o.shape).keys.len() {
+                return Err(format!("object {hd:?} slots and shape disagree"));
+            }
+        }
+        for (hd, sh) in self.shapes.iter() {
+            for (a, _) in &sh.keys {
+                if !self.atoms.is_live(*a) {
+                    return Err(format!("shape {hd:?} names a dead atom"));
+                }
+            }
+            for (_, _, c) in &sh.transitions {
+                if self.shapes.get(*c).is_none() {
+                    return Err(format!("shape {hd:?} has a dead transition"));
+                }
+            }
+            if let Some(p) = sh.parent {
+                if self.shapes.get(p).is_none() {
+                    return Err(format!("shape {hd:?} has a dead parent"));
+                }
+            }
+        }
+        for (hd, s) in self.strs.iter() {
+            if let StrRepr::Rope { left, right } = &s.repr {
+                if self.strs.get(*left).is_none() || self.strs.get(*right).is_none() {
+                    return Err(format!("rope {hd:?} has a dead child"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
