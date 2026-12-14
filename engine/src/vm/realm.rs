@@ -34,7 +34,7 @@ impl Vm {
         let object_proto = heap.new_object(None)?;
         let proto = |heap: &mut Heap, parent: Handle<Obj>| heap.new_object(Some(parent));
         let function_proto = heap.new_object_of(Some(object_proto), Class::Native(0))?;
-        let array_proto = heap.new_object_of(Some(object_proto), Class::Array { elems: Vec::new() })?;
+        let array_proto = heap.new_object_of(Some(object_proto), Class::array(Vec::new()))?;
         let string_proto = heap.new_object_of(Some(object_proto), Class::Primitive(Value::Undefined))?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
@@ -111,7 +111,7 @@ impl Vm {
     }
 
     /// A global constructor wired to its prototype.
-    fn constructor(&mut self, name: &str, len: u32, f: NativeFn, proto: Handle<Obj>) -> R<Handle<Obj>> {
+    pub(super) fn constructor(&mut self, name: &str, len: u32, f: NativeFn, proto: Handle<Obj>) -> R<Handle<Obj>> {
         let c = self.native(name, len, f, true)?;
         self.heap
             .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
@@ -156,6 +156,8 @@ impl Vm {
         self.method(op, "isPrototypeOf", 1, object_is_prototype_of)?;
         self.method(object, "getPrototypeOf", 1, object_get_prototype_of)?;
         self.install_object(object)?;
+
+        self.install_array()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;

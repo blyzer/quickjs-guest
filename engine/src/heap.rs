@@ -398,21 +398,69 @@ impl Heap {
 
     // ---- arrays -----------------------------------------------------------
 
+    /// How many elements are stored densely (not the `length`: see `array_length`).
     pub fn array_len(&self, h: Handle<Obj>) -> usize {
         match &self.obj(h).class {
-            Class::Array { elems } => elems.len(),
+            Class::Array { elems, .. } => elems.len(),
             _ => panic!("not an array"),
+        }
+    }
+
+    /// The array's `length`.
+    pub fn array_length(&self, h: Handle<Obj>) -> u32 {
+        match &self.obj(h).class {
+            Class::Array { len, .. } => *len,
+            _ => panic!("not an array"),
+        }
+    }
+
+    pub fn array_is_sparse(&self, h: Handle<Obj>) -> bool {
+        matches!(&self.obj(h).class, Class::Array { sparse: true, .. })
+    }
+
+    pub fn array_len_ro(&self, h: Handle<Obj>) -> bool {
+        matches!(&self.obj(h).class, Class::Array { len_ro: true, .. })
+    }
+
+    /// Set the `length` field alone. The caller keeps the invariant that it covers the
+    /// dense elements and every index stored as a property.
+    pub fn array_set_length(&mut self, h: Handle<Obj>, n: u32) {
+        if let Class::Array { len, .. } = &mut self.obj_mut(h).class {
+            *len = n;
+        }
+    }
+
+    pub fn array_mark_sparse(&mut self, h: Handle<Obj>) {
+        if let Class::Array { sparse, .. } = &mut self.obj_mut(h).class {
+            *sparse = true;
+        }
+    }
+
+    pub fn array_make_len_ro(&mut self, h: Handle<Obj>) {
+        if let Class::Array { len_ro, .. } = &mut self.obj_mut(h).class {
+            *len_ro = true;
         }
     }
 
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
         match &self.obj(h).class {
-            Class::Array { elems } => elems.get(i).copied().unwrap_or(Value::Empty),
+            Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),
             _ => panic!("not an array"),
         }
     }
 
-    /// Resize to `n` elements (new ones are holes), charging the difference.
+    /// Remove and return the dense elements from `from` on, releasing their cost.
+    pub fn array_split_off(&mut self, h: Handle<Obj>, from: usize) -> Vec<Value> {
+        let tail = match &mut self.obj_mut(h).class {
+            Class::Array { elems, .. } if from < elems.len() => elems.split_off(from),
+            _ => Vec::new(),
+        };
+        self.budget.release(SLOT_BYTES * tail.len() as u64);
+        tail
+    }
+
+    /// Resize the dense part to `n` elements (new ones are holes), charging the difference.
+    /// Growing also raises the `length` to cover them; shrinking leaves it alone.
     pub fn array_resize(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
         let old = self.array_len(h);
         if n > old {
@@ -420,8 +468,11 @@ impl Heap {
             self.budget.charge(Budget::copy_fuel((n - old) as u64))?;
             self.alloc_charge(bytes)?;
         }
-        if let Class::Array { elems } = &mut self.obj_mut(h).class {
+        if let Class::Array { elems, len, .. } = &mut self.obj_mut(h).class {
             elems.resize(n, Value::Empty);
+            if n > *len as usize {
+                *len = n as u32;
+            }
         }
         if n < old {
             self.budget.release(SLOT_BYTES * (old - n) as u64);
@@ -433,7 +484,7 @@ impl Heap {
         if i >= self.array_len(h) {
             self.array_resize(h, i + 1)?;
         }
-        if let Class::Array { elems } = &mut self.obj_mut(h).class {
+        if let Class::Array { elems, .. } = &mut self.obj_mut(h).class {
             elems[i] = v;
         }
         Ok(())
@@ -768,7 +819,7 @@ impl Heap {
                             }
                             match &o.class {
                                 Class::Ordinary | Class::Native(_) | Class::Error => {}
-                                Class::Array { elems } => elems.iter().for_each(|v| push(&mut work, v)),
+                                Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
                                 Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
                                 Class::Env { parent, vars } => {
                                     work.extend(parent.map(Edge::Obj));
@@ -905,7 +956,7 @@ impl Heap {
                         return Err(format!("environment {hd:?} holds a dead object"));
                     }
                 }
-                Class::Array { elems } => {
+                Class::Array { elems, .. } => {
                     if elems.iter().any(|v| matches!(v, Value::Object(p) if dead_obj(p))) {
                         return Err(format!("array {hd:?} holds a dead object"));
                     }

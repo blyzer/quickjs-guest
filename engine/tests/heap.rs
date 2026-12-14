@@ -353,7 +353,7 @@ fn environments_arrays_and_accessors_are_traced_and_accounted() {
     assert!(h.env_get(env, 1).is_empty(), "a new binding is uninitialized");
     h.env_set(env, 1, Value::Object(inner));
     h.env_set(outer_env, 0, Value::Number(7.0));
-    let arr = h.new_object_of(None, Class::Array { elems: Vec::new() }).unwrap();
+    let arr = h.new_object_of(None, Class::array(Vec::new())).unwrap();
     h.array_set(arr, 3, Value::Number(1.0)).unwrap();
     assert_eq!(h.array_len(arr), 4);
     assert!(
@@ -398,7 +398,7 @@ fn environments_arrays_and_accessors_are_traced_and_accounted() {
 fn array_growth_is_charged_and_shrinking_refunds() {
     use fabric_engine::value::Class;
     let mut h = Heap::new(Budget::new(10_000_000, 4096));
-    let arr = h.new_object_of(None, Class::Array { elems: Vec::new() }).unwrap();
+    let arr = h.new_object_of(None, Class::array(Vec::new())).unwrap();
     let before = h.budget.mem_used();
     h.array_resize(arr, 100).unwrap();
     assert_eq!(h.budget.mem_used(), before + 100 * 16);

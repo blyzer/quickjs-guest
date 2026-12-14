@@ -1,6 +1,7 @@
 //! Objects: property lookup along the prototype chain with accessors, array and
 //! string exotics, key conversion, and the errors the engine itself throws.
 
+use super::desc::Desc;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -31,6 +32,16 @@ impl OwnProp {
 
 /// Largest array this engine builds densely.
 pub const MAX_DENSE_LEN: usize = 1 << 24;
+/// An element this far past the dense part is stored as a property instead, and a fresh
+/// `new Array(n)` of at most this many is materialized as holes.
+pub const DENSE_GAP: usize = 1 << 12;
+
+/// What an array element holds when it is defined with attributes.
+#[derive(Clone, Copy)]
+pub(super) enum ElemSlot {
+    Data(Value),
+    Accessor(Option<Handle<Obj>>, Option<Handle<Obj>>),
+}
 
 impl Vm {
     // ---- errors -------------------------------------------------------------
@@ -94,16 +105,27 @@ impl Vm {
 
     pub(super) fn own_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
         match self.heap.class(h) {
-            Class::Array { elems } => match key {
-                Key::Index(i) => {
-                    return Ok(match elems.get(i as usize) {
-                        Some(v) if !v.is_empty() => Some(OwnProp::data(*v, PropFlags::DEFAULT)),
+            Class::Array {
+                elems,
+                len,
+                sparse,
+                len_ro,
+            } => match key {
+                Key::Index(i) if (i as usize) < elems.len() => {
+                    return Ok(match elems[i as usize] {
+                        v if !v.is_empty() => Some(OwnProp::data(v, PropFlags::DEFAULT)),
                         _ => None,
                     });
                 }
+                // Past the dense part and nothing is stored as a property: a hole.
+                Key::Index(_) if !*sparse => return Ok(None),
                 Key::Atom(a) if a == self.atoms.length => {
-                    let n = elems.len() as f64;
-                    return Ok(Some(OwnProp::data(Value::Number(n), PropFlags(PropFlags::WRITABLE))));
+                    let flags = if *len_ro {
+                        PropFlags::FROZEN_HIDDEN
+                    } else {
+                        PropFlags(PropFlags::WRITABLE)
+                    };
+                    return Ok(Some(OwnProp::data(Value::Number(*len as f64), flags)));
                 }
                 _ => {}
             },
@@ -212,39 +234,124 @@ impl Vm {
 
     // ---- set ----------------------------------------------------------------
 
-    fn write_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
+    fn write_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
         if matches!(self.heap.class(h), Class::Array { .. }) {
             match key {
-                Key::Index(i) => return self.array_store(h, i as usize, v),
+                Key::Index(i) => {
+                    self.array_store(h, i, v)?;
+                    return Ok(true);
+                }
                 Key::Atom(a) if a == self.atoms.length => return self.set_array_length(h, v),
                 _ => {}
             }
         }
         let a = self.key_atom(key)?;
         match self.heap.set(h, a, v)? {
-            SetResult::Done | SetResult::ReadOnly | SetResult::NotExtensible => Ok(()),
+            SetResult::Done | SetResult::ReadOnly | SetResult::NotExtensible => Ok(true),
         }
     }
 
-    fn array_store(&mut self, h: Handle<Obj>, i: usize, v: Value) -> R<()> {
-        if i >= MAX_DENSE_LEN {
-            return Err(Ex::Trap(crate::budget::Trap::OutOfMemory));
+    /// Store a plain element (writable, enumerable, configurable), which exists already or
+    /// may be created. The caller has checked `length` is writable if `i` is past it.
+    pub(super) fn array_store(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
+        let iu = i as usize;
+        let dense = self.heap.array_len(h);
+        if iu < dense {
+            self.heap.array_set(h, iu, v)?;
+            return Ok(());
         }
-        self.heap.array_set(h, i, v)?;
+        let sparse = self.heap.array_is_sparse(h);
+        if sparse {
+            let a = self.key_atom(Key::Index(i))?;
+            if self.heap.find_own(h, a).is_some() {
+                self.heap.set(h, a, v)?;
+                return Ok(());
+            }
+        }
+        let near = iu == dense || (!sparse && iu - dense <= DENSE_GAP);
+        if near && iu < MAX_DENSE_LEN {
+            self.heap.array_set(h, iu, v)?;
+        } else {
+            self.heap.array_mark_sparse(h);
+            let a = self.key_atom(Key::Index(i))?;
+            self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+            if i >= self.heap.array_length(h) {
+                self.heap.array_set_length(h, i + 1);
+            }
+        }
         Ok(())
     }
 
-    pub(super) fn set_array_length(&mut self, h: Handle<Obj>, v: Value) -> R<()> {
-        let n = self.to_number(v)?;
-        let len = super::ops::to_uint32(n);
-        if len as f64 != n {
-            return Err(self.range_error("Invalid array length"));
+    /// Define element `i` with these attributes, keeping every index below the dense length
+    /// in the dense part and every other one in the properties.
+    pub(super) fn array_define_element(&mut self, h: Handle<Obj>, i: u32, slot: ElemSlot, flags: PropFlags) -> R<()> {
+        if let ElemSlot::Data(v) = slot {
+            if flags == PropFlags::DEFAULT {
+                return self.array_store(h, i, v);
+            }
         }
-        if len as usize > MAX_DENSE_LEN {
-            return Err(Ex::Trap(crate::budget::Trap::OutOfMemory));
+        let iu = i as usize;
+        if iu < self.heap.array_len(h) {
+            // Everything from here on leaves the dense part: its elements become properties.
+            let tail = self.heap.array_split_off(h, iu);
+            self.heap.array_mark_sparse(h);
+            for (off, v) in tail.into_iter().enumerate().skip(1) {
+                if !v.is_empty() {
+                    let a = self.key_atom(Key::Index(i + off as u32))?;
+                    self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+                }
+            }
         }
-        self.heap.array_resize(h, len as usize)?;
+        self.heap.array_mark_sparse(h);
+        let a = self.key_atom(Key::Index(i))?;
+        match slot {
+            ElemSlot::Data(v) => self.heap.define(h, a, v, flags)?,
+            ElemSlot::Accessor(g, s) => self.heap.define_accessor(h, a, g, s, flags)?,
+        }
+        if i >= self.heap.array_length(h) {
+            self.heap.array_set_length(h, i + 1);
+        }
         Ok(())
+    }
+
+    /// Cut or extend an array to `n`. False when a non-configurable element stopped the cut,
+    /// in which case `length` is left just above it.
+    pub(super) fn array_truncate(&mut self, h: Handle<Obj>, n: u32) -> R<bool> {
+        if n >= self.heap.array_length(h) {
+            self.heap.array_set_length(h, n);
+            return Ok(true);
+        }
+        if self.heap.array_is_sparse(h) {
+            let mut idx: Vec<(u32, Atom)> = Vec::new();
+            for a in self.heap.own_keys(h)? {
+                if let Key::Index(i) = self.key_of_atom(a) {
+                    if i >= n {
+                        idx.push((i, a));
+                    }
+                }
+            }
+            idx.sort_by_key(|x| std::cmp::Reverse(x.0));
+            for (i, a) in idx {
+                if !self.heap.delete(h, a)? {
+                    self.heap.array_set_length(h, i + 1);
+                    return Ok(false);
+                }
+            }
+        }
+        if (n as usize) < self.heap.array_len(h) {
+            self.heap.array_resize(h, n as usize)?;
+        }
+        self.heap.array_set_length(h, n);
+        Ok(true)
+    }
+
+    /// `array.length = v`: false when the change is refused.
+    pub(super) fn set_array_length(&mut self, h: Handle<Obj>, v: Value) -> R<bool> {
+        let d = Desc {
+            value: Some(v),
+            ..Desc::default()
+        };
+        self.array_define_length(h, &d)
     }
 
     /// `[[Set]]` with the object itself as receiver. False when it did not take.
@@ -267,8 +374,7 @@ impl Vm {
                         return Ok(false);
                     }
                     if cur == h {
-                        self.write_own(h, key, v)?;
-                        return Ok(true);
+                        return self.write_own(h, key, v);
                     }
                     break;
                 }
@@ -281,13 +387,18 @@ impl Vm {
         if !self.heap.is_extensible(h) {
             return Ok(false);
         }
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            if i >= self.heap.array_length(h) && self.heap.array_len_ro(h) {
+                return Ok(false);
+            }
+        }
         self.create_own(h, key, v)?;
         Ok(true)
     }
 
     fn create_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
         if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
-            return self.array_store(h, i as usize, v);
+            return self.array_store(h, i, v);
         }
         let a = self.key_atom(key)?;
         self.heap.define(h, a, v, PropFlags::DEFAULT)?;
@@ -328,10 +439,27 @@ impl Vm {
     /// Create or replace an own data property (object literals, `defineProperty`).
     pub fn define_data(&mut self, h: Handle<Obj>, key: Key, v: Value, flags: PropFlags) -> R<()> {
         if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
-            return self.array_store(h, i as usize, v);
+            return self.array_define_element(h, i, ElemSlot::Data(v), flags);
         }
         let a = self.key_atom(key)?;
         self.heap.define(h, a, v, flags)?;
+        Ok(())
+    }
+
+    /// Define an accessor property, on an array element too.
+    pub fn define_accessor_prop(
+        &mut self,
+        h: Handle<Obj>,
+        key: Key,
+        get: Option<Handle<Obj>>,
+        set: Option<Handle<Obj>>,
+        flags: PropFlags,
+    ) -> R<()> {
+        if let (Class::Array { .. }, Key::Index(i)) = (self.heap.class(h), key) {
+            return self.array_define_element(h, i, ElemSlot::Accessor(get, set), flags);
+        }
+        let a = self.key_atom(key)?;
+        self.heap.define_accessor(h, a, get, set, flags)?;
         Ok(())
     }
 
@@ -351,11 +479,14 @@ impl Vm {
 
     pub fn delete_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
         match (self.heap.class(h), key) {
-            (Class::Array { elems }, Key::Index(i)) => {
+            (Class::Array { elems, sparse, .. }, Key::Index(i)) => {
                 if (i as usize) < elems.len() {
                     self.heap.array_set(h, i as usize, Value::Empty)?;
+                    return Ok(true);
                 }
-                return Ok(true);
+                if !*sparse {
+                    return Ok(true);
+                }
             }
             (Class::Array { .. }, Key::Atom(a)) if a == self.atoms.length => return Ok(false),
             (Class::Primitive(Value::String(_)), _) => {
@@ -376,7 +507,7 @@ impl Vm {
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
         let mut out: Vec<(Key, bool)> = Vec::new();
         match self.heap.class(h) {
-            Class::Array { elems } => {
+            Class::Array { elems, .. } => {
                 for (i, v) in elems.iter().enumerate() {
                     if !v.is_empty() {
                         out.push((Key::Index(i as u32), true));
@@ -419,7 +550,7 @@ impl Vm {
     pub fn new_array(&mut self, elems: Vec<Value>) -> R<Handle<Obj>> {
         Ok(self
             .heap
-            .new_object_of(Some(self.realm.array_proto), Class::Array { elems })?)
+            .new_object_of(Some(self.realm.array_proto), Class::array(elems))?)
     }
 
     /// A closure over `env` for the code at `idx` (a code-table index).

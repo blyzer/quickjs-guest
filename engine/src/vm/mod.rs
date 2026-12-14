@@ -5,6 +5,7 @@
 //! instructions. Natives that call back into scripts keep their live values on
 //! the stack (arguments) or in `temp_roots`.
 
+mod array;
 pub mod code;
 pub mod compile;
 mod desc;

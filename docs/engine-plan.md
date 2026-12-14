@@ -277,7 +277,39 @@ Constraint to remember when the engine becomes the default: a built-in that ends
 Either every such case must be made supported first, or the fallback has to check that
 the run had no effects, as the current hybrid does.
 
-**Next:** the standard library, in the order test262 rewards: `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+### Stage 3b: `Array`
+
+`Array` (the constructor, `isArray`, `of`, `from`) and every `Array.prototype` method in
+`vm/array.rs`: `at`, `concat`, `copyWithin`, `every`, `fill`, `filter`, `find*`, `flat`,
+`flatMap`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `pop`, `push`,
+`reduce`, `reduceRight`, `reverse`, `shift`, `slice`, `some`, `sort`, `splice`,
+`toLocaleString`, `toReversed`, `toSorted`, `toSpliced`, `toString`, `unshift` and `with`.
+They are written against `Get`/`Set`/`HasProperty`/`DeleteProperty`, as the specification
+is, so they work on any array-like. Every value held across a call back into script is
+rooted, and the stress cases in `corpus/arrays.js` allocate heavily inside callbacks, a sort
+comparator, a `toString` and getters. `sort` is a stable merge sort whose comparator may throw.
+
+The dense-array limit is gone. An array keeps its low indices in a dense vector (plain
+data, holes allowed) and every other index as an ordinary property, so it can hold accessor
+elements, read-only and non-configurable elements, a read-only `length`, and a length up to
+2^32 - 1 that costs nothing until elements exist. Defining attributes in the middle moves
+the elements after it into properties (the invariant: an index below the dense length lives
+in the dense vector, any other in the properties). `length` follows `ArraySetLength`,
+including its two conversions of the value and stopping a cut at a non-configurable element.
+`Object.freeze`, `seal` and `preventExtensions` now work on arrays.
+
+test262: **7,228 pass** (was 5,030); `built-ins/Array` alone went from 0 to 2,022. 8,368
+differential cases agree with QuickJS, 65 of them new.
+
+Not built, because they need other stages: `entries`/`keys`/`values` and `Array.from` over
+iterables (iterators), `Symbol.species` and `Symbol.isConcatSpreadable` (symbols; until then
+a species lookup always finds nothing, so results are plain arrays), `Array.fromAsync`.
+`Array.from` on a string with surrogates is `Unsupported`, because iterating by code point
+needs the iterator protocol. A generic method that must index past 2^32 - 2 is
+`Unsupported`, since keys stop there. A `join` over a cyclic array overflows to a
+`RangeError`, where QuickJS returns an empty string.
+
+**Next:** the standard library, in the order test262 rewards: `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the
 regexp engine. Each stage keeps the differential corpus and both ratchets green.
 

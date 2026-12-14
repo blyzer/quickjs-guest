@@ -101,7 +101,7 @@ calls never recurse natively (call depth is a counter). Not built yet, and
 reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
 `arguments`, direct `eval`, classes, arrows, generators, async functions,
 destructuring, spread, template literals, and most of the standard library
-(`Object`, `Function`, and the `Error` family exist; `Array`, `String`, `Number`,
+(`Object`, `Function`, `Array` and the `Error` family exist; `String`, `Number`,
 `Math`, `Symbol`, `Date`, `JSON` and the rest do not). The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only

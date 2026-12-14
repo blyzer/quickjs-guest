@@ -133,9 +133,6 @@ impl Vm {
 
     /// `SetIntegrityLevel`: `frozen` also makes data properties read-only.
     fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
-        if matches!(self.heap.class(o), Class::Array { .. }) {
-            return Err(Ex::Unsupported("freezing or sealing an array"));
-        }
         self.heap.set_extensible(o, false);
         for k in self.own_key_list(o, false)? {
             let Some(cur) = self.own_prop(o, k)? else { continue };
@@ -376,8 +373,10 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     }
     let out = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(out), |vm| {
-        for i in 0..vm.heap.array_len(src) {
-            let item = vm.heap.array_get(src, i);
+        let mut i = 0;
+        while i < vm.heap.array_length(src) {
+            let item = vm.get_obj(src, Key::Index(i), iterable)?;
+            i += 1;
             let Value::Object(pair) = item else {
                 return Err(vm.type_error("Iterator value is not an entry object"));
             };

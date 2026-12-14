@@ -179,9 +179,10 @@ fn integrity_levels() {
     assert_eq!(ok("Object.isExtensible(Object.preventExtensions({}))"), "false");
     assert_eq!(ok("Object.isExtensible(1)"), "false");
     assert_eq!(ok("var o = Object.freeze({get x() { return 4; }}); o.x"), "4");
-    // Arrays keep dense elements with default attributes, so this is declared unsupported.
-    assert!(err("Object.freeze([1])").starts_with("Unsupported"));
-    assert!(err("Object.defineProperty([], '0', {value: 1})").starts_with("Unsupported"));
+    assert_eq!(
+        ok("var a = Object.freeze([1, 2]); a[0] = 9; a.push === undefined; [a[0], Object.isFrozen(a)].join()"),
+        "\"1,true\""
+    );
     assert_eq!(ok("var a = []; Object.defineProperty(a, '0', {value: 1, writable: true, enumerable: true, configurable: true}); a[0]"), "1");
 }
 
@@ -372,4 +373,42 @@ fn source_text_and_code_count_against_the_memory_limit() {
     let out = Vm::run(&src, small).outcome;
     assert_eq!(out, Outcome::Trap(fabric_engine::budget::Trap::OutOfMemory), "{out:?}");
     assert!(matches!(Vm::run(&src, Limits::default()).outcome, Outcome::Ok { .. }));
+}
+
+#[test]
+fn a_huge_array_length_costs_nothing_until_elements_exist() {
+    // A length of 2^32 - 1 must not materialize four billion holes: it fits in a few KiB.
+    let limits = Limits {
+        memory: 64 * 1024,
+        ..Limits::default()
+    };
+    let out = Vm::run(
+        "var a = new Array(4294967295); a[4294967294] = 1; a.length = 4294967295; a.length",
+        limits,
+    )
+    .outcome;
+    assert!(
+        matches!(out, Outcome::Ok { ref value } if value == "4294967295"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn array_elements_with_attributes_move_out_of_the_dense_part() {
+    // Every index below the dense length lives in the dense part and every other one in the
+    // properties; defining attributes in the middle must keep the neighbours reachable.
+    assert_eq!(
+        ok(
+            "var a = [0,1,2,3,4,5]; Object.defineProperty(a, 2, {writable: false}); a[2] = 'x'; a[4] = 'y';
+            [a.join(), a.length, Object.keys(a).join(), a.indexOf('y'), 3 in a]"
+        ),
+        "[\"0,1,2,3,y,5\",6,\"0,1,2,3,4,5\",4,true]"
+    );
+}
+
+#[test]
+fn an_array_like_index_beyond_the_key_range_is_unsupported_not_guessed() {
+    // Keys only reach 2^32 - 2, so a generic method that must index past that says so.
+    let out = err("var o = {length: 4294967297}; Array.prototype.indexOf.call(o, 1, 4294967295)");
+    assert!(out.starts_with("Unsupported"), "{out}");
 }

@@ -59,12 +59,14 @@ impl Vm {
                 stack.push(h);
                 if let Class::Array { .. } = self.heap.class(h) {
                     out.push('[');
-                    for i in 0..self.heap.array_len(h) {
+                    let mut i = 0;
+                    while i < self.heap.array_length(h) {
                         if i > 0 {
                             out.push(',');
                         }
-                        let e = self.heap.array_get(h, i);
+                        let e = self.get_obj(h, Key::Index(i), v)?;
                         self.render_value(e, stack, out, true)?;
+                        i += 1;
                     }
                     out.push(']');
                 } else {
