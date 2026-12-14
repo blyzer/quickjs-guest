@@ -2,7 +2,8 @@
 //! the numbers back. The engine itself forbids unsafe code; this shim needs a
 //! little to hand a buffer across the boundary and is not part of the engine.
 
-use fabric_engine::lang::{run, Limits, Outcome};
+use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::vm::run;
 use fabric_engine::selftest;
 use std::cell::RefCell;
 

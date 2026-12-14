@@ -21,8 +21,9 @@
 //!   skip         out of scope (module code, features that are skipped on purpose)
 //!   crash        the engine panicked
 
-use fabric_engine::lang::{run, Limits, Outcome};
+use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::{parse_script, ErrKind};
+use fabric_engine::vm::run;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};

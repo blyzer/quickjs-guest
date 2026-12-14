@@ -183,6 +183,16 @@ impl Parser {
         }
     }
 
+    /// A `#` that starts a private name is a feature we do not have yet; any other
+    /// `#` (a stray hashbang, `# 1`) is simply a syntax error.
+    fn hash_error(&self) -> ParseError {
+        let next = self.src.get(self.cur.end).copied();
+        match next {
+            Some(c) if crate::syntax::lexer::id_start(c) || c == '\\' => self.unsupported("private name"),
+            _ => self.err("unexpected '#'"),
+        }
+    }
+
     fn too_deep(&self) -> ParseError {
         ParseError {
             kind: ErrKind::TooDeep,
@@ -1292,7 +1302,7 @@ impl Parser {
             if self.is_punct(".") {
                 self.advance()?;
                 if self.is_punct("#") {
-                    return Err(self.unsupported("private name"));
+                    return Err(self.hash_error());
                 }
                 let n = self.property_name()?;
                 self.link()?;
@@ -1449,7 +1459,7 @@ impl Parser {
                 "import" if !escaped => Err(self.unsupported("import")),
                 _ => Ok(Expr::Ident(self.identifier()?)),
             },
-            Tok::Punct("#") => Err(self.unsupported("private name")),
+            Tok::Punct("#") => Err(self.hash_error()),
             Tok::Eof => Err(self.err("unexpected end of input")),
             Tok::Punct(p) => Err(self.err(format!("unexpected token '{p}'"))),
             Tok::Regex { .. } => Err(self.err("unexpected regular expression")),

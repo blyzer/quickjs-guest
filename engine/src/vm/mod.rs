@@ -267,3 +267,8 @@ impl Vm {
         Ok(self.heap.to_rust_string(s)?)
     }
 }
+
+/// Run `source` on a fresh machine: the one entry point the harnesses use.
+pub fn run(source: &str, limits: Limits) -> Report {
+    Vm::run(source, limits)
+}

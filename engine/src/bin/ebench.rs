@@ -9,8 +9,9 @@
 
 use fabric_engine::budget::Budget;
 use fabric_engine::heap::Heap;
-use fabric_engine::lang::{run, Limits, Outcome};
+use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::value::Value;
+use fabric_engine::vm::run;
 use std::time::Instant;
 
 struct Row {
