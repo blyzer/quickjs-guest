@@ -1,0 +1,22 @@
+[package]
+name = "fabric-engine-probe"
+version = "0.0.1"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "wasm32 build of fabric-engine for cross-platform determinism checks and benchmarks. Not shipped."
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fabric-engine = { path = ".." }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

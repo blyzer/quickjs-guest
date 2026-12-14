@@ -1,0 +1,17 @@
+# t262 results; root test262-sample; fuel 20000000
+pass	built-ins/pass-conditional.js
+fail	built-ins/runaway.js
+skip	built-ins/skip-feature.js
+pass	language/both-variants.js
+fail	language/fail-wrong-result.js
+pass	language/negative-runtime.js
+fail	language/negative-syntax-wrong.js
+pass	language/negative-syntax.js
+pass	language/pass-arithmetic.js
+pass	language/pass-loop.js
+pass	language/pass-objects.js
+skip	language/skip-module.js
+pass	language/sloppy-mode.js
+pass	language/strict-mode.js
+unsupported	language/unsupported-function.js
+unsupported	language/unsupported-harness.js

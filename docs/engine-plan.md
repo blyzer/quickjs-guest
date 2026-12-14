@@ -1,6 +1,6 @@
 # A Rust JavaScript engine to replace QuickJS: plan
 
-Status: proposal. Nothing here is built. The decision it needs is at the end.
+Status: **M0 is built and measured** (see "M0 result" at the end). M1 onward is proposal. The decision it needs is at the end.
 
 ## The requirement
 
@@ -112,7 +112,90 @@ grows. Progress is the test262 pass rate and the fall-through rate.
   it avoids the work and loses the criteria above: determinism, snapshots and
   exact fuel are not what it is built for.
 
+## M0 result
+
+M0 is in `engine/` (its own Cargo workspace; the shipped wasm module does not
+depend on it yet). Gate: the harnesses run and report on a trivial engine. They do.
+
+| Item | Where | State |
+|---|---|---|
+| Arena heap, typed generational handles, mark-and-sweep | `src/arena.rs`, `src/heap.rs` | built; `#![forbid(unsafe_code)]` |
+| Atoms (interned, collected) | `src/atom.rs` | built |
+| Strings: Latin-1 / UTF-16 canonical, ropes, iterative flatten | `src/chars.rs`, `src/heap.rs` | built |
+| Shapes: transitions, weak, parent-held, dictionary mode past 64 keys | `src/shape.rs` | built |
+| Fuel and memory accounting, exact, from a cost model not `size_of` | `src/budget.rs` | built |
+| Number to string and string to number | `src/num.rs` | built, tested against QuickJS |
+| Trivial evaluator (the thing the harnesses drive; thrown away in M1) | `src/lang/` | built |
+| test262 runner with a baseline ratchet | `src/bin/t262.rs` | built; ran on the real suite |
+| Differential runner against QuickJS | `tools/diff.mjs`, `corpus/` | built; 8,180 cases |
+| Benchmarks, native and wasm32, against QuickJS | `src/bin/ebench.rs`, `bench/` | built |
+| Native and wasm32 determinism check | `tools/determinism.mjs`, `probe/` | built; they agree |
+
+Measured, not estimated:
+
+- **test262** (revision in `baselines/test262-passing.tsv`; `language` and
+  `built-ins`, 47,888 tests, 3 s on 4 cores): 72 pass, **0 wrong**,
+  40,048 unsupported, 7,768 skipped on purpose. The pass rate is 0.18%, and
+  that is the honest M0 number: nearly every test needs the harness's
+  `function`, which the evaluator does not have. The *wrong-result* rate is
+  0.00%: a test the engine claims to run, it runs correctly. The ratchet fails the
+  build if any of the 72 stops passing.
+- **Differential**: 8,180 programs (130 hand-written plus an operator-by-operand
+  matrix over 23 operands) give 8,178 agreements, 0 mismatches, and 2 reported
+  as unsupported (`--0` and `--1`, which the lexer reads as a decrement). A
+  deliberately wrong case is caught and fails the run.
+- **Determinism**: native (x86-64) and wasm32 give the same fuel, the same peak
+  memory and the same heap fingerprint for the same program. This is the first
+  evidence for the determinism criterion, and it holds because the cost model
+  uses fixed constants and the heap iterates in index order.
+- **Speed** (wasm32 in the same Node as QuickJS, naive tree-walker): geometric mean
+  **2.4x** QuickJS over seven programs, from 1.4x (allocation, ropes) to 3.7x
+  (property access). That is above the 2x bar, and it is a tree-walker with a
+  hash lookup per global access. Bytecode with slot-resolved locals is where
+  M1 earns the 2x. The number is recorded in `bench/baseline.json`.
+- **Size**: the engine core plus the evaluator is 230 KB of wasm (release). The
+  shipped `fabric-guest.wasm` is 1.3 MB with QuickJS and the Rust VM. These are not
+  comparable yet: the engine has no builtins, so the size criterion is
+  unmeasured until M2.
+
+What M0 found, so M1 starts informed:
+
+1. **Shapes must hold their parent.** With weak transitions only, a collection
+   freed the intermediate shapes and later objects with identical keys stopped
+   sharing a shape. Found by a test; fixed.
+2. **Collection needs a root discipline.** The evaluator collects only at
+   statement boundaries, where the one live temporary is the completion value.
+   That is safe and trivially checkable, and it does not scale to M1: the
+   interpreter must collect at allocation sites, so it needs a precise stack map
+   or a shadow stack of roots. That is the first M1 design decision.
+3. **Atoms need an owner.** An atom held only in a Rust local is dead after a
+   collection. Source-level names are permanent; computed keys are safe only
+   because no collection runs mid-statement. M1 must pin atoms on the shadow stack.
+4. **Property order and `-0`** needed explicit handling (array indices first;
+   `-0` prints `0`). The differential corpus caught both.
+5. **Early errors are real work.** Strict-mode reserved words and `eval = 1` are
+   the first failures the real suite showed. The long tail starts at the parser.
+
+Known limits of the M0 evaluator, all in scope for M1: no prototypes (so
+`({}).toString` is undefined, which the differential runner reports as a
+divergence if used), no functions, arrays, `new`, `try`, regular expressions, or
+template literals; `use strict` affects only assignment to undeclared names and
+read-only properties.
+
 ## Decision needed
 
-Approve M0 and its gate. M0 is small enough to judge: if the harness and the
-benchmark baseline look right, M1 begins. If not, the cost so far is one crate.
+Approve **M1** and its first decision. M1 is the real parser and interpreter. The
+proposal:
+
+- **Parse to an AST, compile to register-less stack bytecode**, with locals
+  resolved to frame slots at compile time. This is where the speed comes from.
+- **Roots: a shadow stack.** The interpreter's value stack lives in the heap and
+  is the root set; native frames hold handles only through it. Collection is then
+  allowed at any allocation, and `Atom`s are pinned the same way.
+- **First target:** make the real test262 `harness/assert.js` and `sta.js` run, which
+  unlocks the 35,101 tests now blocked on `function`, and measure the pass rate
+  from there. That is a concrete, checkable M1 gate.
+
+If you would rather start from a different interpreter design (register machine,
+or a closure-compiled tree), say so before M1 begins: it is the one decision that
+is expensive to change later.

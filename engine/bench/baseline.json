@@ -1,0 +1,101 @@
+{
+  "note": "Wall times depend on the machine; fuel and memPeak do not. Regenerate with: node bench/bench.mjs",
+  "node": "v22.23.5",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "platform": "linux-x64",
+  "reps": 3,
+  "geometricMeanEngine32OverQuickjs": 2.435,
+  "programs": [
+    {
+      "name": "branchy",
+      "quickjsMs": 90.71,
+      "hybridMs": 90.42,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 226.482,
+      "engine32Ms": 260.64,
+      "engineVsQuickjs": 2.87,
+      "fuel": 28500060,
+      "memPeak": 1040,
+      "result": "1250000",
+      "resultsAgree": true
+    },
+    {
+      "name": "dynamic-keys",
+      "quickjsMs": 10.83,
+      "hybridMs": 11.09,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 40.459,
+      "engine32Ms": 33.13,
+      "engineVsQuickjs": 3.06,
+      "fuel": 1121017,
+      "memPeak": 3547971,
+      "result": "39999",
+      "resultsAgree": true
+    },
+    {
+      "name": "gc-live-set",
+      "quickjsMs": 54.07,
+      "hybridMs": 52.98,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 126.618,
+      "engine32Ms": 131.55,
+      "engineVsQuickjs": 2.43,
+      "fuel": 6060089,
+      "memPeak": 2563570,
+      "result": "219999",
+      "resultsAgree": true
+    },
+    {
+      "name": "loop-sum",
+      "quickjsMs": 188.37,
+      "hybridMs": 190.49,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 537.569,
+      "engine32Ms": 608.62,
+      "engineVsQuickjs": 3.23,
+      "fuel": 66000046,
+      "memPeak": 875,
+      "result": "8999994",
+      "resultsAgree": true
+    },
+    {
+      "name": "object-alloc",
+      "quickjsMs": 75.69,
+      "hybridMs": 76.5,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 82.867,
+      "engine32Ms": 105.49,
+      "engineVsQuickjs": 1.39,
+      "fuel": 8700065,
+      "memPeak": 262214,
+      "result": "299999",
+      "resultsAgree": true
+    },
+    {
+      "name": "prop-access",
+      "quickjsMs": 100.12,
+      "hybridMs": 99.62,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 314.111,
+      "engine32Ms": 370.71,
+      "engineVsQuickjs": 3.7,
+      "fuel": 38000100,
+      "memPeak": 1912,
+      "result": "10000001",
+      "resultsAgree": true
+    },
+    {
+      "name": "string-concat",
+      "quickjsMs": 36.42,
+      "hybridMs": 37.12,
+      "hybridEngine": "quickjs",
+      "engineNativeMs": 53.87,
+      "engine32Ms": 51.95,
+      "engineVsQuickjs": 1.43,
+      "fuel": 4200049,
+      "memPeak": 14800705,
+      "result": "2000000",
+      "resultsAgree": true
+    }
+  ]
+}

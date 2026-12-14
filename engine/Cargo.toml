@@ -1,0 +1,34 @@
+[package]
+name = "fabric-engine"
+version = "0.0.1"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Rust JavaScript engine core (M0 foundation): arena heap, collector, atoms, strings, shapes, fuel and memory accounting."
+
+# A workspace of its own: the shipped wasm module (../Cargo.toml) does not
+# depend on this crate until a later milestone switches the engine over.
+[workspace]
+
+[lib]
+name = "fabric_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jsr"
+path = "src/bin/jsr.rs"
+
+[[bin]]
+name = "t262"
+path = "src/bin/t262.rs"
+
+[[bin]]
+name = "ebench"
+path = "src/bin/ebench.rs"
+
+[profile.release]
+opt-level = 3
+debug = false
+panic = "unwind"
+lto = true
+codegen-units = 1
