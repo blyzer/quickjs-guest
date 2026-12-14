@@ -30,6 +30,8 @@ enum Place {
     Slot(usize),
     Global(u16),
     Cell(u16),
+    Box(u16),
+    Env(u16),
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +39,16 @@ pub enum Op {
     Const(u16),
     Load(u16),
     Store(u16),
+    /// A box of this call, by its index in the function's `boxes`.
+    LoadBox(u16),
+    StoreBox(u16),
+    /// The first write of a declaration, which a store before it may not do.
+    InitBox(u16),
+    /// A box the closure captured, by its index in the closure's environment.
+    LoadEnv(u16),
+    StoreEnv(u16),
+    /// Make a closure from entry `n` of the function's `closures` list.
+    MakeClosure(u16),
     Pop,
     Dup,
     Add,
@@ -93,6 +105,25 @@ pub struct Function {
     pub slots: Vec<Binding>,
     /// The text `toString()` shows. Empty when there is none.
     pub source: String,
+    /// Whether each box of this call is a `const`. Boxes are created per call.
+    pub boxes: Vec<bool>,
+    /// Nested functions this one makes, with the boxes each captures.
+    pub closures: Vec<ClosureSpec>,
+}
+
+/// Where a closure's captured box comes from when the closure is made.
+#[derive(Clone, Copy)]
+pub enum EnvSrc {
+    /// A box of the making call.
+    Box(u16),
+    /// A box the making call's own closure captured.
+    Env(u16),
+}
+
+#[derive(Clone)]
+pub struct ClosureSpec {
+    pub func: u16,
+    pub env: Vec<EnvSrc>,
 }
 
 struct Compiler<'a> {
@@ -110,6 +141,13 @@ struct Compiler<'a> {
     known: Vec<Lexical>,
     cell_base: usize,
     pending_cells: Vec<Cell>,
+    /// Names this function reads from the closure that made it, in the order
+    /// of its environment.
+    envs: Vec<String>,
+    /// Slots that are boxes, with the box index each one uses.
+    boxed: Vec<(usize, u16)>,
+    box_consts: Vec<bool>,
+    closures: Vec<ClosureSpec>,
     /// Top-level names QuickJS already declares as a global `let` or `const`.
     /// Only the script's own top level can conflict with them.
     foreign: Vec<String>,
@@ -129,6 +167,10 @@ pub fn compile(
     foreign: &[String],
 ) -> Result<Compiled, Fail> {
     let mut compiler = Compiler {
+        envs: Vec::new(),
+        boxed: Vec::new(),
+        box_consts: Vec::new(),
+        closures: Vec::new(),
         foreign: foreign.to_vec(),
         heap,
         slots: existing.to_vec(),
@@ -252,7 +294,7 @@ impl<'a> Compiler<'a> {
                 };
                 if *kind == Kind::Var && init.is_none() {
                     if keep {
-                        self.code.push(Op::Load(slot as u16));
+                        self.emit_load_slot(slot);
                     }
                 } else {
                     if let Some(init) = init {
@@ -631,11 +673,70 @@ impl<'a> Compiler<'a> {
         body: &[Stmt],
         source: &str,
     ) -> Result<(), Fail> {
-        let id = self.build_function(name, params, body)?;
+        if self.in_function {
+            return self.install_nested(name, params, body, source);
+        }
+        let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
         let slot = self.ensure_var(name)?;
         self.emit_const(Value::Fun(id));
-        self.code.push(Op::Store(slot as u16));
+        self.emit_store_slot(slot);
+        self.code.push(Op::Pop);
+        Ok(())
+    }
+
+    /// A function declared inside a function body. When it captures nothing it
+    /// is a plain function value. Otherwise it is made each time the body runs,
+    /// over the boxes it captures.
+    fn install_nested(
+        &mut self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+        source: &str,
+    ) -> Result<(), Fail> {
+        let mut locals = params.to_vec();
+        bind_locals(body, &mut locals);
+        let mut provided = self.envs.clone();
+        for (slot, _) in &self.boxed {
+            provided.push(self.slots[*slot].name.clone());
+        }
+        let mut needed = Vec::new();
+        free_names(body, &locals, &provided, &mut needed);
+        let mut env = Vec::with_capacity(needed.len());
+        for item in &needed {
+            let boxed = self
+                .boxed
+                .iter()
+                .find(|(slot, _)| self.slots[*slot].name == *item)
+                .map(|(_, index)| *index);
+            let source_of = match boxed {
+                Some(index) => EnvSrc::Box(index),
+                None => {
+                    let index = self
+                        .envs
+                        .iter()
+                        .position(|known| known == item)
+                        .ok_or_else(oom)?;
+                    EnvSrc::Env(index as u16)
+                }
+            };
+            env.push(source_of);
+        }
+        let id = self.build_function(name, params, body, &needed)?;
+        self.store[id as usize].source = source.to_string();
+        let slot = self.ensure_var(name)?;
+        if env.is_empty() {
+            self.emit_const(Value::Fun(id));
+        } else {
+            let spec = self.closures.len();
+            if spec > u16::MAX as usize {
+                return Err(Fail::Error("out of memory".to_string()));
+            }
+            self.closures.push(ClosureSpec { func: id, env });
+            self.code.push(Op::MakeClosure(spec as u16));
+        }
+        self.emit_store_slot(slot);
         self.code.push(Op::Pop);
         Ok(())
     }
@@ -654,7 +755,7 @@ impl<'a> Compiler<'a> {
         if self.in_function || self.loops > 0 {
             return Err(Fail::Unsupported);
         }
-        let id = self.build_function(name, params, body)?;
+        let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
         Ok(id)
     }
@@ -664,6 +765,7 @@ impl<'a> Compiler<'a> {
         name: &str,
         params: &[String],
         body: &[Stmt],
+        envs: &[String],
     ) -> Result<u16, Fail> {
         if self.scopes.len() != 1 {
             return Err(Fail::Unsupported);
@@ -695,6 +797,7 @@ impl<'a> Compiler<'a> {
         parent.extend_from_slice(&self.consts);
         let func = compile_function(
             self.heap, self.store, name, params, body, &forbidden, &parent, captures, known,
+            envs,
         )?;
         if self.store.len() >= i16::MAX as usize {
             return Err(Fail::Error("out of memory".to_string()));
@@ -713,8 +816,9 @@ impl<'a> Compiler<'a> {
             if *kind == Kind::Var {
                 continue;
             }
-            if self.known.iter().any(|item| item.name == *name)
-                || (!self.in_function && self.foreign.iter().any(|item| item == name))
+            if !self.in_function
+                && (self.known.iter().any(|item| item.name == *name)
+                    || self.foreign.iter().any(|item| item == name))
             {
                 return Err(declared(name));
             }
@@ -742,6 +846,8 @@ impl<'a> Compiler<'a> {
             Place::Slot(slot) => self.code.push(Op::Load(slot as u16)),
             Place::Global(id) => self.code.push(Op::LoadGlobal(id)),
             Place::Cell(id) => self.code.push(Op::LoadCell(id)),
+            Place::Box(index) => self.code.push(Op::LoadBox(index)),
+            Place::Env(index) => self.code.push(Op::LoadEnv(index)),
         }
     }
 
@@ -750,15 +856,34 @@ impl<'a> Compiler<'a> {
             Place::Slot(slot) => self.code.push(Op::Store(slot as u16)),
             Place::Global(id) => self.code.push(Op::StoreGlobal(id)),
             Place::Cell(id) => self.code.push(Op::StoreCell(id)),
+            Place::Box(index) => self.code.push(Op::StoreBox(index)),
+            Place::Env(index) => self.code.push(Op::StoreEnv(index)),
         }
     }
 
     fn emit_store_slot(&mut self, slot: usize) {
         if let Some(cell) = self.slots[slot].cell {
             self.code.push(Op::StoreCell(cell));
+        } else if let Some(index) = self.box_of(slot) {
+            self.code.push(Op::InitBox(index));
         } else {
             self.code.push(Op::Store(slot as u16));
         }
+    }
+
+    fn emit_load_slot(&mut self, slot: usize) {
+        if let Some(index) = self.box_of(slot) {
+            self.code.push(Op::LoadBox(index));
+        } else {
+            self.code.push(Op::Load(slot as u16));
+        }
+    }
+
+    fn box_of(&self, slot: usize) -> Option<u16> {
+        self.boxed
+            .iter()
+            .find(|(item, _)| *item == slot)
+            .map(|(_, index)| *index)
     }
 
     fn assign_cells(&mut self, stmts: &[Stmt]) {
@@ -814,7 +939,13 @@ impl<'a> Compiler<'a> {
             if let Some(cell) = self.slots[slot].cell {
                 return Ok(Place::Cell(cell));
             }
+            if let Some(index) = self.box_of(slot) {
+                return Ok(Place::Box(index));
+            }
             return Ok(Place::Slot(slot));
+        }
+        if let Some(index) = self.envs.iter().position(|item| item == name) {
+            return Ok(Place::Env(index as u16));
         }
         if let Some((_, cell)) = self.captures.iter().find(|(item, _)| item == name) {
             return Ok(Place::Cell(*cell));
@@ -1071,8 +1202,45 @@ fn compile_function(
     parent: &[Value],
     captures: Vec<(String, u16)>,
     known: Vec<Lexical>,
+    envs: &[String],
 ) -> Result<Function, Fail> {
+    // This body's own `let`, `const` and function names. A nested function that
+    // reads one of them shares it through a box, made per call.
+    let mut candidates: Vec<String> = Vec::new();
+    for stmt in body {
+        match stmt {
+            Stmt::Var { name, kind, .. } if *kind != Kind::Var => candidates.push(name.clone()),
+            Stmt::Function { name, .. } => candidates.push(name.clone()),
+            _ => {}
+        }
+    }
+    let mut provided = candidates.clone();
+    provided.extend(envs.iter().cloned());
+    let mut boxed_names: Vec<String> = Vec::new();
+    for stmt in body {
+        let Stmt::Function {
+            params: inner_params,
+            body: inner_body,
+            ..
+        } = stmt
+        else {
+            continue;
+        };
+        let mut locals = inner_params.clone();
+        bind_locals(inner_body, &mut locals);
+        let mut used = Vec::new();
+        free_names(inner_body, &locals, &provided, &mut used);
+        for name in used {
+            if candidates.contains(&name) && !boxed_names.contains(&name) {
+                boxed_names.push(name);
+            }
+        }
+    }
     let mut compiler = Compiler {
+        envs: envs.to_vec(),
+        boxed: Vec::new(),
+        box_consts: Vec::new(),
+        closures: Vec::new(),
         heap,
         slots: Vec::new(),
         scopes: vec![Vec::new()],
@@ -1112,6 +1280,13 @@ fn compile_function(
     for slot in lexical {
         compiler.code.push(Op::Uninit(slot as u16));
     }
+    for name in &boxed_names {
+        let slot = compiler.find_name(name).ok_or_else(oom)?;
+        let index = compiler.box_consts.len() as u16;
+        let constant = compiler.slots[slot].kind == Kind::Const;
+        compiler.box_consts.push(constant);
+        compiler.boxed.push((slot, index));
+    }
     compiler.emit_functions(body)?;
     for stmt in body {
         compiler.statement(stmt, false)?;
@@ -1125,6 +1300,8 @@ fn compile_function(
         names: compiler.names,
         slots: compiler.slots,
         source: String::new(),
+        boxes: compiler.box_consts,
+        closures: compiler.closures,
     })
 }
 
@@ -1132,4 +1309,8 @@ fn declared(name: &str) -> Fail {
     Fail::Error(format!(
         "SyntaxError: Identifier '{name}' has already been declared"
     ))
+}
+
+fn oom() -> Fail {
+    Fail::Error("out of memory".to_string())
 }

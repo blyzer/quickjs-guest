@@ -40,8 +40,35 @@ pub struct Budget {
     pub effects: bool,
 }
 
+/// Boxes and closures allocated before the first collection.
+const BOX_LIMIT: usize = 1024;
+
+/// A box a closure or a call shares: one `let`, `const` or function name.
+pub struct BoxCell {
+    pub cell: Cell,
+    pub used: bool,
+}
+
+/// A function made inside a call. `env` holds the boxes it captured.
+pub struct ClosureRec {
+    pub func: u16,
+    pub env: Vec<u32>,
+    pub used: bool,
+    /// Handed to QuickJS. A function QuickJS holds is never collected.
+    pub pinned: bool,
+}
+
 pub struct Machine {
     heap: value::Heap,
+    /// Boxes for captured bindings, by id. A free entry has `used` false.
+    boxes: Vec<BoxCell>,
+    closures: Vec<ClosureRec>,
+    /// Free entries of `boxes` and `closures`, so a new one needs no scan.
+    free_boxes: Vec<u32>,
+    free_closures: Vec<u32>,
+    /// Boxes and closures made since the last collection.
+    allocs: usize,
+    box_limit: usize,
     bindings: Vec<Binding>,
     functions: Vec<compile::Function>,
     frames: Vec<Frame>,
@@ -58,6 +85,12 @@ impl Machine {
     pub fn new(limit: usize) -> Self {
         let mut machine = Self {
             heap: value::Heap::new(limit),
+            boxes: Vec::new(),
+            closures: Vec::new(),
+            free_boxes: Vec::new(),
+            free_closures: Vec::new(),
+            allocs: 0,
+            box_limit: BOX_LIMIT,
             bindings: Vec::new(),
             functions: Vec::new(),
             frames: Vec::new(),
@@ -287,6 +320,13 @@ impl Machine {
     pub fn root_values(&self, extra: &[Value]) -> Vec<Value> {
         let mut roots = Vec::new();
         roots.extend_from_slice(extra);
+        for item in &self.boxes {
+            if item.used {
+                if let Some(value) = item.cell.value {
+                    roots.push(value);
+                }
+            }
+        }
         for binding in &self.bindings {
             roots.push(binding.value);
         }
@@ -312,6 +352,11 @@ impl Machine {
 
     pub fn frame_opaque_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
+        for item in &self.boxes {
+            if let (true, Some(Value::Opaque(id))) = (item.used, item.cell.value) {
+                ids.push(id);
+            }
+        }
         for frame in &self.frames {
             if let Value::Opaque(id) = frame.this {
                 ids.push(id);
@@ -372,6 +417,163 @@ impl Machine {
         self.functions
             .get(id as usize)
             .map(|func| func.param_count as i32)
+    }
+
+    /// A fresh box, uninitialized. Reuses a freed one when there is one.
+    pub fn new_box(&mut self, constant: bool) -> u32 {
+        self.allocs += 1;
+        let cell = Cell {
+            value: None,
+            constant,
+            init: false,
+        };
+        if let Some(index) = self.free_boxes.pop() {
+            self.boxes[index as usize] = BoxCell { cell, used: true };
+            return index;
+        }
+        self.boxes.push(BoxCell { cell, used: true });
+        (self.boxes.len() - 1) as u32
+    }
+
+    pub fn box_cell(&mut self, id: u32) -> Option<&mut Cell> {
+        self.boxes.get_mut(id as usize).map(|item| &mut item.cell)
+    }
+
+    pub fn new_closure(&mut self, func: u16, env: Vec<u32>) -> u32 {
+        self.allocs += 1;
+        let rec = ClosureRec {
+            func,
+            env,
+            used: true,
+            pinned: false,
+        };
+        if let Some(index) = self.free_closures.pop() {
+            self.closures[index as usize] = rec;
+            return index;
+        }
+        self.closures.push(rec);
+        (self.closures.len() - 1) as u32
+    }
+
+    /// The function a closure runs, if the closure is live.
+    pub fn closure_function(&self, id: u32) -> Option<u16> {
+        self.closures
+            .get(id as usize)
+            .filter(|rec| rec.used)
+            .map(|rec| rec.func)
+    }
+
+    pub fn closure_env(&self, id: u32) -> Vec<u32> {
+        self.closures
+            .get(id as usize)
+            .map(|rec| rec.env.clone())
+            .unwrap_or_default()
+    }
+
+    /// Call a closure from the host or from QuickJS.
+    pub fn call_closure(
+        &mut self,
+        session: u32,
+        id: u32,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Fail> {
+        interp::call_closure_id(self, session, id, this, args)
+    }
+
+    /// Keep a closure alive for as long as QuickJS may call it.
+    pub fn pin_closure(&mut self, id: u32) {
+        if let Some(rec) = self.closures.get_mut(id as usize) {
+            rec.pinned = true;
+        }
+    }
+
+    /// QuickJS no longer holds the closure's function. The next collection may
+    /// free the closure when nothing else reaches it.
+    pub fn unpin_closure(&mut self, id: u32) {
+        if let Some(rec) = self.closures.get_mut(id as usize) {
+            rec.pinned = false;
+        }
+    }
+
+    /// Free boxes and closures no live frame, binding, cell, pinned closure or
+    /// `extra` value can reach. `extra_boxes` are boxes a call is about to use.
+    pub fn collect(&mut self, extra: &[Value], extra_boxes: &[u32]) {
+        let mut box_marks = vec![false; self.boxes.len()];
+        let mut closure_marks = vec![false; self.closures.len()];
+        let mut values: Vec<Value> = extra.to_vec();
+        values.extend(self.bindings.iter().map(|binding| binding.value));
+        values.extend(self.cells.iter().filter_map(|cell| cell.value));
+        values.extend_from_slice(&self.live_consts);
+        values.extend_from_slice(&self.rollback);
+        let mut boxes: Vec<u32> = extra_boxes.to_vec();
+        for frame in &self.frames {
+            values.push(frame.this);
+            values.extend_from_slice(&frame.stack);
+            values.extend(frame.bindings.iter().map(|binding| binding.value));
+            boxes.extend_from_slice(&frame.boxes);
+            boxes.extend_from_slice(&frame.env);
+        }
+        let mut closures: Vec<u32> = Vec::new();
+        for (index, rec) in self.closures.iter().enumerate() {
+            if rec.used && rec.pinned {
+                closures.push(index as u32);
+            }
+        }
+        loop {
+            if let Some(value) = values.pop() {
+                if let Value::Closure(id) = value {
+                    closures.push(id);
+                }
+                continue;
+            }
+            if let Some(id) = closures.pop() {
+                let index = id as usize;
+                if index < closure_marks.len() && !closure_marks[index] && self.closures[index].used {
+                    closure_marks[index] = true;
+                    boxes.extend_from_slice(&self.closures[index].env);
+                }
+                continue;
+            }
+            if let Some(id) = boxes.pop() {
+                let index = id as usize;
+                if index < box_marks.len() && !box_marks[index] && self.boxes[index].used {
+                    box_marks[index] = true;
+                    if let Some(value) = self.boxes[index].cell.value {
+                        values.push(value);
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+        for (index, item) in self.boxes.iter_mut().enumerate() {
+            if item.used && !box_marks[index] {
+                item.used = false;
+                item.cell.value = None;
+                item.cell.init = false;
+            }
+        }
+        for (index, rec) in self.closures.iter_mut().enumerate() {
+            if rec.used && !closure_marks[index] && !rec.pinned {
+                rec.used = false;
+                rec.env.clear();
+            }
+        }
+        let live = self.boxes.iter().filter(|item| item.used).count();
+        self.free_boxes = (0..self.boxes.len() as u32)
+            .filter(|index| !self.boxes[*index as usize].used)
+            .collect();
+        self.free_closures = (0..self.closures.len() as u32)
+            .filter(|index| !self.closures[*index as usize].used)
+            .collect();
+        self.allocs = 0;
+        self.box_limit = BOX_LIMIT.max(live * 2);
+    }
+
+    /// Whether enough boxes and closures were made to be worth a collection.
+    pub fn collection_due(&self) -> bool {
+        self.allocs > self.box_limit
     }
 
     pub fn call_fun(
