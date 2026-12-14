@@ -201,8 +201,44 @@ Unicode ID_Start/ID_Continue tables. The parser does not validate regular
 expression bodies, so a negative regexp test counts as unsupported. The ratchet is
 `baselines/test262-parse-passing.tsv`, run by `tools/check.sh`.
 
-**Stage 2 (next):** scope analysis (with the redeclaration early errors), the
-bytecode compiler, and the interpreter core with the shadow stack.
+**Stage 2 (done).** `engine/src/vm/`: a scope-aware compiler to stack bytecode
+(`compile.rs`, `code.rs`, `free.rs`) and the interpreter (`interp.rs`, `ops.rs`,
+`props.rs`, `realm.rs`). Locals are frame slots; variables captured by a closure
+live in heap scopes; `finally` uses completion records; JS calls never recurse
+natively, so call depth is a counter (`MAX_FRAMES`). The value stack is the
+collector's root set. Constructs that are not built yet (`with`, regexp, BigInt,
+`arguments`, direct `eval`, classes, arrows, generators, async, destructuring,
+spread, templates) are reported as `Unsupported`, never guessed. 16 compile and
+interpreter tests cover scoping, closures, exceptions, completion values, fuel and
+memory traps, collection under load, and run-to-run determinism.
+
+**Stage 3, first gate (done).** The real `harness/assert.js` and `sta.js` run and
+behave correctly, and `t262`, the wasm probe and `ebench` use the new interpreter.
+Measured on the full suite: **3,530 tests pass** (the M0 evaluator passed 72) with
+no regressions, 11,340 fail, 24,839 are unsupported, 0 crash, of 39,709 eligible.
+Most failures are missing built-ins (`Array`, `String`, `Number`, `Math`, `Date`,
+`Symbol`, typed arrays, `Proxy`), not interpreter bugs: the single largest bucket
+is `undefined is not a function`, and the next ones are `X is not defined`. The
+differential corpus still agrees with QuickJS on all 8,180 cases, and native and
+wasm32 results are identical.
+
+**Speed.** The first interpreter was 4.46x QuickJS (geometric mean, wasm32), worse
+than the M0 tree-walker, because a global name was copied into a fresh vector on
+every access, global reads did three hash lookups, and `%` fell into a software
+`fmod`. Profiling with callgrind found each; the fixes are an allocation-free
+index check, one lookup per global access, a slot cache for global names that is
+invalidated by a layout epoch on the global object and the lexical table, and an
+integer fast path for `%`. Now **1.74x** (loop-sum 1.60x, branchy 1.60x,
+object-alloc 1.28x, string-concat 0.88x), under the 2x bar. Still above it:
+dynamic-keys 2.81x, gc-live-set 2.55x, prop-access 2.37x. Those need inline
+caches on property access, which come after the built-ins. Fuel for global access
+is lower than before because the fast path no longer charges each lookup; the
+model is per instruction and per allocation, and is identical on every platform.
+
+**Next:** the standard library, in the order test262 rewards: `Object` statics and
+`Function.prototype`, `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+classes, arrows, destructuring, spread, templates, generators and async, and the
+regexp engine. Each stage keeps the differential corpus and both ratchets green.
 
 ## Decision needed
 

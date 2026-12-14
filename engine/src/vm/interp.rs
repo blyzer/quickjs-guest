@@ -2,8 +2,8 @@
 //! continues in the same loop, so call depth is a counter, not native stack.
 
 use super::code::*;
-use super::ops::{js_pow, to_int32, to_uint32, Hint};
-use super::{Argv, Ex, Frame, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
+use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
+use super::{Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
@@ -233,19 +233,49 @@ impl Vm {
     // ---- globals ----------------------------------------------------------------------
 
     /// A global binding: `Ok(None)` when there is none.
+    /// Remember where `a` lives so the next access skips the hash lookup.
+    #[inline]
+    fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
+        let i = a.id() as usize;
+        if i >= self.gcache.len() {
+            if i > (1 << 20) {
+                return;
+            }
+            self.gcache.resize(i + 1, GlobalSlot::NONE);
+        }
+        self.gcache[i] = GlobalSlot {
+            epoch: self.heap.layout_epoch,
+            idx: idx as u32,
+            which,
+            writable,
+        };
+    }
+
     fn global_get(&mut self, a: Atom) -> R<Option<Value>> {
+        if let Some(e) = self.gcache.get(a.id() as usize) {
+            if e.epoch == self.heap.layout_epoch {
+                let obj = if e.which == 2 { self.global_lex } else { self.global };
+                let v = self.heap.slot(obj, e.idx as usize);
+                if !v.is_empty() {
+                    return Ok(Some(v));
+                }
+            }
+        }
         if !self.heap.has_no_own(self.global_lex) {
-            if let Some((v, _)) = self.heap.get_own(self.global_lex, a) {
+            if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
+                let v = self.heap.slot(self.global_lex, idx);
                 if v.is_empty() {
                     let n = self.heap.atom_chars(a).to_rust_string();
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
+                self.remember_global(a, 2, idx, flags.writable());
                 return Ok(Some(v));
             }
         }
         // The common case: a data property of the global object itself.
         if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
             if !flags.accessor() {
+                self.remember_global(a, 1, idx, flags.writable());
                 return Ok(Some(self.heap.slot(self.global, idx)));
             }
         }
@@ -258,6 +288,16 @@ impl Vm {
     }
 
     fn global_set(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
+        if let Some(e) = self.gcache.get(a.id() as usize) {
+            if e.epoch == self.heap.layout_epoch && e.writable {
+                let obj = if e.which == 2 { self.global_lex } else { self.global };
+                // A lexical binding still in its temporal dead zone takes the slow path.
+                if e.which != 2 || !self.heap.slot(obj, e.idx as usize).is_empty() {
+                    self.heap.set_slot(obj, e.idx as usize, v);
+                    return Ok(());
+                }
+            }
+        }
         if !self.heap.has_no_own(self.global_lex) {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 if self.heap.slot(self.global_lex, idx).is_empty() {
@@ -267,6 +307,7 @@ impl Vm {
                 if !flags.writable() {
                     return Err(self.type_error("Assignment to constant variable."));
                 }
+                self.remember_global(a, 2, idx, true);
                 self.heap.set_slot(self.global_lex, idx, v);
                 return Ok(());
             }
@@ -274,6 +315,7 @@ impl Vm {
         // The common case: overwrite a writable data property of the global object.
         if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
             if flags.writable() && !flags.accessor() {
+                self.remember_global(a, 1, idx, true);
                 self.heap.set_slot(self.global, idx, v);
                 return Ok(());
             }
@@ -819,7 +861,7 @@ impl Vm {
                             Op::Sub => x - y,
                             Op::Mul => x * y,
                             Op::Div => x / y,
-                            Op::Rem => x % y,
+                            Op::Rem => js_rem(x, y),
                             _ => js_pow(x, y),
                         };
                         self.stack.push(Value::Number(r));

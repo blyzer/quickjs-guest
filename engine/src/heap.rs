@@ -59,6 +59,10 @@ pub struct Heap {
     objs: Arena<Obj>,
     shapes: Arena<Shape>,
     pub atoms: AtomTable,
+    /// Bumped whenever the property layout (keys, order or flags) of a watched
+    /// object changes, so a cache of slot positions can tell it is stale.
+    pub layout_epoch: u32,
+    watched: [Option<Handle<Obj>>; 2],
     roots: Vec<Option<Value>>,
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
@@ -79,11 +83,27 @@ impl Heap {
             objs: Arena::new(),
             shapes,
             atoms: AtomTable::new(),
+            layout_epoch: 1,
+            watched: [None, None],
             roots: Vec::new(),
             free_roots: Vec::new(),
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+        }
+    }
+
+    /// Track layout changes of these two objects (the global object and the
+    /// global lexical table) in `layout_epoch`.
+    pub fn watch_layout(&mut self, a: Handle<Obj>, b: Handle<Obj>) {
+        self.watched = [Some(a), Some(b)];
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn touch_layout(&mut self, h: Handle<Obj>) {
+        if self.watched[0] == Some(h) || self.watched[1] == Some(h) {
+            self.layout_epoch = self.layout_epoch.wrapping_add(1);
         }
     }
 
@@ -540,6 +560,7 @@ impl Heap {
                 return Ok(());
             }
             // Changing flags: give the object a private shape and edit it.
+            self.touch_layout(h);
             self.make_private(h)?;
             let sid = self.obj(h).shape;
             let idx = self.shape(sid).find(a).expect("own key");
@@ -551,6 +572,7 @@ impl Heap {
     }
 
     fn make_private(&mut self, h: Handle<Obj>) -> Result<(), Trap> {
+        self.touch_layout(h);
         let sid = self.obj(h).shape;
         if !self.shape(sid).shared {
             return Ok(());
@@ -566,6 +588,7 @@ impl Heap {
     }
 
     fn add_property(&mut self, h: Handle<Obj>, a: Atom, v: Value, flags: PropFlags) -> Result<(), Trap> {
+        self.touch_layout(h);
         let sid = self.obj(h).shape;
         let shared = self.shape(sid).shared;
         let nkeys = self.shape(sid).keys.len();
@@ -632,6 +655,7 @@ impl Heap {
         if !flags.configurable() {
             return Ok(false);
         }
+        self.touch_layout(h);
         self.make_private(h)?;
         let sid = self.obj(h).shape;
         let idx = self.shape(sid).find(a).expect("own key");

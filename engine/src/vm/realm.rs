@@ -76,7 +76,9 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             native_depth: 0,
+            gcache: Vec::new(),
         };
+        vm.heap.watch_layout(global, global_lex);
         vm.install().map_err(|e| match e {
             super::Ex::Trap(t) => t,
             super::Ex::Throw(_) => Trap::OutOfMemory,

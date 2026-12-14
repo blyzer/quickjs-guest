@@ -138,7 +138,7 @@ for (const r of rows) {
   );
 }
 const geo = Math.exp(rows.reduce((s, r) => s + Math.log(r.engineVsQuickjs), 0) / rows.length);
-console.log(`\ngeometric mean engine32 / quickjs: ${geo.toFixed(2)}x  (M0 evaluator; the M1 interpreter is held to <= 2x)`);
+console.log(`\ngeometric mean engine32 / quickjs: ${geo.toFixed(2)}x  (the M1 interpreter is held to <= 2x)`);
 const bad = rows.filter((r) => !r.resultsAgree);
 if (bad.length) console.log(`results differ for: ${bad.map((r) => r.name).join(", ")}`);
 if (write) {

@@ -130,6 +130,27 @@ pub struct Vm {
     /// Values a native keeps alive across a call back into script.
     pub temp_roots: Vec<Value>,
     pub(crate) native_depth: u32,
+    /// Slot positions of global names, valid while `heap.layout_epoch` matches.
+    pub(crate) gcache: Vec<GlobalSlot>,
+}
+
+/// Where a global name was last found: `which` 1 is the global object, 2 the
+/// lexical table, 0 means no entry.
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalSlot {
+    pub epoch: u32,
+    pub idx: u32,
+    pub which: u8,
+    pub writable: bool,
+}
+
+impl GlobalSlot {
+    pub const NONE: GlobalSlot = GlobalSlot {
+        epoch: 0,
+        idx: 0,
+        which: 0,
+        writable: false,
+    };
 }
 
 /// Script call depth, and native (re-entrant) depth.

@@ -89,13 +89,20 @@ check this after every collection.
 
 `Heap::collect(roots, atom_roots)` is the only way memory is freed, and the caller
 names every root. Persistent roots (`add_root`) survive it, and so do permanent
-atoms and the base shape. The M0 evaluator collects only at a statement start,
-where its one live temporary is the completion value. M1 collects at allocation
-sites and will need a shadow stack of roots (see the plan).
+atoms and the base shape. The bytecode interpreter's value stack is the root set:
+it collects at an instruction boundary, never inside a native, and a native that
+calls back into script keeps its live values on the stack or in `temp_roots`.
 
-## Limits of the M0 evaluator
+## The interpreter and its limits
 
-No prototypes, functions, arrays, `new`, `try`, regular expressions, template
-literals, BigInt or destructuring. Each is reported as `unsupported`, never
-guessed. `use strict` affects assignment to undeclared names, read-only
+`src/vm/` compiles the AST to stack bytecode and runs it: locals are frame slots,
+captured variables live in heap scopes, `finally` uses completion records, and JS
+calls never recurse natively (call depth is a counter). Not built yet, and
+reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
+`arguments`, direct `eval`, classes, arrows, generators, async functions,
+destructuring, spread, template literals, and most of the standard library
+(`Object`, `Function`, and the `Error` family exist; `Array`, `String`, `Number`,
+`Math`, `Symbol`, `Date`, `JSON` and the rest do not). The M0 evaluator in
+`src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
+retired. `use strict` affects assignment to undeclared names, read-only
 properties, and the early errors for strict-only reserved words.

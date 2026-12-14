@@ -289,3 +289,17 @@ impl Vm {
         Ex::Throw(v)
     }
 }
+
+/// `x % y` with JS semantics. Small integers take an integer remainder; the
+/// general case is the floating-point one.
+#[inline]
+pub fn js_rem(x: f64, y: f64) -> f64 {
+    let (xi, yi) = (x as i32, y as i32);
+    // `-1` is left to the general case so i32::MIN % -1 cannot overflow.
+    if xi as f64 == x && yi as f64 == y && yi != 0 && yi != -1 {
+        let r = xi % yi;
+        // The result takes the sign of the dividend, including -0.
+        return if r == 0 && x.is_sign_negative() { -0.0 } else { r as f64 };
+    }
+    x % y
+}
