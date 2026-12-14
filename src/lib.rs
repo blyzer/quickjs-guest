@@ -652,6 +652,26 @@ unsafe fn js_prim(ctx: *mut JsContext, value: u64) -> Option<JsPrim> {
     None
 }
 
+/// Whether a QuickJS value is truthy. A `0n` is not, and the machine cannot see
+/// that from the id. The test runs no user code, so it is no host effect.
+pub(crate) unsafe fn opaque_truthy(session_id: u32, id: u32) -> Result<bool, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if held == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    match fg_to_bool((*session).ctx, held) {
+        -1 => Err(capture_thrown(session, (*session).ctx)),
+        bit => Ok(bit != 0),
+    }
+}
+
 pub(crate) unsafe fn opaque_to_number(session_id: u32, id: u32) -> Result<f64, vm::Fail> {
     let session = raw_session(session_id);
     if session.is_null() {

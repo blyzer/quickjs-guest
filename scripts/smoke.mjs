@@ -777,6 +777,38 @@ const badTernary = finish("1 ? 2", wasm.qg_eval);
 if (badTernary.status !== 2 || !badTernary.body.includes("SyntaxError")) {
   throw new Error(`malformed ternary ${badTernary.status} ${badTernary.body}`);
 }
+// A QuickJS value is falsy or truthy by QuickJS's rule: a 0n is falsy.
+for (const [code, want] of [
+  ["var bz = BigInt(0); bz ? 'T' : 'F'", '"F"'],
+  ["var bo = BigInt(1); bo ? 'T' : 'F'", '"T"'],
+  ["var bn = BigInt(0); !bn", "true"],
+  ["var bw = BigInt(0); var rw = 'F'; if (bw) { rw = 'T'; } rw", '"F"'],
+  ["var bx = BigInt(0); bx || 'no'", '"no"'],
+  ["var ob = {}; ob ? 'T' : 'F'", '"T"'],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want) {
+    throw new Error(`truthiness ${code}: ${got.status} ${got.body}, want ${want}`);
+  }
+}
+// A program nested past what the Rust machine's stack can parse goes to QuickJS
+// whole, and the session carries on. Each shape here is one QuickJS also parses.
+for (const [code, want, engine] of [
+  ["!".repeat(3000) + "1", "true", 2],
+  ["if (1) ".repeat(1500) + "1", "1", 2],
+  ["1" + "+1".repeat(3000), "3001", 2],
+  ["1" + "+1".repeat(1500), "1501", 1],
+  ["!".repeat(501) + "1", "false", 1],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== engine) {
+    throw new Error(`deep program ${code.slice(0, 20)}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}, want ${want} on ${engine}`);
+  }
+}
+const afterDeep = finish("1 + 1", wasm.qg_eval);
+if (afterDeep.status !== 1 || afterDeep.body !== "2") {
+  throw new Error(`session after deep programs ${afterDeep.status} ${afterDeep.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {
