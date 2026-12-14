@@ -1,0 +1,208 @@
+//! The syntax tree. Plain data, no heap handles: a parse result can be kept,
+//! compared, or thrown away without touching the engine's heap, and the
+//! compiler (M1, next) turns it into bytecode.
+
+use crate::chars::Chars;
+use std::rc::Rc;
+
+pub type Name = Rc<str>;
+
+#[derive(Debug)]
+pub struct Program {
+    pub body: Vec<Stmt>,
+    pub strict: bool,
+    /// The program has regular expression literals. Their bodies are not
+    /// validated by the parser (that is the regexp engine's job), so a program
+    /// with one cannot be declared free of early errors.
+    pub has_regex: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VarKind {
+    Var,
+    Let,
+    Const,
+}
+
+#[derive(Debug)]
+pub struct Declarator {
+    pub name: Name,
+    pub init: Option<Expr>,
+}
+
+#[derive(Debug)]
+pub enum ForInit {
+    Var(VarKind, Vec<Declarator>),
+    Expr(Expr),
+}
+
+/// The left side of `for (... in ...)`.
+#[derive(Debug)]
+pub enum ForTarget {
+    Var(VarKind, Name, Option<Box<Expr>>),
+    Expr(Expr),
+}
+
+#[derive(Debug)]
+pub struct Case {
+    /// `None` is `default`.
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug)]
+pub struct Catch {
+    pub param: Option<Name>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug)]
+pub enum Stmt {
+    Empty,
+    Expr(Expr),
+    Var(VarKind, Vec<Declarator>),
+    Function(Rc<Function>),
+    Return(Option<Expr>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    For {
+        init: Option<ForInit>,
+        test: Option<Expr>,
+        update: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    ForIn {
+        left: ForTarget,
+        right: Expr,
+        body: Box<Stmt>,
+    },
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    Break(Option<Name>),
+    Continue(Option<Name>),
+    Throw(Expr),
+    Try {
+        block: Vec<Stmt>,
+        catch: Option<Catch>,
+        finally: Option<Vec<Stmt>>,
+    },
+    Switch(Expr, Vec<Case>),
+    Labeled(Name, Box<Stmt>),
+    Block(Vec<Stmt>),
+    With(Expr, Box<Stmt>),
+    Debugger,
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub name: Option<Name>,
+    pub params: Vec<Name>,
+    pub body: Vec<Stmt>,
+    pub strict: bool,
+    /// Source offsets of the whole function text, for `Function.prototype.toString`.
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Plus,
+    Not,
+    BitNot,
+    Typeof,
+    Void,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Exp,
+    Shl,
+    Shr,
+    UShr,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    Ne,
+    StrictEq,
+    StrictNe,
+    In,
+    Instanceof,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicalOp {
+    And,
+    Or,
+    Coalesce,
+}
+
+/// `=`, `+=`, ..., and the logical assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Op(BinaryOp),
+    Logical(LogicalOp),
+}
+
+#[derive(Debug)]
+pub enum PropKey {
+    Name(Name),
+    Str(Chars),
+    Num(f64),
+}
+
+#[derive(Debug)]
+pub enum Prop {
+    Init(PropKey, Expr),
+    Get(PropKey, Rc<Function>),
+    Set(PropKey, Rc<Function>),
+}
+
+#[derive(Debug)]
+pub enum Expr {
+    Num(f64),
+    Str(Chars),
+    /// Digits of a BigInt literal, without the `n`.
+    BigInt(String),
+    Regex {
+        pattern: String,
+        flags: String,
+    },
+    Bool(bool),
+    Null,
+    This,
+    Ident(Name),
+    Array(Vec<Option<Expr>>),
+    Object(Vec<Prop>),
+    Function(Rc<Function>),
+    Unary(UnaryOp, Box<Expr>),
+    Update {
+        increment: bool,
+        prefix: bool,
+        target: Box<Expr>,
+    },
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Logical(LogicalOp, Box<Expr>, Box<Expr>),
+    Assign {
+        op: AssignOp,
+        target: Box<Expr>,
+        value: Box<Expr>,
+    },
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Expr>),
+    New(Box<Expr>, Vec<Expr>),
+    Member(Box<Expr>, Name),
+    Index(Box<Expr>, Box<Expr>),
+    Seq(Vec<Expr>),
+}

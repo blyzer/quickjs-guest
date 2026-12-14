@@ -1,6 +1,6 @@
 # A Rust JavaScript engine to replace QuickJS: plan
 
-Status: **M0 is built and measured** (see "M0 result" at the end). M1 onward is proposal. The decision it needs is at the end.
+Status: **M0 is built and measured** (see "M0 result"); **M1 is in progress** (see "M1 progress"). M2 onward is proposal. The decision it needs is at the end.
 
 ## The requirement
 
@@ -181,6 +181,28 @@ Known limits of the M0 evaluator, all in scope for M1: no prototypes (so
 divergence if used), no functions, arrays, `new`, `try`, regular expressions, or
 template literals; `use strict` affects only assignment to undeclared names and
 read-only properties.
+
+## M1 progress
+
+Design approved: AST to stack bytecode, locals resolved to frame slots, and a
+shadow stack of roots. Work goes in stages; each ends with the checks green.
+
+**Stage 1, syntax layer (done).** `engine/src/syntax/`: lexer, AST and a
+recursive-descent parser for ES5 plus `let`/`const`, `**`, `??` and logical
+assignment, with strict-mode early errors, ASI, labels, and a nesting limit that
+returns `TooDeep` instead of overflowing the native stack. Constructs that
+belong to a later stage (classes, arrows, generators, async, destructuring,
+spread, templates, modules, private names, `new.target`) are reported as
+`Unsupported`, never misparsed. Measured with `t262 --parse-only` (the harness
+is parsed with each test): 19,573 pass, 102 fail, 20,034 unsupported, 0 crash of
+40,120 eligible tests. The remaining failures are known: 70 are scope early errors
+(lexical redeclaration) that the Stage 2 scope pass owns, and about 32 are the
+Unicode ID_Start/ID_Continue tables. The parser does not validate regular
+expression bodies, so a negative regexp test counts as unsupported. The ratchet is
+`baselines/test262-parse-passing.tsv`, run by `tools/check.sh`.
+
+**Stage 2 (next):** scope analysis (with the redeclaration early errors), the
+bytecode compiler, and the interpreter core with the shadow stack.
 
 ## Decision needed
 

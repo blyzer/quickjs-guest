@@ -112,3 +112,19 @@ pub extern "C" fn probe_lang_fingerprint_hi() -> u32 {
 pub extern "C" fn probe_lang_fingerprint_lo() -> u32 {
     selftest::lang_workload().2 as u32
 }
+
+/// Parse only. Returns 0 parsed, 1 syntax error, 2 unsupported, 3 too deep.
+#[no_mangle]
+pub extern "C" fn probe_parse(ptr: *const u8, len: usize) -> u32 {
+    // SAFETY: the host passes a buffer it got from `probe_alloc` and filled.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let src = String::from_utf8_lossy(bytes).into_owned();
+    match fabric_engine::syntax::parse_script(&src, false) {
+        Ok(_) => 0,
+        Err(e) => match e.kind {
+            fabric_engine::syntax::ErrKind::Syntax => 1,
+            fabric_engine::syntax::ErrKind::Unsupported => 2,
+            fabric_engine::syntax::ErrKind::TooDeep => 3,
+        },
+    }
+}

@@ -16,4 +16,5 @@ pub mod lang;
 pub mod num;
 pub mod selftest;
 pub mod shape;
+pub mod syntax;
 pub mod value;

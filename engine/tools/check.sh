@@ -20,6 +20,8 @@ node tools/diff.mjs --matrix
 if [ -n "${TEST262:-}" ]; then
   echo "== test262 ratchet (no test that passed may stop passing)"
   ./target/release/t262 --baseline baselines/test262-passing.tsv "$TEST262"
+  echo "== test262 parse-only ratchet (the syntax layer)"
+  ./target/release/t262 --parse-only --baseline baselines/test262-parse-passing.tsv "$TEST262"
 else
   echo "== test262 skipped (set TEST262 to a checkout to run it)"
 fi

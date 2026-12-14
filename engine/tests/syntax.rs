@@ -1,0 +1,341 @@
+//! Parser tests: programs that must parse, programs that must be rejected, and
+//! constructs that are reported as unsupported rather than mis-parsed.
+
+use fabric_engine::syntax::{parse_script, ErrKind};
+
+fn kind(src: &str) -> Option<ErrKind> {
+    parse_script(src, false).err().map(|e| e.kind)
+}
+
+fn must_parse(srcs: &[&str]) {
+    for s in srcs {
+        if let Err(e) = parse_script(s, false) {
+            panic!("should parse: {s:?}: {:?} {} at {}", e.kind, e.msg, e.pos);
+        }
+    }
+}
+
+fn must_reject(srcs: &[&str]) {
+    for s in srcs {
+        match parse_script(s, false) {
+            Ok(_) => panic!("should be a syntax error: {s:?}"),
+            Err(e) => assert_eq!(e.kind, ErrKind::Syntax, "{s:?}: {} at {}", e.msg, e.pos),
+        }
+    }
+}
+
+fn must_be_unsupported(srcs: &[&str]) {
+    for s in srcs {
+        assert_eq!(kind(s), Some(ErrKind::Unsupported), "{s:?}");
+    }
+}
+
+#[test]
+fn statements() {
+    must_parse(&[
+        "",
+        ";;;",
+        "var a = 1, b, c = a + b;",
+        "let x = 1; const y = 2;",
+        "if (a) b; else c;",
+        "if (a) { } else if (b) { } else { }",
+        "for (var i = 0; i < 3; i++) { }",
+        "for (;;) break;",
+        "for (var k in o) { continue; }",
+        "for (k in o) ;",
+        "for (o.p in q) ;",
+        "for (var i = 0, j = 1; i < j; ) { }",
+        "while (a) { break; }",
+        "do x(); while (y)",
+        "do { } while (a); b",
+        "switch (x) { case 1: a; break; case 2: default: b; }",
+        "switch (x) { }",
+        "try { } catch (e) { }",
+        "try { } finally { }",
+        "try { } catch (e) { } finally { }",
+        "try { } catch { }",
+        "throw new Error('x');",
+        "function f(a, b) { return a + b; }",
+        "function f() { return\n1 }",
+        "a: for (;;) { b: while (1) { continue a; break b; } }",
+        "a: b: for (;;) { continue a; }",
+        "a: { break a; }",
+        "with (o) x;",
+        "debugger;",
+        "{ { } }",
+        "function f() { function g() {} }",
+        "if (a) function f() {}",
+        "x = function () {}",
+        "x = function named() {}",
+        "var f = function () { return this; };",
+        "'use strict'; var a = 1;",
+        "function f() { 'use strict'; return 1; }",
+        "var let = 1; let\nx = 2;",
+        "var yield = 1; var static = 2; var await = 3; var async = 4; var of = 5; var get = 6;",
+        "yield: 1;",
+    ]);
+}
+
+#[test]
+fn expressions() {
+    must_parse(&[
+        "1 + 2 * 3 - 4 / 5 % 6",
+        "a ? b : c ? d : e",
+        "a = b = c",
+        "a += 1; a -= 1; a *= 1; a /= 1; a %= 1; a <<= 1; a >>= 1; a >>>= 1; a &= 1; a |= 1; a ^= 1; a **= 2",
+        "a ||= 1; a &&= 2; a ??= 3",
+        "a ?? b",
+        "(a ?? b) || c",
+        "a || (b ?? c)",
+        "2 ** 3 ** 2",
+        "(-2) ** 2",
+        "a, b, c",
+        "typeof a; void 0; delete a.b; !a; ~a; -a; +a;",
+        "++a; --a; a++; a--",
+        "a.b.c; a[b][c]; a.b[c].d",
+        "f(); f(1, 2); f(a)(b)(c); new F; new F(); new F(1).x; new a.b.C(); new (f())(); new new F()()",
+        "a in b; a instanceof B; !(a in b)",
+        "[]; [1, 2, 3]; [, ,]; [1, , 2]; [1, 2, ]",
+        "({}); ({a: 1}); ({'a': 1, 2: 3, c: 4}); ({get a() { return 1; }, set a(v) {}})",
+        "({get: 1, set: 2, async: 3, new: 4, class: 5})",
+        "x = {a: 1,}",
+        "a.if; a.class; a.function",
+        "/re/g.test(s)",
+        "a / b / c",
+        "a\n/b/g",
+        "x = /[/]/",
+        "x = /\\//; y = /=/",
+        "a = 1 / 2 / 3",
+        "0x10 + 0b11 + 0o7 + 1e3 + .5 + 5. + 0.5e-3",
+        "'a\\n\\x41\\u0042\\u{43}\\\n'",
+        "'\\0'",
+        "a\n++b",
+        "a = b\n(c)",
+        "1_000 + 0x1_0",
+        "var \\u0061bc = 1",
+        "x = 123n",
+        "function f() { return typeof this; }",
+        "i\n++\nj",
+        "<!-- a comment\n1",
+        "1\n--> a comment",
+    ]);
+}
+
+#[test]
+fn strict_mode() {
+    must_parse(&[
+        "'use strict'; var a = 1; a = 2;",
+        "'use strict'; function f(a, b) { return a; }",
+        "function f(a, a) { }",
+        "var public = 1; public;",
+        "var eval = 1; eval = 2; arguments = 3;",
+        "010; '\\01'",
+        "with (a) b",
+        "delete x",
+        "function f() { 'use strict'; }",
+    ]);
+    must_reject(&[
+        "'use strict'; var public = 1;",
+        "'use strict'; var yield;",
+        "'use strict'; eval = 1;",
+        "'use strict'; arguments++;",
+        "'use strict'; var eval;",
+        "'use strict'; 010;",
+        "'use strict'; '\\01';",
+        "'use strict'; with (a) b;",
+        "'use strict'; delete x;",
+        "'use strict'; function f(a, a) { }",
+        "'use strict'; function eval() { }",
+        "function f(a, a) { 'use strict'; }",
+        "function eval() { 'use strict'; }",
+        "function f(eval) { 'use strict'; }",
+        "'\\01'; 'use strict';",
+        "function f() { 'use strict'; var static; }",
+        "'use strict'; let\nlet = 1;",
+        "'use strict'; implements: 1",
+    ]);
+}
+
+#[test]
+fn syntax_errors() {
+    must_reject(&[
+        "var",
+        "var 1",
+        "var a b",
+        "var if",
+        "if",
+        "if (a",
+        "1 +",
+        "a +* b",
+        "(",
+        ")",
+        "}",
+        "{",
+        "a = ;",
+        "1 = 2",
+        "a() = 1",
+        "a + b = 1",
+        "++1",
+        "1++",
+        "a++ ++",
+        "for (var i = 0; i < 1)",
+        "for (a, b in c) ;",
+        "for (var a, b in c) ;",
+        "for (let a = 1 in b) ;",
+        "return",
+        "return 1",
+        "break",
+        "continue",
+        "a: continue a;",
+        "a: while (1) { b: break c; }",
+        "a: a: ;",
+        "throw\nx",
+        "try { }",
+        "try { } catch (1) { }",
+        "switch (a) { default: default: }",
+        "switch (a) { x }",
+        "const a",
+        "const a;",
+        "let let = 1",
+        "function () { }",
+        "function f( 1 ) { }",
+        "function f(1) { }",
+        "({ get a(x) { } })",
+        "({ set a() { } })",
+        "({ a b })",
+        "({ a: })",
+        "x = 'unterminated",
+        "x = 'a\nb'",
+        "/* unterminated",
+        "x = /unterminated",
+        "x = /a\n/",
+        "08.5e",
+        "1e",
+        "0x",
+        "0b2",
+        "1__0",
+        "1_",
+        "0_1",
+        "3in []",
+        "3x",
+        "'\\u{110000}'",
+        "'\\xZ'",
+        "var \\u0069f = 1",
+        "a ?? b || c",
+        "a || b ?? c",
+        "a && b ?? c",
+        "-2 ** 2",
+        "typeof a ** 2",
+        "new.target",
+        "if (a) let\n[0] = 1",
+        "while (1) function f() {}",
+        "for (var i = 0 in {}) ;\nfor (let x = 1 in {}) ;",
+        "@",
+    ]);
+}
+
+#[test]
+fn later_milestones_are_unsupported_not_misparsed() {
+    must_be_unsupported(&[
+        "class A {}",
+        "x = class {}",
+        "x => 1",
+        "(x) => 1",
+        "() => 1",
+        "(a, b) => a",
+        "(...a) => a",
+        "async function f() {}",
+        "async () => 1",
+        "async x => 1",
+        "function* g() {}",
+        "x = function* () {}",
+        "var {a} = o",
+        "var [a] = o",
+        "let [a] = o",
+        "[a, b] = c",
+        "({a} = o)",
+        "function f({a}) {}",
+        "function f(a = 1) {}",
+        "function f(...r) {}",
+        "f(...a)",
+        "[...a]",
+        "({...a})",
+        "`template`",
+        "tag`template`",
+        "for (var x of y) ;",
+        "for (x of y) ;",
+        "for await (x of y) ;",
+        "a?.b",
+        "({a() {}})",
+        "({a})",
+        "({[k]: 1})",
+        "({*g() {}})",
+        "({async m() {}})",
+        "super.x",
+        "import('x')",
+        "import x from 'y'",
+        "export var a = 1",
+        "a.#p",
+    ]);
+}
+
+#[test]
+fn nesting_is_a_limit_not_a_crash() {
+    // Debug builds use far more stack per call than release; the limit is a
+    // constant, so run the check with room (the wasm32 build is measured by
+    // tools/stackdepth.mjs against a 1 MiB stack).
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(nesting_checks)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn nesting_checks() {
+    let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+    assert_eq!(kind(&deep), Some(ErrKind::TooDeep));
+    let chain = vec!["1"; 20000].join(" + ");
+    assert_eq!(kind(&chain), Some(ErrKind::TooDeep));
+    let members = format!("a{}", ".b".repeat(20000));
+    assert_eq!(kind(&members), Some(ErrKind::TooDeep));
+    let blocks = format!("{}{}", "{".repeat(5000), "}".repeat(5000));
+    assert_eq!(kind(&blocks), Some(ErrKind::TooDeep));
+    must_parse(&[
+        &format!("{}1{}", "(".repeat(100), ")".repeat(100)),
+        &vec!["1"; 500].join(" + "),
+    ]);
+}
+
+#[test]
+fn function_text_positions_are_recorded() {
+    let src = "var f = function  g(a) { return a; };";
+    let p = parse_script(src, false).unwrap();
+    let fabric_engine::syntax::ast::Stmt::Var(_, decls) = &p.body[0] else {
+        panic!()
+    };
+    let Some(fabric_engine::syntax::ast::Expr::Function(f)) = &decls[0].init else {
+        panic!()
+    };
+    let text: String = src
+        .chars()
+        .skip(f.start as usize)
+        .take((f.end - f.start) as usize)
+        .collect();
+    assert_eq!(text, "function  g(a) { return a; }");
+}
+
+#[test]
+fn update_expressions_may_be_the_base_of_exponentiation() {
+    must_parse(&["++a ** 2", "--a ** 2", "a++ ** 2", "(-a) ** 2", "2 ** -a"]);
+    assert_eq!(kind("-a ** 2"), Some(ErrKind::Syntax));
+    assert_eq!(kind("typeof a ** 2"), Some(ErrKind::Syntax));
+}
+
+#[test]
+fn arrow_parameter_covers_are_unsupported_not_errors() {
+    for src in ["(a,) => 1", "(a, ...b) => 1", "(a, b,) => 1", "(...a) => 1"] {
+        assert_eq!(kind(src), Some(ErrKind::Unsupported), "{src}");
+    }
+    assert_eq!(kind("(a,)"), Some(ErrKind::Syntax));
+}

@@ -10,6 +10,7 @@
 //!   --baseline FILE    compare with a saved run; exit 1 if any test that passed no longer does
 //!   --skip-feature F   skip tests that list feature F (repeatable)
 //!   --no-default-skips do not skip the permanently out-of-scope features
+//!   --parse-only       only parse each test (harness included): measures the syntax layer
 //!   --verbose          print every failure with its message
 //!
 //! A test is one of:
@@ -21,6 +22,7 @@
 //!   crash        the engine panicked
 
 use fabric_engine::lang::{run, Limits, Outcome};
+use fabric_engine::syntax::{parse_script, ErrKind};
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -46,6 +48,8 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "source-phase-imports",
     "import-defer",
     "tail-call-optimization",
+    // Explicit resource management (`using`): not yet stable across engines.
+    "explicit-resource-management",
 ];
 
 #[derive(Default, Debug)]
@@ -182,10 +186,56 @@ struct Config {
     fuel: u64,
     skip_features: Vec<String>,
     verbose: bool,
+    parse_only: bool,
 }
 
 fn read_harness(root: &Path, name: &str) -> String {
     fs::read_to_string(root.join("harness").join(name)).unwrap_or_default()
+}
+
+/// Parse-only verdict: a negative parse/early test must be rejected, anything
+/// else must be accepted. `Unsupported` is a construct a later milestone owns.
+fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
+    let expects_syntax_error = matches!(
+        &meta.negative,
+        Some((phase, ty)) if ty == "SyntaxError" && (phase == "parse" || phase == "early" || phase == "resolution")
+    );
+    let parsed = catch_unwind(AssertUnwindSafe(|| parse_script(source, false).map(|p| p.has_regex)));
+    let pass = || Verdict {
+        status: Status::Pass,
+        reason: String::new(),
+    };
+    match parsed {
+        Err(_) => Verdict {
+            status: Status::Crash,
+            reason: "parser panicked".into(),
+        },
+        // A regular expression literal's body is the regexp engine's to check.
+        Ok(Ok(true)) if expects_syntax_error => Verdict {
+            status: Status::Unsupported,
+            reason: "regular expression validation".into(),
+        },
+        Ok(Ok(_)) if expects_syntax_error => Verdict {
+            status: Status::Fail,
+            reason: "expected a SyntaxError, but it parsed".into(),
+        },
+        Ok(Ok(_)) => pass(),
+        Ok(Err(e)) => match e.kind {
+            ErrKind::Unsupported => Verdict {
+                status: Status::Unsupported,
+                reason: e.msg,
+            },
+            ErrKind::Syntax if expects_syntax_error => pass(),
+            ErrKind::Syntax => Verdict {
+                status: Status::Fail,
+                reason: format!("SyntaxError: {}", e.msg),
+            },
+            ErrKind::TooDeep => Verdict {
+                status: Status::Fail,
+                reason: "nesting too deep".into(),
+            },
+        },
+    }
 }
 
 fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
@@ -199,6 +249,9 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
         source.push('\n');
     }
     source.push_str(src);
+    if cfg.parse_only {
+        return judge_parse(&source, meta, strict);
+    }
     let limits = Limits {
         fuel: cfg.fuel,
         memory: 64 * 1024 * 1024,
@@ -397,6 +450,7 @@ fn main() {
     let mut baseline: Option<String> = None;
     let mut skip_features: Vec<String> = DEFAULT_SKIP_FEATURES.iter().map(|s| s.to_string()).collect();
     let mut verbose = false;
+    let mut parse_only = false;
     let mut passing_only = false;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -408,9 +462,10 @@ fn main() {
             "--skip-feature" => skip_features.extend(args.next()),
             "--no-default-skips" => skip_features.clear(),
             "--verbose" => verbose = true,
+            "--parse-only" => parse_only = true,
             "--passing-only" => passing_only = true,
             "-h" | "--help" => {
-                eprintln!("usage: t262 [--dir D] [--jobs N] [--fuel N] [--save F] [--baseline F] [--verbose] <test262-root> [filter...]");
+                eprintln!("usage: t262 [--dir D] [--jobs N] [--fuel N] [--save F] [--baseline F] [--parse-only] [--verbose] <test262-root> [filter...]");
                 return;
             }
             _ if root.is_none() => root = Some(PathBuf::from(a)),
@@ -442,6 +497,7 @@ fn main() {
         fuel,
         skip_features,
         verbose,
+        parse_only,
     };
 
     std::panic::set_hook(Box::new(|_| {}));
