@@ -495,7 +495,10 @@ impl Vm {
                     self.dispatched += 1;
                     let e = self.hist.entry(std::mem::discriminant(&op)).or_insert_with(|| {
                         let n = format!("{op:?}");
-                        (n.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string(), 0)
+                        (
+                            n.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string(),
+                            0,
+                        )
                     });
                     e.1 += 1;
                 }
