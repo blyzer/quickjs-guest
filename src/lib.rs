@@ -104,6 +104,7 @@ unsafe extern "C" {
     fn JS_GetProperty(ctx: *mut JsContext, this_obj: u64, prop: u32) -> u64;
     fn JS_ValueToAtom(ctx: *mut JsContext, val: u64) -> u32;
     fn JS_FreeAtom(ctx: *mut JsContext, atom: u32);
+    fn JS_AtomToValue(ctx: *mut JsContext, atom: u32) -> u64;
     fn JS_IsInstanceOf(ctx: *mut JsContext, val: u64, obj: u64) -> i32;
     fn JS_SetPropertyStr(ctx: *mut JsContext, this_obj: u64, prop: *const c_char, val: u64) -> i32;
     fn JS_NewCFunction2(
@@ -376,6 +377,9 @@ pub(crate) unsafe fn to_primitive(session_id: u32, id: u32, hint: u8) -> Result<
     if object == 0 || fg_is_object(object) == 0 {
         return Err(vm::Fail::Unsupported);
     }
+    if is_rust_function(session, object) {
+        return Err(vm::Fail::Unsupported);
+    }
     if let Some(prim) = symbol_primitive(session, ctx, object, hint)? {
         return Ok(prim);
     }
@@ -573,6 +577,43 @@ pub(crate) unsafe fn is_symbol_value(session_id: u32, value: vm::Value) -> bool 
     let table = &(*session).js_held;
     let held = table.get(id as usize).copied().unwrap_or(0);
     held != 0 && fg_is_symbol(held) != 0
+}
+
+/// A computed key that is an object: `ToPropertyKey` runs once, in QuickJS,
+/// so a boxed symbol or an object with `Symbol.toPrimitive` is exact. Returns
+/// the text of a string key, or the held id of a symbol key.
+pub(crate) unsafe fn property_key_of(
+    session_id: u32,
+    id: u32,
+) -> Result<Result<String, u32>, vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    if held == 0 {
+        return Err(vm::Fail::Unsupported);
+    }
+    let atom = JS_ValueToAtom(ctx, held);
+    if atom == 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    let key = JS_AtomToValue(ctx, atom);
+    JS_FreeAtom(ctx, atom);
+    if fg_is_exception(key) != 0 {
+        JS_FreeValue(ctx, key);
+        return Err(capture_thrown(session, ctx));
+    }
+    if fg_is_symbol(key) != 0 {
+        return Ok(Err(hold_js(session, key)));
+    }
+    let text = js_to_string(ctx, key);
+    JS_FreeValue(ctx, key);
+    Ok(Ok(text))
 }
 
 /// `{[symbol]: value}`: a data property under a symbol key.
@@ -1012,6 +1053,16 @@ pub(crate) unsafe fn call_opaque(
     adopt_result(session, result)
 }
 
+/// Whether a QuickJS value is a function this machine published. QuickJS can
+/// only show `[native code]` for it, where JavaScript shows the source.
+unsafe fn is_rust_function(session: *mut Session, object: u64) -> bool {
+    if object == 0 || fg_is_object(object) == 0 {
+        return false;
+    }
+    let table = &(*session).fun_js;
+    table.iter().any(|published| *published == object)
+}
+
 pub(crate) struct MemberRead {
     pub value: vm::Value,
     /// A getter or proxy trap ran. A data read leaves this false.
@@ -1033,6 +1084,11 @@ pub(crate) unsafe fn get_member(
     if fg_is_exception(object) != 0 {
         JS_FreeValue(ctx, object);
         return Err(capture_thrown(session, ctx));
+    }
+    if name == "toString" && is_rust_function(session, object) {
+        // Its source text is not kept here; QuickJS has it.
+        JS_FreeValue(ctx, object);
+        return Err(vm::Fail::Unsupported);
     }
     let kind = fg_assign_kind(ctx, object, c_name.as_ptr());
     if kind < 0 {

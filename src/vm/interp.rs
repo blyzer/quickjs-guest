@@ -287,10 +287,24 @@ fn drive(
                 let raw = *machine.frames[index].stack.last().ok_or_else(oom)?;
                 // A symbol is its own property key; leave it as it is.
                 if !unsafe { crate::is_symbol_value(session, raw) } {
-                    let text = property_key(machine, session, raw)?;
-                    let key = machine
-                        .alloc_text(text, &[])
-                        .map_err(|_| Fail::Error("out of memory".to_string()))?;
+                    let key = match raw {
+                        Value::Opaque(held) => {
+                            let converted = unsafe { crate::property_key_of(session, held) }?;
+                            machine.budget.effects = true;
+                            match converted {
+                                Ok(text) => machine
+                                    .alloc_text(text, &[])
+                                    .map_err(|_| Fail::Error("out of memory".to_string()))?,
+                                Err(symbol) => Value::Opaque(symbol),
+                            }
+                        }
+                        _ => {
+                            let text = property_key(machine, session, raw)?;
+                            machine
+                                .alloc_text(text, &[])
+                                .map_err(|_| Fail::Error("out of memory".to_string()))?
+                        }
+                    };
                     pop(machine, index)?;
                     machine.frames[index].stack.push(key);
                 }
