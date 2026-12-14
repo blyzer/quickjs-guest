@@ -72,6 +72,12 @@ pub enum Class {
         set: Option<Handle<Obj>>,
     },
     Error,
+    /// A function made by `Function.prototype.bind`.
+    Bound {
+        target: Handle<Obj>,
+        this: Value,
+        args: Vec<Value>,
+    },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
 }
@@ -90,6 +96,7 @@ impl Class {
         match self {
             Class::Array { elems } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
+            Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
             _ => 0,
         }
     }

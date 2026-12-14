@@ -234,7 +234,7 @@ impl Vm {
         Ok(())
     }
 
-    fn set_array_length(&mut self, h: Handle<Obj>, v: Value) -> R<()> {
+    pub(super) fn set_array_length(&mut self, h: Handle<Obj>, v: Value) -> R<()> {
         let n = self.to_number(v)?;
         let len = super::ops::to_uint32(n);
         if len as f64 != n {

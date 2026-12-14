@@ -235,8 +235,28 @@ caches on property access, which come after the built-ins. Fuel for global acces
 is lower than before because the fast path no longer charges each lookup; the
 model is per instruction and per allocation, and is identical on every platform.
 
-**Next:** the standard library, in the order test262 rewards: `Object` statics and
-`Function.prototype`, `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+**Stage 3a: `Object` statics and `Function.prototype` (done).** Property
+descriptors with the full validate-and-apply rules (`desc.rs`), `Object.defineProperty`,
+`defineProperties`, `getOwnPropertyDescriptor(s)`, `getOwnPropertyNames`, `keys`,
+`values`, `entries`, `create`, `assign`, `setPrototypeOf`, `preventExtensions`,
+`freeze`/`seal` and their tests, `is`, `hasOwn`, `fromEntries` (arrays only), the
+`__proto__` accessor, and `Function.prototype.bind` (a bound-function class that works
+through `call`, `new` and `instanceof`) and `toString` (source text kept per module).
+A built-in can now end a run as `Unsupported` (`Ex::Unsupported`), which script cannot
+catch: arrays keep dense elements with default attributes, so a non-default element,
+an accessor element, a read-only `length`, or freezing an array is declared unsupported
+instead of guessed. test262: **5,030 pass** (was 3,530). 118 new differential cases
+agree with QuickJS; the engine deliberately differs in two places and follows the
+specification there: `defineProperties` validates every descriptor before defining any
+(QuickJS defines as it goes), and a native or bound function's `toString` is
+`function name() { [native code] }`, which matches the grammar.
+
+Eleven tests that "passed" before no longer do, and the baseline was regenerated on
+purpose: they passed by accident because `Object.defineProperty` was `undefined`, so
+`assert.throws(TypeError, ...)` was satisfied by calling it. Ten now reach the honest
+array limit above (they come back with the Array stage), and one needs indirect `eval`.
+
+**Next:** the standard library, in the order test262 rewards: `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the
 regexp engine. Each stage keeps the differential corpus and both ratchets green.
 

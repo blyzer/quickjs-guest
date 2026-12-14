@@ -779,6 +779,11 @@ impl Heap {
                                     work.extend(set.map(Edge::Obj));
                                 }
                                 Class::Primitive(v) => push(&mut work, v),
+                                Class::Bound { target, this, args } => {
+                                    work.push(Edge::Obj(*target));
+                                    push(&mut work, this);
+                                    args.iter().for_each(|v| push(&mut work, v));
+                                }
                             }
                         }
                     }

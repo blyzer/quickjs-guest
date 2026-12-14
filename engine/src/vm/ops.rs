@@ -47,7 +47,7 @@ impl Vm {
     }
 
     pub fn is_callable(&self, v: Value) -> bool {
-        matches!(v, Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. } | Class::Native(_)))
+        matches!(v, Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. } | Class::Native(_) | Class::Bound { .. }))
     }
 
     pub fn to_boolean(&self, v: Value) -> bool {
@@ -260,6 +260,12 @@ impl Vm {
         };
         if !self.is_callable(ctor) {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
+        }
+        // A bound function answers for its target.
+        let (mut c, mut ctor) = (c, ctor);
+        while let Class::Bound { target, .. } = self.heap.class(c) {
+            c = *target;
+            ctor = Value::Object(c);
         }
         let Value::Object(mut o) = v else { return Ok(false) };
         let proto = self.get_obj(c, Key::Atom(self.atoms.prototype), ctor)?;

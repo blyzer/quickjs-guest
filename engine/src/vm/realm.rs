@@ -77,11 +77,12 @@ impl Vm {
             temp_roots: Vec::new(),
             native_depth: 0,
             gcache: Vec::new(),
+            sources: Vec::new(),
         };
         vm.heap.watch_layout(global, global_lex);
         vm.install().map_err(|e| match e {
             super::Ex::Trap(t) => t,
-            super::Ex::Throw(_) => Trap::OutOfMemory,
+            super::Ex::Throw(_) | super::Ex::Unsupported(_) => Trap::OutOfMemory,
         })?;
         Ok(vm)
     }
@@ -153,6 +154,7 @@ impl Vm {
         self.method(op, "valueOf", 0, object_value_of)?;
         self.method(op, "isPrototypeOf", 1, object_is_prototype_of)?;
         self.method(object, "getPrototypeOf", 1, object_get_prototype_of)?;
+        self.install_object(object)?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
@@ -169,6 +171,7 @@ impl Vm {
         self.heap.define(g, fa, Value::Object(function), HIDDEN)?;
         self.method(fp, "call", 1, function_call)?;
         self.method(fp, "apply", 2, function_apply)?;
+        self.install_function(function)?;
 
         // Errors
         let ep = self.realm.error_proto;

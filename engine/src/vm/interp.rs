@@ -111,6 +111,19 @@ impl Vm {
                     (None, _) => Ok(r),
                 }
             }
+            Class::Bound { target, this, args } => {
+                // Call the target with the bound `this` (or the object a `new` made)
+                // and the bound arguments in front.
+                let (target, this, args) = (*target, *this, args.clone());
+                self.stack[f_idx] = Value::Object(target);
+                if construct.is_none() {
+                    self.stack[f_idx + 1] = this;
+                }
+                for (i, a) in args.iter().enumerate() {
+                    self.stack.insert(f_idx + 2 + i, *a);
+                }
+                self.call_at(f_idx, argc + args.len(), construct)
+            }
             _ => Err(self.not_callable(callee)),
         }
     }
@@ -141,6 +154,12 @@ impl Vm {
             let what = self.describe(f);
             return Err(self.type_error(&format!("{what} is not a constructor")));
         };
+        // A bound function constructs through its target.
+        let (mut h, mut f) = (h, f);
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            h = *target;
+            f = Value::Object(h);
+        }
         let ok = match self.heap.class(h) {
             Class::Function { code, .. } => !self.codes[*code as usize].is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,
