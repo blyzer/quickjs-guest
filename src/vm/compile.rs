@@ -87,6 +87,17 @@ pub enum Op {
     InitSet(u16),
     /// Turn the value on the stack into a property-key string.
     ToKey,
+    /// Suspend an `async` function on the popped value. The result of the
+    /// `await` is pushed when it resumes.
+    Await,
+    /// Pop a value and put it in place of the one now on top: the completion
+    /// value of a script, which each value-producing statement replaces.
+    SetTop,
+    /// `ToNumeric` of the top of the stack: a number, or a BigInt as is.
+    ToNumeric,
+    /// Add one to, or subtract one from, the top of the stack.
+    Inc,
+    Dec,
     /// Push the receiver of the running function, coerced as sloppy code does.
     This,
     Return,
@@ -105,6 +116,8 @@ pub struct Function {
     pub slots: Vec<Binding>,
     /// The text `toString()` shows. Empty when there is none.
     pub source: String,
+    /// An `async` function: a call returns a promise, and `await` suspends.
+    pub is_async: bool,
     /// Whether each box of this call is a `const`. Boxes are created per call.
     pub boxes: Vec<bool>,
     /// Nested functions this one makes, with the boxes each captures.
@@ -203,8 +216,11 @@ pub fn compile(
     if stmts.is_empty() {
         compiler.emit_const(Value::Undef);
     } else {
-        for (index, stmt) in stmts.iter().enumerate() {
-            compiler.statement(stmt, index + 1 == stmts.len())?;
+        // The completion value lives on the stack under each statement, and
+        // the statements that have a value replace it.
+        compiler.emit_const(Value::Undef);
+        for stmt in stmts {
+            compiler.statement(stmt, true)?;
         }
     }
     let lexicals = compiler
@@ -293,9 +309,6 @@ impl<'a> Compiler<'a> {
                     self.declare(name, *kind)?
                 };
                 if *kind == Kind::Var && init.is_none() {
-                    if keep {
-                        self.emit_load_slot(slot);
-                    }
                 } else {
                     if let Some(init) = init {
                         self.expression(init)?;
@@ -304,17 +317,11 @@ impl<'a> Compiler<'a> {
                     }
                     self.emit_store_slot(slot);
                     self.code.push(Op::Pop);
-                    if keep {
-                        self.emit_const(Value::Undef);
-                    }
                 }
             }
             Stmt::Function { .. } => {
                 if self.scopes.len() != 1 {
                     return Err(Fail::Unsupported);
-                }
-                if keep {
-                    self.emit_const(Value::Undef);
                 }
             }
             Stmt::Return(expr) => {
@@ -332,9 +339,7 @@ impl<'a> Compiler<'a> {
             }
             Stmt::Expr(expr) => {
                 self.expression(expr)?;
-                if !keep {
-                    self.code.push(Op::Pop);
-                }
+                self.code.push(if keep { Op::SetTop } else { Op::Pop });
             }
             Stmt::Block(items) => {
                 self.scopes.push(Vec::new());
@@ -342,11 +347,8 @@ impl<'a> Compiler<'a> {
                 for slot in lexical {
                     self.code.push(Op::Uninit(slot as u16));
                 }
-                if items.is_empty() && keep {
-                    self.emit_const(Value::Undef);
-                }
-                for (index, item) in items.iter().enumerate() {
-                    self.statement(item, keep && index + 1 == items.len())?;
+                for item in items {
+                    self.statement(item, keep)?;
                 }
                 self.scopes.pop();
             }
@@ -355,6 +357,9 @@ impl<'a> Compiler<'a> {
                 then_b,
                 else_b,
             } => {
+                // An `if` has the value of its branch, or undefined: it replaces
+                // whatever came before.
+                self.reset_completion(keep);
                 self.expression(cond)?;
                 let jump_else = self.emit(Op::JumpIfFalse(0));
                 self.statement(then_b, keep)?;
@@ -362,8 +367,6 @@ impl<'a> Compiler<'a> {
                 self.patch(jump_else);
                 if let Some(else_b) = else_b {
                     self.statement(else_b, keep)?;
-                } else if keep {
-                    self.emit_const(Value::Undef);
                 }
                 if let Some(jump_end) = jump_end {
                     self.patch(jump_end);
@@ -372,17 +375,15 @@ impl<'a> Compiler<'a> {
             Stmt::While { cond, body } => {
                 // The compiler is dropped on any error, so the count needs no
                 // unwinding.
+                self.reset_completion(keep);
                 self.loops += 1;
                 let start = self.code.len() as i32;
                 self.expression(cond)?;
                 let jump_end = self.emit(Op::JumpIfFalse(0));
-                self.statement(body, false)?;
+                self.statement(body, keep)?;
                 self.code.push(Op::Jump(start));
                 self.loops -= 1;
                 self.patch(jump_end);
-                if keep {
-                    self.emit_const(Value::Undef);
-                }
             }
             Stmt::For {
                 init,
@@ -390,6 +391,7 @@ impl<'a> Compiler<'a> {
                 step,
                 body,
             } => {
+                self.reset_completion(keep);
                 self.scopes.push(Vec::new());
                 if let Some(init) = init {
                     self.statement(init, false)?;
@@ -402,7 +404,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                self.statement(body, false)?;
+                self.statement(body, keep)?;
                 if let Some(step) = step {
                     self.expression(step)?;
                     self.code.push(Op::Pop);
@@ -413,12 +415,17 @@ impl<'a> Compiler<'a> {
                     self.patch(jump_end);
                 }
                 self.scopes.pop();
-                if keep {
-                    self.emit_const(Value::Undef);
-                }
             }
         }
         Ok(())
+    }
+
+    /// Set the completion value to undefined, for a statement that has one.
+    fn reset_completion(&mut self, keep: bool) {
+        if keep {
+            self.emit_const(Value::Undef);
+            self.code.push(Op::SetTop);
+        }
     }
 
     fn expression(&mut self, expr: &Expr) -> Result<(), Fail> {
@@ -438,6 +445,10 @@ impl<'a> Compiler<'a> {
             Expr::Neg(inner) => {
                 self.expression(inner)?;
                 self.code.push(Op::Neg);
+            }
+            Expr::Await(inner) => {
+                self.expression(inner)?;
+                self.code.push(Op::Await);
             }
             Expr::Not(inner) => {
                 self.expression(inner)?;
@@ -496,10 +507,11 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit_load(place);
                 if !pre {
+                    // The result is the old value converted, not the raw one.
+                    self.code.push(Op::ToNumeric);
                     self.code.push(Op::Dup);
                 }
-                self.emit_const(Value::Num(1.0));
-                self.code.push(if *inc { Op::Add } else { Op::Sub });
+                self.code.push(if *inc { Op::Inc } else { Op::Dec });
                 self.emit_store(place);
                 if !pre {
                     self.code.push(Op::Pop);
@@ -534,15 +546,17 @@ impl<'a> Compiler<'a> {
                             params,
                             body,
                             source,
+                            is_async,
                         } => {
-                            let id = self.literal_function(name, params, body, source)?;
+                            let id =
+                                self.literal_function(name, params, body, source, *is_async)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitProp(key));
                         }
                         Prop::Get { name, body, source } => {
                             let id =
-                                self.literal_function(&format!("get {name}"), &[], body, source)?;
+                                self.literal_function(&format!("get {name}"), &[], body, source, false)?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
                             self.code.push(Op::InitGet(key));
@@ -558,6 +572,7 @@ impl<'a> Compiler<'a> {
                                 std::slice::from_ref(param),
                                 body,
                                 source,
+                                false,
                             )?;
                             self.emit_const(Value::Fun(id));
                             let key = self.intern(name)?;
@@ -667,9 +682,10 @@ impl<'a> Compiler<'a> {
                 params,
                 body,
                 source,
+                is_async,
             } = stmt
             {
-                self.install_function(name, params, body, source)?;
+                self.install_function(name, params, body, source, *is_async)?;
             }
         }
         Ok(())
@@ -681,12 +697,14 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<(), Fail> {
         if self.in_function {
-            return self.install_nested(name, params, body, source);
+            return self.install_nested(name, params, body, source, is_async);
         }
         let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         let slot = self.ensure_var(name)?;
         self.emit_const(Value::Fun(id));
         self.emit_store_slot(slot);
@@ -703,6 +721,7 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<(), Fail> {
         let mut locals = params.to_vec();
         bind_locals(body, &mut locals);
@@ -734,6 +753,7 @@ impl<'a> Compiler<'a> {
         }
         let id = self.build_function(name, params, body, &needed)?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         let slot = self.ensure_var(name)?;
         if env.is_empty() {
             self.emit_const(Value::Fun(id));
@@ -760,12 +780,14 @@ impl<'a> Compiler<'a> {
         params: &[String],
         body: &[Stmt],
         source: &str,
+        is_async: bool,
     ) -> Result<u16, Fail> {
         if self.in_function || self.loops > 0 {
             return Err(Fail::Unsupported);
         }
         let id = self.build_function(name, params, body, &[])?;
         self.store[id as usize].source = source.to_string();
+        self.store[id as usize].is_async = is_async;
         Ok(id)
     }
 
@@ -1159,7 +1181,7 @@ fn free_expr(expr: &Expr, locals: &[String], lexical: &[String], out: &mut Vec<S
     match expr {
         Expr::Ident(name) | Expr::Update { name, .. } => note_free(name, locals, lexical, out),
         Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undef => {}
-        Expr::Neg(inner) | Expr::Not(inner) | Expr::Void(inner) => {
+        Expr::Neg(inner) | Expr::Not(inner) | Expr::Void(inner) | Expr::Await(inner) => {
             free_expr(inner, locals, lexical, out)
         }
         Expr::Binary(_, left, right) => {
@@ -1314,6 +1336,7 @@ fn compile_function(
         names: compiler.names,
         slots: compiler.slots,
         source: String::new(),
+        is_async: false,
         boxes: compiler.box_consts,
         closures: compiler.closures,
     })

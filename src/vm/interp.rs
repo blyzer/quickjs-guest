@@ -27,9 +27,10 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed 
         this: Value::Undef,
         boxes: Vec::new(),
         env: Vec::new(),
+        promise: None,
     });
     let index = machine.frames.len() - 1;
-    let value = drive(machine, Source::Script(program), index, session, false);
+    let value = drive(machine, Source::Script(program), index, session, false, 0);
     machine.live_consts.clear();
     let frame = machine.frames.pop().expect("script frame");
     Executed {
@@ -87,7 +88,11 @@ fn invoke_with(
     let Some(func) = machine.functions.get(id as usize) else {
         return Err(Fail::Unsupported);
     };
-    if machine.frames.len() >= MAX_FRAMES {
+    let is_async = func.is_async;
+    if machine.frames.len() <= 1 {
+        machine.stack_base = stack_address();
+    }
+    if machine.frames.len() >= MAX_FRAMES || stack_used(machine) > STACK_BUDGET {
         return Err(Fail::Error(
             "RangeError: Maximum call stack size exceeded".to_string(),
         ));
@@ -111,20 +116,130 @@ fn invoke_with(
         .iter()
         .map(|constant| machine.new_box(*constant))
         .collect();
+    // An `async` call returns a promise, made before the body runs.
+    let promise = if is_async {
+        Some(unsafe { crate::promise_new(session) }?)
+    } else {
+        None
+    };
     machine.frames.push(Frame {
         stack: Vec::new(),
         bindings,
         this,
         boxes,
         env,
+        promise: promise.map(|(_, ids)| ids),
     });
     let index = machine.frames.len() - 1;
-    let value = drive(machine, Source::Fun(id), index, session, true);
+    let value = drive(machine, Source::Fun(id), index, session, true, 0);
+    let Some((result, (_, resolve, reject))) = promise else {
+        machine.frames.pop();
+        return value;
+    };
+    if matches!(value, Err(Fail::Suspended)) {
+        // The frame is saved. The caller gets the promise.
+        return Ok(result);
+    }
     machine.frames.pop();
-    value
+    finish_async(session, resolve, reject, value)?;
+    Ok(result)
+}
+
+/// Suspend the running `async` call on the value on top of its stack. The
+/// frame is saved to continue at `next`. Gives `Suspended` when it worked, so
+/// the call that was running unwinds, or the error that stopped it.
+#[inline(never)]
+fn await_step(machine: &mut Machine, index: usize, session: u32, func: u16, next: usize) -> Fail {
+    let Ok(value) = pop(machine, index) else {
+        return oom();
+    };
+    if machine.frames[index].promise.is_none() || index + 1 != machine.frames.len() {
+        return Fail::Unsupported;
+    }
+    // Whatever runs after this cannot be undone, or run again.
+    machine.budget.effects = true;
+    let Some(frame) = machine.frames.pop() else {
+        return oom();
+    };
+    let id = machine.park(frame, next, func);
+    match unsafe { crate::await_register(session, id, value) } {
+        Ok(()) => Fail::Suspended,
+        Err(error) => {
+            if let Some(item) = machine.unpark(id) {
+                machine.frames.push(item.frame);
+            }
+            error
+        }
+    }
+}
+
+/// Settle an `async` call's promise with how its body ended. A script error
+/// rejects it. Anything else, such as a budget limit, is not the script's to
+/// catch.
+fn finish_async(
+    session: u32,
+    resolve: u32,
+    reject: u32,
+    result: Result<Value, Fail>,
+) -> Result<(), Fail> {
+    match result {
+        Ok(value) => unsafe { crate::promise_resolve(session, resolve, value) },
+        Err(Fail::Thrown(id)) => unsafe { crate::promise_reject_held(session, reject, id) },
+        Err(Fail::Error(text)) if script_error(&text) => unsafe {
+            crate::promise_reject_text(session, reject, &text)
+        },
+        Err(other) => Err(other),
+    }
+}
+
+fn script_error(text: &str) -> bool {
+    ["TypeError", "RangeError", "ReferenceError", "SyntaxError"]
+        .iter()
+        .any(|name| text.starts_with(&format!("{name}: ")))
+}
+
+/// Continue a call suspended at an `await`, with the value it produced.
+pub fn resume(machine: &mut Machine, session: u32, id: u32, value: Value) -> Result<(), Fail> {
+    let Some(item) = machine.unpark(id) else {
+        return Ok(());
+    };
+    let Some((_, resolve, reject)) = item.frame.promise else {
+        return Ok(());
+    };
+    if machine.frames.is_empty() {
+        machine.budget.steps = 0;
+    }
+    if machine.frames.len() <= 1 {
+        machine.stack_base = stack_address();
+    }
+    let mut frame = item.frame;
+    frame.stack.push(value);
+    machine.frames.push(frame);
+    let index = machine.frames.len() - 1;
+    let result = drive(machine, Source::Fun(item.func), index, session, true, item.ip);
+    if matches!(result, Err(Fail::Suspended)) {
+        return Ok(());
+    }
+    machine.frames.pop();
+    finish_async(session, resolve, reject, result)
 }
 
 const MAX_FRAMES: usize = 1024;
+
+/// How much of the native stack nested calls may use before a `RangeError`.
+/// The module's stack is 1 MiB, shared with QuickJS and the host calls under
+/// this one, so a deep chain stops well short of it instead of trapping.
+const STACK_BUDGET: usize = 880 * 1024;
+
+#[inline(never)]
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+fn stack_used(machine: &Machine) -> usize {
+    machine.stack_base.saturating_sub(stack_address())
+}
 
 enum Source<'a> {
     Script(&'a Compiled),
@@ -137,8 +252,9 @@ fn drive(
     index: usize,
     session: u32,
     function_body: bool,
+    start_ip: usize,
 ) -> Result<Value, Fail> {
-    let mut ip = 0usize;
+    let mut ip = start_ip;
     loop {
         // Drop held QuickJS values that no frame still names. The operand
         // stack and bindings are traced, so this is safe between instructions.
@@ -275,14 +391,36 @@ fn drive(
                 let value = add(machine, session, left, right)?;
                 machine.frames[index].stack.push(value);
             }
-            Op::Sub => bin_num(machine, index, session, |a, b| a - b)?,
-            Op::Mul => bin_num(machine, index, session, |a, b| a * b)?,
-            Op::Div => bin_num(machine, index, session, |a, b| a / b)?,
-            Op::Rem => bin_num(machine, index, session, |a, b| a % b)?,
+            Op::ToNumeric => numeric_step(machine, index, session, 14, 0.0)?,
+            Op::Inc => numeric_step(machine, index, session, 12, 1.0)?,
+            Op::Dec => numeric_step(machine, index, session, 13, -1.0)?,
+            Op::Await => {
+                let func = match source {
+                    Source::Fun(func) => func,
+                    Source::Script(_) => return Err(Fail::Unsupported),
+                };
+                return Err(await_step(machine, index, session, func, ip + 1));
+            }
+            Op::SetTop => {
+                let value = pop(machine, index)?;
+                match machine.frames[index].stack.last_mut() {
+                    Some(top) => *top = value,
+                    None => machine.frames[index].stack.push(value),
+                }
+            }
+            Op::Sub => bin_num(machine, index, session, 1, |a, b| a - b)?,
+            Op::Mul => bin_num(machine, index, session, 2, |a, b| a * b)?,
+            Op::Div => bin_num(machine, index, session, 3, |a, b| a / b)?,
+            Op::Rem => bin_num(machine, index, session, 4, |a, b| a % b)?,
             Op::Neg => {
                 let raw = pop(machine, index)?;
-                let value = number(machine, session, raw)?;
-                machine.frames[index].stack.push(Value::Num(-value));
+                if scalar(session, raw) {
+                    let value = delegate(machine, index, session, 5, raw, Value::Undef)?;
+                    machine.frames[index].stack.push(value);
+                } else {
+                    let value = number(machine, session, raw)?;
+                    machine.frames[index].stack.push(Value::Num(-value));
+                }
             }
             Op::Not => {
                 let value = pop(machine, index)?;
@@ -449,14 +587,24 @@ fn drive(
             Op::Eq => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
-                let bit = strict_equal(&machine.heap, left, right);
+                let bit = if scalar(session, left) && scalar(session, right) {
+                    let value = delegate(machine, index, session, 11, left, right)?;
+                    matches!(value, Value::Bool(true))
+                } else {
+                    strict_equal(&machine.heap, left, right)
+                };
                 machine.frames[index].stack.push(Value::Bool(bit));
             }
             Op::Ne => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
-                let bit = !strict_equal(&machine.heap, left, right);
-                machine.frames[index].stack.push(Value::Bool(bit));
+                let bit = if scalar(session, left) && scalar(session, right) {
+                    let value = delegate(machine, index, session, 11, left, right)?;
+                    matches!(value, Value::Bool(true))
+                } else {
+                    strict_equal(&machine.heap, left, right)
+                };
+                machine.frames[index].stack.push(Value::Bool(!bit));
             }
             Op::Jump(target) => {
                 ip = target as usize;
@@ -580,6 +728,7 @@ fn call_on_stack(
     Ok(value)
 }
 
+#[inline(never)]
 fn dispatch(
     machine: &mut Machine,
     session: u32,
@@ -602,6 +751,7 @@ fn dispatch(
     }
 }
 
+#[inline(never)]
 fn member_get(machine: &mut Machine, session: u32, base: Value, name: &str) -> Result<Value, Fail> {
     if unsafe { crate::is_global_object(session, base) } {
         if let Some(value) = bound_var(machine, name)? {
@@ -615,6 +765,7 @@ fn member_get(machine: &mut Machine, session: u32, base: Value, name: &str) -> R
     Ok(read.value)
 }
 
+#[inline(never)]
 fn member_set(
     machine: &mut Machine,
     session: u32,
@@ -668,6 +819,7 @@ fn write_bound_var(machine: &mut Machine, name: &str, value: Value) {
     binding.live = false;
 }
 
+#[inline(never)]
 fn host_call(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
     let reference = arg_text(machine, args.first().copied())?;
     let arg = args.get(1).copied();
@@ -676,12 +828,18 @@ fn host_call(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Valu
     Ok(value)
 }
 
+#[inline(never)]
 fn loose_equal(
     machine: &mut Machine,
     session: u32,
     mut left: Value,
     mut right: Value,
 ) -> Result<bool, Fail> {
+    if scalar(session, left) || scalar(session, right) {
+        let frame = machine.frames.len() - 1;
+        let value = delegate(machine, frame, session, 10, left, right)?;
+        return Ok(matches!(value, Value::Bool(true)));
+    }
     loop {
         if std::mem::discriminant(&left) == std::mem::discriminant(&right) {
             return Ok(strict_equal(&machine.heap, left, right));
@@ -734,6 +892,7 @@ fn loose_prim(machine: &mut Machine, value: &crate::JsPrim) -> Result<Value, Fai
     }
 }
 
+#[inline(never)]
 fn host_sync(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
     let op = arg_text(machine, args.first().copied())?;
     let arg = arg_text(machine, args.get(1).copied())?;
@@ -745,6 +904,7 @@ fn host_sync(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Valu
         .map_err(|_| Fail::Error("out of memory".to_string()))
 }
 
+#[inline(never)]
 fn host_print(machine: &mut Machine, session: u32, args: &[Value]) -> Result<Value, Fail> {
     let mut parts = Vec::with_capacity(args.len());
     for arg in args {
@@ -805,7 +965,40 @@ fn converts(value: Value) -> bool {
     matches!(value, Value::Opaque(_) | Value::Fun(_) | Value::Closure(_))
 }
 
+/// A QuickJS BigInt or Symbol. Operators on one follow rules the number path
+/// does not, so QuickJS runs the whole operation.
+fn scalar(session: u32, value: Value) -> bool {
+    match value {
+        Value::Opaque(id) => unsafe { crate::opaque_is_scalar(session, id) },
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn delegate(
+    machine: &mut Machine,
+    index: usize,
+    session: u32,
+    op: i32,
+    left: Value,
+    right: Value,
+) -> Result<Value, Fail> {
+    let roots = [left, right];
+    let (value, effects) = rooted(machine, index, left, right, |_| unsafe {
+        crate::opaque_op(session, op, left, right, &roots)
+    })?;
+    if effects {
+        machine.budget.effects = true;
+    }
+    Ok(value)
+}
+
+#[inline(never)]
 fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
+    if scalar(session, left) || scalar(session, right) {
+        let frame = machine.frames.len() - 1;
+        return delegate(machine, frame, session, 0, left, right);
+    }
     if !converts(left) && !converts(right) {
         if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
             let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
@@ -859,6 +1052,7 @@ fn primitive(
 
 /// `ToPropertyKey` for the values this machine can convert without guessing.
 /// A symbol key is not a string, so it stays with QuickJS.
+#[inline(never)]
 fn property_key(machine: &mut Machine, session: u32, value: Value) -> Result<String, Fail> {
     let prim = match value {
         Value::Opaque(_) => {
@@ -921,14 +1115,21 @@ fn number(machine: &mut Machine, session: u32, value: Value) -> Result<f64, Fail
     Ok(to_number(&machine.heap, value))
 }
 
+#[inline(never)]
 fn bin_num(
     machine: &mut Machine,
     index: usize,
     session: u32,
+    code: i32,
     op: impl Fn(f64, f64) -> f64,
 ) -> Result<(), Fail> {
     let right_raw = pop(machine, index)?;
     let left_raw = pop(machine, index)?;
+    if scalar(session, left_raw) || scalar(session, right_raw) {
+        let value = delegate(machine, index, session, code, left_raw, right_raw)?;
+        machine.frames[index].stack.push(value);
+        return Ok(());
+    }
     let converted = rooted(machine, index, left_raw, right_raw, |machine| {
         let left = number(machine, session, left_raw)?;
         let right = number(machine, session, right_raw)?;
@@ -938,6 +1139,39 @@ fn bin_num(
         .stack
         .push(Value::Num(op(converted.0, converted.1)));
     Ok(())
+}
+
+/// `ToNumeric` of the top of the stack, then add `step`. A BigInt or Symbol is
+/// handled by QuickJS with its own `code`.
+#[inline(never)]
+fn numeric_step(
+    machine: &mut Machine,
+    index: usize,
+    session: u32,
+    code: i32,
+    step: f64,
+) -> Result<(), Fail> {
+    let raw = pop(machine, index)?;
+    let value = if scalar(session, raw) {
+        delegate(machine, index, session, code, raw, Value::Undef)?
+    } else {
+        let number = rooted_one(machine, index, raw, |machine| number(machine, session, raw))?;
+        Value::Num(number + step)
+    };
+    machine.frames[index].stack.push(value);
+    Ok(())
+}
+
+fn rooted_one<T>(
+    machine: &mut Machine,
+    index: usize,
+    value: Value,
+    body: impl FnOnce(&mut Machine) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    machine.frames[index].stack.push(value);
+    let result = body(machine);
+    let _ = machine.frames[index].stack.pop();
+    result
 }
 
 fn rooted<T>(
@@ -955,10 +1189,22 @@ fn rooted<T>(
     result
 }
 
+#[inline(never)]
 fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(), Fail> {
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
     let frame = machine.frames.len() - 1;
+    if scalar(session, left) || scalar(session, right) {
+        let code = match op {
+            RelOp::Lt => 6,
+            RelOp::Gt => 7,
+            RelOp::Le => 8,
+            RelOp::Ge => 9,
+        };
+        let value = delegate(machine, frame, session, code, left, right)?;
+        machine.frames[index].stack.push(value);
+        return Ok(());
+    }
     let bit = if converts(left) || converts(right) {
         let compared = rooted(machine, frame, left, right, |machine| {
             let left_p = primitive(machine, session, left, 1)?;
@@ -1009,6 +1255,7 @@ fn cmp_text(left: &str, right: &str) -> std::cmp::Ordering {
     left.cmp(&right)
 }
 
+#[inline(never)]
 fn load_global(
     machine: &mut Machine,
     index: usize,
@@ -1026,6 +1273,7 @@ fn load_global(
     from_js(machine, session, name)
 }
 
+#[inline(never)]
 fn from_js(machine: &mut Machine, session: u32, name: &str) -> Result<Value, Fail> {
     match unsafe { crate::lookup_global(session, name) } {
         Ok(crate::HostPrim::Undef) => Ok(Value::Undef),
@@ -1093,6 +1341,7 @@ fn var_here(machine: &Machine, index: usize, name: &str) -> Result<Option<Value>
     Ok(Some(binding.value))
 }
 
+#[inline(never)]
 fn store_global(machine: &mut Machine, session: u32, name: &str, value: Value) -> Result<(), Fail> {
     if let Some(binding) = machine.frames[0]
         .bindings

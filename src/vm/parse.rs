@@ -39,6 +39,7 @@ pub enum Stmt {
         body: Vec<Stmt>,
         /// The declaration as written, for `toString()`.
         source: String,
+        is_async: bool,
     },
     Return(Option<Expr>),
 }
@@ -76,6 +77,8 @@ pub enum Expr {
         value: Box<Expr>,
     },
     Void(Box<Expr>),
+    /// `await operand`, inside an `async` function.
+    Await(Box<Expr>),
     /// `cond ? then : other`.
     Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     This,
@@ -96,6 +99,7 @@ pub enum Prop {
         params: Vec<String>,
         body: Vec<Stmt>,
         source: String,
+        is_async: bool,
     },
     Get {
         name: String,
@@ -155,6 +159,8 @@ pub struct Parser<'a> {
     prev_end: usize,
     cur: Tok,
     nl: bool,
+    /// Whether the function being parsed is `async`, so `await` is an operator.
+    in_async: bool,
 }
 
 pub fn parse(text: &str) -> Result<Vec<Stmt>, Fail> {
@@ -194,6 +200,7 @@ impl<'a> Parser<'a> {
             prev_end: 0,
             cur,
             nl,
+            in_async: false,
         })
     }
 
@@ -245,7 +252,16 @@ impl<'a> Parser<'a> {
             return self.if_stmt();
         }
         if self.kw("function") {
-            return self.function_decl();
+            return self.function_decl(false);
+        }
+        if self.kw("async") {
+            // `async function`; any other use of the word is left to QuickJS.
+            let from = self.start;
+            self.advance(false)?;
+            if !self.kw("function") || self.nl {
+                return Err(Fail::Unsupported);
+            }
+            return self.function_decl_from(from, true);
         }
         if self.kw("return") {
             return self.return_stmt();
@@ -528,6 +544,10 @@ impl<'a> Parser<'a> {
             self.advance(true)?;
             return Ok(Expr::Void(Box::new(self.unary()?)));
         }
+        if self.in_async && self.kw("await") {
+            self.advance(true)?;
+            return Ok(Expr::Await(Box::new(self.unary()?)));
+        }
         if matches!(self.cur, Tok::PlusPlus | Tok::MinusMinus) {
             let inc = matches!(self.cur, Tok::PlusPlus);
             self.advance(true)?;
@@ -648,14 +668,14 @@ impl<'a> Parser<'a> {
                 self.cur,
                 Tok::Colon | Tok::LParen | Tok::Comma | Tok::RBrace
             ) {
-                return self.property_tail(PropKey::Name(word), true, from);
+                return self.property_tail(PropKey::Name(word), true, from, false);
             }
             let name = match self.property_key()? {
                 (PropKey::Name(name), _) => name,
                 // A computed accessor would need a name chosen at run time.
                 (PropKey::Computed(_), _) => return Err(Fail::Unsupported),
             };
-            let (params, body) = self.function_rest()?;
+            let (params, body) = self.function_rest(false)?;
             if name == "__proto__" {
                 return Err(Fail::Unsupported);
             }
@@ -679,12 +699,32 @@ impl<'a> Parser<'a> {
                 source: self.slice_from(from),
             });
         }
+        let mut is_async = false;
+        if self.kw("async") {
+            self.advance(true)?;
+            if matches!(
+                self.cur,
+                Tok::Colon | Tok::LParen | Tok::Comma | Tok::RBrace
+            ) {
+                return self.property_tail(PropKey::Name("async".to_string()), true, from, false);
+            }
+            if self.nl {
+                return Err(Fail::Unsupported);
+            }
+            is_async = true;
+        }
         let (key, plain) = self.property_key()?;
-        self.property_tail(key, plain, from)
+        self.property_tail(key, plain, from, is_async)
     }
 
     /// What follows a key: a value, a method body, or a shorthand name.
-    fn property_tail(&mut self, key: PropKey, ident: bool, from: usize) -> Result<Prop, Fail> {
+    fn property_tail(
+        &mut self,
+        key: PropKey,
+        ident: bool,
+        from: usize,
+        is_async: bool,
+    ) -> Result<Prop, Fail> {
         if matches!(self.cur, Tok::Colon) {
             self.advance(true)?;
             let value = self.expr()?;
@@ -701,7 +741,7 @@ impl<'a> Parser<'a> {
             if name == "__proto__" {
                 return Err(Fail::Unsupported);
             }
-            let (params, body) = self.function_rest()?;
+            let (params, body) = self.function_rest(is_async)?;
             // Method parameters must be unique even in sloppy code. QuickJS
             // reports the SyntaxError, so leave the program to it.
             for (at, param) in params.iter().enumerate() {
@@ -714,6 +754,7 @@ impl<'a> Parser<'a> {
                 params,
                 body,
                 source: self.slice_from(from),
+                is_async,
             });
         }
         if matches!(self.cur, Tok::Comma | Tok::RBrace) {
@@ -833,8 +874,13 @@ impl<'a> Parser<'a> {
         self.text[from..self.prev_end].to_string()
     }
 
-    fn function_decl(&mut self) -> Result<Stmt, Fail> {
+    fn function_decl(&mut self, is_async: bool) -> Result<Stmt, Fail> {
         let from = self.start;
+        self.function_decl_from(from, is_async)
+    }
+
+    /// A declaration whose text began at `from`. The current token is `function`.
+    fn function_decl_from(&mut self, from: usize, is_async: bool) -> Result<Stmt, Fail> {
         self.advance(false)?;
         let Tok::Ident(name) = self.cur.clone() else {
             return Err(Fail::Unsupported);
@@ -843,24 +889,28 @@ impl<'a> Parser<'a> {
             return Err(Fail::Unsupported);
         }
         self.advance(false)?;
-        let (params, body) = self.function_rest()?;
+        let (params, body) = self.function_rest(is_async)?;
         let source = self.slice_from(from);
         Ok(Stmt::Function {
             name,
             params,
             body,
             source,
+            is_async,
         })
     }
 
     /// `(params) { body }` after a function name or a method key.
-    fn function_rest(&mut self) -> Result<(Vec<String>, Vec<Stmt>), Fail> {
+    fn function_rest(&mut self, is_async: bool) -> Result<(Vec<String>, Vec<Stmt>), Fail> {
         self.depth += FUNCTION;
+        let outer = self.in_async;
+        self.in_async = is_async;
         let out = if self.depth > MAX_DEPTH {
             Err(Fail::Unsupported)
         } else {
             self.function_rest_body()
         };
+        self.in_async = outer;
         self.depth -= FUNCTION;
         out
     }
@@ -964,8 +1014,8 @@ impl<'a> Parser<'a> {
                     name.as_str(),
                     "new" | "class" | "typeof" | "delete"
                         | "in" | "instanceof" | "switch" | "break" | "continue" | "try" | "throw"
-                        | "import" | "export" | "with" | "debugger" | "yield" | "await"
-                )
+                        | "import" | "export" | "with" | "debugger" | "yield"
+                ) || (name == "await" && !self.in_async)
         )
     }
 }

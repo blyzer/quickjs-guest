@@ -842,6 +842,123 @@ for (const [code, want] of [
     throw new Error(`string heap ${code.slice(0, 30)} took ${Date.now() - t0} ms`);
   }
 }
+// Operators on a BigInt or Symbol run in QuickJS, so `-0n`, mixed comparison,
+// `==` and `++` follow its rules and its errors, and stay on the machine.
+finish("var ba = BigInt(5); var bb = BigInt(3); var bs = Symbol('q'); 1", wasm.qg_eval);
+for (const [code, want] of [
+  ["-ba < 0", "true"],
+  ["-BigInt(0) === BigInt(0)", "true"],
+  ["ba === BigInt(5)", "true"],
+  ["ba !== bb", "true"],
+  ["'' + -ba", '"-5"'],
+  ["'' + (ba * bb - BigInt(1))", '"14"'],
+  ["ba + 'x'", '"5x"'],
+  ["ba < 10 ? 'lt' : 'ge'", '"lt"'],
+  ["ba == 5", "true"],
+  ["5 == ba", "true"],
+  ["'5' == ba", "true"],
+  ["ba > null", "true"],
+  ["bs == bs", "true"],
+  ["var bx = ba; bx++; '' + bx", '"6"'],
+  ["var bx = ba; '' + (bx++) + (bx--) + bx", '"565"'],
+  ["var bt = BigInt(0); var bi = 0; while (bi < 5) { bt = bt + ba; bi = bi + 1; } '' + bt", '"25"'],
+  ["var sx = '5'; (sx++) + 1", "6"],
+  ["var sx = '5'; '' + (sx++) + sx", '"56"'],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== 1) {
+    throw new Error(`bigint operator ${code}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}, want ${want}`);
+  }
+}
+for (const [code, want] of [
+  ["-bs", "TypeError"],
+  ["bs + 1", "TypeError"],
+  ["ba - 1", "TypeError"],
+  ["1 - ba", "TypeError"],
+  ["ba < bs", "TypeError"],
+  ["var bz = bs; bz++", "TypeError"],
+  ["ba / BigInt(0)", "RangeError"],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  const wantEngine = finish(code, wasm.qg_eval_c);
+  if (got.status !== 2 || !got.body.startsWith(want) || got.body.split(":")[0] !== wantEngine.body.split(":")[0]) {
+    throw new Error(`bigint error ${code}: ${got.status} ${got.body}, want ${want}`);
+  }
+}
+// The value of a program is the last value-producing statement, so a loop has
+// the value of its last body, and `if`, a loop or a block can leave undefined.
+for (const [code, want] of [
+  ["var cs = 0; for (let cj = 0; cj < 3; cj++) { cs = cs + cj; }", "3"],
+  ["var ci = 0; while (ci < 3) { ci = ci + 1; }", "3"],
+  ["var ci = 0; while (ci < 3) ci = ci + 1;", "3"],
+  ["var ci = 0; 5; while (ci < 2) { ci = ci + 1; }", "2"],
+  ["for (let cj = 0; cj < 3; cj++) { var cq = cj; }", ""],
+  ["7; for (let cj = 0; cj < 0; cj++) { }", ""],
+  ["1; var cx = 2;", "1"],
+  ["1; if (false) { 2; }", ""],
+  ["1; if (true) { var cz = 3; }", ""],
+  ["var ct = 0; for (let ca = 0; ca < 2; ca++) { for (let cb = 0; cb < 2; cb++) { ct = ct + 1; } }", "4"],
+  ["var ci = 0; while (ci < 3) { ci = ci + 1; if (ci == 2) { 'two'; } else { 'other'; } }", '"other"'],
+  ["var ci = 0; while (ci < 2) { 'x'; ci = ci + 1; var cv = 9; }", "2"],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  const engine = wasm.qg_last_engine(id);
+  const want2 = finish(code, wasm.qg_eval_c);
+  if (got.status !== 1 || got.body !== want || got.body !== want2.body || engine !== 1) {
+    throw new Error(`completion value ${code}: ${got.status} ${got.body} engine ${engine}, want ${want}`);
+  }
+}
+// An `async` function runs here and `await` suspends it. QuickJS's own queue
+// resumes it, so the order of effects is QuickJS's. Each program runs once on
+// QuickJS and once here, and the logs must match.
+run("var alog = [];");
+function asyncLog(code, onQuickJs) {
+  run("alog = [];");
+  const first = finish((onQuickJs ? "var _aq = 0 ?? 0;" : "") + code, wasm.qg_eval);
+  const engine = wasm.qg_last_engine(id);
+  if (first.status === 0) {
+    for (let k = 0; k < 200 && wasm.qg_poll(id) === 0; k++);
+  }
+  return { engine, log: run("alog.join(',')") };
+}
+for (const code of [
+  "function cb(v) { alog.push('then ' + v); } async function f() { alog.push('f1'); var x = await 1; alog.push('f2'); return x + 1; } f().then(cb); alog.push('sync');",
+  "async function a() { alog.push('a1'); await 0; alog.push('a2'); await 0; alog.push('a3'); } async function b() { alog.push('b1'); await 0; alog.push('b2'); await 0; alog.push('b3'); } a(); b(); alog.push('sync');",
+  "function cb(v) { alog.push('then ' + v); } async function f() { return Promise.resolve(5); } async function g() { alog.push('g1'); await 0; alog.push('g2'); await 0; alog.push('g3'); await 0; alog.push('g4'); } f().then(cb); g(); alog.push('sync');",
+  "function ok() { alog.push('ok'); } function bad(e) { alog.push('rejected ' + e); } async function f(p) { alog.push('f1'); await p; alog.push('not reached'); } f(Promise.reject('boom')).then(ok, bad); alog.push('sync');",
+  "function bad(e) { alog.push('rejected ' + e); } async function inner() { await 0; var n = 1; n(); } async function outer() { alog.push('o1'); await inner(); alog.push('not reached'); } outer().then(null, bad); alog.push('sync');",
+  "function bad(e) { alog.push('rejected ' + e); } async function f() { await 0; return missing + 1; } f().then(null, bad);",
+  "function cb(v) { alog.push('done ' + v); } async function inner(n) { await 0; return n * 2; } async function outer() { var a = await inner(2); var b = await inner(a); alog.push(a + ',' + b); return b; } outer().then(cb);",
+  "var ot = { then(ok) { alog.push('thenable'); ok(9); } }; async function f() { var x = await ot; alog.push('x=' + x); } f(); alog.push('sync');",
+  "async function f() { var i = 0; var s = 0; while (i < 2000) { s = s + await i; i = i + 1; } alog.push('s=' + s); } f();",
+  "async function f() { var a = 'x' + 1; var o = alog; await 0; var junk = ''; var i = 0; while (i < 3000) { junk = junk + 'abc' + i; i = i + 1; } await 0; alog.push(a + junk.length + (o === alog)); } f(); var aj = ''; var ak = 0; while (ak < 3000) { aj = aj + 'q' + ak; ak = ak + 1; }",
+  "var ao = { async m(x) { alog.push('m1'); await 0; alog.push('m2'); return x; } }; function cb(v) { alog.push('m=' + v); } ao.m(4).then(cb); alog.push('sync');",
+  "function add(a, b) { return a + b; } async function f() { return add(await 1, await 2); } function cb(v) { alog.push('v' + v); } f().then(cb);",
+]) {
+  const want = asyncLog(code, true);
+  const got = asyncLog(code, false);
+  if (want.engine !== 2 || got.engine !== 1 || got.log === "" || got.log !== want.log) {
+    throw new Error(`async ${code.slice(0, 50)}: got ${got.log} on ${got.engine}, want ${want.log}`);
+  }
+}
+// Jobs a program queued run when it ends, with no pending promise to poll: the
+// continuation of an async call and a `then` callback both ran late before.
+for (const [code, want] of [
+  ["async function af() { alog.push('f1'); await 0; alog.push('f2'); await 0; alog.push('f3'); } af(); alog.push('sync'); 7", "f1,sync,f2,f3"],
+  ["function ajob() { alog.push('job'); } Promise.resolve().then(ajob); alog.push('sync'); 7", "sync,job"],
+  ["function ajob() { alog.push('job'); } Promise.resolve().then(ajob); alog.push('sync'); amissing", "sync,job"],
+]) {
+  run("alog = [];");
+  const got = finish(code, wasm.qg_eval);
+  const log = run("alog.join(',')");
+  if (got.status === 0 || log !== `"${want}"`) {
+    throw new Error(`jobs after eval ${code.slice(0, 40)}: status ${got.status}, log ${log}, want ${want}`);
+  }
+}
+// `await` stays an ordinary name outside an `async` function.
+if (run("var await = 3; await + 1") !== "4") {
+  throw new Error("await as a name");
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

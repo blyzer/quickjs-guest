@@ -100,6 +100,17 @@ pub struct Frame {
     pub boxes: Vec<u32>,
     /// The boxes a closure captured from its enclosing call.
     pub env: Vec<u32>,
+    /// An `async` call's promise and its resolve and reject functions, as
+    /// held QuickJS values. They stay live as long as the frame does.
+    pub promise: Option<(u32, u32, u32)>,
+}
+
+/// An `async` call suspended at an `await`: its frame, where to continue, and
+/// the function it runs.
+pub struct Coroutine {
+    pub frame: Frame,
+    pub ip: usize,
+    pub func: u16,
 }
 
 pub enum Rendered {
