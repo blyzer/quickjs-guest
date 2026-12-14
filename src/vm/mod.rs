@@ -98,7 +98,14 @@ impl Machine {
         true
     }
 
-    pub fn eval(&mut self, session: u32, source: &[u8]) -> EvalResult {
+    /// `foreign` says whether QuickJS already declares a global lexical of that
+    /// name. A top-level declaration of one is a SyntaxError here too.
+    pub fn eval(
+        &mut self,
+        session: u32,
+        source: &[u8],
+        foreign: &dyn Fn(&str) -> bool,
+    ) -> EvalResult {
         if let Err(Fail::Error(text)) = self.refresh(session) {
             return EvalResult::Error(text);
         }
@@ -113,6 +120,15 @@ impl Machine {
                 return EvalResult::Error(unsafe { crate::describe_thrown(session, id) });
             }
         };
+        let mut foreign_names: Vec<String> = Vec::new();
+        for stmt in &stmts {
+            let (parse::Stmt::Var { name, .. } | parse::Stmt::Function { name, .. }) = stmt else {
+                continue;
+            };
+            if !foreign_names.contains(name) && foreign(name) {
+                foreign_names.push(name.clone());
+            }
+        }
         let mark = self.functions.len();
         let cell_mark = self.cells.len();
         let live_cells: Vec<Value> = self.cells.iter().filter_map(|cell| cell.value).collect();
@@ -124,6 +140,7 @@ impl Machine {
             cell_mark,
             &live_cells,
             &self.lexicals,
+            &foreign_names,
         ) {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -209,6 +226,34 @@ impl Machine {
             .into_iter()
             .filter(|binding| binding.kind == Kind::Var)
             .collect();
+    }
+
+    /// Script `let` and `const` bindings: name, whether constant, and the value
+    /// when the binding is initialized.
+    pub fn lexical_values(&self) -> Vec<(String, bool, Option<Value>)> {
+        self.lexicals
+            .iter()
+            .filter_map(|lexical| {
+                let cell = self.cells.get(lexical.cell as usize)?;
+                let value = if cell.init { cell.value } else { None };
+                Some((lexical.name.clone(), lexical.constant, value))
+            })
+            .collect()
+    }
+
+    /// Store a value QuickJS wrote into a script `let`. `Err` when the name is
+    /// not a binding here or the value does not fit the heap.
+    pub fn store_lexical(&mut self, name: &str, value: Value) -> Result<(), ()> {
+        let cell = self
+            .lexicals
+            .iter()
+            .find(|lexical| lexical.name == name && !lexical.constant)
+            .map(|lexical| lexical.cell as usize)
+            .ok_or(())?;
+        let slot = self.cells.get_mut(cell).ok_or(())?;
+        slot.value = Some(value);
+        slot.init = true;
+        Ok(())
     }
 
     pub fn mark_opaque(&mut self, name: &str) {
