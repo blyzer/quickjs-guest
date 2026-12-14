@@ -842,6 +842,49 @@ for (const [code, want] of [
     throw new Error(`string heap ${code.slice(0, 30)} took ${Date.now() - t0} ms`);
   }
 }
+// Operators on a BigInt or Symbol run in QuickJS, so `-0n`, mixed comparison,
+// `==` and `++` follow its rules and its errors, and stay on the machine.
+finish("var ba = BigInt(5); var bb = BigInt(3); var bs = Symbol('q'); 1", wasm.qg_eval);
+for (const [code, want] of [
+  ["-ba < 0", "true"],
+  ["-BigInt(0) === BigInt(0)", "true"],
+  ["ba === BigInt(5)", "true"],
+  ["ba !== bb", "true"],
+  ["'' + -ba", '"-5"'],
+  ["'' + (ba * bb - BigInt(1))", '"14"'],
+  ["ba + 'x'", '"5x"'],
+  ["ba < 10 ? 'lt' : 'ge'", '"lt"'],
+  ["ba == 5", "true"],
+  ["5 == ba", "true"],
+  ["'5' == ba", "true"],
+  ["ba > null", "true"],
+  ["bs == bs", "true"],
+  ["var bx = ba; bx++; '' + bx", '"6"'],
+  ["var bx = ba; '' + (bx++) + (bx--) + bx", '"565"'],
+  ["var bt = BigInt(0); var bi = 0; while (bi < 5) { bt = bt + ba; bi = bi + 1; } '' + bt", '"25"'],
+  ["var sx = '5'; (sx++) + 1", "6"],
+  ["var sx = '5'; '' + (sx++) + sx", '"56"'],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== 1) {
+    throw new Error(`bigint operator ${code}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}, want ${want}`);
+  }
+}
+for (const [code, want] of [
+  ["-bs", "TypeError"],
+  ["bs + 1", "TypeError"],
+  ["ba - 1", "TypeError"],
+  ["1 - ba", "TypeError"],
+  ["ba < bs", "TypeError"],
+  ["var bz = bs; bz++", "TypeError"],
+  ["ba / BigInt(0)", "RangeError"],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  const wantEngine = finish(code, wasm.qg_eval_c);
+  if (got.status !== 2 || !got.body.startsWith(want) || got.body.split(":")[0] !== wantEngine.body.split(":")[0]) {
+    throw new Error(`bigint error ${code}: ${got.status} ${got.body}, want ${want}`);
+  }
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

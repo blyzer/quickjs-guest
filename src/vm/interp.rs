@@ -275,14 +275,40 @@ fn drive(
                 let value = add(machine, session, left, right)?;
                 machine.frames[index].stack.push(value);
             }
-            Op::Sub => bin_num(machine, index, session, |a, b| a - b)?,
-            Op::Mul => bin_num(machine, index, session, |a, b| a * b)?,
-            Op::Div => bin_num(machine, index, session, |a, b| a / b)?,
-            Op::Rem => bin_num(machine, index, session, |a, b| a % b)?,
+            Op::ToNumeric | Op::Inc | Op::Dec => {
+                let raw = pop(machine, index)?;
+                let value = if scalar(session, raw) {
+                    let code = match op {
+                        Op::ToNumeric => 14,
+                        Op::Inc => 12,
+                        _ => 13,
+                    };
+                    delegate(machine, index, session, code, raw, Value::Undef)?
+                } else {
+                    let number = rooted_one(machine, index, raw, |machine| {
+                        number(machine, session, raw)
+                    })?;
+                    match op {
+                        Op::ToNumeric => Value::Num(number),
+                        Op::Inc => Value::Num(number + 1.0),
+                        _ => Value::Num(number - 1.0),
+                    }
+                };
+                machine.frames[index].stack.push(value);
+            }
+            Op::Sub => bin_num(machine, index, session, 1, |a, b| a - b)?,
+            Op::Mul => bin_num(machine, index, session, 2, |a, b| a * b)?,
+            Op::Div => bin_num(machine, index, session, 3, |a, b| a / b)?,
+            Op::Rem => bin_num(machine, index, session, 4, |a, b| a % b)?,
             Op::Neg => {
                 let raw = pop(machine, index)?;
-                let value = number(machine, session, raw)?;
-                machine.frames[index].stack.push(Value::Num(-value));
+                if scalar(session, raw) {
+                    let value = delegate(machine, index, session, 5, raw, Value::Undef)?;
+                    machine.frames[index].stack.push(value);
+                } else {
+                    let value = number(machine, session, raw)?;
+                    machine.frames[index].stack.push(Value::Num(-value));
+                }
             }
             Op::Not => {
                 let value = pop(machine, index)?;
@@ -449,14 +475,24 @@ fn drive(
             Op::Eq => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
-                let bit = strict_equal(&machine.heap, left, right);
+                let bit = if scalar(session, left) && scalar(session, right) {
+                    let value = delegate(machine, index, session, 11, left, right)?;
+                    matches!(value, Value::Bool(true))
+                } else {
+                    strict_equal(&machine.heap, left, right)
+                };
                 machine.frames[index].stack.push(Value::Bool(bit));
             }
             Op::Ne => {
                 let right = pop(machine, index)?;
                 let left = pop(machine, index)?;
-                let bit = !strict_equal(&machine.heap, left, right);
-                machine.frames[index].stack.push(Value::Bool(bit));
+                let bit = if scalar(session, left) && scalar(session, right) {
+                    let value = delegate(machine, index, session, 11, left, right)?;
+                    matches!(value, Value::Bool(true))
+                } else {
+                    strict_equal(&machine.heap, left, right)
+                };
+                machine.frames[index].stack.push(Value::Bool(!bit));
             }
             Op::Jump(target) => {
                 ip = target as usize;
@@ -682,6 +718,11 @@ fn loose_equal(
     mut left: Value,
     mut right: Value,
 ) -> Result<bool, Fail> {
+    if scalar(session, left) || scalar(session, right) {
+        let frame = machine.frames.len() - 1;
+        let value = delegate(machine, frame, session, 10, left, right)?;
+        return Ok(matches!(value, Value::Bool(true)));
+    }
     loop {
         if std::mem::discriminant(&left) == std::mem::discriminant(&right) {
             return Ok(strict_equal(&machine.heap, left, right));
@@ -805,7 +846,38 @@ fn converts(value: Value) -> bool {
     matches!(value, Value::Opaque(_) | Value::Fun(_) | Value::Closure(_))
 }
 
+/// A QuickJS BigInt or Symbol. Operators on one follow rules the number path
+/// does not, so QuickJS runs the whole operation.
+fn scalar(session: u32, value: Value) -> bool {
+    match value {
+        Value::Opaque(id) => unsafe { crate::opaque_is_scalar(session, id) },
+        _ => false,
+    }
+}
+
+fn delegate(
+    machine: &mut Machine,
+    index: usize,
+    session: u32,
+    op: i32,
+    left: Value,
+    right: Value,
+) -> Result<Value, Fail> {
+    let roots = [left, right];
+    let (value, effects) = rooted(machine, index, left, right, |_| unsafe {
+        crate::opaque_op(session, op, left, right, &roots)
+    })?;
+    if effects {
+        machine.budget.effects = true;
+    }
+    Ok(value)
+}
+
 fn add(machine: &mut Machine, session: u32, left: Value, right: Value) -> Result<Value, Fail> {
+    if scalar(session, left) || scalar(session, right) {
+        let frame = machine.frames.len() - 1;
+        return delegate(machine, frame, session, 0, left, right);
+    }
     if !converts(left) && !converts(right) {
         if matches!(left, Value::Str(_)) || matches!(right, Value::Str(_)) {
             let mut text = display(&machine.heap, left).map_err(|_| Fail::Unsupported)?;
@@ -925,10 +997,16 @@ fn bin_num(
     machine: &mut Machine,
     index: usize,
     session: u32,
+    code: i32,
     op: impl Fn(f64, f64) -> f64,
 ) -> Result<(), Fail> {
     let right_raw = pop(machine, index)?;
     let left_raw = pop(machine, index)?;
+    if scalar(session, left_raw) || scalar(session, right_raw) {
+        let value = delegate(machine, index, session, code, left_raw, right_raw)?;
+        machine.frames[index].stack.push(value);
+        return Ok(());
+    }
     let converted = rooted(machine, index, left_raw, right_raw, |machine| {
         let left = number(machine, session, left_raw)?;
         let right = number(machine, session, right_raw)?;
@@ -938,6 +1016,18 @@ fn bin_num(
         .stack
         .push(Value::Num(op(converted.0, converted.1)));
     Ok(())
+}
+
+fn rooted_one<T>(
+    machine: &mut Machine,
+    index: usize,
+    value: Value,
+    body: impl FnOnce(&mut Machine) -> Result<T, Fail>,
+) -> Result<T, Fail> {
+    machine.frames[index].stack.push(value);
+    let result = body(machine);
+    let _ = machine.frames[index].stack.pop();
+    result
 }
 
 fn rooted<T>(
@@ -959,6 +1049,17 @@ fn rel(machine: &mut Machine, index: usize, session: u32, op: RelOp) -> Result<(
     let right = pop(machine, index)?;
     let left = pop(machine, index)?;
     let frame = machine.frames.len() - 1;
+    if scalar(session, left) || scalar(session, right) {
+        let code = match op {
+            RelOp::Lt => 6,
+            RelOp::Gt => 7,
+            RelOp::Le => 8,
+            RelOp::Ge => 9,
+        };
+        let value = delegate(machine, frame, session, code, left, right)?;
+        machine.frames[index].stack.push(value);
+        return Ok(());
+    }
     let bit = if converts(left) || converts(right) {
         let compared = rooted(machine, frame, left, right, |machine| {
             let left_p = primitive(machine, session, left, 1)?;

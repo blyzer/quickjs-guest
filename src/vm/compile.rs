@@ -87,6 +87,11 @@ pub enum Op {
     InitSet(u16),
     /// Turn the value on the stack into a property-key string.
     ToKey,
+    /// `ToNumeric` of the top of the stack: a number, or a BigInt as is.
+    ToNumeric,
+    /// Add one to, or subtract one from, the top of the stack.
+    Inc,
+    Dec,
     /// Push the receiver of the running function, coerced as sloppy code does.
     This,
     Return,
@@ -496,10 +501,11 @@ impl<'a> Compiler<'a> {
                 }
                 self.emit_load(place);
                 if !pre {
+                    // The result is the old value converted, not the raw one.
+                    self.code.push(Op::ToNumeric);
                     self.code.push(Op::Dup);
                 }
-                self.emit_const(Value::Num(1.0));
-                self.code.push(if *inc { Op::Add } else { Op::Sub });
+                self.code.push(if *inc { Op::Inc } else { Op::Dec });
                 self.emit_store(place);
                 if !pre {
                     self.code.push(Op::Pop);

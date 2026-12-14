@@ -206,6 +206,9 @@ struct Session {
     tracked: Vec<(String, u64)>,
     /// Whether any program has run on QuickJS, so it may declare globals.
     qjs_ran: bool,
+    /// The QuickJS function that runs one operator on BigInt or Symbol
+    /// operands. Zero until first needed.
+    op_fn: u64,
 }
 
 struct Slots {
@@ -669,6 +672,88 @@ pub(crate) unsafe fn opaque_truthy(session_id: u32, id: u32) -> Result<bool, vm:
     match fg_to_bool((*session).ctx, held) {
         -1 => Err(capture_thrown(session, (*session).ctx)),
         bit => Ok(bit != 0),
+    }
+}
+
+/// Whether a value is a QuickJS BigInt or Symbol. Their operators differ from
+/// the number rules, so the machine hands the whole operation to QuickJS.
+pub(crate) unsafe fn opaque_is_scalar(session_id: u32, id: u32) -> bool {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return false;
+    }
+    let held = {
+        let table = &(*session).js_held;
+        table.get(id as usize).copied().unwrap_or(0)
+    };
+    held != 0 && fg_is_object(held) == 0
+}
+
+const OP_SOURCE: &std::ffi::CStr = c"(function (op, a, b) { switch (op) { \
+case 0: return a + b; case 1: return a - b; case 2: return a * b; \
+case 3: return a / b; case 4: return a % b; case 5: return -a; \
+case 6: return a < b; case 7: return a > b; case 8: return a <= b; \
+case 9: return a >= b; case 10: return a == b; case 11: return a === b; \
+case 12: return ++a; case 13: return --a; \
+case 14: return typeof a === 'bigint' ? a : +a; } })";
+
+/// Run one operator in QuickJS. `op` numbers: 0 `+`, 1 `-`, 2 `*`, 3 `/`,
+/// 4 `%`, 5 unary `-`, 6 `<`, 7 `>`, 8 `<=`, 9 `>=`, 10 `==`, 11 `===`.
+/// `effects` says an operand may run user code, which a replay would repeat.
+pub(crate) unsafe fn opaque_op(
+    session_id: u32,
+    op: i32,
+    left: vm::Value,
+    right: vm::Value,
+    roots: &[vm::Value],
+) -> Result<(vm::Value, bool), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    if (*session).op_fn == 0 {
+        let made = JS_Eval(
+            ctx,
+            OP_SOURCE.as_ptr(),
+            OP_SOURCE.to_bytes().len(),
+            c"operator".as_ptr(),
+            0,
+        );
+        if fg_is_exception(made) != 0 {
+            JS_FreeValue(ctx, made);
+            return Err(vm::Fail::Unsupported);
+        }
+        (*session).op_fn = made;
+    }
+    let runs_code = |value: vm::Value| match value {
+        vm::Value::Opaque(id) => !opaque_is_scalar(session_id, id),
+        vm::Value::Fun(_) | vm::Value::Closure(_) => true,
+        _ => false,
+    };
+    if matches!(left, vm::Value::Host(_)) || matches!(right, vm::Value::Host(_)) {
+        return Err(vm::Fail::Unsupported);
+    }
+    let effects = runs_code(left) || runs_code(right);
+    let mut args = [
+        fg_float64(ctx, op as f64),
+        value_to_js(session, "function", left, None),
+        value_to_js(session, "function", right, None),
+    ];
+    let func = (*session).op_fn;
+    let result = JS_Call(ctx, func, fg_undefined(), 3, args.as_mut_ptr());
+    for arg in args {
+        JS_FreeValue(ctx, arg);
+    }
+    if fg_is_exception(result) != 0 {
+        JS_FreeValue(ctx, result);
+        return Err(capture_thrown(session, ctx));
+    }
+    let converted = js_arg(session, result, roots);
+    JS_FreeValue(ctx, result);
+    match converted {
+        Ok(value) => Ok((value, effects)),
+        Err(()) => Err(vm::Fail::Error("out of memory".to_string())),
     }
 }
 
@@ -2344,6 +2429,7 @@ unsafe fn free_js(session: *mut Session) {
         (*session).to_primitive = 0;
     }
     for slot in [
+        &mut (*session).op_fn,
         &mut (*session).host_sync,
         &mut (*session).host_print,
         &mut (*session).host_call,
@@ -2420,6 +2506,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             mirrored: Vec::new(),
             tracked: Vec::new(),
             qjs_ran: false,
+            op_fn: 0,
         });
         let ptr = Box::into_raw(session);
         let id = insert_session(ptr);
