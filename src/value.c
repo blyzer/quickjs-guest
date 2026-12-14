@@ -159,3 +159,65 @@ int fg_set_sloppy(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
 int fg_define_data(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
     return JS_DefinePropertyValueStr(ctx, obj, name, val, JS_PROP_C_W_E);
 }
+
+static JSValue source_text(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+                           int magic, JSValueConst *data) {
+    (void)this_val; (void)argc; (void)argv; (void)magic;
+    return JS_DupValue(ctx, data[0]);
+}
+
+/* Gives a function made on the Rust machine the source text it was written
+ * with. An own, non-enumerable `toString`, so `String(fn)` and `fn.toString()`
+ * show it. `Function.prototype.toString.call(fn)` still shows native code. */
+void fg_define_source(JSContext *ctx, JSValue fun, const char *text, size_t len) {
+    JSValue str = JS_NewStringLen(ctx, text, len);
+    JSValue method;
+    if (JS_IsException(str)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    method = JS_NewCFunctionData(ctx, source_text, 0, 0, 1, &str);
+    JS_FreeValue(ctx, str);
+    if (JS_IsException(method)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    JS_DefinePropertyValueStr(ctx, fun, "toString", method, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+}
+
+int fg_is_symbol(JSValue v) { return JS_IsSymbol(v) ? 1 : 0; }
+
+/* A data property under a symbol key, as an object literal defines it. Takes `val`. */
+int fg_define_symbol(JSContext *ctx, JSValue obj, JSValue key, JSValue val) {
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    int ret;
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    ret = JS_DefinePropertyValue(ctx, obj, atom, val, JS_PROP_C_W_E);
+    JS_FreeAtom(ctx, atom);
+    return ret;
+}
+
+int fg_is_object(JSValue v) { return JS_IsObject(v) ? 1 : 0; }
+
+JSValue fg_to_object(JSContext *ctx, JSValue v) { return JS_ToObject(ctx, v); }
+
+/* An accessor defined as an object literal does: enumerable and configurable.
+ * A getter keeps an existing setter and the other way round. Takes `fn`. */
+int fg_define_accessor(JSContext *ctx, JSValue obj, const char *name, JSValue fn, int setter) {
+    JSAtom atom = JS_NewAtom(ctx, name);
+    int flags = JS_PROP_HAS_CONFIGURABLE | JS_PROP_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE |
+                JS_PROP_ENUMERABLE | (setter ? JS_PROP_HAS_SET : JS_PROP_HAS_GET);
+    int ret;
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, fn);
+        return -1;
+    }
+    ret = JS_DefineProperty(ctx, obj, atom, JS_UNDEFINED, setter ? JS_UNDEFINED : fn,
+                            setter ? fn : JS_UNDEFINED, flags);
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, fn);
+    return ret;
+}

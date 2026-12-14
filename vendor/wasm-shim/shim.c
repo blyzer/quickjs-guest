@@ -133,3 +133,14 @@ int __isatty(int fd) {
 // no `__towrite` shim either: `__fwritex` calls it to arm the write buffer of
 // the stack FILE that `snprintf` builds, so stubbing it corrupts every
 // number-to-string conversion quickjs performs.
+
+// Data symbols the wasi headers declare. No code reads through them: the stdio
+// shims above ignore their FILE argument and `clock_gettime` ignores its clock.
+// Older toolchains let `--gc-sections` drop the references, newer ones keep them.
+struct __clockid {
+    int unused;
+};
+const struct __clockid _CLOCK_REALTIME = {0};
+const struct __clockid _CLOCK_MONOTONIC = {1};
+FILE *const stdout = (FILE *)0;
+FILE *const stderr = (FILE *)0;

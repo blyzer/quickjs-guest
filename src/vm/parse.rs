@@ -1,7 +1,9 @@
-//! Parser for the statement subset. Methods, getters, and computed keys in
-//! object literals, plus the keywords in [`Parser::unsupported_word`], are
-//! `Unsupported`, so QuickJS handles them. Member access, calls, loose
-//! equality, and data-property object literals run here.
+//! Parser for the statement subset. The keywords in
+//! [`Parser::unsupported_word`] and every program that opens with a `"use
+//! strict"` directive are `Unsupported`, so QuickJS handles them. Member
+//! access, calls, loose equality, `this` inside functions, and object literals
+//! with data, shorthand, computed, method, getter and setter properties run
+//! here.
 
 use super::token::{LexFail, Lexer, Tok};
 use super::value::Kind;
@@ -35,6 +37,8 @@ pub enum Stmt {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        /// The declaration as written, for `toString()`.
+        source: String,
     },
     Return(Option<Expr>),
 }
@@ -72,7 +76,36 @@ pub enum Expr {
         value: Box<Expr>,
     },
     Void(Box<Expr>),
-    Object(Vec<(String, Expr)>),
+    This,
+    Object(Vec<Prop>),
+}
+
+#[derive(Clone)]
+pub enum PropKey {
+    Name(String),
+    Computed(Box<Expr>),
+}
+
+#[derive(Clone)]
+pub enum Prop {
+    Data(PropKey, Expr),
+    Method {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        source: String,
+    },
+    Get {
+        name: String,
+        body: Vec<Stmt>,
+        source: String,
+    },
+    Set {
+        name: String,
+        param: String,
+        body: Vec<Stmt>,
+        source: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +128,11 @@ pub enum Bin {
 }
 
 pub struct Parser<'a> {
+    text: &'a str,
     lex: Lexer<'a>,
+    /// Where `cur` began, and where the token before it ended.
+    start: usize,
+    prev_end: usize,
     cur: Tok,
     nl: bool,
 }
@@ -106,7 +143,21 @@ pub fn parse(text: &str) -> Result<Vec<Stmt>, Fail> {
     while !matches!(parser.cur, Tok::End) {
         stmts.push(parser.statement()?);
     }
+    no_strict_directive(&stmts)?;
     Ok(stmts)
+}
+
+/// A `"use strict"` directive changes assignment, `this` and more. The Rust
+/// machine is sloppy-only, so such a program belongs to QuickJS.
+fn no_strict_directive(body: &[Stmt]) -> Result<(), Fail> {
+    for stmt in body {
+        match stmt {
+            Stmt::Expr(Expr::Str(text)) if text == "use strict" => return Err(Fail::Unsupported),
+            Stmt::Expr(Expr::Str(_)) => {}
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Parser<'a> {
@@ -114,11 +165,21 @@ impl<'a> Parser<'a> {
         let mut lex = Lexer::new(text);
         let cur = lex.next(true).map_err(fail_lex)?;
         let nl = lex.newline_before();
-        Ok(Self { lex, cur, nl })
+        let start = lex.start();
+        Ok(Self {
+            text,
+            lex,
+            start,
+            prev_end: 0,
+            cur,
+            nl,
+        })
     }
 
     fn advance(&mut self, regex_ok: bool) -> Result<(), Fail> {
+        self.prev_end = self.lex.end();
         self.cur = self.lex.next(regex_ok).map_err(fail_lex)?;
+        self.start = self.lex.start();
         self.nl = self.lex.newline_before();
         Ok(())
     }
@@ -428,6 +489,11 @@ impl<'a> Parser<'a> {
                 self.advance(false)?;
                 Expr::Undef
             }
+            Tok::Ident(name) if name == "this" => {
+                self.advance(false)?;
+                Expr::This
+            }
+            Tok::Ident(name) if reserved(&name) => return Err(Fail::Unsupported),
             Tok::Ident(name) => {
                 self.advance(false)?;
                 Expr::Ident(name)
@@ -453,18 +519,7 @@ impl<'a> Parser<'a> {
         let mut props = Vec::new();
         if !matches!(self.cur, Tok::RBrace) {
             loop {
-                let key = match self.cur.clone() {
-                    Tok::Ident(name) => name,
-                    Tok::Str(text) => text,
-                    _ => return Err(Fail::Unsupported),
-                };
-                self.advance(true)?;
-                if !matches!(self.cur, Tok::Colon) {
-                    return Err(Fail::Unsupported);
-                }
-                self.advance(true)?;
-                let value = self.expr()?;
-                props.push((key, value));
+                props.push(self.property()?);
                 if matches!(self.cur, Tok::Comma) {
                     self.advance(true)?;
                     if matches!(self.cur, Tok::RBrace) {
@@ -480,6 +535,144 @@ impl<'a> Parser<'a> {
         }
         self.advance(false)?;
         Ok(Expr::Object(props))
+    }
+
+    /// One property of an object literal. `get` and `set` are ordinary names
+    /// unless a key follows them.
+    fn property(&mut self) -> Result<Prop, Fail> {
+        let from = self.start;
+        let accessor = if self.kw("get") {
+            Some(false)
+        } else if self.kw("set") {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(setter) = accessor {
+            let word = match &self.cur {
+                Tok::Ident(name) => name.clone(),
+                _ => return Err(Fail::Unsupported),
+            };
+            self.advance(true)?;
+            if matches!(
+                self.cur,
+                Tok::Colon | Tok::LParen | Tok::Comma | Tok::RBrace
+            ) {
+                return self.property_tail(PropKey::Name(word), true, from);
+            }
+            let name = match self.property_key()? {
+                (PropKey::Name(name), _) => name,
+                // A computed accessor would need a name chosen at run time.
+                (PropKey::Computed(_), _) => return Err(Fail::Unsupported),
+            };
+            let (params, body) = self.function_rest()?;
+            if name == "__proto__" {
+                return Err(Fail::Unsupported);
+            }
+            if setter {
+                let [param] = params.as_slice() else {
+                    return Err(Fail::Unsupported);
+                };
+                return Ok(Prop::Set {
+                    name,
+                    param: param.clone(),
+                    body,
+                    source: self.slice_from(from),
+                });
+            }
+            if !params.is_empty() {
+                return Err(Fail::Unsupported);
+            }
+            return Ok(Prop::Get {
+                name,
+                body,
+                source: self.slice_from(from),
+            });
+        }
+        let (key, plain) = self.property_key()?;
+        self.property_tail(key, plain, from)
+    }
+
+    /// What follows a key: a value, a method body, or a shorthand name.
+    fn property_tail(&mut self, key: PropKey, ident: bool, from: usize) -> Result<Prop, Fail> {
+        if matches!(self.cur, Tok::Colon) {
+            self.advance(true)?;
+            let value = self.expr()?;
+            if matches!(&key, PropKey::Name(name) if name == "__proto__") {
+                return Err(Fail::Unsupported);
+            }
+            return Ok(Prop::Data(key, value));
+        }
+        if matches!(self.cur, Tok::LParen) {
+            let PropKey::Name(name) = key else {
+                // A computed method would need a name chosen at run time.
+                return Err(Fail::Unsupported);
+            };
+            if name == "__proto__" {
+                return Err(Fail::Unsupported);
+            }
+            let (params, body) = self.function_rest()?;
+            // Method parameters must be unique even in sloppy code. QuickJS
+            // reports the SyntaxError, so leave the program to it.
+            for (at, param) in params.iter().enumerate() {
+                if params[..at].contains(param) {
+                    return Err(Fail::Unsupported);
+                }
+            }
+            return Ok(Prop::Method {
+                name,
+                params,
+                body,
+                source: self.slice_from(from),
+            });
+        }
+        if matches!(self.cur, Tok::Comma | Tok::RBrace) {
+            let PropKey::Name(name) = key else {
+                return Err(Fail::Unsupported);
+            };
+            if !ident || reserved(&name) || name == "__proto__" {
+                return Err(Fail::Unsupported);
+            }
+            let value = if name == "undefined" {
+                Expr::Undef
+            } else {
+                Expr::Ident(name.clone())
+            };
+            return Ok(Prop::Data(PropKey::Name(name), value));
+        }
+        Err(Fail::Unsupported)
+    }
+
+    /// The key and whether it was written as a plain identifier.
+    fn property_key(&mut self) -> Result<(PropKey, bool), Fail> {
+        match self.cur.clone() {
+            Tok::Ident(name) => {
+                self.advance(false)?;
+                Ok((PropKey::Name(name), true))
+            }
+            Tok::Str(text) => {
+                self.advance(false)?;
+                Ok((PropKey::Name(text), false))
+            }
+            Tok::Num(number) => {
+                // Only a small non-negative integer has one obvious spelling.
+                if number.fract() != 0.0 || !(0.0..1e15).contains(&number) {
+                    return Err(Fail::Unsupported);
+                }
+                self.advance(false)?;
+                Ok((PropKey::Name(format!("{}", number as u64)), false))
+            }
+            Tok::LBracket => {
+                self.advance(true)?;
+                let expr = self.expr()?;
+                if !matches!(self.cur, Tok::RBracket) {
+                    return Err(Fail::Unsupported);
+                }
+                self.advance(false)?;
+                Ok((PropKey::Computed(Box::new(expr)), false))
+            }
+            _ => Err(Fail::Unsupported),
+        }
     }
 
     fn postfix(&mut self, mut expr: Expr) -> Result<Expr, Fail> {
@@ -540,12 +733,33 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// The source from `from` to the end of the last token consumed.
+    fn slice_from(&self, from: usize) -> String {
+        self.text[from..self.prev_end].to_string()
+    }
+
     fn function_decl(&mut self) -> Result<Stmt, Fail> {
+        let from = self.start;
         self.advance(false)?;
         let Tok::Ident(name) = self.cur.clone() else {
             return Err(Fail::Unsupported);
         };
+        if reserved(&name) {
+            return Err(Fail::Unsupported);
+        }
         self.advance(false)?;
+        let (params, body) = self.function_rest()?;
+        let source = self.slice_from(from);
+        Ok(Stmt::Function {
+            name,
+            params,
+            body,
+            source,
+        })
+    }
+
+    /// `(params) { body }` after a function name or a method key.
+    fn function_rest(&mut self) -> Result<(Vec<String>, Vec<Stmt>), Fail> {
         self.expect_tok(&Tok::LParen, false)?;
         let mut params = Vec::new();
         if !matches!(self.cur, Tok::RParen) {
@@ -553,6 +767,9 @@ impl<'a> Parser<'a> {
                 let Tok::Ident(param) = self.cur.clone() else {
                     return Err(Fail::Unsupported);
                 };
+                if reserved(&param) {
+                    return Err(Fail::Unsupported);
+                }
                 params.push(param);
                 self.advance(false)?;
                 if matches!(self.cur, Tok::Comma) {
@@ -566,7 +783,8 @@ impl<'a> Parser<'a> {
         let Stmt::Block(body) = self.block()? else {
             return Err(Fail::Unsupported);
         };
-        Ok(Stmt::Function { name, params, body })
+        no_strict_directive(&body)?;
+        Ok((params, body))
     }
 
     fn return_stmt(&mut self) -> Result<Stmt, Fail> {
@@ -638,7 +856,7 @@ impl<'a> Parser<'a> {
             Tok::Ident(name)
                 if matches!(
                     name.as_str(),
-                    "new" | "class" | "this" | "typeof" | "delete"
+                    "new" | "class" | "typeof" | "delete"
                         | "in" | "instanceof" | "switch" | "break" | "continue" | "try" | "throw"
                         | "import" | "export" | "with" | "debugger" | "yield" | "await"
                 )
@@ -664,4 +882,49 @@ fn update_target(expr: Expr, prefix: bool) -> Result<String, Fail> {
         }
         _ => Err(Fail::Unsupported),
     }
+}
+
+/// Words that cannot be a binding or shorthand name.
+fn reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "true"
+            | "false"
+            | "null"
+            | "this"
+            | "new"
+            | "class"
+            | "typeof"
+            | "delete"
+            | "in"
+            | "instanceof"
+            | "switch"
+            | "break"
+            | "continue"
+            | "try"
+            | "throw"
+            | "import"
+            | "export"
+            | "with"
+            | "debugger"
+            | "yield"
+            | "await"
+            | "var"
+            | "const"
+            | "function"
+            | "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "do"
+            | "case"
+            | "catch"
+            | "default"
+            | "enum"
+            | "extends"
+            | "finally"
+            | "super"
+            | "void"
+    )
 }

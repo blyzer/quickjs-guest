@@ -246,6 +246,7 @@ impl Machine {
             roots.push(binding.value);
         }
         for frame in &self.frames {
+            roots.push(frame.this);
             roots.extend_from_slice(&frame.stack);
             for binding in &frame.bindings {
                 roots.push(binding.value);
@@ -267,6 +268,9 @@ impl Machine {
     pub fn frame_opaque_ids(&self) -> Vec<u32> {
         let mut ids = Vec::new();
         for frame in &self.frames {
+            if let Value::Opaque(id) = frame.this {
+                ids.push(id);
+            }
             for value in &frame.stack {
                 if let Value::Opaque(id) = value {
                     ids.push(*id);
@@ -312,14 +316,27 @@ impl Machine {
             .map(|func| func.name.as_str())
     }
 
+    pub fn function_source(&self, id: u16) -> Option<&str> {
+        self.functions
+            .get(id as usize)
+            .map(|func| func.source.as_str())
+            .filter(|text| !text.is_empty())
+    }
+
     pub fn function_len(&self, id: u16) -> Option<i32> {
         self.functions
             .get(id as usize)
             .map(|func| func.param_count as i32)
     }
 
-    pub fn call_fun(&mut self, session: u32, id: u16, args: &[Value]) -> Result<Value, Fail> {
-        interp::call(self, session, id, args)
+    pub fn call_fun(
+        &mut self,
+        session: u32,
+        id: u16,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Fail> {
+        interp::call(self, session, id, this, args)
     }
 
     fn set_binding(&mut self, name: &str, value: Value, opaque: bool) {

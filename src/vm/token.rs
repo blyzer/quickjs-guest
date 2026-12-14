@@ -17,6 +17,8 @@ pub enum Tok {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Plus,
     Minus,
     Star,
@@ -52,6 +54,7 @@ pub enum LexFail {
 pub struct Lexer<'a> {
     text: &'a str,
     at: usize,
+    start: usize,
     newline: bool,
 }
 
@@ -60,8 +63,19 @@ impl<'a> Lexer<'a> {
         Self {
             text,
             at: 0,
+            start: 0,
             newline: false,
         }
+    }
+
+    /// Where the last token began, after any whitespace before it.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// Where the last token ended.
+    pub fn end(&self) -> usize {
+        self.at
     }
 
     pub fn newline_before(&self) -> bool {
@@ -70,6 +84,7 @@ impl<'a> Lexer<'a> {
 
     pub fn next(&mut self, regex_ok: bool) -> Result<Tok, LexFail> {
         self.skip()?;
+        self.start = self.at;
         let Some(ch) = self.peek_char() else {
             return Ok(Tok::End);
         };
@@ -96,6 +111,8 @@ impl<'a> Lexer<'a> {
             ')' => Tok::RParen,
             '{' => Tok::LBrace,
             '}' => Tok::RBrace,
+            '[' => Tok::LBracket,
+            ']' => Tok::RBracket,
             '.' => Tok::Dot,
             '+' => self.compound('+', Tok::PlusPlus, Tok::PlusEq, Tok::Plus)?,
             '-' => self.compound('-', Tok::MinusMinus, Tok::MinusEq, Tok::Minus)?,
