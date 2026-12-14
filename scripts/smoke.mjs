@@ -809,6 +809,39 @@ const afterDeep = finish("1 + 1", wasm.qg_eval);
 if (afterDeep.status !== 1 || afterDeep.body !== "2") {
   throw new Error(`session after deep programs ${afterDeep.status} ${afterDeep.body}`);
 }
+// Negative zero prints as 0, in a result and in a string, as in JavaScript. Its
+// sign is kept for the arithmetic that can see it.
+for (const [code, want] of [
+  ["-0", "0"],
+  ["0 * -1", "0"],
+  ["-1 % 1", "0"],
+  ["'' + (0 * -1)", '"0"'],
+  ["'x' + -0 + 'y'", '"x0y"'],
+  ["1 / (0 * -1) < 0", "true"],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== 1) {
+    throw new Error(`negative zero ${code}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}, want ${want}`);
+  }
+}
+// Strings the machine frees are really freed, and their slots are reused: a
+// string grown in a loop used to keep every length it passed through, and each
+// allocation swept every slot ever made.
+const bigChain = `'${"a".repeat(200)}'` + `+'${"a".repeat(200)}'`.repeat(1000);
+for (const [code, want] of [
+  ["var gs = ''; var gi = 0; while (gi < 20000) { gs = gs + 'abcdefghij'; gi = gi + 1; } gs.length", "200000"],
+  ["var ms = ''; var mi = 0; while (mi < 200000) { ms = 'x' + mi; mi = mi + 1; } ms", '"x199999"'],
+  [`(${bigChain}).length`, "200200"],
+]) {
+  const t0 = Date.now();
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== 1) {
+    throw new Error(`string heap ${code.slice(0, 30)}: ${got.status} ${got.body.slice(0, 30)} engine ${wasm.qg_last_engine(id)}, want ${want}`);
+  }
+  if (Date.now() - t0 > 20000) {
+    throw new Error(`string heap ${code.slice(0, 30)} took ${Date.now() - t0} ms`);
+  }
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

@@ -68,11 +68,25 @@ struct Slot {
     text: String,
 }
 
+/// Allocations, or bytes of text, a collection may wait for before it runs.
+/// Each grows with what survived the last one, so a collection costs the same
+/// per allocation however many strings are alive.
+const GC_MIN_COUNT: usize = 1024;
+const GC_MIN_BYTES: usize = 1 << 20;
+
 pub struct Heap {
     slots: Vec<Slot>,
+    /// Dead slots, ready for the next string.
+    free: Vec<u32>,
     bytes: usize,
     limit: usize,
     pub swept: u32,
+    /// Strings and bytes made since the last collection, and how many of each
+    /// bring the next one.
+    fresh: usize,
+    fresh_bytes: usize,
+    next_count: usize,
+    next_bytes: usize,
 }
 
 /// One live activation. The collector traces every frame, not only the callee.
@@ -98,24 +112,41 @@ impl Heap {
     pub fn new(limit: usize) -> Self {
         Self {
             slots: Vec::new(),
+            free: Vec::new(),
             bytes: 0,
             limit,
             swept: 0,
+            fresh: 0,
+            fresh_bytes: 0,
+            next_count: GC_MIN_COUNT,
+            next_bytes: GC_MIN_BYTES,
         }
     }
 
     pub fn alloc(&mut self, text: String, roots: &[Value]) -> Result<Value, ()> {
-        self.gc(roots);
         let extra = text.len();
+        if self.fresh >= self.next_count
+            || self.fresh_bytes.saturating_add(extra) >= self.next_bytes
+            || self.over(extra)
+        {
+            self.gc(roots);
+        }
         if self.over(extra) {
             return Err(());
         }
         self.bytes += extra;
-        self.slots.push(Slot {
+        self.fresh += 1;
+        self.fresh_bytes += extra;
+        let slot = Slot {
             live: true,
             marked: false,
             text,
-        });
+        };
+        if let Some(id) = self.free.pop() {
+            self.slots[id as usize] = slot;
+            return Ok(Value::Str(id));
+        }
+        self.slots.push(slot);
         Ok(Value::Str((self.slots.len() - 1) as u32))
     }
 
@@ -130,14 +161,21 @@ impl Heap {
         for value in roots {
             self.mark(*value);
         }
-        for slot in &mut self.slots {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
             if slot.live && !slot.marked {
                 self.bytes = self.bytes.saturating_sub(slot.text.len());
-                slot.text.clear();
+                // `clear` would keep the buffer, and a loop that grows a string
+                // would hold every length it passed through.
+                slot.text = String::new();
                 slot.live = false;
                 self.swept += 1;
+                self.free.push(index as u32);
             }
         }
+        self.fresh = 0;
+        self.fresh_bytes = 0;
+        self.next_count = GC_MIN_COUNT.max(self.slots.len() - self.free.len());
+        self.next_bytes = GC_MIN_BYTES.max(self.bytes);
     }
 
     fn mark(&mut self, value: Value) {
@@ -216,13 +254,6 @@ fn json_number(number: f64) -> JsonNumber {
     if !number.is_finite() {
         return JsonNumber::Null;
     }
-    if number == 0.0 {
-        return JsonNumber::Text(if number.is_sign_negative() {
-            b"-0".to_vec()
-        } else {
-            b"0".to_vec()
-        });
-    }
     match format_finite(number) {
         Ok(bytes) => JsonNumber::Text(bytes),
         Err(()) => JsonNumber::Unsupported,
@@ -230,6 +261,10 @@ fn json_number(number: f64) -> JsonNumber {
 }
 
 fn format_finite(number: f64) -> Result<Vec<u8>, ()> {
+    // `String(-0)` and `JSON.stringify(-0)` are both "0"; Rust prints "-0".
+    if number == 0.0 {
+        return Ok(b"0".to_vec());
+    }
     let text = format!("{number}");
     if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
         return Err(());
