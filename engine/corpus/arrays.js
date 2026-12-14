@@ -149,3 +149,69 @@ var o = {length: '2', 0: 'a', 1: 'b', 2: 'c'}; var p = {length: -5}; var q = {le
 var r = []; r.push([3,1,2].sort(undefined).join()); r.push([3,1,2].sort(function() { return 0 }).join()); r.push([3,1,2].sort(function(a, b) { return b - a }).join()); r.push(['b', undefined, 'a'].sort().join()); r.push([5,25,100,1].sort().join()); r.push([,'b',,'a'].sort().length); r.join('|')
 //// array growth patterns
 var a = []; var i = 0; while (i < 5000) { a.push(i); i++; } var s = 0; for (i = 0; i < a.length; i++) s += a[i]; a.length = 10; a.length = 20; [s, a.length, a[10], 15 in a, a.join().length]
+//// freeze then sort throws
+var a = Object.freeze([3,1,2]); var r; try { a.sort(); r = 'no' } catch (e) { r = e.name } [r, a.join()]
+//// frozen push pop shift
+var a = Object.freeze([1,2]); var r = []; ['push','pop','shift','unshift','reverse','fill','splice'].forEach(function(m) { try { a[m](1); r.push('no') } catch (e) { r.push(e.name) } }); r.join()
+//// sealed length assign
+var a = Object.seal([1,2,3]); a.length = 1; var b = Object.seal([1,2,3]); var r; try { 'use strict'; b.pop(); r = 'no' } catch (e) { r = e.name } [a.length, a.join(), r, b.length]
+//// getter index + slice map
+var a = [1,2,3]; Object.defineProperty(a, 1, {get: function() { return 'G' }, enumerable: true}); [a.slice().join(), a.map(function(x) { return x + '!' }).join(), a.concat().join()]
+//// setter-only index read
+var a = [1,2]; Object.defineProperty(a, 0, {set: function(v) {}, configurable: true}); [a[0], a.join(), a.indexOf(undefined), a.includes(undefined)]
+//// delete nonconfigurable in array
+var a = [1,2,3]; Object.defineProperty(a, 2, {value: 3, configurable: false}); var r = delete a[2]; var s = delete a[1]; [r, s, a.length, a.join(), 1 in a]
+//// pop nonconfigurable last
+var a = [1,2,3]; Object.defineProperty(a, 2, {value: 3, configurable: false}); var r; try { a.pop(); r = 'no' } catch (e) { r = e.name } [r, a.length]
+//// shorten with nonconfigurable middle sparse
+var a = []; a[10] = 'x'; a[50000] = 'y'; Object.defineProperty(a, 20000, {value: 'k', configurable: false}); a.length = 0; [a.length, a[20000], a[50000], 10 in a]
+//// length to uint32 edge
+var a = []; var r = []; [4294967295, 4294967296, -1, 1.5, '3', NaN, null].forEach(function(n) { try { a.length = n; r.push(a.length) } catch (e) { r.push(e.name) } }); r.join()
+//// array index string keys
+var a = []; a['5'] = 1; a['05'] = 2; a['4294967295'] = 3; a['4294967294'] = 4; [a.length, Object.keys(a).join()]
+//// large index property then length
+var a = []; a[4294967294] = 'last'; var r = []; r.push(a.length); a[4294967295] = 'no'; r.push(a.length); r.push(Object.keys(a).join()); r.join()
+//// concat spreads sparse and holes
+var a = [1,,3]; var b = [].concat(a, [,5]); [b.length, 1 in b, 3 in b, b.join()]
+//// reduce on sparse skipping
+var a = []; a[3] = 3; a[7] = 7; var seen = []; a.reduce(function(s, x) { seen.push(x); return s }, 0); [seen.join(), a.length]
+//// map preserves holes
+var a = [1,,3]; var m = a.map(function(x) { return x * 2 }); [m.length, 1 in m, m.join()]
+//// filter forEach delete in callback
+var a = [1,2,3,4]; var out = []; a.forEach(function(x, i) { out.push(x); if (i === 0) delete a[1]; if (i === 1) a.length = 3; }); out.join()
+//// indexOf proto elements
+var p = [10,20,30]; var a = Object.create(Array.prototype); a.length = 3; Array.prototype[1] = 'protoval'; var r = [a.indexOf('protoval'), a.join()]; delete Array.prototype[1]; r
+//// array subclass-ish via setPrototypeOf
+var o = Object.setPrototypeOf({length: 2, 0: 'a', 1: 'b'}, Array.prototype); [o.join('-'), o.map(function(x) { return x + x }).join(), Array.isArray(o), o.concat([1]).length]
+//// Object.entries values keys on sparse
+var a = [1]; a[5] = 'f'; a.k = 'v'; [Object.keys(a).join(), Object.values(a).join(), Object.entries(a).length, Object.getOwnPropertyNames(a).join()]
+//// for-in over sparse
+var a = [1]; a[3] = 'x'; a[100000] = 'y'; a.n = 1; var ks = []; for (var k in a) ks.push(k); ks.join()
+//// JSON-ish render of sparse
+var a = []; a[3] = 1; a
+//// fill big sparse
+var a = new Array(10000); a.fill(7, 9998); [a.length, a[9998], a[9999], a[0], 5000 in a]
+//// sort stability w/ undefined and holes mix
+var a = [,'b',undefined,'a',,'c']; a.sort(); [a.length, a.join('|'), 0 in a, 2 in a, 3 in a, 4 in a]
+//// reverse with accessor
+var log = []; var a = [1,2,3]; Object.defineProperty(a, 0, {get: function() { log.push('g0'); return 'A' }, set: function(v) { log.push('s0:' + v) }, configurable: true}); a.reverse(); [log.join(), a[2]]
+//// copyWithin overlap holes
+var a = [1,,3,,5]; a.copyWithin(1, 0); [a.join(), 2 in a, 4 in a]
+//// array literal with trailing holes and length
+var a = [,]; var b = [1,,]; var c = [,,]; [a.length, b.length, c.length, 0 in c]
+//// toSorted/toReversed on sparse yield dense
+var a = [3,,1]; var s = a.toSorted(); var r = a.toReversed(); [s.length, 2 in s, s.join(), r.length, 1 in r, r.join()]
+//// with RangeError and conversions
+var a = [1,2,3]; var r = []; [3, -4, 1.5, '1', NaN].forEach(function(i) { try { r.push(a.with(i, 'x').join()) } catch (e) { r.push(e.name) } }); r.join('|')
+//// Array.from edge
+var r = []; r.push(Array.from({length: 2.5}).length); r.push(Array.from({length: -1}).length); r.push(Array.from([1,,3]).length); r.push(1 in Array.from([1,,3])); try { Array.from(null) } catch (e) { r.push(e.name) } r.join()
+//// ctor forms
+var r = []; r.push(new Array('3').length); r.push(Array(2, 3).length); r.push(new Array(0).length); try { new Array(1.5) } catch (e) { r.push(e.name) } try { Array(-1) } catch (e) { r.push(e.name) } r.push(Array.length, Array.name, Array.prototype.constructor === Array); r.join()
+//// deep flat
+var a = [1]; var i = 0; while (i < 90) { a = [a, 2]; i = i + 1; } a.flat(Infinity).length
+//// big sort
+var a = []; var i = 0; while (i < 20000) { a[i] = (i * 7919) % 20011; i = i + 1; } a.sort(function(x, y) { return x - y }); [a[0], a[19999], a.length]
+//// big join/concat/slice
+var a = []; var i = 0; while (i < 30000) { a[i] = i; i = i + 1; } [a.join().length, a.concat(a).length, a.slice(100, 29000).length, a.indexOf(29999), a.map(function(x) { return x }).length]
+//// nested callbacks depth
+function d(n) { return n === 0 ? 0 : [n].map(function(x) { return d(x - 1) })[0] + 1 } var r; try { r = d(60) } catch (e) { r = e.name } r
