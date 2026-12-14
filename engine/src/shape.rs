@@ -15,6 +15,8 @@ impl PropFlags {
     pub const WRITABLE: u8 = 1;
     pub const ENUMERABLE: u8 = 2;
     pub const CONFIGURABLE: u8 = 4;
+    /// The slot holds an `Accessor` object, not a value.
+    pub const ACCESSOR: u8 = 8;
     /// Ordinary data property: all three set.
     pub const DEFAULT: PropFlags = PropFlags(7);
     /// Non-writable, non-enumerable, non-configurable (built-in constants).
@@ -28,6 +30,9 @@ impl PropFlags {
     }
     pub fn configurable(self) -> bool {
         self.0 & Self::CONFIGURABLE != 0
+    }
+    pub fn accessor(self) -> bool {
+        self.0 & Self::ACCESSOR != 0
     }
 }
 

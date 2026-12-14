@@ -13,6 +13,9 @@ pub enum Value {
     Number(f64),
     String(Handle<Str>),
     Object(Handle<Obj>),
+    /// Internal, never visible to a script: an uninitialized binding (the
+    /// temporal dead zone) or an array hole.
+    Empty,
 }
 
 pub const STR_BASE: u64 = 24;
@@ -43,21 +46,67 @@ impl Str {
     }
 }
 
+/// What an object is, beyond its properties. Everything here is plain data in
+/// the heap, so a snapshot of the heap is a snapshot of the program.
+pub enum Class {
+    Ordinary,
+    /// Dense elements; `Value::Empty` marks a hole.
+    Array {
+        elems: Vec<Value>,
+    },
+    /// A closure: an index into the interpreter's code table, and its captured scope.
+    Function {
+        code: u32,
+        env: Option<Handle<Obj>>,
+    },
+    /// A built-in function, by its index in the interpreter's native table.
+    Native(u32),
+    /// A scope of captured variables.
+    Env {
+        parent: Option<Handle<Obj>>,
+        vars: Vec<Value>,
+    },
+    /// The getter and setter of an accessor property (the value of its slot).
+    Accessor {
+        get: Option<Handle<Obj>>,
+        set: Option<Handle<Obj>>,
+    },
+    Error,
+    /// A Boolean, Number or String wrapper object.
+    Primitive(Value),
+}
+
 pub struct Obj {
     pub shape: Handle<Shape>,
     pub slots: Vec<Value>,
     pub proto: Option<Handle<Obj>>,
     pub extensible: bool,
+    pub class: Class,
+}
+
+impl Class {
+    /// Heap bytes of the payload, in the cost model.
+    pub fn extra_size(&self) -> u64 {
+        match self {
+            Class::Array { elems } => SLOT_BYTES * elems.len() as u64,
+            Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
+            _ => 0,
+        }
+    }
 }
 
 impl Obj {
     pub fn size(&self) -> u64 {
-        OBJ_BASE + SLOT_BYTES * self.slots.len() as u64
+        OBJ_BASE + SLOT_BYTES * self.slots.len() as u64 + self.class.extra_size()
     }
 }
 
 impl Value {
     pub fn is_undefined(&self) -> bool {
         matches!(self, Value::Undefined)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Value::Empty)
     }
 }

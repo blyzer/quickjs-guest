@@ -13,7 +13,7 @@ use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
-    Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    Class, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -49,6 +49,9 @@ enum Edge {
     Obj(Handle<Obj>),
     Shape(Handle<Shape>),
 }
+
+/// The getter and setter of an accessor property.
+pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
 
 pub struct Heap {
     pub budget: Budget,
@@ -270,17 +273,158 @@ impl Heap {
     // ---- objects -------------------------------------------------------
 
     pub fn new_object(&mut self, proto: Option<Handle<Obj>>) -> Result<Handle<Obj>, Trap> {
-        self.alloc_charge(OBJ_BASE)?;
+        self.new_object_of(proto, Class::Ordinary)
+    }
+
+    /// A new object with a class payload. The payload's own bytes are charged too.
+    pub fn new_object_of(&mut self, proto: Option<Handle<Obj>>, class: Class) -> Result<Handle<Obj>, Trap> {
+        self.alloc_charge(OBJ_BASE + class.extra_size())?;
         Ok(self.objs.alloc(Obj {
             shape: self.empty_shape,
             slots: Vec::new(),
             proto,
             extensible: true,
+            class,
         }))
     }
 
     fn obj(&self, h: Handle<Obj>) -> &Obj {
         self.objs.get(h).unwrap_or_else(|| panic!("stale object handle {h:?}"))
+    }
+
+    pub fn class(&self, h: Handle<Obj>) -> &Class {
+        &self.obj(h).class
+    }
+
+    fn obj_mut(&mut self, h: Handle<Obj>) -> &mut Obj {
+        self.objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"))
+    }
+
+    pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
+        self.obj_mut(h).proto = proto;
+    }
+
+    pub fn set_extensible(&mut self, h: Handle<Obj>, on: bool) {
+        self.obj_mut(h).extensible = on;
+    }
+
+    // ---- environments ----------------------------------------------------
+
+    /// A scope of `n` captured variables, all uninitialized.
+    pub fn new_env(&mut self, parent: Option<Handle<Obj>>, n: usize) -> Result<Handle<Obj>, Trap> {
+        self.new_object_of(
+            None,
+            Class::Env {
+                parent,
+                vars: vec![Value::Empty; n],
+            },
+        )
+    }
+
+    pub fn env_parent(&self, h: Handle<Obj>) -> Option<Handle<Obj>> {
+        match &self.obj(h).class {
+            Class::Env { parent, .. } => *parent,
+            _ => panic!("not an environment"),
+        }
+    }
+
+    pub fn env_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Env { vars, .. } => vars[i],
+            _ => panic!("not an environment"),
+        }
+    }
+
+    pub fn env_set(&mut self, h: Handle<Obj>, i: usize, v: Value) {
+        match &mut self.obj_mut(h).class {
+            Class::Env { vars, .. } => vars[i] = v,
+            _ => panic!("not an environment"),
+        }
+    }
+
+    /// A copy of a scope (a `for (let ...)` loop gets a fresh one per iteration).
+    pub fn clone_env(&mut self, h: Handle<Obj>) -> Result<Handle<Obj>, Trap> {
+        let (parent, vars) = match &self.obj(h).class {
+            Class::Env { parent, vars } => (*parent, vars.clone()),
+            _ => panic!("not an environment"),
+        };
+        self.budget.charge(Budget::copy_fuel(vars.len() as u64))?;
+        self.new_object_of(None, Class::Env { parent, vars })
+    }
+
+    // ---- arrays -----------------------------------------------------------
+
+    pub fn array_len(&self, h: Handle<Obj>) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems } => elems.len(),
+            _ => panic!("not an array"),
+        }
+    }
+
+    pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Array { elems } => elems.get(i).copied().unwrap_or(Value::Empty),
+            _ => panic!("not an array"),
+        }
+    }
+
+    /// Resize to `n` elements (new ones are holes), charging the difference.
+    pub fn array_resize(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
+        let old = self.array_len(h);
+        if n > old {
+            let bytes = SLOT_BYTES * (n - old) as u64;
+            self.budget.charge(Budget::copy_fuel((n - old) as u64))?;
+            self.alloc_charge(bytes)?;
+        }
+        if let Class::Array { elems } = &mut self.obj_mut(h).class {
+            elems.resize(n, Value::Empty);
+        }
+        if n < old {
+            self.budget.release(SLOT_BYTES * (old - n) as u64);
+        }
+        Ok(())
+    }
+
+    pub fn array_set(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<(), Trap> {
+        if i >= self.array_len(h) {
+            self.array_resize(h, i + 1)?;
+        }
+        if let Class::Array { elems } = &mut self.obj_mut(h).class {
+            elems[i] = v;
+        }
+        Ok(())
+    }
+
+    // ---- accessors --------------------------------------------------------
+
+    /// Define (or replace) an accessor property.
+    pub fn define_accessor(
+        &mut self,
+        h: Handle<Obj>,
+        a: Atom,
+        get: Option<Handle<Obj>>,
+        set: Option<Handle<Obj>>,
+        flags: PropFlags,
+    ) -> Result<(), Trap> {
+        let pair = self.new_object_of(None, Class::Accessor { get, set })?;
+        self.define(h, a, Value::Object(pair), PropFlags(flags.0 | PropFlags::ACCESSOR))
+    }
+
+    /// The getter and setter of an own accessor property.
+    pub fn accessor_of(&self, h: Handle<Obj>, a: Atom) -> Option<AccessorPair> {
+        let (v, flags) = self.get_own(h, a)?;
+        if !flags.accessor() {
+            return None;
+        }
+        match v {
+            Value::Object(p) => match &self.obj(p).class {
+                Class::Accessor { get, set } => Some((*get, *set)),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn proto_of(&self, h: Handle<Obj>) -> Option<Handle<Obj>> {
@@ -553,6 +697,20 @@ impl Heap {
                             for v in &o.slots {
                                 push(&mut work, v);
                             }
+                            match &o.class {
+                                Class::Ordinary | Class::Native(_) | Class::Error => {}
+                                Class::Array { elems } => elems.iter().for_each(|v| push(&mut work, v)),
+                                Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
+                                Class::Env { parent, vars } => {
+                                    work.extend(parent.map(Edge::Obj));
+                                    vars.iter().for_each(|v| push(&mut work, v));
+                                }
+                                Class::Accessor { get, set } => {
+                                    work.extend(get.map(Edge::Obj));
+                                    work.extend(set.map(Edge::Obj));
+                                }
+                                Class::Primitive(v) => push(&mut work, v),
+                            }
                         }
                     }
                 }
@@ -640,6 +798,7 @@ impl Heap {
                     Value::Number(n) => put(n.to_bits()),
                     Value::String(s) => put(1 << 40 | s.index() as u64),
                     Value::Object(p) => put(2 << 40 | p.index() as u64),
+                    Value::Empty => put(3 << 40),
                 }
             }
         }
@@ -656,6 +815,29 @@ impl Heap {
                 if self.objs.get(p).is_none() {
                     return Err(format!("object {hd:?} has a dead prototype"));
                 }
+            }
+            let dead_obj = |p: &Handle<Obj>| self.objs.get(*p).is_none();
+            match &o.class {
+                Class::Function { env: Some(p), .. } if dead_obj(p) => {
+                    return Err(format!("function {hd:?} has a dead scope"))
+                }
+                Class::Env { parent: Some(p), .. } if dead_obj(p) => {
+                    return Err(format!("environment {hd:?} has a dead parent"))
+                }
+                Class::Env { vars, .. } => {
+                    if vars.iter().any(|v| matches!(v, Value::Object(p) if dead_obj(p))) {
+                        return Err(format!("environment {hd:?} holds a dead object"));
+                    }
+                }
+                Class::Array { elems } => {
+                    if elems.iter().any(|v| matches!(v, Value::Object(p) if dead_obj(p))) {
+                        return Err(format!("array {hd:?} holds a dead object"));
+                    }
+                }
+                Class::Accessor { get, set } if get.iter().chain(set.iter()).any(dead_obj) => {
+                    return Err(format!("accessor {hd:?} holds a dead function"));
+                }
+                _ => {}
             }
             for v in &o.slots {
                 match v {

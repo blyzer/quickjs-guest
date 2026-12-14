@@ -342,3 +342,73 @@ fn the_language_workload_is_pinned() {
 }
 
 const LANG_GOLDEN: (u64, u64, u64) = (128999, 262179, 0x18a0_b937_3573_1b48);
+
+#[test]
+fn environments_arrays_and_accessors_are_traced_and_accounted() {
+    use fabric_engine::value::Class;
+    let mut h = heap();
+    let inner = h.new_object(None).unwrap();
+    let outer_env = h.new_env(None, 2).unwrap();
+    let env = h.new_env(Some(outer_env), 3).unwrap();
+    assert!(h.env_get(env, 1).is_empty(), "a new binding is uninitialized");
+    h.env_set(env, 1, Value::Object(inner));
+    h.env_set(outer_env, 0, Value::Number(7.0));
+    let arr = h.new_object_of(None, Class::Array { elems: Vec::new() }).unwrap();
+    h.array_set(arr, 3, Value::Number(1.0)).unwrap();
+    assert_eq!(h.array_len(arr), 4);
+    assert!(
+        h.array_get(arr, 0).is_empty(),
+        "elements below the written index are holes"
+    );
+    let getter = h.new_object(None).unwrap();
+    let target = h.new_object(None).unwrap();
+    let g = h.intern("g").unwrap();
+    h.define_accessor(target, g, Some(getter), None, PropFlags(PropFlags::CONFIGURABLE))
+        .unwrap();
+    let f = h
+        .new_object_of(
+            None,
+            Class::Function {
+                code: 0,
+                env: Some(env),
+            },
+        )
+        .unwrap();
+    check(&h);
+    // Only the function and the accessor holder are roots: the scope chain, the
+    // object in it, and the getter must all survive.
+    h.collect(&[Value::Object(f), Value::Object(target)], &[]);
+    check(&h);
+    assert_eq!(
+        h.object_len(),
+        7,
+        "f, env, outer_env, inner, target, the accessor pair, getter"
+    );
+    assert!(!h.env_get(env, 1).is_empty());
+    assert!(matches!(h.env_get(outer_env, 0), Value::Number(n) if n == 7.0));
+    let (get, set) = h.accessor_of(target, g).unwrap();
+    assert!(get.is_some() && set.is_none());
+    // An unreachable array is freed with its elements.
+    h.collect(&[Value::Object(target)], &[]);
+    check(&h);
+    assert_eq!(h.object_len(), 3, "target, pair and getter remain");
+}
+
+#[test]
+fn array_growth_is_charged_and_shrinking_refunds() {
+    use fabric_engine::value::Class;
+    let mut h = Heap::new(Budget::new(10_000_000, 4096));
+    let arr = h.new_object_of(None, Class::Array { elems: Vec::new() }).unwrap();
+    let before = h.budget.mem_used();
+    h.array_resize(arr, 100).unwrap();
+    assert_eq!(h.budget.mem_used(), before + 100 * 16);
+    check(&h);
+    h.array_resize(arr, 10).unwrap();
+    assert_eq!(h.budget.mem_used(), before + 10 * 16);
+    check(&h);
+    assert_eq!(
+        h.array_resize(arr, 1_000_000),
+        Err(Trap::OutOfMemory),
+        "growth past the limit traps"
+    );
+}
