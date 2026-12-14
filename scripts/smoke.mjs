@@ -742,6 +742,73 @@ const heldRes = finish("heldFns[0](1) + heldFns[1500](1) + heldFns[2999](1)", wa
 if (heldRes.status !== 1 || heldRes.body !== "4502") {
   throw new Error(`held closures ${heldRes.status} ${heldRes.body}`);
 }
+// The conditional operator runs on the Rust machine, groups to the right, and
+// evaluates only the branch it takes.
+const ternaryCases = [
+  ["1 ? 2 : 3", "2"],
+  ["0 ? 2 : 3", "3"],
+  ["false ? 1 : false ? 2 : 3", "3"],
+  ["true ? false ? 1 : 2 : 3", "2"],
+  ["2 > 1 ? 10 : 20 + 5", "10"],
+  ["0 || 1 ? 'a' : 'b'", '"a"'],
+  ["var tn = 0; 1 ? tn = 7 : tn = 9; tn", "7"],
+  ["var sn = 0; function sideT() { sn = sn + 1; return sn; } 1 ? 5 : sideT(); sn", "0"],
+  ["var sm = 0; function sideU() { sm = sm + 1; return sm; } 0 ? sideU() : 5; sm", "0"],
+  ["function tf(n) { return n < 0 ? -1 : n === 0 ? 0 : 1; } tf(-5) + tf(0) * 10 + tf(7) * 100", "99"],
+  ["function mkT(i) { let n = i; function g(x) { return x > 0 ? n + x : n - x; } return g; } mkT(5)(2) + mkT(5)(-2)", "14"],
+  ["var to = {a: 1 ? 2 : 3, b: 0 ? 4 : 5}; to.a + to.b", "7"],
+  ["1 ?.5 : 1", "0.5"],
+];
+for (const [code, want] of ternaryCases) {
+  const got = finish(code, wasm.qg_eval);
+  const engine = wasm.qg_last_engine(id);
+  if (got.status !== 1 || got.body !== want || engine !== 1) {
+    throw new Error(`ternary ${code}: ${got.status} ${got.body} engine ${engine}, want ${want}`);
+  }
+}
+// `??` and `?.` are other operators and stay with QuickJS, as do malformed uses.
+for (const [code, want] of [["null ?? 5", "5"], ["var tq = {a: 1}; tq?.a", "1"]]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== 2) {
+    throw new Error(`optional ${code}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}`);
+  }
+}
+const badTernary = finish("1 ? 2", wasm.qg_eval);
+if (badTernary.status !== 2 || !badTernary.body.includes("SyntaxError")) {
+  throw new Error(`malformed ternary ${badTernary.status} ${badTernary.body}`);
+}
+// A QuickJS value is falsy or truthy by QuickJS's rule: a 0n is falsy.
+for (const [code, want] of [
+  ["var bz = BigInt(0); bz ? 'T' : 'F'", '"F"'],
+  ["var bo = BigInt(1); bo ? 'T' : 'F'", '"T"'],
+  ["var bn = BigInt(0); !bn", "true"],
+  ["var bw = BigInt(0); var rw = 'F'; if (bw) { rw = 'T'; } rw", '"F"'],
+  ["var bx = BigInt(0); bx || 'no'", '"no"'],
+  ["var ob = {}; ob ? 'T' : 'F'", '"T"'],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want) {
+    throw new Error(`truthiness ${code}: ${got.status} ${got.body}, want ${want}`);
+  }
+}
+// A program nested past what the Rust machine's stack can parse goes to QuickJS
+// whole, and the session carries on. Each shape here is one QuickJS also parses.
+for (const [code, want, engine] of [
+  ["!".repeat(3000) + "1", "true", 2],
+  ["if (1) ".repeat(1500) + "1", "1", 2],
+  ["1" + "+1".repeat(3000), "3001", 2],
+  ["1" + "+1".repeat(1500), "1501", 1],
+  ["!".repeat(501) + "1", "false", 1],
+]) {
+  const got = finish(code, wasm.qg_eval);
+  if (got.status !== 1 || got.body !== want || wasm.qg_last_engine(id) !== engine) {
+    throw new Error(`deep program ${code.slice(0, 20)}: ${got.status} ${got.body} engine ${wasm.qg_last_engine(id)}, want ${want} on ${engine}`);
+  }
+}
+const afterDeep = finish("1 + 1", wasm.qg_eval);
+if (afterDeep.status !== 1 || afterDeep.body !== "2") {
+  throw new Error(`session after deep programs ${afterDeep.status} ${afterDeep.body}`);
+}
 wasm.qg_session_free(id);
 const after = wasm.qg_heap_used();
 if (after !== 0) {

@@ -286,7 +286,7 @@ fn drive(
             }
             Op::Not => {
                 let value = pop(machine, index)?;
-                let bit = !truthy(&machine.heap, value);
+                let bit = !truth(machine, session, value)?;
                 machine.frames[index].stack.push(Value::Bool(bit));
             }
             Op::Lt => rel(machine, index, session, RelOp::Lt)?,
@@ -464,7 +464,7 @@ fn drive(
             }
             Op::JumpIfFalse(target) => {
                 let value = pop(machine, index)?;
-                if !truthy(&machine.heap, value) {
+                if !truth(machine, session, value)? {
                     ip = target as usize;
                     continue;
                 }
@@ -902,6 +902,14 @@ fn prim_number(value: &crate::JsPrim) -> f64 {
         crate::JsPrim::Undef => f64::NAN,
         crate::JsPrim::Str(text) => super::value::to_number_string(text),
     }
+}
+
+/// `ToBoolean`. A QuickJS value is asked, since a `0n` is falsy.
+fn truth(machine: &Machine, session: u32, value: Value) -> Result<bool, Fail> {
+    if let Value::Opaque(id) = value {
+        return unsafe { crate::opaque_truthy(session, id) };
+    }
+    Ok(truthy(&machine.heap, value))
 }
 
 fn number(machine: &mut Machine, session: u32, value: Value) -> Result<f64, Fail> {

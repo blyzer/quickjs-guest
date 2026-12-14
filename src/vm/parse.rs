@@ -76,6 +76,8 @@ pub enum Expr {
         value: Box<Expr>,
     },
     Void(Box<Expr>),
+    /// `cond ? then : other`.
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
     This,
     Object(Vec<Prop>),
 }
@@ -127,8 +129,26 @@ pub enum Bin {
     Or,
 }
 
+/// A parse nests as deep as the source does, and the compiler and the drop of
+/// the tree recurse as deep again. The wasm stack is small, so a program past
+/// this budget is left to QuickJS instead of overflowing it. The weights keep
+/// each shape at least twice under the depth where it was measured to overflow:
+/// about 420 nested functions, 570 nested object literals, 1,230 nested calls,
+/// 1,280 nested parentheses and 5,000 links of a chain.
+const MAX_DEPTH: usize = 8192;
+/// One level of nesting: a statement, an assignment expression, a prefix
+/// operator.
+const NEST: usize = 8;
+/// What a function body costs on top of its statements. Compiling one recurses
+/// through far more stack than a block does.
+const FUNCTION: usize = 32;
+/// One link of a chain such as `a + b + c` or `a.b.c`.
+const LINK: usize = 4;
+
 pub struct Parser<'a> {
     text: &'a str,
+    /// How much of the depth budget the parse is using.
+    depth: usize,
     lex: Lexer<'a>,
     /// Where `cur` began, and where the token before it ended.
     start: usize,
@@ -168,6 +188,7 @@ impl<'a> Parser<'a> {
         let start = lex.start();
         Ok(Self {
             text,
+            depth: 0,
             lex,
             start,
             prev_end: 0,
@@ -184,7 +205,33 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Run one level of nesting, or give the program to QuickJS when the
+    /// budget is spent.
+    fn nested<T>(&mut self, body: fn(&mut Self) -> Result<T, Fail>) -> Result<T, Fail> {
+        self.depth += NEST;
+        let out = if self.depth > MAX_DEPTH {
+            Err(Fail::Unsupported)
+        } else {
+            body(self)
+        };
+        self.depth -= NEST;
+        out
+    }
+
+    /// One more link in a chain such as `a + b + c` or `a.b.c`.
+    fn link(&mut self) -> Result<(), Fail> {
+        self.depth += LINK;
+        if self.depth > MAX_DEPTH {
+            return Err(Fail::Unsupported);
+        }
+        Ok(())
+    }
+
     fn statement(&mut self) -> Result<Stmt, Fail> {
+        self.nested(Self::statement_body)
+    }
+
+    fn statement_body(&mut self) -> Result<Stmt, Fail> {
         if self.kw("var") || self.kw("let") || self.kw("const") {
             return self.var_decl(true);
         }
@@ -321,7 +368,11 @@ impl<'a> Parser<'a> {
     }
 
     fn assignment(&mut self) -> Result<Expr, Fail> {
-        let left = self.or()?;
+        self.nested(Self::assignment_body)
+    }
+
+    fn assignment_body(&mut self) -> Result<Expr, Fail> {
+        let left = self.conditional()?;
         let op = match self.cur {
             Tok::Assign => None,
             Tok::PlusEq => Some(Bin::Add),
@@ -354,25 +405,49 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `a ? b : c ? d : e` groups to the right, and each branch is a full
+    /// assignment expression.
+    fn conditional(&mut self) -> Result<Expr, Fail> {
+        let cond = self.or()?;
+        if !matches!(self.cur, Tok::Question) {
+            return Ok(cond);
+        }
+        self.advance(true)?;
+        let then = self.assignment()?;
+        if !matches!(self.cur, Tok::Colon) {
+            return Err(Fail::Unsupported);
+        }
+        self.advance(true)?;
+        let other = self.assignment()?;
+        Ok(Expr::Cond(Box::new(cond), Box::new(then), Box::new(other)))
+    }
+
     fn or(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.and()?;
         while matches!(self.cur, Tok::OrOr) {
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(Bin::Or, Box::new(left), Box::new(self.and()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn and(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.equality()?;
         while matches!(self.cur, Tok::AndAnd) {
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(Bin::And, Box::new(left), Box::new(self.equality()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn equality(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.relation()?;
         loop {
             let op = match self.cur {
@@ -383,12 +458,15 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(op, Box::new(left), Box::new(self.relation()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn relation(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.addition()?;
         loop {
             let op = match self.cur {
@@ -399,12 +477,15 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(op, Box::new(left), Box::new(self.addition()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn addition(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.multiply()?;
         loop {
             let op = match self.cur {
@@ -413,12 +494,15 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(op, Box::new(left), Box::new(self.multiply()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn multiply(&mut self) -> Result<Expr, Fail> {
+        let base = self.depth;
         let mut left = self.unary()?;
         loop {
             let op = match self.cur {
@@ -428,12 +512,18 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             self.advance(true)?;
+            self.link()?;
             left = Expr::Binary(op, Box::new(left), Box::new(self.unary()?));
         }
+        self.depth = base;
         Ok(left)
     }
 
     fn unary(&mut self) -> Result<Expr, Fail> {
+        self.nested(Self::unary_body)
+    }
+
+    fn unary_body(&mut self) -> Result<Expr, Fail> {
         if self.kw("void") {
             self.advance(true)?;
             return Ok(Expr::Void(Box::new(self.unary()?)));
@@ -676,8 +766,10 @@ impl<'a> Parser<'a> {
     }
 
     fn postfix(&mut self, mut expr: Expr) -> Result<Expr, Fail> {
+        let base = self.depth;
         loop {
             if matches!(self.cur, Tok::Dot) {
+                self.link()?;
                 self.advance(false)?;
                 let Tok::Ident(name) = self.cur.clone() else {
                     return Err(Fail::Unsupported);
@@ -690,6 +782,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if matches!(self.cur, Tok::LParen) {
+                self.link()?;
                 expr = self.call(expr)?;
                 continue;
             }
@@ -697,6 +790,7 @@ impl<'a> Parser<'a> {
                 let inc = matches!(self.cur, Tok::PlusPlus);
                 let name = update_target(expr, false)?;
                 self.advance(false)?;
+                self.depth = base;
                 return Ok(Expr::Update {
                     name,
                     inc,
@@ -706,6 +800,7 @@ impl<'a> Parser<'a> {
             if matches!(self.cur, Tok::LBrace) {
                 return Err(Fail::Unsupported);
             }
+            self.depth = base;
             return Ok(expr);
         }
     }
@@ -760,6 +855,17 @@ impl<'a> Parser<'a> {
 
     /// `(params) { body }` after a function name or a method key.
     fn function_rest(&mut self) -> Result<(Vec<String>, Vec<Stmt>), Fail> {
+        self.depth += FUNCTION;
+        let out = if self.depth > MAX_DEPTH {
+            Err(Fail::Unsupported)
+        } else {
+            self.function_rest_body()
+        };
+        self.depth -= FUNCTION;
+        out
+    }
+
+    fn function_rest_body(&mut self) -> Result<(Vec<String>, Vec<Stmt>), Fail> {
         self.expect_tok(&Tok::LParen, false)?;
         let mut params = Vec::new();
         if !matches!(self.cur, Tok::RParen) {
