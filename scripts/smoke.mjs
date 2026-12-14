@@ -919,9 +919,6 @@ function asyncLog(code, onQuickJs) {
   if (first.status === 0) {
     for (let k = 0; k < 200 && wasm.qg_poll(id) === 0; k++);
   }
-  // Jobs run while a pending promise is polled, so poll one to run what is left.
-  finish("Promise.resolve(0)", wasm.qg_eval);
-  for (let k = 0; k < 200 && wasm.qg_poll(id) === 0; k++);
   return { engine, log: run("alog.join(',')") };
 }
 for (const code of [
@@ -942,6 +939,20 @@ for (const code of [
   const got = asyncLog(code, false);
   if (want.engine !== 2 || got.engine !== 1 || got.log === "" || got.log !== want.log) {
     throw new Error(`async ${code.slice(0, 50)}: got ${got.log} on ${got.engine}, want ${want.log}`);
+  }
+}
+// Jobs a program queued run when it ends, with no pending promise to poll: the
+// continuation of an async call and a `then` callback both ran late before.
+for (const [code, want] of [
+  ["async function af() { alog.push('f1'); await 0; alog.push('f2'); await 0; alog.push('f3'); } af(); alog.push('sync'); 7", "f1,sync,f2,f3"],
+  ["function ajob() { alog.push('job'); } Promise.resolve().then(ajob); alog.push('sync'); 7", "sync,job"],
+  ["function ajob() { alog.push('job'); } Promise.resolve().then(ajob); alog.push('sync'); amissing", "sync,job"],
+]) {
+  run("alog = [];");
+  const got = finish(code, wasm.qg_eval);
+  const log = run("alog.join(',')");
+  if (got.status === 0 || log !== `"${want}"`) {
+    throw new Error(`jobs after eval ${code.slice(0, 40)}: status ${got.status}, log ${log}, want ${want}`);
   }
 }
 // `await` stays an ordinary name outside an `async` function.

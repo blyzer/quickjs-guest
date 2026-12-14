@@ -2142,7 +2142,38 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
     (*session).state
 }
 
+/// Run one program, then the promise jobs it queued, as a host does after a
+/// script. A pending result is polled instead, which runs them too. Without this
+/// a program that ends in a plain value left its continuations queued until some
+/// later poll, out of order with the evaluations in between.
 unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
+    let state = eval_session_inner(session, source, filename);
+    if state != STATE_PENDING {
+        run_queued_jobs(session);
+    }
+    (*session).state
+}
+
+/// Run the jobs a finished program queued. Its result is already captured, so
+/// a failed program keeps its own error. A job that overruns its budget or is
+/// interrupted sets the error of a program that had succeeded, and a runaway
+/// chain stops at the cap.
+unsafe fn run_queued_jobs(session: *mut Session) {
+    let failed = if (*session).state == STATE_ERR {
+        Some(((*session).kind, (*session).result.clone()))
+    } else {
+        None
+    };
+    drain(session);
+    release_unbound(session);
+    if let Some((kind, result)) = failed {
+        (*session).state = STATE_ERR;
+        (*session).kind = kind;
+        (*session).result = result;
+    }
+}
+
+unsafe fn eval_session_inner(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
     let quickjs_ran = (*session).qjs_ran;
     let foreign = move |name: &str| quickjs_ran && quickjs_global_lexical(session, name);
@@ -2845,6 +2876,7 @@ pub extern "C" fn qg_eval_c(
             return (*session).state;
         }
         capture_success(session, value);
+        run_queued_jobs(session);
         (*session).state
     }
 }
