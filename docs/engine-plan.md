@@ -235,6 +235,13 @@ caches on property access, which come after the built-ins. Fuel for global acces
 is lower than before because the fast path no longer charges each lookup; the
 model is per instruction and per allocation, and is identical on every platform.
 
+**Register bytecode spike (measured, not adopted).** `docs/reg-spike.md`: a register interpreter lowered from
+this bytecode, against the stack machine with the cheap fixes applied. On the benchmark set it is 3% faster
+than the fused stack machine (wasm32), nowhere near the 15% rule, and it does not help the three programs
+over the bar; the time there is in global and property lookup and allocation. With locals in functions it is
+15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
+the `spike` cargo feature and can be deleted.
+
 **Next:** the standard library, in the order test262 rewards: `Object` statics and
 `Function.prototype`, `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the

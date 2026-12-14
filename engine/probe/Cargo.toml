@@ -8,6 +8,9 @@ description = "wasm32 build of fabric-engine for cross-platform determinism chec
 
 [workspace]
 
+[features]
+spike = ["fabric-engine/spike"]
+
 [lib]
 crate-type = ["cdylib"]
 

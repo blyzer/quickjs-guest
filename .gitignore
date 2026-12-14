@@ -2,3 +2,5 @@
 /fabric-guest.wasm
 /engine/target/
 /engine/probe/target/
+/engine/target-count/
+/engine/probe/target-spike/

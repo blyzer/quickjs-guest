@@ -10,6 +10,13 @@ description = "Rust JavaScript engine core (M0 foundation): arena heap, collecto
 # depend on this crate until a later milestone switches the engine over.
 [workspace]
 
+[features]
+# The register-VM spike (docs/reg-spike.md): a register interpreter, a fused-op
+# stack interpreter as its control, and the counters the report uses. Off by
+# default; with it off nothing in the default path changes.
+spike = []
+spike_count = ["spike"]
+
 [lib]
 name = "fabric_engine"
 path = "src/lib.rs"
@@ -32,3 +39,8 @@ debug = false
 panic = "unwind"
 lto = true
 codegen-units = 1
+
+[[example]]
+name = "vmrun"
+path = "examples/vmrun.rs"
+required-features = ["spike"]
