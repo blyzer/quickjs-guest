@@ -59,6 +59,8 @@ unsafe extern "C" {
     fn fg_own_kind(ctx: *mut JsContext, obj: u64, name: *const c_char, out: *mut u64) -> i32;
     fn fg_throw_type(ctx: *mut JsContext, msg: *const c_char) -> u64;
     fn fg_is_object(value: u64) -> i32;
+    fn fg_is_symbol(value: u64) -> i32;
+    fn fg_define_symbol(ctx: *mut JsContext, obj: u64, key: u64, val: u64) -> i32;
     fn fg_to_object(ctx: *mut JsContext, value: u64) -> u64;
     fn fg_define_accessor(
         ctx: *mut JsContext,
@@ -552,6 +554,48 @@ pub(crate) unsafe fn define_own(
     }
     let js = materialize(session, value);
     let defined = fg_define_data(ctx, object, c_name.as_ptr(), js);
+    JS_FreeValue(ctx, object);
+    if defined < 0 {
+        return Err(capture_thrown(session, ctx));
+    }
+    Ok(())
+}
+
+/// Whether a value is a held symbol, which an object literal may use as a key.
+pub(crate) unsafe fn is_symbol_value(session_id: u32, value: vm::Value) -> bool {
+    let session = raw_session(session_id);
+    let vm::Value::Opaque(id) = value else {
+        return false;
+    };
+    if session.is_null() {
+        return false;
+    }
+    let table = &(*session).js_held;
+    let held = table.get(id as usize).copied().unwrap_or(0);
+    held != 0 && fg_is_symbol(held) != 0
+}
+
+/// `{[symbol]: value}`: a data property under a symbol key.
+pub(crate) unsafe fn define_own_symbol(
+    session_id: u32,
+    base: vm::Value,
+    key: vm::Value,
+    value: vm::Value,
+) -> Result<(), vm::Fail> {
+    let session = raw_session(session_id);
+    if session.is_null() {
+        return Err(vm::Fail::Error("session is gone".to_string()));
+    }
+    let ctx = (*session).ctx;
+    let object = materialize(session, base);
+    if fg_is_exception(object) != 0 {
+        JS_FreeValue(ctx, object);
+        return Err(capture_thrown(session, ctx));
+    }
+    let js_key = materialize(session, key);
+    let js = materialize(session, value);
+    let defined = fg_define_symbol(ctx, object, js_key, js);
+    JS_FreeValue(ctx, js_key);
     JS_FreeValue(ctx, object);
     if defined < 0 {
         return Err(capture_thrown(session, ctx));

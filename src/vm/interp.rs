@@ -285,22 +285,30 @@ fn drive(
             Op::ToKey => {
                 // The value stays on the stack while user code may run.
                 let raw = *machine.frames[index].stack.last().ok_or_else(oom)?;
-                let text = property_key(machine, session, raw)?;
-                let key = machine
-                    .alloc_text(text, &[])
-                    .map_err(|_| Fail::Error("out of memory".to_string()))?;
-                pop(machine, index)?;
-                machine.frames[index].stack.push(key);
+                // A symbol is its own property key; leave it as it is.
+                if !unsafe { crate::is_symbol_value(session, raw) } {
+                    let text = property_key(machine, session, raw)?;
+                    let key = machine
+                        .alloc_text(text, &[])
+                        .map_err(|_| Fail::Error("out of memory".to_string()))?;
+                    pop(machine, index)?;
+                    machine.frames[index].stack.push(key);
+                }
             }
             Op::InitDyn => {
                 let value = pop(machine, index)?;
                 let key = pop(machine, index)?;
                 let base = pop(machine, index)?;
-                let Value::Str(id) = key else {
-                    return Err(Fail::Unsupported);
-                };
-                let name = machine.heap.text(id).to_string();
-                unsafe { crate::define_own(session, base, &name, value) }?;
+                if unsafe { crate::is_symbol_value(session, key) } {
+                    unsafe { crate::define_own_symbol(session, base, key, value) }?;
+                    machine.budget.effects = true;
+                } else {
+                    let Value::Str(id) = key else {
+                        return Err(Fail::Unsupported);
+                    };
+                    let name = machine.heap.text(id).to_string();
+                    unsafe { crate::define_own(session, base, &name, value) }?;
+                }
             }
             Op::InitGet(slot) | Op::InitSet(slot) => {
                 let name = name_at(machine, &source, slot)?;

@@ -160,6 +160,21 @@ int fg_define_data(JSContext *ctx, JSValue obj, const char *name, JSValue val) {
     return JS_DefinePropertyValueStr(ctx, obj, name, val, JS_PROP_C_W_E);
 }
 
+int fg_is_symbol(JSValue v) { return JS_IsSymbol(v) ? 1 : 0; }
+
+/* A data property under a symbol key, as an object literal defines it. Takes `val`. */
+int fg_define_symbol(JSContext *ctx, JSValue obj, JSValue key, JSValue val) {
+    JSAtom atom = JS_ValueToAtom(ctx, key);
+    int ret;
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    ret = JS_DefinePropertyValue(ctx, obj, atom, val, JS_PROP_C_W_E);
+    JS_FreeAtom(ctx, atom);
+    return ret;
+}
+
 int fg_is_object(JSValue v) { return JS_IsObject(v) ? 1 : 0; }
 
 JSValue fg_to_object(JSContext *ctx, JSValue v) { return JS_ToObject(ctx, v); }

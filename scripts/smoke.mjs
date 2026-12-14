@@ -609,6 +609,7 @@ const objCases = [
   ["undeclaredSloppy = 4; undeclaredSloppy", "4"],
   ["var holder = {q: 1}; var copy = holder; copy === holder", "true"],
   ["Math.acosh(1) + Math.asinh(0) + Math.atanh(0)", "0"],
+  ['var symKey = Symbol("k"); var symObj = { [symKey]: 1, plain: 2 }; Object.getOwnPropertySymbols(symObj).length + symObj[symKey] + symObj.plain', "4"],
   ["function mark() { this.x = 7; return this.x; } mark.call(3)", "7"],
   ["Math.asinh(1e308) === Math.acosh(1e308) && Math.asinh(1e308) > 709.78 && Math.asinh(-1e308) < -709.78", "true"],
   ["Math.atanh(-0.9999999999999999).toFixed(3)", '"-18.715"'],
