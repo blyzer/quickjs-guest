@@ -129,3 +129,16 @@ pub extern "C" fn probe_parse(ptr: *const u8, len: usize) -> u32 {
         },
     }
 }
+
+/// Spike builds only: 0 stack, 1 fused stack ops, 2 register code. Affects the
+/// machines `probe_run` creates after this call.
+#[cfg(feature = "spike")]
+#[no_mangle]
+pub extern "C" fn probe_set_mode(m: u32) {
+    use fabric_engine::vm::reg::{set_mode, Mode};
+    set_mode(match m {
+        1 => Mode::Fused,
+        2 => Mode::Reg,
+        _ => Mode::Stack,
+    });
+}

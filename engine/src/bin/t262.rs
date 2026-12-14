@@ -456,6 +456,19 @@ fn main() {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--dir" => dirs.extend(args.next()),
+            #[cfg(feature = "spike")]
+            "--mode" => {
+                use fabric_engine::vm::reg::{set_mode, Mode};
+                match args.next().as_deref() {
+                    Some("stack") => set_mode(Mode::Stack),
+                    Some("fused") => set_mode(Mode::Fused),
+                    Some("reg") => set_mode(Mode::Reg),
+                    _ => {
+                        eprintln!("t262: --mode stack|fused|reg");
+                        std::process::exit(64);
+                    }
+                }
+            }
             "--jobs" => jobs = args.next().and_then(|v| v.parse().ok()).unwrap_or(jobs),
             "--fuel" => fuel = args.next().and_then(|v| v.parse().ok()).unwrap_or(fuel),
             "--save" => save = args.next(),

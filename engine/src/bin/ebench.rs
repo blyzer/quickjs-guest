@@ -216,6 +216,19 @@ fn main() {
             "--json" => json = true,
             "--reps" => reps = args.next().and_then(|v| v.parse().ok()).unwrap_or(reps),
             "--programs" => dir = args.next().unwrap_or(dir),
+            #[cfg(feature = "spike")]
+            "--mode" => {
+                use fabric_engine::vm::reg::{set_mode, Mode};
+                match args.next().as_deref() {
+                    Some("stack") => set_mode(Mode::Stack),
+                    Some("fused") => set_mode(Mode::Fused),
+                    Some("reg") => set_mode(Mode::Reg),
+                    _ => {
+                        eprintln!("ebench: --mode stack|fused|reg");
+                        std::process::exit(64);
+                    }
+                }
+            }
             other => {
                 eprintln!("ebench: unknown argument {other}");
                 std::process::exit(64);

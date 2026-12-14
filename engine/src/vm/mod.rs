@@ -12,6 +12,8 @@ mod desc;
 mod free;
 mod function;
 mod interp;
+#[cfg(feature = "spike")]
+pub use interp::reg;
 mod object;
 mod ops;
 mod props;
@@ -122,6 +124,9 @@ pub(crate) struct Frame {
     pub handlers: Vec<Handler>,
     /// Called with `new`: a non-object result is replaced by `this`.
     pub construct: bool,
+    /// The register code this frame runs, when the spike lowered its function.
+    #[cfg(feature = "spike")]
+    pub reg: Option<Rc<reg::RegCode>>,
 }
 
 pub struct Vm {
@@ -143,6 +148,19 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
+    /// Register code per entry of `codes`, when the spike lowered it.
+    #[cfg(feature = "spike")]
+    pub(crate) rcodes: Vec<Option<Rc<reg::RegCode>>>,
+    #[cfg(feature = "spike")]
+    pub(crate) mode: reg::Mode,
+    /// Instructions dispatched (stack and register), for the spike's report.
+    #[cfg(feature = "spike")]
+    pub dispatched: u64,
+    /// Dispatch counts per instruction kind, for `vmrun --hist` (`spike_count` builds).
+    #[cfg(feature = "spike_count")]
+    pub(crate) hist: std::collections::HashMap<std::mem::Discriminant<code::Op>, (String, u64)>,
+    #[cfg(feature = "spike_count")]
+    pub(crate) rhist: std::collections::HashMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
@@ -187,6 +205,10 @@ impl Vm {
             }
         };
         let outcome = vm.run_source(source);
+        #[cfg(feature = "spike")]
+        reg::set_last_dispatches(vm.dispatched);
+        #[cfg(feature = "spike_count")]
+        reg::set_last_hist(&vm);
         Report {
             outcome,
             fuel_used: vm.heap.budget.fuel_used(),
@@ -249,6 +271,20 @@ impl Vm {
         self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
             c.base = base;
+            #[cfg(feature = "spike")]
+            {
+                match self.mode {
+                    reg::Mode::Fused => reg::fuse::fuse(&mut c),
+                    reg::Mode::Reg => {
+                        let r = reg::lower_code(&c);
+                        self.rcodes.push(r);
+                    }
+                    reg::Mode::Stack => {}
+                }
+                if self.mode != reg::Mode::Reg {
+                    self.rcodes.push(None);
+                }
+            }
             c.source = source_id;
             self.codes.push(Rc::new(c));
         }

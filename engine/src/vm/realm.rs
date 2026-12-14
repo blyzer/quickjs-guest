@@ -78,6 +78,16 @@ impl Vm {
             temp_atoms: Vec::new(),
             native_depth: 0,
             gcache: Vec::new(),
+            #[cfg(feature = "spike")]
+            rcodes: Vec::new(),
+            #[cfg(feature = "spike")]
+            mode: super::reg::mode(),
+            #[cfg(feature = "spike")]
+            dispatched: 0,
+            #[cfg(feature = "spike_count")]
+            hist: Default::default(),
+            #[cfg(feature = "spike_count")]
+            rhist: Default::default(),
             sources: Vec::new(),
         };
         vm.heap.watch_layout(global, global_lex);

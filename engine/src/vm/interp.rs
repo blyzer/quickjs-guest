@@ -13,12 +13,21 @@ use crate::value::{Class, Obj, Value};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+#[cfg(feature = "spike")]
+#[path = "reg/mod.rs"]
+pub mod reg;
+
 impl Vm {
     // ---- entry points -----------------------------------------------------------
 
     /// Run a program's top-level code.
     pub(super) fn run_code(&mut self, code: Rc<Code>) -> R<Value> {
         let base = self.stack.len();
+        #[cfg(feature = "spike")]
+        let reg = self.rcodes.get(code.base as usize).and_then(|r| r.clone());
+        #[cfg(feature = "spike")]
+        let nlocals = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
+        #[cfg(not(feature = "spike"))]
         let nlocals = code.nlocals as usize;
         self.stack.resize(base + nlocals, Value::Undefined);
         let frames_before = self.frames.len();
@@ -32,6 +41,8 @@ impl Vm {
             callee: Value::Undefined,
             handlers: Vec::new(),
             construct: false,
+            #[cfg(feature = "spike")]
+            reg,
         });
         let entry = self.frames.len();
         let r = self.run_loop(entry);
@@ -200,7 +211,13 @@ impl Vm {
         if argc > np {
             self.stack.truncate(base + np);
         }
-        self.stack.resize(base + code.nlocals as usize, Value::Undefined);
+        #[cfg(feature = "spike")]
+        let reg = self.rcodes.get(code_idx as usize).and_then(|r| r.clone());
+        #[cfg(feature = "spike")]
+        let nslots = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
+        #[cfg(not(feature = "spike"))]
+        let nslots = code.nlocals as usize;
+        self.stack.resize(base + nslots, Value::Undefined);
         let mut this = self.stack[f_idx + 1];
         if !construct && !code.strict {
             this = match this {
@@ -220,6 +237,8 @@ impl Vm {
             callee,
             handlers: Vec::new(),
             construct,
+            #[cfg(feature = "spike")]
+            reg,
         });
         Ok(())
     }
@@ -234,6 +253,13 @@ impl Vm {
             if let Some(h) = f.handlers.pop() {
                 f.env = h.env;
                 f.pc = h.pc as usize;
+                #[cfg(feature = "spike")]
+                if let Some(rc) = &f.reg {
+                    // `h.sp` is the register that receives the thrown value.
+                    self.stack.resize(f.base + rc.nregs as usize, Value::Undefined);
+                    self.stack[h.sp] = v;
+                    return Ok(());
+                }
                 self.stack.truncate(h.sp);
                 self.stack.push(v);
                 return Ok(());
@@ -244,6 +270,23 @@ impl Vm {
             let f = self.frames.pop().expect("a frame");
             self.stack.truncate(f.ret_sp);
         }
+    }
+
+    /// Hand a returned value to the frame now on top of the call stack: pushed
+    /// on its operand stack, or, for a register frame, written to the register
+    /// the callee occupied (`ret_sp`).
+    #[inline]
+    fn deliver(&mut self, ret_sp: usize, v: Value) {
+        #[cfg(feature = "spike")]
+        if let Some(f) = self.frames.last() {
+            if let Some(rc) = &f.reg {
+                self.stack.resize(f.base + rc.nregs as usize, Value::Undefined);
+                self.stack[ret_sp] = v;
+                return;
+            }
+        }
+        let _ = ret_sp;
+        self.stack.push(v);
     }
 
     // ---- scopes ---------------------------------------------------------------------
@@ -414,6 +457,13 @@ impl Vm {
             };
         }
         'frames: loop {
+            #[cfg(feature = "spike")]
+            if self.frames.last().expect("a frame is running").reg.is_some() {
+                match self.run_reg(entry)? {
+                    Some(v) => return Ok(v),
+                    None => continue 'frames,
+                }
+            }
             let (code, mut pc, base) = {
                 let f = self.frames.last().expect("a frame is running");
                 (f.code.clone(), f.pc, f.base)
@@ -440,6 +490,15 @@ impl Vm {
                     self.collect();
                 }
                 let op = code.ops[pc];
+                #[cfg(feature = "spike_count")]
+                {
+                    self.dispatched += 1;
+                    let e = self.hist.entry(std::mem::discriminant(&op)).or_insert_with(|| {
+                        let n = format!("{op:?}");
+                        (n.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string(), 0)
+                    });
+                    e.1 += 1;
+                }
                 pc += 1;
                 match op {
                     Op::Undef => self.stack.push(Value::Undefined),
@@ -857,7 +916,7 @@ impl Vm {
                         if self.frames.len() < entry {
                             return Ok(v);
                         }
-                        self.stack.push(v);
+                        self.deliver(f.ret_sp, v);
                         continue 'frames;
                     }
                     Op::Throw => {
@@ -1075,12 +1134,86 @@ impl Vm {
                                     if self.frames.len() < entry {
                                         return Ok(v);
                                     }
-                                    self.stack.push(v);
+                                    self.deliver(f.ret_sp, v);
                                     continue 'frames;
                                 }
                                 pc = action.goto as usize;
                             }
                         }
+                    }
+                    // ---- fused ops (the spike's control; see reg/fuse.rs)
+                    #[cfg(feature = "spike")]
+                    Op::BinK(bk, c) => {
+                        let a = pop!();
+                        let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
+                        self.stack.push(r);
+                        pc += 1;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::JNotK(bk, c, t) => {
+                        let a = pop!();
+                        if !tri!(self.cmp_bk(bk, a, Value::Number(c))) {
+                            pc = t as usize;
+                        } else {
+                            pc += 2;
+                        }
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::JNot(bk, t) => {
+                        let b = pop!();
+                        let a = pop!();
+                        if !tri!(self.cmp_bk(bk, a, b)) {
+                            pc = t as usize;
+                        } else {
+                            pc += 1;
+                        }
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::LocalBinK(bk, s, c) => {
+                        let a = self.stack[base + s as usize];
+                        let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
+                        self.stack.push(r);
+                        pc += 2;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::SetGlobalPop(a, st) => {
+                        let v = pop!();
+                        tri!(self.global_set(a, v, st));
+                        pc += 1;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::SetLocalPop(s) => {
+                        let v = pop!();
+                        self.stack[base + s as usize] = v;
+                        pc += 1;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::SetPropPop(a) => {
+                        let v = pop!();
+                        let o = pop!();
+                        tri!(self.put_value(o, Key::Atom(a), v, strict));
+                        pc += 1;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::GetGlobalProp(g, a) => {
+                        let o = match tri!(self.global_get(g)) {
+                            Some(v) => v,
+                            None => {
+                                let n = self.atom_text(g);
+                                let e = self.reference_error(&format!("{n} is not defined"));
+                                tri!(Err::<Value, Ex>(e))
+                            }
+                        };
+                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        self.stack.push(v);
+                        pc += 1;
+                    }
+                    #[cfg(feature = "spike")]
+                    Op::GetLocalProp(s, a) => {
+                        let o = self.stack[base + s as usize];
+                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        self.stack.push(v);
+                        pc += 1;
                     }
                     Op::ForInPrep => {
                         let v = pop!();
