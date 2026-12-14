@@ -37,6 +37,10 @@ pub struct Budget {
     fuel_used: u64,
     mem_limit: u64,
     mem_used: u64,
+    /// Bytes held outside the heap (source text, compiled code). They count
+    /// against the limit and the peak, but not against `mem_used`, which the
+    /// heap's own accounting must equal.
+    ext_used: u64,
     mem_peak: u64,
 }
 
@@ -47,6 +51,7 @@ impl Budget {
             fuel_used: 0,
             mem_limit,
             mem_used: 0,
+            ext_used: 0,
             mem_peak: 0,
         }
     }
@@ -84,14 +89,32 @@ impl Budget {
     #[inline]
     pub fn reserve(&mut self, bytes: u64) -> Result<(), Trap> {
         let next = self.mem_used.saturating_add(bytes);
-        if next > self.mem_limit {
+        let total = next.saturating_add(self.ext_used);
+        if total > self.mem_limit {
             return Err(Trap::OutOfMemory);
         }
         self.mem_used = next;
-        if next > self.mem_peak {
-            self.mem_peak = next;
+        if total > self.mem_peak {
+            self.mem_peak = total;
         }
         Ok(())
+    }
+
+    /// Account for `bytes` kept outside the heap for the life of the machine.
+    pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
+        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        if total > self.mem_limit {
+            return Err(Trap::OutOfMemory);
+        }
+        self.ext_used += bytes;
+        if total > self.mem_peak {
+            self.mem_peak = total;
+        }
+        Ok(())
+    }
+
+    pub fn ext_used(&self) -> u64 {
+        self.ext_used
     }
 
     /// Account `bytes` that were allocated before limits applied (the realm's

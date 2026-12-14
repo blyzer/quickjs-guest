@@ -299,3 +299,77 @@ fn native_and_bound_function_text_matches_the_native_function_grammar() {
         "\"function () { [native code] }\""
     );
 }
+
+#[test]
+fn a_very_long_chain_of_bound_functions_costs_no_native_stack() {
+    // Each layer used to recurse on the native stack; a chain this long overflowed it.
+    // Run on a small stack so a regression fails here instead of passing on a big one.
+    let src = "function f() { return 7; } var i = 0;
+         while (i < 20000) { f = f.bind(); Object.defineProperty(f, 'name', {value: 'x'}); i = i + 1; }
+         f()";
+    let out = std::thread::Builder::new()
+        .stack_size(4 << 20)
+        .spawn(move || Vm::run(src, Limits::default()).outcome)
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(matches!(out, Outcome::Ok { ref value } if value == "7"), "{out:?}");
+}
+
+#[test]
+fn bound_chain_keeps_this_and_argument_order() {
+    assert_eq!(
+        ok("function f() { return this.k + ':' + [].slice === undefined; }
+            function g(a, b, c) { return this.k + a + b + c; }
+            var h = g.bind({k: 'k'}, 'a').bind({k: 'ignored'}, 'b').bind(null, 'c'); h()"),
+        "\"kabc\""
+    );
+}
+
+#[test]
+fn the_object_prototype_has_an_immutable_prototype() {
+    assert_eq!(
+        err("Object.setPrototypeOf(Object.prototype, Object.create(null))"),
+        "TypeError"
+    );
+    assert_eq!(err("Object.prototype.__proto__ = Object.create(null)"), "TypeError");
+    // Setting it to what it already is succeeds, and other objects stay mutable.
+    assert_eq!(
+        ok("Object.setPrototypeOf(Object.prototype, null) === Object.prototype"),
+        "true"
+    );
+    assert_eq!(
+        ok("var o = {}; Object.setPrototypeOf(o, null); Object.getPrototypeOf(o)"),
+        "null"
+    );
+}
+
+#[test]
+fn getters_that_delete_keys_cannot_resurrect_other_names() {
+    // Property names built at run time are collected and their ids reused. A getter that
+    // deletes keys and allocates enough to collect must not make a stale name resolve to a
+    // different one that was added afterwards.
+    let src = "var from = {}; var names = ['dyn' + 1, 'dyn' + 2, 'dyn' + 3];
+        Object.defineProperty(from, 'a', {enumerable: true, get: function () {
+            var i = 0; while (i < 3) { delete from[names[i]]; i = i + 1; }
+            var junk = []; var j = 0; while (j < 20000) { junk[j] = {x: j}; j = j + 1; }
+            var m = 0; while (m < 3) { from['fresh' + m] = m; m = m + 1; }
+            return 1; }});
+        var k = 0; while (k < 3) { from[names[k]] = k; k = k + 1; }
+        var out = ''; var es = Object.entries(from);
+        var q = 0; while (q < es.length) { out = out + es[q][0] + ';'; q = q + 1; }
+        out";
+    assert_eq!(ok(src), "\"a;\"");
+}
+
+#[test]
+fn source_text_and_code_count_against_the_memory_limit() {
+    let src = format!("var s = '{}'; s.length", "x".repeat(2000));
+    let small = Limits {
+        memory: 4096,
+        ..Limits::default()
+    };
+    let out = Vm::run(&src, small).outcome;
+    assert_eq!(out, Outcome::Trap(fabric_engine::budget::Trap::OutOfMemory), "{out:?}");
+    assert!(matches!(Vm::run(&src, Limits::default()).outcome, Outcome::Ok { .. }));
+}

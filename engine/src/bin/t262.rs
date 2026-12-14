@@ -608,11 +608,21 @@ fn main() {
         let rev = std::process::Command::new("git")
             .arg("-C")
             .arg(&root)
-            .args(["rev-parse", "HEAD"])
+            .args(["rev-parse", "--show-toplevel", "HEAD"])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .and_then(|o| {
+                // `--show-toplevel` and `HEAD` print two lines. The revision counts only when
+                // the checkout is the test262 tree itself, not a directory inside some other
+                // repository (the sample tests live inside this one).
+                let text = String::from_utf8_lossy(&o.stdout).to_string();
+                let mut lines = text.lines();
+                let top = lines.next()?;
+                let head = lines.next()?;
+                let same = std::fs::canonicalize(top).ok()? == std::fs::canonicalize(&root).ok()?;
+                same.then(|| head.to_string())
+            })
             .unwrap_or_else(|| "unknown".into());
         let mut out = format!(
             "# t262 results; test262 revision {rev}; fuel {}; dirs {}\n",

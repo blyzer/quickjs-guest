@@ -2,7 +2,9 @@
 // Three behaviours are deliberately not compared here, because the engine follows the
 // specification where QuickJS does not or prints differently (see tests/builtins.rs):
 //   Object.defineProperties validates every descriptor before defining any (QuickJS defines
-//   as it goes), and the text of a native or bound function's toString.
+//   as it goes), and the text of a native or bound function's toString. Object.assign also
+//   skips a key that an earlier getter deleted, as the specification says, where QuickJS
+//   still copies it (as undefined); Object.entries and values agree, so they are compared.
 1
 //// descriptor of data prop
 var d = Object.getOwnPropertyDescriptor({a: 1}, 'a'); [d.value, d.writable, d.enumerable, d.configurable]
@@ -238,3 +240,21 @@ try { Function.prototype.toString.call({}); 'no' } catch (e) { e.name }
 Function.prototype()
 //// function prototype descriptor
 var d = Object.getOwnPropertyDescriptor(Function.prototype, 'length'); [d.value, d.writable, d.enumerable, d.configurable]
+//// immutable prototype via setPrototypeOf
+try { Object.setPrototypeOf(Object.prototype, Object.create(null)); 'no' } catch (e) { e.name }
+//// immutable prototype via __proto__
+try { Object.prototype.__proto__ = Object.create(null); 'no' } catch (e) { e.name }
+//// immutable prototype same value
+Object.setPrototypeOf(Object.prototype, null) === Object.prototype
+//// bound chain order
+function g(a, b, c) { return this.k + a + b + c; } g.bind({k: 'k'}, 'a').bind({k: 'x'}, 'b').bind(null, 'c')()
+//// entries after a getter deletes runtime-named keys
+var from = {}; var names = ['dyn' + 1, 'dyn' + 2, 'dyn' + 3];
+Object.defineProperty(from, 'a', {enumerable: true, get: function () {
+  var i = 0; while (i < 3) { delete from[names[i]]; i = i + 1; }
+  var junk = []; var j = 0; while (j < 20000) { junk[j] = {x: j}; j = j + 1; }
+  var m = 0; while (m < 3) { from['fresh' + m] = m; m = m + 1; }
+  return 1; }});
+var k = 0; while (k < 3) { from[names[k]] = k; k = k + 1; }
+var out = ''; var es = Object.entries(from); var q = 0;
+while (q < es.length) { out = out + es[q][0] + ';'; q = q + 1; } out

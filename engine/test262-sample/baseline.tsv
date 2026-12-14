@@ -1,4 +1,4 @@
-# t262 results; test262 revision 65d59198fa82034a720965433ce80aa1cd2ec2e3; fuel 20000000; dirs language,built-ins
+# t262 results; test262 revision unknown; fuel 20000000; dirs language,built-ins
 pass	built-ins/pass-conditional.js
 fail	built-ins/runaway.js
 skip	built-ins/skip-feature.js

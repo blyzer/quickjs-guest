@@ -256,6 +256,27 @@ purpose: they passed by accident because `Object.defineProperty` was `undefined`
 `assert.throws(TypeError, ...)` was satisfied by calling it. Ten now reach the honest
 array limit above (they come back with the Array stage), and one needs indirect `eval`.
 
+Review follow-ups for this stage, all fixed with tests:
+- A long chain of bound functions (about 7,000 deep) overflowed the native stack, because
+  each layer recursed. `call_at` now peels the whole chain in a loop.
+- `Object.prototype` has an immutable prototype: `Object.setPrototypeOf` and the
+  `__proto__` setter throw a `TypeError` instead of changing it (setting the same value
+  succeeds).
+- Atoms held in Rust locals across a getter call (`assign`, `values`/`entries`,
+  `defineProperties`) are now rooted. Names built at run time are collected and their ids
+  reused, so an unrooted one could resolve to a name added later.
+- Source text (4 bytes a character) and compiled code are never freed, but now count
+  against the memory limit (`Budget::reserve_external`), so a long-lived session cannot grow
+  outside the budget. `mem_used` still counts heap bytes only.
+- `Object.assign` skips a key that an earlier getter deleted, as the specification says.
+  QuickJS still copies it (as `undefined`), so this is a second deliberate difference
+  and is not in the differential corpus; `entries` and `values` agree and are.
+
+Constraint to remember when the engine becomes the default: a built-in that ends a run as
+`Unsupported` may do so after side effects, so the run cannot be replayed on QuickJS.
+Either every such case must be made supported first, or the fallback has to check that
+the run had no effects, as the current hybrid does.
+
 **Next:** the standard library, in the order test262 rewards: `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the
 regexp engine. Each stage keeps the differential corpus and both ratchets green.

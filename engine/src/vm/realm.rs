@@ -75,6 +75,7 @@ impl Vm {
             },
             atoms,
             temp_roots: Vec::new(),
+            temp_atoms: Vec::new(),
             native_depth: 0,
             gcache: Vec::new(),
             sources: Vec::new(),

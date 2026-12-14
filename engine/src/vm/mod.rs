@@ -136,6 +136,9 @@ pub struct Vm {
     pub atoms: Atoms,
     /// Values a native keeps alive across a call back into script.
     pub temp_roots: Vec<Value>,
+    /// Property-name atoms a native keeps across a call back into script: a
+    /// collection must not free them, or the id could name something else.
+    pub(crate) temp_atoms: Vec<Atom>,
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
@@ -229,7 +232,20 @@ impl Vm {
     pub fn exec_module(&mut self, module: code::Module, source: &str) -> R<Value> {
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
-        self.sources.push(Rc::new(source.chars().collect()));
+        // Source text and compiled code live as long as the machine; count them.
+        let code_bytes: u64 = module
+            .codes
+            .iter()
+            .map(|c| {
+                (c.ops.len() * std::mem::size_of::<code::Op>()
+                    + c.strs.iter().map(|s| s.byte_size() as usize).sum::<usize>()
+                    + std::mem::size_of::<code::Code>()) as u64
+            })
+            .sum();
+        let source_chars: Vec<char> = source.chars().collect();
+        let source_bytes = (source_chars.len() * std::mem::size_of::<char>()) as u64;
+        self.heap.budget.reserve_external(code_bytes + source_bytes)?;
+        self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
             c.base = base;
             c.source = source_id;
@@ -270,7 +286,7 @@ impl Vm {
         ] {
             roots.push(Value::Object(h));
         }
-        self.heap.collect(&roots, &[]);
+        self.heap.collect(&roots, &self.temp_atoms);
     }
 
     /// The name and message of a thrown value, for the outcome.

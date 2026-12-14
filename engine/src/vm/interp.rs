@@ -111,18 +111,25 @@ impl Vm {
                     (None, _) => Ok(r),
                 }
             }
-            Class::Bound { target, this, args } => {
-                // Call the target with the bound `this` (or the object a `new` made)
-                // and the bound arguments in front.
-                let (target, this, args) = (*target, *this, args.clone());
-                self.stack[f_idx] = Value::Object(target);
-                if construct.is_none() {
-                    self.stack[f_idx + 1] = this;
+            Class::Bound { .. } => {
+                // Peel the chain in a loop: a long chain of bound functions must cost
+                // time, never native stack. Each layer puts its target in the callee
+                // slot, its `this` in place (a `new` keeps the object it made), and its
+                // arguments in front of the ones already there.
+                let mut argc = argc;
+                while let Value::Object(h) = self.stack[f_idx] {
+                    let Class::Bound { target, this, args } = self.heap.class(h) else {
+                        break;
+                    };
+                    let (target, this, args) = (*target, *this, args.clone());
+                    self.stack[f_idx] = Value::Object(target);
+                    if construct.is_none() {
+                        self.stack[f_idx + 1] = this;
+                    }
+                    self.stack.splice(f_idx + 2..f_idx + 2, args.iter().copied());
+                    argc += args.len();
                 }
-                for (i, a) in args.iter().enumerate() {
-                    self.stack.insert(f_idx + 2 + i, *a);
-                }
-                self.call_at(f_idx, argc + args.len(), construct)
+                self.call_at(f_idx, argc, construct)
             }
             _ => Err(self.not_callable(callee)),
         }

@@ -835,7 +835,9 @@ impl Heap {
         self.stats.freed_atoms += fa as u64;
         self.stats.freed_bytes += freed;
         let live = self.budget.mem_used();
-        self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(self.budget.mem_limit());
+        // Room for the heap is what the limit leaves after the bytes held outside it.
+        let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
+        self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

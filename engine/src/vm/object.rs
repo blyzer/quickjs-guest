@@ -1,7 +1,6 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
 use super::desc::Desc;
-use super::realm::HIDDEN;
 use super::{Argv, Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
@@ -53,8 +52,22 @@ impl Vm {
         let a = self.atoms.proto;
         self.heap
             .define_accessor(op, a, Some(getter), Some(setter), PropFlags(PropFlags::CONFIGURABLE))?;
-        let _ = HIDDEN;
         Ok(())
+    }
+
+    /// Keep these keys' atoms alive across calls back into script, until `unroot_atoms`.
+    pub(super) fn root_keys(&mut self, keys: &[Key]) -> usize {
+        let mark = self.temp_atoms.len();
+        for k in keys {
+            if let Key::Atom(a) = k {
+                self.temp_atoms.push(*a);
+            }
+        }
+        mark
+    }
+
+    pub(super) fn unroot_atoms(&mut self, mark: usize) {
+        self.temp_atoms.truncate(mark);
     }
 
     /// Own keys as property keys, optionally only the enumerable ones.
@@ -92,6 +105,7 @@ impl Vm {
         self.with_root(Value::Object(p), |vm| {
             let keys = vm.own_key_list(p, false)?;
             let keep = vm.temp_roots.len();
+            let atoms = vm.root_keys(&keys);
             let mut descs: Vec<(Key, Desc)> = Vec::new();
             let r = (|| {
                 for k in keys {
@@ -112,6 +126,7 @@ impl Vm {
                 Ok(())
             })();
             vm.temp_roots.truncate(keep);
+            vm.unroot_atoms(atoms);
             r
         })
     }
@@ -157,6 +172,10 @@ impl Vm {
     pub(super) fn set_prototype(&mut self, o: Handle<Obj>, proto: Option<Handle<Obj>>) -> R<bool> {
         if self.heap.proto_of(o) == proto {
             return Ok(true);
+        }
+        // Object.prototype is an immutable-prototype exotic object.
+        if o == self.realm.object_proto {
+            return Ok(false);
         }
         if !self.heap.is_extensible(o) {
             return Ok(false);
@@ -220,9 +239,11 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
     let out = vm.new_array(Vec::new())?;
-    vm.with_root(Value::Object(out), |vm| {
+    let keys = vm.own_key_list(o, false)?;
+    let atoms = vm.root_keys(&keys);
+    let r = vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
-        for k in vm.own_key_list(o, false)? {
+        for k in keys {
             let Some(p) = vm.own_prop(o, k)? else { continue };
             if !p.flags.enumerable() {
                 continue;
@@ -244,7 +265,9 @@ fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
             n += 1;
         }
         Ok(Value::Object(out))
-    })
+    });
+    vm.unroot_atoms(atoms);
+    r
 }
 
 fn values(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -323,14 +346,21 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             continue;
         }
         let from = vm.to_object(src)?;
-        for k in vm.own_key_list(from, false)? {
-            let Some(p) = vm.own_prop(from, k)? else { continue };
-            if !p.flags.enumerable() {
-                continue;
+        let keys = vm.own_key_list(from, false)?;
+        let atoms = vm.root_keys(&keys);
+        let r: R<()> = (|| {
+            for k in keys {
+                let Some(p) = vm.own_prop(from, k)? else { continue };
+                if !p.flags.enumerable() {
+                    continue;
+                }
+                let v = vm.get_obj(from, k, Value::Object(from))?;
+                vm.with_root(v, |vm| vm.put_value(t, k, v, true))?;
             }
-            let v = vm.get_obj(from, k, Value::Object(from))?;
-            vm.with_root(v, |vm| vm.put_value(t, k, v, true))?;
-        }
+            Ok(())
+        })();
+        vm.unroot_atoms(atoms);
+        r?;
     }
     Ok(t)
 }
