@@ -820,15 +820,15 @@ impl Vm {
                     }
 
                     // ---- properties
-                    Op::GetProp(a) => {
+                    Op::GetProp(a, ic) => {
                         let base = top!();
-                        let v = tri!(self.get_value(base, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(base, a, ic));
                         set_top!(v);
                     }
-                    Op::SetProp(a) => {
+                    Op::SetProp(a, ic) => {
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_value(base, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(base, a, v, ic, strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
@@ -1324,13 +1324,13 @@ impl Vm {
                         self.stack[base + s as usize] = v;
                         pc += 1;
                     }
-                    Op::SetPropPop(a) => {
+                    Op::SetPropPop(a, ic) => {
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_value(o, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(o, a, v, ic, strict));
                         pc += 1;
                     }
-                    Op::GetGlobalProp(g, a) => {
+                    Op::GetGlobalProp(g, a, ic) => {
                         let o = match tri!(self.global_get(g)) {
                             Some(v) => v,
                             None => {
@@ -1339,13 +1339,13 @@ impl Vm {
                                 tri!(Err::<Value, Ex>(e))
                             }
                         };
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }
-                    Op::GetLocalProp(s, a) => {
+                    Op::GetLocalProp(s, a, ic) => {
                         let o = self.stack[base + s as usize];
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }

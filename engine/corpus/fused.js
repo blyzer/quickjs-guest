@@ -51,3 +51,11 @@ function t(o) { try { return o.p.q; } catch (e) { return e.name; } } [t({p: {q: 
 function k(x) { switch (x) { case 1: return 'one'; case 2: return 'two'; default: return x > 5 ? 'big' : 'small'; } } [k(1), k(2), k(9), k(3), k('1')].join()
 //// closures capture the loop variable across fused stores
 var fs = []; for (var i = 0; i < 3; i++) { (function (n) { fs.push(function () { return n * 2; }); })(i); } fs.map(function (f) { return f(); }).join()
+//// shifts: counts at and past the width
+[1 << 0, 1 << 31, 1 << 32, 1 << 33, 1 << 63, 1 << -1, 1 << 1e10, -1 << 31, 5 >> 33, -5 >> 1, -5 >> 40, -5 >>> 1, -5 >>> 33, 1 >>> 32].join()
+//// shifts: operands that need conversion
+['8' >> '1', 8.9 >> 1.9, -8.9 >> 1, null << 3, undefined >> 1, true << 4, [4] >> 1, NaN << 2, Infinity << 2, -Infinity >>> 0, 4294967296 >> 0, 4294967297 >> 0, 2147483648 >> 0, -2147483649 >> 0].join()
+//// shifts and bit operators with large values
+[0xffffffff & 0xff, 0xffffffff | 0, 0xffffffff ^ 1, 2147483647 + 1 | 0, 1e21 | 0, -1e21 | 0, 4294967295 >>> 0, ~0, ~-1, ~4294967295, ~NaN, ~1.9, ~-1.9].join()
+//// shifts in a loop with a fused compare and store
+var h = 0; for (var i = 0; i < 40; i++) { h = ((h << 5) - h + i) | 0; h ^= h >>> 3; } h

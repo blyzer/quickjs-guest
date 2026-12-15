@@ -334,6 +334,19 @@ instructions retired against QuickJS (geometric mean over the 14 workloads): 2.1
 step is the inline cache. Wall-clock time on the micro programs is about 1.8x QuickJS and moves within the
 noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
 
+**Property inline caches (landed).** `vm/ic.rs`. Every `GetProp`, `SetProp` and fused form gets a cache site
+when its code loads (a table in the machine, 64 bytes per site in the memory model). A site remembers the
+receiver's *shape* and the slot, so a hit is a shape compare and a slot read. It caches an own data property, a
+data property of the receiver's direct prototype (checking the `proto` link and the prototype's shape too), and
+an own writable data property for a write. A shared shape is immutable and a shape handle carries a generation,
+so a cached entry cannot go stale; private (dictionary) shapes, accessors and `length` are never cached, and a
+site that keeps missing gives up after 8 fills. A hit charges the fuel the slow path charged, so **fuel is
+identical with and without the cache** (checked on every benchmark program); only peak memory moved, by the
+site table. `corpus/ic.js` has 31 cases that change a cached property's shape, prototype, attributes or
+kind after the site is hot. Instructions against QuickJS (geometric mean, 14 workloads): 1.99x to 1.82x, `nbody`
+3.07x to 1.80x, `objects-oop` 1.79x to 1.53x; wall clock on the micro programs 1.70x, on the larger workloads 1.91x.
+`matmul` (2.68x) and `sieve` (2.55x) are now dispatch-bound: array element access and the operand stack.
+
 ### Stage 3c: `Symbol`
 
 A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new

@@ -183,8 +183,8 @@ fn effect(op: Op) -> Result<(i32, i32), Unsupported> {
         InitLocal(_) | InitEnv(..) | DeclGlobalFn(_) | InitGlobalLex(_) => (1, 0),
         ClearLocal(_) | PushEnv(_) | PopEnv | CloneEnv | DeclGlobalVar(_) | DeclGlobalLex(..) | TryLeave => (0, 0),
         ConstAssign(_) => (0, 0),
-        GetProp(_) | DeleteProp(_) => (1, 1),
-        SetProp(_) | GetElem | DeleteElem => (2, 1),
+        GetProp(..) | DeleteProp(_) => (1, 1),
+        SetProp(..) | GetElem | DeleteElem => (2, 1),
         SetElem => (3, 1),
         InitProp(_) | ArrayPush | InitProto | InitGetter(_) | InitSetter(_) => (2, 1),
         InitElem => (3, 1),
@@ -203,7 +203,7 @@ fn effect(op: Op) -> Result<(i32, i32), Unsupported> {
         ForInNext(_) => (1, 1),
         EndFinally(_) => return Err(Unsupported("finally")),
         #[cfg(feature = "spike")]
-        BinK(..) | JNotK(..) | JNot(..) | LocalBinK(..) | SetGlobalPop(..) | SetLocalPop(_) | SetPropPop(_)
+        BinK(..) | JNotK(..) | JNot(..) | LocalBinK(..) | SetGlobalPop(..) | SetLocalPop(_) | SetPropPop(..)
         | GetGlobalProp(..) | GetLocalProp(..) => return Err(Unsupported("fused op")),
         // Ops added after the spike (arrows, iterators, spread, computed keys, ...) stay on the
         // stack machine.
@@ -528,13 +528,13 @@ impl<'a> Lw<'a> {
             }
 
             // ---- properties
-            Op::GetProp(a) => {
+            Op::GetProp(a, _) => {
                 let o = self.opnd(d - 1);
                 self.vs[d - 1] = Ve::Reg;
                 let dst = self.r(d - 1);
                 self.emit_def(RI::GetProp(dst, o, a));
             }
-            Op::SetProp(a) => {
+            Op::SetProp(a, _) => {
                 let v_entry = self.vs[d - 1];
                 let o = self.opnd(d - 2);
                 let v = self.opnd(d - 1);
@@ -807,7 +807,7 @@ impl<'a> Lw<'a> {
     /// done directly, with the copy of the receiver first when it has to move.
     fn method_prep(&mut self, pc: usize, is_target: &[bool]) -> bool {
         let ops = &self.code.ops;
-        let Some(Op::GetProp(a)) = ops.get(pc + 1).copied() else {
+        let Some(Op::GetProp(a, _)) = ops.get(pc + 1).copied() else {
             return false;
         };
         if ops.get(pc + 2).copied() != Some(Op::Swap) || is_target[pc + 1] || is_target[pc + 2] {
@@ -838,7 +838,7 @@ impl<'a> Lw<'a> {
     fn finish_set(&mut self, d: usize, v_entry: Ve, v: Reg, pc: usize, is_target: &[bool]) -> usize {
         // Entries that were the operands: object (and key) below the value.
         let new_len = match self.code.ops[pc] {
-            Op::SetProp(_) => d - 2,
+            Op::SetProp(..) => d - 2,
             _ => d - 2, // SetElem: called with d - 1 (the key's depth + 1 = value depth)
         };
         self.vs.truncate(new_len);

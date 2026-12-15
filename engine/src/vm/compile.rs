@@ -1282,7 +1282,7 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.emit(Op::Swap);
                 let a = self.atom(n)?;
-                self.emit(Op::SetProp(a));
+                self.emit(Op::SetProp(a, 0));
                 self.emit(Op::Pop);
             }
             Expr::Index(o, k) => {
@@ -1628,7 +1628,7 @@ impl Compiler<'_> {
                         self.expr(o)?;
                         self.emit(Op::Dup);
                         let a = self.atom(n)?;
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         self.emit(Op::Swap);
                     }
                     Expr::Index(o, k) => {
@@ -1668,7 +1668,7 @@ impl Compiler<'_> {
             Expr::Member(o, n) => {
                 self.expr(o)?;
                 let a = self.atom(n)?;
-                self.emit(Op::GetProp(a));
+                self.emit(Op::GetProp(a, 0));
             }
             Expr::Index(o, k) => {
                 self.expr(o)?;
@@ -1787,15 +1787,15 @@ impl Compiler<'_> {
                 let a = self.atom(n)?;
                 self.expr(o)?;
                 self.emit(Op::Dup);
-                self.emit(Op::GetProp(a));
+                self.emit(Op::GetProp(a, 0));
                 if prefix {
                     self.emit(step);
-                    self.emit(Op::SetProp(a));
+                    self.emit(Op::SetProp(a, 0));
                 } else {
                     self.emit(Op::ToNumeric);
                     self.emit(Op::Insert1);
                     self.emit(step);
-                    self.emit(Op::SetProp(a));
+                    self.emit(Op::SetProp(a, 0));
                     self.emit(Op::Pop);
                 }
             }
@@ -1850,22 +1850,22 @@ impl Compiler<'_> {
                 match op {
                     AssignOp::Assign => {
                         self.expr(value)?;
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                     }
                     AssignOp::Op(b) => {
                         self.emit(Op::Dup);
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         self.expr(value)?;
                         self.emit(binary_op(b));
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                     }
                     AssignOp::Logical(l) => {
                         self.emit(Op::Dup);
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         let (short, end) = (self.label(), self.label());
                         self.emit(logical_jump(l, short));
                         self.expr(value)?;
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                         self.emit(Op::Jump(end));
                         self.bind(short);
                         self.emit(Op::Swap);

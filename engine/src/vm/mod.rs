@@ -13,6 +13,7 @@ mod desc;
 mod free;
 mod function;
 mod fuse;
+mod ic;
 mod interp;
 mod iter;
 mod math;
@@ -188,6 +189,8 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
+    /// One inline cache per property site of every loaded function (`ic.rs`).
+    pub(crate) ics: Vec<ic::Ic>,
     /// Register code per entry of `codes`, when the spike lowered it.
     #[cfg(feature = "spike")]
     pub(crate) rcodes: Vec<Option<Rc<reg::RegCode>>>,
@@ -311,12 +314,16 @@ impl Vm {
                 c.ops.len() as u64 * CODE_OP_BYTES + c.strs.iter().map(|s| s.byte_size()).sum::<u64>() + CODE_BASE_BYTES
             })
             .sum();
+        let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_chars: Vec<char> = source.chars().collect();
         let source_bytes = source_chars.len() as u64 * SOURCE_CHAR_BYTES;
-        self.heap.budget.reserve_external(code_bytes + source_bytes)?;
+        self.heap
+            .budget
+            .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
         self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
             c.base = base;
+            ic::assign(&mut c, &mut self.ics);
             #[cfg(not(feature = "spike"))]
             fuse::fuse(&mut c);
             #[cfg(feature = "spike")]
@@ -419,6 +426,7 @@ mod cost_tests {
     fn the_cost_constants_are_not_under_estimates() {
         assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
         assert!(std::mem::size_of::<code::Code>() as u64 <= CODE_BASE_BYTES);
+        assert!(std::mem::size_of::<ic::Ic>() as u64 <= ic::IC_BYTES);
         assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);
     }
 }

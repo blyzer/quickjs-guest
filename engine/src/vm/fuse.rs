@@ -75,9 +75,9 @@ pub fn fuse(code: &mut Code) {
             }
             (Op::SetGlobal(a, st), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetGlobalPop(a, st)), 1),
             (Op::SetLocal(s), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetLocalPop(s)), 1),
-            (Op::SetProp(a), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetPropPop(a)), 1),
-            (Op::GetGlobal(g), Some(Op::GetProp(a)), _) if free(pc + 1) => (Some(Op::GetGlobalProp(g, a)), 1),
-            (Op::GetLocal(s), Some(Op::GetProp(a)), _) if free(pc + 1) => (Some(Op::GetLocalProp(s, a)), 1),
+            (Op::SetProp(a, ic), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetPropPop(a, ic)), 1),
+            (Op::GetGlobal(g), Some(Op::GetProp(a, ic)), _) if free(pc + 1) => (Some(Op::GetGlobalProp(g, a, ic)), 1),
+            (Op::GetLocal(s), Some(Op::GetProp(a, ic)), _) if free(pc + 1) => (Some(Op::GetLocalProp(s, a, ic)), 1),
             _ => (None, 0),
         };
         match new {

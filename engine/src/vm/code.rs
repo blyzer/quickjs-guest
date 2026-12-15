@@ -79,9 +79,10 @@ pub enum Op {
     InitGlobalLex(Atom),
 
     // ---- properties and literals
-    GetProp(Atom),
+    /// `obj -> obj.a`; the `u32` names the site's inline cache (assigned when the code loads).
+    GetProp(Atom, u32),
     /// `obj value -> value`
-    SetProp(Atom),
+    SetProp(Atom, u32),
     GetElem,
     /// `obj key value -> value`
     SetElem,
@@ -209,11 +210,11 @@ pub enum Op {
     /// `SetLocal(s); Pop`.
     SetLocalPop(u32),
     /// `SetProp(a); Pop`.
-    SetPropPop(Atom),
+    SetPropPop(Atom, u32),
     /// `GetGlobal(g); GetProp(a)`.
-    GetGlobalProp(Atom, Atom),
+    GetGlobalProp(Atom, Atom, u32),
     /// `GetLocal(s); GetProp(a)`.
-    GetLocalProp(u32, Atom),
+    GetLocalProp(u32, Atom, u32),
 }
 
 /// The binary operators the fused stack ops (and the spike's register ops) specialize.
