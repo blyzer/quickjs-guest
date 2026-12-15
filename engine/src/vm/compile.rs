@@ -464,6 +464,8 @@ impl Compiler<'_> {
                 Res::Global => self.emit(Op::GlobalThis),
                 _ => self.load_name(&n)?,
             }
+        } else if self.f().role.class_kind == 2 {
+            self.emit(Op::ThisChecked);
         } else {
             self.emit(Op::This);
         }
@@ -921,6 +923,7 @@ impl Compiler<'_> {
             is_program: f.is_program,
             is_method: false,
             class_kind: f.role.class_kind,
+            rare_entry: f.role.class_kind != 0,
             base: 0,
             source: 0,
             ops,
@@ -1177,6 +1180,7 @@ impl Compiler<'_> {
         };
         let mut code = self.finish(name, nparams, (func.start, func.end));
         code.rest_slot = rest_slot;
+        code.rare_entry = rest_slot.is_some() || code.class_kind != 0;
         code.length = func
             .defaults
             .iter()

@@ -112,6 +112,7 @@ impl Vm {
             rng: Vm::default_rng(),
             native_depth: 0,
             pending_nt: Value::Undefined,
+            nt_stack: Vec::new(),
             gcache: Vec::new(),
             ics: Vec::new(),
             #[cfg(feature = "spike")]

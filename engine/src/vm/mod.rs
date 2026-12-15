@@ -162,8 +162,6 @@ pub(crate) struct Frame {
     pub handlers: Vec<Handler>,
     /// Called with `new`: a non-object result is replaced by `this`.
     pub construct: bool,
-    /// `new.target`: the constructor `new` was applied to (`undefined` for a plain call).
-    pub new_target: Value,
     /// The register code this frame runs, when the spike lowered its function.
     #[cfg(feature = "spike")]
     pub reg: Option<Rc<reg::RegCode>>,
@@ -193,6 +191,10 @@ pub struct Vm {
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
     pub(crate) pending_nt: Value,
+    /// `new.target` of each frame that was called with `new`, innermost last. It is kept off
+    /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
+    /// constructor frame, owns the last entry.
+    pub(crate) nt_stack: Vec<Value>,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
     /// One inline cache per property site of every loaded function (`ic.rs`).
@@ -358,6 +360,7 @@ impl Vm {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
+        roots.extend_from_slice(&self.nt_stack);
         for f in &self.frames {
             roots.push(f.this);
             roots.push(f.callee);

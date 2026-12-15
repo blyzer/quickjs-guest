@@ -150,6 +150,8 @@ pub enum Op {
     SuperCallSpread,
     /// `-> new.target`
     NewTarget,
+    /// `this` in a derived class's constructor: a ReferenceError until `super(...)` has returned.
+    ThisChecked,
 
     // ---- calls
     /// `fn this a1 .. an -> result`
@@ -313,6 +315,9 @@ pub struct Code {
     pub is_method: bool,
     /// 0 for a function; 1 for a base class's constructor, 2 for a derived class's.
     pub class_kind: u8,
+    /// Set when entering the function needs more than the common path: it has a rest parameter
+    /// or is a class constructor. One flag so an ordinary call tests one field, not two.
+    pub rare_entry: bool,
     /// Index of this module's first code in the machine's code table.
     pub base: u32,
     /// Which source text (an index into the machine's sources) `src` points into.

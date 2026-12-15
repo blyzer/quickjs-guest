@@ -42,14 +42,13 @@ impl Vm {
             callee: Value::Undefined,
             handlers: Vec::new(),
             construct: false,
-            new_target: Value::Undefined,
             #[cfg(feature = "spike")]
             reg,
         });
         let entry = self.frames.len();
         let r = self.run_loop(entry);
         if r.is_err() {
-            self.frames.truncate(frames_before);
+            self.truncate_frames(frames_before);
             self.stack.truncate(base);
         }
         r
@@ -102,7 +101,7 @@ impl Vm {
                 let entry = self.frames.len();
                 let r = self.run_loop(entry);
                 if r.is_err() {
-                    self.frames.truncate(frames_before);
+                    self.truncate_frames(frames_before);
                 }
                 r
             }
@@ -221,7 +220,31 @@ impl Vm {
         }
     }
 
+    /// An error raised while a constructor frame hands back its value: it is thrown in the
+    /// caller's context, so drop what the finished frame left and unwind from there.
+    #[cold]
+    #[inline(never)]
+    fn unwind_after_return(&mut self, ex: Ex, ret_sp: usize, entry: usize) -> R<()> {
+        self.stack.truncate(ret_sp);
+        if self.frames.len() < entry {
+            return Err(ex);
+        }
+        self.unwind(ex, entry)
+    }
+
+    /// The TypeError for calling a class constructor without `new`.
+    #[cold]
+    #[inline(never)]
+    fn class_call_error(&mut self, name: Option<Atom>) -> Ex {
+        let n = name
+            .map(|a| self.heap.atom_chars(a).to_rust_string())
+            .unwrap_or_default();
+        self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'"))
+    }
+
     /// The ReferenceError for `this` read in a derived constructor before `super(...)` ran.
+    #[cold]
+    #[inline(never)]
     fn no_super_call(&mut self) -> Ex {
         self.reference_error(
             "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
@@ -229,6 +252,8 @@ impl Vm {
     }
 
     /// The value `new` gives back from a derived class's constructor that returned `v`.
+    #[cold]
+    #[inline(never)]
     fn derived_result(&mut self, f: &Frame, v: Value) -> R<Value> {
         match v {
             Value::Object(_) => Ok(v),
@@ -256,26 +281,21 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let code = self.codes[code_idx as usize].clone();
-        if code.class_kind != 0 && !construct {
-            let n = code
-                .name
-                .map(|a| self.heap.atom_chars(a).to_rust_string())
-                .unwrap_or_default();
-            return Err(self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'")));
+        if code.rare_entry && code.class_kind != 0 && !construct {
+            return Err(self.class_call_error(code.name));
         }
         let base = f_idx + 2;
         let np = code.nparams as usize;
         // A rest parameter takes the arguments past the named ones, as an array.
-        let rest = match code.rest_slot {
-            Some(_) => {
-                let extra: Vec<Value> = if argc > np {
-                    self.stack[base + np..base + argc].to_vec()
-                } else {
-                    Vec::new()
-                };
-                Some(Value::Object(self.new_array(extra)?))
-            }
-            None => None,
+        let rest = if code.rare_entry && code.rest_slot.is_some() {
+            let extra: Vec<Value> = if argc > np {
+                self.stack[base + np..base + argc].to_vec()
+            } else {
+                Vec::new()
+            };
+            Some(Value::Object(self.new_array(extra)?))
+        } else {
+            None
         };
         if argc > np {
             self.stack.truncate(base + np);
@@ -287,8 +307,10 @@ impl Vm {
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
         self.stack.resize(base + nslots, Value::Undefined);
-        if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
-            self.stack[base + slot as usize] = arr;
+        if code.rare_entry {
+            if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
+                self.stack[base + slot as usize] = arr;
+            }
         }
         let mut this = self.stack[f_idx + 1];
         if !construct && !code.strict {
@@ -299,14 +321,13 @@ impl Vm {
             };
         }
         let callee = self.stack[f_idx];
-        let new_target = if construct {
-            match std::mem::replace(&mut self.pending_nt, Value::Undefined) {
+        if construct {
+            let nt = match std::mem::replace(&mut self.pending_nt, Value::Undefined) {
                 Value::Undefined => callee,
                 t => t,
-            }
-        } else {
-            Value::Undefined
-        };
+            };
+            self.nt_stack.push(nt);
+        }
         self.frames.push(Frame {
             code,
             pc: 0,
@@ -317,7 +338,6 @@ impl Vm {
             callee,
             handlers: Vec::new(),
             construct,
-            new_target,
             #[cfg(feature = "spike")]
             reg,
         });
@@ -349,7 +369,30 @@ impl Vm {
                 return Err(Ex::Throw(v));
             }
             let f = self.frames.pop().expect("a frame");
+            if f.construct {
+                self.nt_stack.pop();
+            }
             self.stack.truncate(f.ret_sp);
+        }
+    }
+
+    /// Drop frames down to `n`, with the `new.target` of each constructor frame among them.
+    #[cold]
+    fn truncate_frames(&mut self, n: usize) {
+        while self.frames.len() > n {
+            let f = self.frames.pop().expect("a frame");
+            if f.construct {
+                self.nt_stack.pop();
+            }
+        }
+    }
+
+    /// The `new.target` of the running frame: the constructor `new` was applied to, or
+    /// `undefined` for a plain call.
+    fn frame_new_target(&self) -> Value {
+        match self.frames.last() {
+            Some(f) if f.construct => self.nt_stack.last().copied().unwrap_or(Value::Undefined),
+            _ => Value::Undefined,
         }
     }
 
@@ -646,24 +689,21 @@ impl Vm {
                     let (f, v): (&Frame, Value) = ($f, $v);
                     if !f.construct {
                         v
-                    } else if f.code.class_kind != 2 {
-                        if matches!(v, Value::Object(_)) {
-                            v
-                        } else {
-                            f.this
-                        }
                     } else {
-                        match self.derived_result(f, v) {
-                            Ok(v) => v,
-                            Err(ex) => {
-                                self.stack.truncate(f.ret_sp);
-                                if self.frames.len() < entry {
-                                    return Err(ex);
-                                }
-                                match self.unwind(ex, entry) {
+                        self.nt_stack.pop();
+                        if f.code.class_kind != 2 {
+                            if matches!(v, Value::Object(_)) {
+                                v
+                            } else {
+                                f.this
+                            }
+                        } else {
+                            match self.derived_result(f, v) {
+                                Ok(v) => v,
+                                Err(ex) => match self.unwind_after_return(ex, f.ret_sp, entry) {
                                     Ok(()) => continue 'frames,
                                     Err(e) => return Err(e),
-                                }
+                                },
                             }
                         }
                     }
@@ -729,9 +769,6 @@ impl Vm {
                     }
                     Op::This => {
                         let t = self.frames.last().expect("a frame").this;
-                        if matches!(t, Value::Empty) {
-                            tri!(Err::<(), Ex>(self.no_super_call()));
-                        }
                         self.stack.push(t);
                     }
                     Op::GlobalThis => {
@@ -1053,6 +1090,7 @@ impl Vm {
                     | Op::Rot3
                     | Op::ArraySpread
                     | Op::ToKey
+                    | Op::ThisChecked
                     | Op::ClassDef(..)
                     | Op::ClassMember(..)
                     | Op::ClassMemberElem(_)
@@ -1654,7 +1692,14 @@ impl Vm {
                 self.super_call(argc as usize)?;
             }
             Op::NewTarget => {
-                let t = self.frames.last().expect("a frame").new_target;
+                let t = self.frame_new_target();
+                self.stack.push(t);
+            }
+            Op::ThisChecked => {
+                let t = self.frames.last().expect("a frame").this;
+                if matches!(t, Value::Empty) {
+                    return Err(self.no_super_call());
+                }
                 self.stack.push(t);
             }
             _ => unreachable!("not a rare op"),
@@ -1749,10 +1794,8 @@ impl Vm {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let (callee, nt) = {
-            let f = self.frames.last().expect("a frame");
-            (f.callee, f.new_target)
-        };
+        let nt = self.frame_new_target();
+        let callee = self.frames.last().expect("a frame").callee;
         let parent = match callee {
             Value::Object(c) => self.heap.proto_of(c),
             _ => None,
