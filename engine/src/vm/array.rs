@@ -300,6 +300,31 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     scope(vm, |vm| {
         let src = vm.to_object(items)?;
         vm.temp_roots.push(Value::Object(src));
+        // Arrays and strings are iterable: `C` is constructed with no arguments and the
+        // elements are read until the live length runs out, which is what their (default)
+        // iterators do. Anything else is an array-like: `new C(len)`.
+        if matches!(items, Value::String(_)) || is_array(vm, items) {
+            let a = if is_constructor(vm, this) {
+                match vm.construct_value(this, &[])? {
+                    Value::Object(o) => o,
+                    _ => return Err(vm.type_error("constructor did not return an object")),
+                }
+            } else {
+                array_create(vm, 0.0)?
+            };
+            vm.temp_roots.push(Value::Object(a));
+            let mut k = 0.0;
+            while k < len_of(vm, src)? {
+                let mut v = get_i(vm, src, k)?;
+                if mapping {
+                    v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
+                }
+                create_i(vm, a, k, v)?;
+                k += 1.0;
+            }
+            set_len(vm, a, k)?;
+            return Ok(Value::Object(a));
+        }
         let len = len_of(vm, src)?;
         let a = construct_with_len(vm, this, len)?;
         vm.temp_roots.push(Value::Object(a));

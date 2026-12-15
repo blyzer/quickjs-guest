@@ -360,9 +360,76 @@ Not built: `@@match`, `@@replace`, `@@search`, `@@split`, `@@iterator` and `@@as
 nothing reads them yet: they arrive with the regexp engine, strings and iterators. A symbol-keyed
 property on an array element index is not special; a symbol never becomes an index.
 
-**Next:** the standard library, in the order test262 rewards: `String`, `Number`/`Math`/`Boolean`, then
-classes, arrows, destructuring, spread, templates, generators and async, and the
-regexp engine. Each stage keeps the differential corpus and both ratchets green.
+### Stage 3d: `String`
+
+`src/vm/string.rs`: the `String` constructor (`String(sym)` is allowed, `new String` makes a wrapper with
+an exotic own `length` and index properties), `fromCharCode`/`fromCodePoint`/`raw`, and the prototype:
+`at`, `charAt`, `charCodeAt`, `codePointAt`, `concat`, `endsWith`, `includes`, `indexOf`,
+`lastIndexOf`, `isWellFormed`, `toWellFormed`, `padStart`/`padEnd`, `repeat`, `slice`, `startsWith`,
+`substring`, `substr`, `toString`, `valueOf`, `trim*`, `toLowerCase`/`toUpperCase` (Latin-1 and the
+BMP simple mappings), and the legacy HTML methods.
+
+- **Pattern methods** (`replace`, `replaceAll`, `split`, `match`, `matchAll`, `search`) look up the
+  protocol symbol method **only when the argument is an object**, as the current spec says. The string
+  forms of `replace`, `replaceAll` and `split` are real. The string fallbacks of `match`, `matchAll`
+  and `search` build a RegExp, so they are `Unsupported("regular expression")` until the regexp engine exists.
+- **`localeCompare` and `normalize`** are ASCII-only; any other input is `Unsupported`, not a guess.
+- **Cost:** `repeat`, `padStart`/`padEnd` and any result past the string cap end the run with
+  `Trap::StringTooLong`, and the memory use is checked before the buffer is built.
+
+test262: 8,449 pass after this stage (+994), 0 regressions; `corpus/strings.js` has 52 differential
+cases, all agreeing with QuickJS, and `tests/strings.rs` has 8 tests.
+
+### Stage 3e: `Number`, `Boolean`, the global parse functions
+
+`src/vm/number.rs` and `src/numfmt.rs`. `Number` (constructor, the constants, `isFinite`, `isInteger`,
+`isNaN`, `isSafeInteger`, `parseFloat`, `parseInt`) and `Number.prototype` (`toString(radix)`,
+`toFixed`, `toExponential`, `toPrecision`, `toLocaleString`, `valueOf`); `Boolean` and its prototype; and
+the globals `parseFloat`, `parseInt`, `isNaN`, `isFinite` (`Number.parseFloat === parseFloat`, as in the
+spec). `Number.prototype` and `Boolean.prototype` are primitive wrappers, as specified.
+
+`numfmt.rs` holds a small arbitrary-precision integer (`Big`) so `toFixed`, `toExponential`,
+`toPrecision` and radix output are **exact** rather than rounded through a double. `toString(radix)`
+prints the integer part exactly and the fraction with the shortest digits that round-trip.
+
+- **Deliberate difference:** `(2**53).toString(3)` is exact here; QuickJS is off in the last digits
+  (checked with Python integers). The case is not in the differential corpus.
+
+### Stage 3f: `Math`, and determinism of floating-point
+
+`src/vm/math.rs`: the constants and every function, including `hypot` (scaled to avoid overflow),
+`fround`, `imul`, `clz32`, `max`/`min` (with the `-0` and NaN rules) and `random`.
+
+- **Why the `libm` dependency.** `f64::sin`, `exp`, `powf` and friends call the platform libm, so native
+  and wasm32 can differ in the last bit, which breaks the plan's "identical results on any platform"
+  rule. The engine now depends on the pure-Rust `libm` crate (the only dependency) for the transcendental
+  functions and for `**`, so both targets run the same code. Results agree with QuickJS to the printed
+  precision in the differential corpus (`corpus/math.js`, 20 cases).
+- **`Math.random` is deterministic.** It is xorshift128+ seeded from a fixed default, state held in the
+  VM, reseedable with `Vm::seed_random`. Two runs of the same program give the same numbers, which is the
+  point; a host that wants entropy seeds it.
+
+**A determinism check that did not check enough, and what it found.** The earlier "native and wasm32
+agree" claim ran only the M0 evaluator, because `jsr` and `determinism.mjs` still drove `lang::run`, not
+the VM. Running the VM natively against the wasm probe over 358 corpus programs showed peak memory
+differing by about 40 bytes on **every** program: `exec_module` charged memory with
+`std::mem::size_of::<Op>()` and `size_of::<Code>()`, which depend on the target. That came in with the
+Object stage (PR #12). It is fixed with fixed per-item constants (`CODE_OP_BYTES`, `CODE_BASE_BYTES`,
+`SOURCE_CHAR_BYTES`) and a unit test in `cost_tests`. `jsr` now runs the VM, and `tools/determinism.mjs`
+compares status, text, fuel, peak memory and collection count for every case of the corpus files
+(358 programs; they all agree). Also found by the broader run: `Array.from` produced a `Number` wrapper
+for `Array.from.call(Object, [])` once `Number.prototype.constructor` existed; `array_from` now treats
+arrays and strings as iterables, constructs `C` with no arguments and reads to the live length.
+
+test262: **10,080 pass** (25.38% of eligible; was 7,455 after Symbol), **0 regressions**, 2,625 newly
+passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 28, `Math` 162, `Number` 268,
+`String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),
+`gc-live-set` (2.17x) and `prop-access` (2.57x) are still over.
+
+**Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
+then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
+`Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the
+differential corpus and both ratchets green.
 
 ## Decision needed
 

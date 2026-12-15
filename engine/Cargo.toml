@@ -17,6 +17,12 @@ description = "Rust JavaScript engine core (M0 foundation): arena heap, collecto
 spike = []
 spike_count = ["spike"]
 
+# One dependency, on purpose: `libm` is the pure-Rust port of musl's math library. The
+# standard library's `f64::sin`, `exp`, `pow`... call the platform's libm, whose last bits
+# differ between targets, and "the same result on every platform" is a requirement here.
+[dependencies]
+libm = "0.2"
+
 [lib]
 name = "fabric_engine"
 path = "src/lib.rs"
