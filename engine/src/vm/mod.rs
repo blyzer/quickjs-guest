@@ -19,6 +19,7 @@ mod interp;
 mod iter;
 mod arguments;
 mod collection;
+mod date;
 mod reflect;
 mod json;
 mod math;
@@ -139,6 +140,7 @@ pub struct Realm {
     pub array_iter_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
     pub map_proto: Handle<Obj>,
+    pub date_proto: Handle<Obj>,
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
     pub set_iter_proto: Handle<Obj>,
@@ -198,6 +200,8 @@ pub struct Vm {
     pub(crate) symbol_registry: Vec<Atom>,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
+    /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
+    pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
@@ -389,6 +393,7 @@ impl Vm {
             r.array_iter_proto,
             r.string_iter_proto,
             r.map_proto,
+            r.date_proto,
             r.set_proto,
             r.map_iter_proto,
             r.set_iter_proto,

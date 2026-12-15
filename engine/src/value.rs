@@ -91,6 +91,8 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
+    Date(f64),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
     /// position, and `keys`/`values`/`entries`/string (`vm::iter`).
     Iter {

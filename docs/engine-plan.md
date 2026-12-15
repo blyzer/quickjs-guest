@@ -842,3 +842,31 @@ proposal:
 If you would rather start from a different interpreter design (register machine,
 or a closure-compiled tree), say so before M1 begins: it is the one decision that
 is expensive to change later.
+
+### Stage 5h: `Date`
+
+**What runs.** The whole of `Date`: the constructor (no arguments, a time value, a string, another Date, or up to
+seven components, with the two-digit-year rule), `Date.now`, `Date.parse`, `Date.UTC`, every getter, setter and UTC
+variant (including the legacy `getYear` and `setYear`), `toISOString`, `toJSON` (generic), `toString`,
+`toDateString`, `toTimeString`, `toUTCString` (and `toGMTString`, the very same function), `toLocale*String`, and
+`@@toPrimitive`, which makes a Date add as a string and compare as a number. A Date is `Class::Date(f64)`: the
+time value, `NaN` when invalid, no space beyond the object.
+
+**Two decisions that keep a run reproducible.** The local zone is UTC (no offset, no daylight saving), so
+`getHours` and `getUTCHours` agree and a program gives the same answer on every host; QuickJS, built for the guest,
+behaves the same. The clock is a field of the machine (`Vm::set_now`), starting at 0: `Date.now()` and `new Date()`
+never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run.
+
+**Parsing.** `Date.parse` takes the ISO format strictly (expanded years, `T` or a space, `Z` or an offset with or
+without a colon, `24:00:00`, any number of fraction digits) and then the looser forms QuickJS reads: `Jan 15 2020
+10:00 PM`, `15 Jan 2020`, `1/15/2020`, `2020/01/15`, and what `toString` and `toUTCString` print (so every date
+round-trips, including negative and six-digit years). A word it does not know is `NaN`, not a guess. It is stricter
+than QuickJS in one place: a day the month does not have (`2020-02-30`, `Feb 30 2020`) or month 0 is `NaN`, where
+QuickJS rolls it over; `tests/date.rs` records that on purpose.
+
+**Verification.** `corpus/date.js` has 63 cases against QuickJS, all agreeing (the calendar at its limits, leap
+years, every setter with missing, `NaN` and out-of-order arguments, the coercion order, the string forms before the
+epoch and beyond year 9999, parse and round-trips, subclassing and `Reflect.construct`). The full differential is
+9,602 cases (9,600 agree, 2 unsupported, 0 mismatch). test262: **47.22%** of eligible tests (was 45.34%), 747
+gained, 0 lost. The realm grows by a prototype and a constructor, so the fuel and memory goldens and the benchmark
+baselines were regenerated on purpose.
