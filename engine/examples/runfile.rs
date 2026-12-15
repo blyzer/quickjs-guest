@@ -7,7 +7,13 @@ use fabric_engine::vm::run;
 fn main() {
     let path = std::env::args().nth(1).expect("usage: runfile FILE");
     let src = std::fs::read_to_string(&path).expect("read");
-    let r = run(&src, Limits { fuel: u64::MAX, memory: 1 << 30 });
+    let r = run(
+        &src,
+        Limits {
+            fuel: u64::MAX,
+            memory: 1 << 30,
+        },
+    );
     match &r.outcome {
         Outcome::Ok { value, .. } => println!("result {value:?}"),
         other => println!("outcome {other:?}"),
