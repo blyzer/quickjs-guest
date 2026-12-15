@@ -10,6 +10,8 @@ cd "$(dirname "$0")/.."
 
 echo "== unit and integration tests"
 cargo test --quiet
+echo "== the register-machine spike agrees with the stack machine (separate target directory)"
+CARGO_TARGET_DIR=target-spike-test cargo test --release --quiet --features spike --test reg_diff
 echo "== release binaries"
 cargo build --release --quiet
 ( cd probe && cargo build --release --quiet --target wasm32-unknown-unknown )

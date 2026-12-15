@@ -375,6 +375,11 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
+                        // The callee's locals start just past its arguments. Registers above the
+                        // call window are dead, and `push_frame` expects nothing above the
+                        // arguments (a stack-machine caller never leaves anything there), so a
+                        // stale value would otherwise read as an initialized local.
+                        self.stack.truncate(f_idx + 2 + argc as usize);
                         if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, false) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),
@@ -401,6 +406,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
+                        self.stack.truncate(f_idx + 2 + argc as usize);
                         if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, true) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),

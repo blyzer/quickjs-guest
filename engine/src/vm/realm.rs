@@ -210,6 +210,7 @@ impl Vm {
         self.install_iterators()?;
         self.install_number()?;
         self.install_math()?;
+        self.install_json()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
