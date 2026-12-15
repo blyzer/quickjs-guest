@@ -10,6 +10,7 @@ mod binops;
 pub mod code;
 pub mod compile;
 mod desc;
+mod destruct;
 mod free;
 mod function;
 mod fuse;

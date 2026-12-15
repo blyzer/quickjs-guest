@@ -13,12 +13,6 @@ pub struct FreeCache {
     memo: DetMap<*const Function, Rc<DetSet<Name>>>,
 }
 
-fn push_unique(out: &mut Vec<Name>, n: &Name) {
-    if !out.contains(n) {
-        out.push(n.clone());
-    }
-}
-
 /// `var` names declared in a statement list, not looking into nested functions.
 pub fn var_names(stmts: &[Stmt], out: &mut Vec<Name>) {
     for s in stmts {
@@ -28,7 +22,7 @@ pub fn var_names(stmts: &[Stmt], out: &mut Vec<Name>) {
 
 fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
     match s {
-        Stmt::Var(VarKind::Var, ds) => ds.iter().for_each(|d| push_unique(out, &d.name)),
+        Stmt::Var(VarKind::Var, ds) => ds.iter().for_each(|d| d.target.names(out)),
         Stmt::If(_, a, b) => {
             var_names_stmt(a, out);
             if let Some(b) = b {
@@ -37,13 +31,13 @@ fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
         }
         Stmt::For { init, body, .. } => {
             if let Some(ForInit::Var(VarKind::Var, ds)) = init {
-                ds.iter().for_each(|d| push_unique(out, &d.name));
+                ds.iter().for_each(|d| d.target.names(out));
             }
             var_names_stmt(body, out);
         }
         Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-            if let ForTarget::Var(VarKind::Var, n, _) = left {
-                push_unique(out, n);
+            if let ForTarget::Var(VarKind::Var, p, _) = left {
+                p.names(out);
             }
             var_names_stmt(body, out);
         }
@@ -69,7 +63,9 @@ pub fn lexical_names(stmts: &[Stmt]) -> Vec<(Name, VarKind)> {
     for s in stmts {
         if let Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) = s {
             for d in ds {
-                out.push((d.name.clone(), *kind));
+                let mut ns = Vec::new();
+                d.target.names(&mut ns);
+                out.extend(ns.into_iter().map(|n| (n, *kind)));
             }
         }
     }
@@ -111,6 +107,11 @@ impl FreeCache {
         let mut top: DetSet<Name> = DetSet::default();
         top.extend(f.params.iter().cloned());
         top.extend(f.rest.iter().cloned());
+        for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
+            let mut ns = Vec::new();
+            p.names(&mut ns);
+            top.extend(ns);
+        }
         let mut vars = Vec::new();
         var_names(&f.body, &mut vars);
         top.extend(vars);
@@ -129,6 +130,9 @@ impl FreeCache {
         // A default initializer runs in the function's own scope, so what it reads counts too.
         for e in f.defaults.iter().flatten() {
             w.expr(e);
+        }
+        for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
+            w.pattern(p);
         }
         w.stmts(&f.body);
         let r = Rc::new(w.out);
@@ -159,6 +163,18 @@ impl FreeCache {
             out: DetSet::default(),
         };
         w.expr(e);
+        w.out
+    }
+
+    /// Like `nested_free_expr`, for a pattern's defaults, computed keys and targets.
+    pub fn nested_free_pattern(&mut self, p: &Pattern) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: false,
+            out: DetSet::default(),
+        };
+        w.pattern(p);
         w.out
     }
 
@@ -213,11 +229,45 @@ impl Walker<'_> {
         }
     }
 
+    /// What a pattern reads: defaults, computed keys, member targets, and the names it assigns.
+    fn pattern(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Name(n) => self.reference(n),
+            Pattern::Target(e) => self.expr(e),
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    self.pattern(&e.target);
+                    if let Some(d) = &e.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern(r);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for pr in props {
+                    if let PropKey::Computed(e) = &pr.key {
+                        self.expr(e);
+                    }
+                    self.pattern(&pr.target);
+                    if let Some(d) = &pr.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern(r);
+                }
+            }
+        }
+    }
+
     fn decls(&mut self, ds: &[Declarator]) {
         for d in ds {
             if let Some(e) = &d.init {
                 self.expr(e);
             }
+            self.pattern(&d.target);
             // The declared name is a reference too: `var x = 1` writes to it,
             // and a captured `var` must be seen as used by the function that
             // declares it only through nested functions, which `expr` covers.
@@ -252,7 +302,11 @@ impl Walker<'_> {
                 if self.track && lexical {
                     let mut s = DetSet::default();
                     if let Some(ForInit::Var(_, ds)) = init {
-                        s.extend(ds.iter().map(|d| d.name.clone()));
+                        for d in ds {
+                            let mut ns = Vec::new();
+                            d.target.names(&mut ns);
+                            s.extend(ns);
+                        }
                     }
                     self.scopes.push(s);
                 }
@@ -276,14 +330,21 @@ impl Walker<'_> {
                 self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
-                    if let ForTarget::Var(_, n, _) = left {
-                        self.scopes.push(DetSet::from_iter([n.clone()]));
+                    if let ForTarget::Var(_, p, _) = left {
+                        let mut ns = Vec::new();
+                        p.names(&mut ns);
+                        self.scopes.push(DetSet::from_iter(ns));
                     }
                 }
                 match left {
-                    ForTarget::Var(_, _, Some(init)) => self.expr(init),
-                    ForTarget::Var(..) => {}
+                    ForTarget::Var(_, p, init) => {
+                        if let Some(init) = init {
+                            self.expr(init);
+                        }
+                        self.pattern(p);
+                    }
                     ForTarget::Expr(e) => self.expr(e),
+                    ForTarget::Pattern(p) => self.pattern(p),
                 }
                 self.stmt(body);
                 if self.track && lexical {
@@ -303,8 +364,15 @@ impl Walker<'_> {
                 if let Some(c) = catch {
                     if self.track {
                         let mut s: DetSet<Name> = DetSet::default();
-                        s.extend(c.param.iter().cloned());
+                        if let Some(p) = &c.param {
+                            let mut ns = Vec::new();
+                            p.names(&mut ns);
+                            s.extend(ns);
+                        }
                         self.scopes.push(s);
+                    }
+                    if let Some(p) = &c.param {
+                        self.pattern(p);
                     }
                     self.block(&c.body);
                     if self.track {
@@ -357,13 +425,14 @@ impl Walker<'_> {
             Expr::Object(props) => {
                 for p in props {
                     let key = match p {
-                        Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => k,
+                        Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
+                        Prop::Spread(_) | Prop::ShorthandInit(..) => None,
                     };
-                    if let PropKey::Computed(e) = key {
+                    if let Some(PropKey::Computed(e)) = key {
                         self.expr(e);
                     }
                     match p {
-                        Prop::Init(_, e) => self.expr(e),
+                        Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
                         Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
                 }
@@ -377,6 +446,10 @@ impl Walker<'_> {
             Expr::Assign { target, value, .. } => {
                 self.expr(target);
                 self.expr(value);
+            }
+            Expr::AssignPattern(p, v) => {
+                self.pattern(p);
+                self.expr(v);
             }
             Expr::Cond(a, b, c) => {
                 self.expr(a);

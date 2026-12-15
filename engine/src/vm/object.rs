@@ -70,6 +70,33 @@ impl Vm {
         self.temp_atoms.truncate(mark);
     }
 
+    /// `CopyDataProperties`: the own enumerable properties of `src` (undefined and null have none)
+    /// become plain data properties of `dst`, except those named in `excluded`.
+    pub(super) fn copy_data_properties(&mut self, dst: Handle<Obj>, src: Value, excluded: &[Key]) -> R<()> {
+        if matches!(src, Value::Undefined | Value::Null | Value::Empty) {
+            return Ok(());
+        }
+        let from = self.to_object(src)?;
+        let keys = self.own_key_list(from, false, KeyKind::All)?;
+        let atoms = self.root_keys(&keys);
+        let r: R<()> = (|| {
+            for k in keys {
+                if excluded.contains(&k) {
+                    continue;
+                }
+                let Some(p) = self.own_prop(from, k)? else { continue };
+                if !p.flags.enumerable() {
+                    continue;
+                }
+                let v = self.get_obj(from, k, Value::Object(from))?;
+                self.with_root(v, |vm| vm.define_data(dst, k, v, PropFlags::DEFAULT))?;
+            }
+            Ok(())
+        })();
+        self.unroot_atoms(atoms);
+        r
+    }
+
     /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
     fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
         let all = self.own_keys(h)?;

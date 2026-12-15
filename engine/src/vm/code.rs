@@ -101,6 +101,22 @@ pub enum Op {
     /// `obj key fn -> obj`: an accessor under a computed key.
     InitGetterElem,
     InitSetterElem,
+    /// `v -> v`: a TypeError when `v` is undefined or null (the value being destructured).
+    RequireCoercible,
+    /// `-> value`: the next value of the iterator in the three local slots (iterator, `next`,
+    /// done flag), `undefined` once it is done.
+    DStep(u32, u32, u32),
+    /// `-> array`: every value the iterator has left.
+    DRest(u32, u32, u32),
+    /// Close the iterator (iterator slot, done slot) unless it is done: a normal completion.
+    DClose(u32, u32),
+    /// `exc -> exc`: close the iterator unless it is done, dropping errors, as an exception passes.
+    DAbort(u32, u32),
+    /// `k1 .. kn -> object`: a new object with the own enumerable properties of the local slot's
+    /// value, except the n keys.
+    ObjRest(u32, u32),
+    /// `obj src -> obj`: copy the own enumerable properties of `src` onto `obj`.
+    ObjSpread,
     /// `key -> key`: the property key a computed name converts to (`ToPropertyKey`, once).
     ToKey,
     /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `).

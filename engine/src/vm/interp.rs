@@ -956,7 +956,14 @@ impl Vm {
                     | Op::ToKey
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
-                    | Op::InitSetterElem => {
+                    | Op::InitSetterElem
+                    | Op::RequireCoercible
+                    | Op::DStep(..)
+                    | Op::DRest(..)
+                    | Op::DClose(..)
+                    | Op::DAbort(..)
+                    | Op::ObjRest(..)
+                    | Op::ObjSpread => {
                         // Out of line: these are rare, and a big arm here costs the hot ops
                         // registers and code layout.
                         if let Some(t) = tri!(self.rare_op(op)) {
@@ -1394,6 +1401,41 @@ impl Vm {
                 let n = self.stack.len();
                 let (it, exc) = (self.stack[n - 3], self.stack[n - 1]);
                 self.iterator_close_throw(it, exc)?;
+            }
+            Op::RequireCoercible => {
+                let v = *self.stack.last().expect("a value");
+                if matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+                    let what = if matches!(v, Value::Null) { "null" } else { "undefined" };
+                    return Err(self.type_error(&format!("Cannot destructure '{what}' as it is {what}.")));
+                }
+            }
+            Op::DStep(i, nx, dn) => {
+                let v = self.d_step(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DRest(i, nx, dn) => {
+                let v = self.d_rest(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DClose(i, dn) => self.d_close(i, dn)?,
+            Op::DAbort(i, dn) => {
+                let exc = *self.stack.last().expect("an exception");
+                self.d_abort(i, dn, exc)?;
+            }
+            Op::ObjRest(src, n) => {
+                let at = self.stack.len() - n as usize;
+                let keys: Vec<Value> = self.stack.split_off(at);
+                let base = self.frames.last().expect("a frame").base;
+                let from = self.stack[base + src as usize];
+                let v = self.obj_rest(from, &keys)?;
+                self.stack.push(v);
+            }
+            Op::ObjSpread => {
+                let src = self.stack.pop().expect("a value");
+                let Some(Value::Object(dst)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                self.copy_data_properties(dst, src, &[])?;
             }
             Op::Nip(n) => {
                 let at = self.stack.len() - 1 - n as usize;

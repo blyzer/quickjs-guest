@@ -16,12 +16,18 @@ fn must_parse(srcs: &[&str]) {
 }
 
 fn must_reject(srcs: &[&str]) {
+    let mut bad = Vec::new();
     for s in srcs {
         match parse_script(s, false) {
-            Ok(_) => panic!("should be a syntax error: {s:?}"),
-            Err(e) => assert_eq!(e.kind, ErrKind::Syntax, "{s:?}: {} at {}", e.msg, e.pos),
+            Ok(_) => bad.push(format!("should be a syntax error: {s:?}")),
+            Err(e) if e.kind != ErrKind::Syntax => bad.push(format!(
+                "{s:?}: {:?} (not a syntax error): {} at {}",
+                e.kind, e.msg, e.pos
+            )),
+            Err(_) => {}
         }
     }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 fn must_be_unsupported(srcs: &[&str]) {
@@ -239,25 +245,15 @@ fn later_milestones_are_unsupported_not_misparsed() {
     must_be_unsupported(&[
         "class A {}",
         "x = class {}",
-        "([a]) => a",
-        "({a}) => a",
         "async function f() {}",
         "async () => 1",
         "async x => 1",
         "function* g() {}",
         "x = function* () {}",
-        "var {a} = o",
-        "var [a] = o",
-        "let [a] = o",
-        "[a, b] = c",
-        "({a} = o)",
-        "function f({a}) {}",
-        "({...a})",
         "tag`template`",
         "for await (x of y) ;",
         "a?.b",
         "({*g() {}})",
-        "({a = 1})",
         "({async m() {}})",
         "super.x",
         "import('x')",
@@ -377,24 +373,26 @@ fn arrow_parameter_covers_are_unsupported_not_errors() {
         "() => 1",
         "(a, b) => a",
     ]);
-    // Defaults and a rest parameter are built too; only patterns are not.
+    // Defaults, a rest parameter and patterns are built too.
     must_parse(&[
         "(a, ...b) => 1",
         "(...a) => 1",
         "(a = 1) => a",
         "(a, b = a) => b",
         "function f(a = 1, ...r) {}",
-    ]);
-    for src in [
         "([a]) => 1",
         "({a}) => 1",
         "(a, [b]) => 1",
         "function f({a}) {}",
         "function f(a, [b]) {}",
-    ] {
-        assert_eq!(kind(src), Some(ErrKind::Unsupported), "{src}");
-    }
+        "({a}, [b] = [], ...[c]) => 1",
+    ]);
     must_reject(&[
+        "function f([a], a) {}",
+        "function f({a}, {a}) {}",
+        "function f(...[a], b) {}",
+        "(a, [a]) => 1",
+        "function f(a, [b, b]) {}",
         "function f(...a, b) {}",
         "function f(...a = []) {}",
         "function f(...a,) {}",
@@ -427,4 +425,77 @@ fn arrow_parameter_covers_are_unsupported_not_errors() {
         "`${'}'}`",
     ]);
     must_reject(&["`", "`${", "`${}`", "`${a`", "`\\1`", "`\\xZ`", "`\\u{110000}`"]);
+}
+
+#[test]
+fn destructuring_syntax() {
+    must_parse(&[
+        "var {a} = o",
+        "var [a] = o",
+        "let [a, , b = 1, ...c] = o",
+        "const {a: {b}, [k]: c = 2, ...d} = o",
+        "[a, b] = c",
+        "({a} = o)",
+        "({a, b: [c, d]} = o)",
+        "[a.b, c[0]] = x",
+        "[...a.b] = x",
+        "({a: b.c} = x)",
+        "({...a} = x)",
+        "({...a.b} = x)",
+        "({...a})",
+        "({a, ...b, c})",
+        "for (var [a, b] of c) ;",
+        "for (let {a} of c) ;",
+        "for ([a, b] of c) ;",
+        "for ({a} in c) ;",
+        "for (const [a] = [1]; ; ) break;",
+        "try {} catch ([a]) {}",
+        "try {} catch ({a, b}) {}",
+        "({a = 1} = {})",
+        "[...a,]",
+        "({...a,})",
+        "f(...a,)",
+        "[{a = 1}] = [{}]",
+        "({a = 1}) => a",
+        "x = [a = 1] = []",
+    ]);
+    must_reject(&[
+        "var [a]",
+        "let {a}",
+        "const [a]",
+        "for (var [a];;) ;",
+        "let [a, a] = x",
+        "const {a, a} = x",
+        "[a, b] += c",
+        "({a = 1})",
+        "({a = 1}).b",
+        "f({a = 1})",
+        "[({a})] = x",
+        "[(a, b)] = x",
+        "[...a,] = x",
+        "for ([...a,] of b) ;",
+        "for ([...a,] in b) ;",
+        "({...a,} = x)",
+        "[...a, b] = x",
+        "({...a, b} = x)",
+        "({a: 1} = x)",
+        "[1] = x",
+        "[...a, b] = x",
+        "var [...a, b] = x",
+        "var [...a = 1] = x",
+        "({...{a}} = x)",
+        "var {...{a}} = x",
+        "var {...a, b} = x",
+        "try {} catch ([a, a]) {}",
+        "for (let [a, a] of b) ;",
+        "({a}) = 1",
+        "([a]) = 1",
+        "for ([a] = 1 of b) ;",
+        "for (var [a] = 1 of b) ;",
+        "for (var [a] = 1 in b) ;",
+        "'use strict'; [eval] = x",
+        "'use strict'; ({a: arguments} = x)",
+        "'use strict'; var [eval] = x",
+        "'use strict'; function f([eval]) {}",
+    ]);
 }
