@@ -945,6 +945,10 @@ mismatches, 9 unsupported, and native and wasm32 agree on 1,738 programs. `tests
 and the early errors. test262: **24,156 pass** (23,645 on the other session's head), 511 more, with 0 lost; 60.87% of eligible. The
 parse-only ratchet is **30,213**, unchanged, 0 lost.
 
+**An early error the review found:** `await` was accepted as a plain parameter name in async code
+(`async (a, await) => 1`, `async function f(await) {}`, `async (await = 1) => 1`); `param_name` now rejects it, and
+`corpus/await-names.js` (25 cases, all agreeing with QuickJS) pins it, with seven more test262 passes.
+
 **A bug the differential found:** `AggregateError` is made with the promises, before `Error` exists, so its
 `[[Prototype]]` was never linked to `Error`; `Object.getPrototypeOf(AggregateError) === Error` was false. It is linked
 after the error constructors now.
