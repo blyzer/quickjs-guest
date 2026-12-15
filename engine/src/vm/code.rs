@@ -34,6 +34,8 @@ pub enum Op {
     /// `a b c -> c a b c`
     Insert2,
     This,
+    /// The global object: the `this` of a script, as an arrow function at the top level sees it.
+    GlobalThis,
     /// The running function itself (a function expression's own name).
     Callee,
 
@@ -136,6 +138,8 @@ pub enum Op {
     Not,
     BitNot,
     Typeof,
+    /// `ToString` with the string hint: a template literal's substitution.
+    ToStr,
     Inc,
     Dec,
     ToNumeric,
@@ -149,6 +153,8 @@ pub enum Op {
     JumpIfTrueKeep(Label),
     /// Jump, keeping the top, if it is neither null nor undefined; else pop it (`??`).
     JumpIfNotNullishKeep(Label),
+    /// Pop; jump if the value was not `undefined` (a default parameter).
+    JumpIfNotUndef(Label),
     /// Push an exception handler that resumes at the label with the thrown value.
     TryEnter(Label),
     TryLeave,
@@ -236,7 +242,12 @@ pub struct FinAction {
 #[derive(Debug)]
 pub struct Code {
     pub name: Option<Atom>,
+    /// Arguments copied into the frame (the named parameters; a rest parameter is separate).
     pub nparams: u32,
+    /// The function's `length`: the parameters before the first default or rest parameter.
+    pub length: u32,
+    /// The local slot that receives the array of the arguments past `nparams`.
+    pub rest_slot: Option<u32>,
     pub nlocals: u32,
     pub strict: bool,
     /// The program itself, as opposed to a function.

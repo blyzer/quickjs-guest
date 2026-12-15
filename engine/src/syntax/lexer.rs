@@ -72,6 +72,15 @@ fn is_mark(c: char) -> bool {
         | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x203f | 0x2040 | 0x20d0..=0x20ff | 0x3099 | 0x309a | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0xff3f)
 }
 
+/// One piece of a template literal: see `Lexer::template_chunk`.
+pub struct TemplateChunk {
+    pub cooked: Option<Vec<u16>>,
+    /// The text as written, for the `raw` strings of a tagged template (not built yet).
+    #[allow(dead_code)]
+    pub raw: Vec<u16>,
+    pub tail: bool,
+}
+
 #[derive(Clone)]
 pub struct Lexer {
     chars: Rc<Vec<char>>,
@@ -503,6 +512,115 @@ impl Lexer {
                 other => {
                     let mut buf = [0u16; 2];
                     out.extend_from_slice(other.encode_utf16(&mut buf));
+                }
+            }
+        }
+    }
+
+    /// Scan one piece of a template literal, starting just after the opening backtick or after the `}`
+    /// that closes a substitution. Stops after the closing backtick (`tail`) or after `${`.
+    /// `cooked` is `None` when the piece has an escape sequence that is not valid in an untagged
+    /// template (a tagged template would see `undefined` there); `raw` is the source text with
+    /// line breaks normalised to `\n`.
+    pub fn template_chunk(&mut self, from: usize) -> R<TemplateChunk> {
+        let at = from.saturating_sub(1);
+        self.pos = from;
+        let mut cooked: Vec<u16> = Vec::new();
+        let mut raw: Vec<u16> = Vec::new();
+        let mut valid = true;
+        let push = |v: &mut Vec<u16>, c: char| {
+            let mut buf = [0u16; 2];
+            v.extend_from_slice(c.encode_utf16(&mut buf));
+        };
+        loop {
+            let Some(c) = self.at(self.pos) else {
+                return Err(syntax("unterminated template literal", at));
+            };
+            self.pos += 1;
+            match c {
+                '`' => {
+                    return Ok(TemplateChunk {
+                        cooked: valid.then_some(cooked),
+                        raw,
+                        tail: true,
+                    })
+                }
+                '$' if self.at(self.pos) == Some('{') => {
+                    self.pos += 1;
+                    return Ok(TemplateChunk {
+                        cooked: valid.then_some(cooked),
+                        raw,
+                        tail: false,
+                    });
+                }
+                '\r' => {
+                    if self.at(self.pos) == Some('\n') {
+                        self.pos += 1;
+                    }
+                    cooked.push(10);
+                    raw.push(10);
+                }
+                '\\' => {
+                    let esc_start = self.pos;
+                    let Some(e) = self.at(self.pos) else {
+                        return Err(syntax("unterminated template literal", at));
+                    };
+                    self.pos += 1;
+                    raw.push(b'\\' as u16);
+                    match e {
+                        'n' => cooked.push(10),
+                        't' => cooked.push(9),
+                        'r' => cooked.push(13),
+                        'b' => cooked.push(8),
+                        'f' => cooked.push(12),
+                        'v' => cooked.push(11),
+                        '\r' => {
+                            if self.at(self.pos) == Some('\n') {
+                                self.pos += 1;
+                            }
+                        }
+                        '\n' | '\u{2028}' | '\u{2029}' => {}
+                        '0' if !self.at(self.pos).is_some_and(|d| d.is_ascii_digit()) => cooked.push(0),
+                        // Octal escapes and `\8`, `\9` are not allowed in templates.
+                        '0'..='9' => valid = false,
+                        'x' => {
+                            let h1 = self.at(self.pos).and_then(|c| c.to_digit(16));
+                            let h2 = self.at(self.pos + 1).and_then(|c| c.to_digit(16));
+                            match (h1, h2) {
+                                (Some(a), Some(b)) => {
+                                    cooked.push((a * 16 + b) as u16);
+                                    self.pos += 2;
+                                }
+                                _ => valid = false,
+                            }
+                        }
+                        'u' => match self.unicode_escape_body(at) {
+                            Ok(cp) => match char::from_u32(cp) {
+                                Some(ch) => push(&mut cooked, ch),
+                                None => cooked.push(cp as u16),
+                            },
+                            Err(_) => valid = false,
+                        },
+                        other => push(&mut cooked, other),
+                    }
+                    // The raw text is the escape exactly as written, with line breaks normalised.
+                    let mut i = esc_start;
+                    while i < self.pos {
+                        let ch = self.chars[i];
+                        if ch == '\r' {
+                            if self.chars.get(i + 1) == Some(&'\n') && i + 1 < self.pos {
+                                i += 1;
+                            }
+                            raw.push(10);
+                        } else {
+                            push(&mut raw, ch);
+                        }
+                        i += 1;
+                    }
+                }
+                other => {
+                    push(&mut cooked, other);
+                    push(&mut raw, other);
                 }
             }
         }

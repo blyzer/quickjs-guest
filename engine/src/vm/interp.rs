@@ -209,6 +209,18 @@ impl Vm {
         let code = self.codes[code_idx as usize].clone();
         let base = f_idx + 2;
         let np = code.nparams as usize;
+        // A rest parameter takes the arguments past the named ones, as an array.
+        let rest = match code.rest_slot {
+            Some(_) => {
+                let extra: Vec<Value> = if argc > np {
+                    self.stack[base + np..base + argc].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some(Value::Object(self.new_array(extra)?))
+            }
+            None => None,
+        };
         if argc > np {
             self.stack.truncate(base + np);
         }
@@ -219,6 +231,9 @@ impl Vm {
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
         self.stack.resize(base + nslots, Value::Undefined);
+        if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
+            self.stack[base + slot as usize] = arr;
+        }
         let mut this = self.stack[f_idx + 1];
         if !construct && !code.strict {
             this = match this {
@@ -548,6 +563,10 @@ impl Vm {
                     Op::This => {
                         let t = self.frames.last().expect("a frame").this;
                         self.stack.push(t);
+                    }
+                    Op::GlobalThis => {
+                        let g = Value::Object(self.global);
+                        self.stack.push(g);
                     }
                     Op::Callee => {
                         let c = self.frames.last().expect("a frame").callee;
@@ -1053,6 +1072,11 @@ impl Vm {
                         let n = tri!(self.to_number(a));
                         self.stack.push(Value::Number(!to_int32(n) as f64));
                     }
+                    Op::ToStr => {
+                        let a = pop!();
+                        let s = tri!(self.to_string(a));
+                        self.stack.push(Value::String(s));
+                    }
                     Op::Typeof => {
                         let a = pop!();
                         let t = self.typeof_str(a);
@@ -1094,6 +1118,12 @@ impl Vm {
                             pc = t as usize;
                         } else {
                             pop!();
+                        }
+                    }
+                    Op::JumpIfNotUndef(t) => {
+                        let v = pop!();
+                        if !matches!(v, Value::Undefined) {
+                            pc = t as usize;
                         }
                     }
                     Op::JumpIfNotNullishKeep(t) => {

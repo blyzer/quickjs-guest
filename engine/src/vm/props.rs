@@ -586,7 +586,7 @@ impl Vm {
             .new_object_of(Some(self.realm.function_proto), Class::Function { code: idx, env })?;
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
         self.heap
-            .define(f, self.atoms.length, Value::Number(code.nparams as f64), configurable)?;
+            .define(f, self.atoms.length, Value::Number(code.length as f64), configurable)?;
         let name = match code.name {
             Some(a) => self.heap.atom_chars(a).clone(),
             None => crate::chars::Chars::empty(),

@@ -111,6 +111,8 @@ struct Func {
     max_slot: u32,
     strict: bool,
     is_program: bool,
+    /// An arrow function: `this` comes from the function around it.
+    arrow: bool,
     completion: Option<u32>,
     next_kind: u32,
 }
@@ -413,6 +415,7 @@ impl Compiler<'_> {
             max_slot: nparams,
             strict,
             is_program,
+            arrow: false,
             completion: None,
             next_kind: KIND_FIRST_JUMP,
         });
@@ -431,6 +434,7 @@ impl Compiler<'_> {
                 Op::JumpIfFalseKeep(l) => Op::JumpIfFalseKeep(pc(l)),
                 Op::JumpIfTrueKeep(l) => Op::JumpIfTrueKeep(pc(l)),
                 Op::JumpIfNotNullishKeep(l) => Op::JumpIfNotNullishKeep(pc(l)),
+                Op::JumpIfNotUndef(l) => Op::JumpIfNotUndef(pc(l)),
                 Op::TryEnter(l) => Op::TryEnter(pc(l)),
                 Op::ForInNext(l) => Op::ForInNext(pc(l)),
                 other => other,
@@ -451,6 +455,8 @@ impl Compiler<'_> {
         Code {
             name,
             nparams,
+            length: nparams,
+            rest_slot: None,
             nlocals: f.max_slot,
             strict: f.strict,
             is_program: f.is_program,
@@ -520,14 +526,40 @@ impl Compiler<'_> {
         let idx = self.codes.len() as u32;
         self.codes.push(None);
         let nparams = func.params.len() as u32;
-        self.new_func(func.strict, false, nparams);
+        let rest_slot = func.rest.as_ref().map(|_| nparams);
+        // The rest parameter's array arrives in the slot right after the named parameters.
+        self.new_func(func.strict, false, nparams + rest_slot.is_some() as u32);
+        self.f().arrow = func.arrow;
 
-        let captured = self.free.nested_free(&func.body);
+        // A default initializer may only read the parameters before it: reading itself or a later one
+        // is a ReferenceError in the specification, which this compiler does not model.
+        for (i, d) in func.defaults.iter().enumerate() {
+            if let Some(e) = d {
+                let free = self.free.expr_free(e);
+                let later = func.params[i..].iter().chain(func.rest.iter());
+                if later.into_iter().any(|p| free.contains(p)) {
+                    return unsupported("a default parameter that reads itself or a later parameter");
+                }
+            }
+        }
+        let mut captured = self.free.nested_free(&func.body);
+        for e in func.defaults.iter().flatten() {
+            captured.extend(self.free.nested_free_expr(e));
+        }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
+        // An arrow function inside this one reads its `this` through a hidden captured variable.
+        let this_name: Name = Name::from("%this");
+        let capture_this = !func.arrow && captured.contains(&this_name);
+        if capture_this {
+            decls.push((this_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
+        }
+        if let Some(r) = &func.rest {
+            param_slot.insert(r.clone(), nparams);
         }
         let mut vars = Vec::new();
         var_names(&func.body, &mut vars);
@@ -538,7 +570,7 @@ impl Compiler<'_> {
         let mut param_env: Vec<(Name, u32)> = Vec::new();
         let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        for p in &func.params {
+        for p in func.params.iter().chain(func.rest.iter()) {
             if captured.contains(p) && names_seen.insert(p.clone()) {
                 decls.push((p.clone(), BKind::Var));
                 param_env.push((p.clone(), param_slot[p]));
@@ -590,9 +622,35 @@ impl Compiler<'_> {
             }
         }
         // The scope was just opened, so its own env (if any) is the current one.
-        for (p, slot) in &param_env {
-            self.emit(Op::GetLocal(*slot));
-            self.init_name(p, VarKind::Var)?;
+        // Parameters in order: a default is evaluated into the argument's own slot, and a captured
+        // parameter is then copied to its heap slot, so a later default sees the earlier ones.
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(d) = &func.defaults[i] {
+                let done = self.label();
+                self.emit(Op::GetLocal(i as u32));
+                self.emit(Op::JumpIfNotUndef(done));
+                let hint = self.atom(p)?;
+                self.expr_hint(d, Some(hint))?;
+                self.emit(Op::SetLocal(i as u32));
+                self.emit(Op::Pop);
+                self.bind(done);
+            }
+            if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
+                if *slot == i as u32 {
+                    self.emit(Op::GetLocal(*slot));
+                    self.init_name(p, VarKind::Var)?;
+                }
+            }
+        }
+        if let Some(r) = &func.rest {
+            if param_env.iter().any(|(n, _)| n == r) {
+                self.emit(Op::GetLocal(nparams));
+                self.init_name(r, VarKind::Var)?;
+            }
+        }
+        if capture_this {
+            self.emit(Op::This);
+            self.init_name(&this_name, VarKind::Var)?;
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
@@ -613,7 +671,17 @@ impl Compiler<'_> {
             Some(n) => Some(self.atom(n)?),
             None => hint,
         };
-        let code = self.finish(name, nparams, (func.start, func.end));
+        let mut code = self.finish(name, nparams, (func.start, func.end));
+        code.rest_slot = rest_slot;
+        code.length = func
+            .defaults
+            .iter()
+            .position(Option::is_some)
+            .unwrap_or(func.params.len()) as u32;
+        if func.arrow {
+            // Not a constructor and no `prototype`, like a method.
+            code.is_method = true;
+        }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
         Ok(idx)
@@ -1224,6 +1292,14 @@ impl Compiler<'_> {
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
+            Expr::This if self.f().arrow => {
+                // The enclosing function's `this`, or the script's at the top level.
+                let n: Name = Name::from("%this");
+                match self.resolve(&n)? {
+                    Res::Global => self.emit(Op::GlobalThis),
+                    _ => self.load_name(&n)?,
+                }
+            }
             Expr::This => self.emit(Op::This),
             Expr::Ident(n) => self.load_name(n)?,
             Expr::Array(items) => {
@@ -1273,6 +1349,21 @@ impl Compiler<'_> {
             Expr::Function(f) => {
                 let idx = self.function(f, true, hint)?;
                 self.emit(Op::Closure(idx));
+            }
+            Expr::Template { quasis, exprs } => {
+                let s = self.str_const(&quasis[0]);
+                self.emit(Op::Str(s));
+                for (i, e) in exprs.iter().enumerate() {
+                    self.expr(e)?;
+                    self.emit(Op::ToStr);
+                    self.emit(Op::Add);
+                    let q = &quasis[i + 1];
+                    if !q.is_empty() {
+                        let s = self.str_const(q);
+                        self.emit(Op::Str(s));
+                        self.emit(Op::Add);
+                    }
+                }
             }
             Expr::Unary(op, a) => self.unary(*op, a)?,
             Expr::Update {

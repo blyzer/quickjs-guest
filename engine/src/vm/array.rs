@@ -758,9 +758,12 @@ fn reduce_right(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 /// prototypes) takes the generic algorithm below.
 fn plain_dense_array(vm: &Vm, o: Handle<Obj>) -> bool {
     match vm.heap.class(o) {
-        Class::Array { elems, len, sparse: false, len_ro: false } => {
-            elems.len() == *len as usize && vm.heap.is_extensible(o) && vm.protos_inert_for_index(o)
-        }
+        Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } => elems.len() == *len as usize && vm.heap.is_extensible(o) && vm.protos_inert_for_index(o),
         _ => false,
     }
 }

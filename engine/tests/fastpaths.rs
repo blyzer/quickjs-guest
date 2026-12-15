@@ -52,13 +52,25 @@ fn a_run_is_repeatable_with_the_shortcut() {
 #[test]
 fn fuel_still_stops_a_push_loop() {
     let src = "var a = []; for (;;) a.push(1);";
-    let r = run_with(src, Limits { fuel: 200_000, ..Limits::default() });
+    let r = run_with(
+        src,
+        Limits {
+            fuel: 200_000,
+            ..Limits::default()
+        },
+    );
     assert!(matches!(r.outcome, Outcome::Trap(_)), "{:?}", r.outcome);
 }
 
 #[test]
 fn memory_limit_still_stops_a_push_loop() {
     let src = "var a = []; for (;;) a.push(1);";
-    let r = run_with(src, Limits { memory: 1 << 20, ..Limits::default() });
+    let r = run_with(
+        src,
+        Limits {
+            memory: 1 << 20,
+            ..Limits::default()
+        },
+    );
     assert!(matches!(r.outcome, Outcome::Trap(_)), "{:?}", r.outcome);
 }

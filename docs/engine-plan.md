@@ -447,6 +447,72 @@ passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 2
 `String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),
 `gc-live-set` (2.17x) and `prop-access` (2.57x) are still over.
 
+### Stage 4a: arrow functions and template literals
+
+**Arrows** (`x => e`, `(a, b) => { ... }`, trailing commas, expression and block bodies). An arrow has no
+`this` of its own, and the compiler does not need a new runtime concept for that: `this` becomes a hidden
+variable `%this`. Every non-arrow function that has an arrow inside it declares `%this` (only when an
+arrow actually reads it, found by the same free-variable analysis closures use) and sets it from `this` on
+entry; an arrow reads it like any captured variable, through any number of nested arrows. At the top level
+there is no function to capture from, so an arrow reads the global object through a new `GlobalThis` op.
+An arrow's code is marked `is_method`, which already means "not a constructor and no `prototype`".
+`arguments` and `new.target` inside an arrow stay unsupported, as they are everywhere.
+
+**Template literals** (untagged). The lexer returns a template token and the parser scans it on demand, the
+way it does regular expressions: `Lexer::template_chunk` reads one piece (up to the closing backtick or
+`${`) and reports its cooked text and raw text; each substitution is a normal expression. Escapes follow
+the spec (octal escapes and bad `\x`/`\u` are errors in an untagged template), `\r\n` and `\r` become `\n`,
+and the compiler uses a new `ToStr` op (ToString with the string hint, so `${obj}` calls `toString` before
+`valueOf` and `${symbol}` throws) and ordinary string concatenation. Tagged templates are `Unsupported`:
+the lexer already keeps the raw text for them.
+
+**A bug the new code found in old code.** `arrow_follows`, the scan that decides whether a `(` starts
+arrow parameters, ran only on an error path before; arrows put it on every parenthesis. It looped forever on
+a template token (a template token does not advance the lexer by itself). It now skips whole template
+literals, nested ones included.
+
+**Deliberate differences from QuickJS**
+- An arrow's expression body in a `for (` initializer does not take the `in` operator (the grammar's
+  `ConciseBody[?In]`): `for (var f = () => 'a' in o, ...)` is a SyntaxError here and QuickJS accepts it.
+  Covered by `tests/arrows.rs`.
+
+test262: **10,465 pass** (was 10,080), 0 lost, 385 gained. `corpus/arrows.js` (65 cases) and
+`corpus/templates.js` (57) agree with QuickJS; both are also in the native-against-wasm32 check, which now
+covers 483 programs.
+
+### Stage 4b: default and rest parameters
+
+`function f(a, b = a + 1, ...rest)`, on functions, methods' accessors and arrows. The AST keeps `params`
+(names), `defaults` (one optional initializer per name) and `rest`. The parser shares one parameter-list
+routine between functions and arrows and applies the early errors the grammar needs: a duplicate name
+is an error whenever the list has a default or a rest (and always in arrows and strict code), `"use strict"` over
+a non-simple list is an error, a rest parameter must be last with no initializer and no trailing comma, and a
+setter takes one plain parameter.
+
+- **Defaults** run on entry, in order, into the argument's own slot (`GetLocal i; JumpIfNotUndef done;
+  <initializer>; SetLocal i; Pop`), so an earlier parameter is visible to a later default, and a captured
+  parameter is copied to its heap slot right after its own default, before the next one runs. An anonymous
+  function used as a default is named after the parameter.
+- **Rest** takes the arguments past the named ones. `push_frame` builds the array before it drops the extra
+  arguments and stores it in the slot just after the named parameters; that slot is captured like any other
+  parameter when a closure needs it.
+- **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
+  rest, which is not the number of arguments the frame copies (`nparams`).
+- **Not modelled, reported as `Unsupported`:** a default that reads itself or a later parameter (the
+  specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
+  `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
+  so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
+  environments in ways the corpus does not reach; none of the 80 cases do.
+
+**Deliberate differences from QuickJS** (`tests/arrows.rs`): `function f(a, g = () => a) { a = 99; return g(); }`
+returns 99, as the specification says (the body has no `var a`, so the assignment is to the parameter that the
+closure also reads); QuickJS returns 1. `({ set s(...v) {} })` is a SyntaxError here; QuickJS accepts it.
+
+test262: **10,519 pass** (was 10,465), 0 lost, 54 gained.
+
+`corpus/params.js` has 80 cases: 76 agree with QuickJS, 4 are `Unsupported` (two reads of a later parameter,
+two object-literal method shorthands, which belong to the class stage).
+
 **Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
 then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
 `Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the
