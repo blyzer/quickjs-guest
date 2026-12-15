@@ -5,8 +5,7 @@
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::chars::FnvBuild;
-use std::collections::HashMap;
+use crate::chars::DetMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PropFlags(pub u8);
@@ -51,7 +50,7 @@ pub struct Shape {
     /// the same transitions instead of creating a duplicate.
     pub parent: Option<Handle<Shape>>,
     pub transitions: Vec<(Atom, PropFlags, Handle<Shape>)>,
-    pub index: Option<HashMap<Atom, u32, FnvBuild>>,
+    pub index: Option<DetMap<Atom, u32>>,
     /// False for the private shape of an object that deleted a property
     /// ("dictionary mode"): it is not reachable from any transition table.
     pub shared: bool,
@@ -70,7 +69,7 @@ impl Shape {
 
     pub fn with_keys(keys: Vec<(Atom, PropFlags)>, parent: Option<Handle<Shape>>, shared: bool) -> Shape {
         let index = if keys.len() > INDEX_THRESHOLD {
-            let mut m: HashMap<Atom, u32, FnvBuild> = HashMap::default();
+            let mut m: DetMap<Atom, u32> = DetMap::default();
             for (i, (a, _)) in keys.iter().enumerate() {
                 m.insert(*a, i as u32);
             }

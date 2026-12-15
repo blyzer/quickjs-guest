@@ -684,7 +684,7 @@ impl Heap {
             sh.keys.push((a, flags));
             if indexed_after {
                 if sh.index.is_none() {
-                    let mut m = std::collections::HashMap::default();
+                    let mut m = crate::chars::DetMap::default();
                     for (i, (k, _)) in sh.keys.iter().enumerate() {
                         m.insert(*k, i as u32);
                     }
@@ -737,7 +737,7 @@ impl Heap {
         sh.keys.remove(idx);
         let freed_index = sh.index.take().map_or(0, |m| m.len() as u64);
         if sh.keys.len() > INDEX_THRESHOLD {
-            let mut m = std::collections::HashMap::default();
+            let mut m = crate::chars::DetMap::default();
             for (i, (k, _)) in sh.keys.iter().enumerate() {
                 m.insert(*k, i as u32);
             }

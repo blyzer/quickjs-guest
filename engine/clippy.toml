@@ -1,0 +1,7 @@
+# `std`'s HashMap and HashSet seed their hasher from the operating system, so their iteration order differs
+# between runs and platforms. The engine must give the same results everywhere: use `chars::DetMap` and
+# `chars::DetSet` (a fixed FNV hasher) instead.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "use crate::chars::DetMap: RandomState breaks determinism" },
+    { path = "std::collections::HashSet", reason = "use crate::chars::DetSet: RandomState breaks determinism" },
+]

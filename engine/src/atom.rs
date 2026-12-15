@@ -6,8 +6,7 @@
 //! the table without bound by inventing keys.
 
 use crate::budget::{Budget, Trap};
-use crate::chars::{Chars, FnvBuild};
-use std::collections::HashMap;
+use crate::chars::{Chars, DetMap};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -35,7 +34,7 @@ struct Entry {
 pub struct AtomTable {
     entries: Vec<Option<Entry>>,
     free: Vec<u32>,
-    map: HashMap<Rc<Chars>, u32, FnvBuild>,
+    map: DetMap<Rc<Chars>, u32>,
     symbols: usize,
     /// Live atoms whose text is a canonical array index ("0", "17", never "07" or "1.5").
     /// While there are none, no ordinary object has an index-keyed property.
@@ -68,7 +67,7 @@ impl AtomTable {
         AtomTable {
             entries: Vec::new(),
             free: Vec::new(),
-            map: HashMap::default(),
+            map: DetMap::default(),
             symbols: 0,
             index_atoms: 0,
         }

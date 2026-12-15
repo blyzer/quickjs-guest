@@ -7,10 +7,10 @@ use super::free::*;
 use crate::atom::Atom;
 use crate::budget::Trap;
 use crate::chars::Chars;
+use crate::chars::{DetMap, DetSet};
 use crate::heap::Heap;
 use crate::num::number_to_string;
 use crate::syntax::ast::*;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -65,7 +65,7 @@ struct Binding {
 }
 
 struct Scope {
-    names: HashMap<Name, Binding>,
+    names: DetMap<Name, Binding>,
     has_env: bool,
     env_count: u16,
     /// Slot counter to restore when the scope closes.
@@ -127,7 +127,7 @@ struct Compiler<'h> {
     codes: Vec<Option<Code>>,
     stack: Vec<Func>,
     free: FreeCache,
-    atoms: HashMap<String, Atom>,
+    atoms: DetMap<String, Atom>,
     depth: u32,
 }
 
@@ -137,7 +137,7 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
         codes: vec![None],
         stack: Vec::new(),
         free: FreeCache::default(),
-        atoms: HashMap::new(),
+        atoms: DetMap::default(),
         depth: 0,
     };
     c.program(prog)?;
@@ -217,10 +217,10 @@ impl Compiler<'_> {
 
     /// Open a scope declaring `decls`. Names in `captured` get a slot in a heap
     /// scope; the rest get a frame slot. Returns nothing: closing is `close_scope`.
-    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &HashSet<Name>) -> CR<()> {
+    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &DetSet<Name>) -> CR<()> {
         let base_slot = self.f().next_slot;
         let mut scope = Scope {
-            names: HashMap::new(),
+            names: DetMap::default(),
             has_env: false,
             env_count: 0,
             base_slot,
@@ -475,7 +475,7 @@ impl Compiler<'_> {
         let funcs = function_decls(&prog.body);
         let lex = lexical_names(&prog.body);
         // Redeclaration within the script.
-        let mut seen: HashMap<&str, bool> = HashMap::new(); // name -> lexical?
+        let mut seen: DetMap<&str, bool> = DetMap::default(); // name -> lexical?
         for (n, _) in &lex {
             if seen.insert(n, true).is_some() {
                 return syntax(format!("Identifier '{n}' has already been declared"));
@@ -525,7 +525,7 @@ impl Compiler<'_> {
         let captured = self.free.nested_free(&func.body);
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
-        let mut param_slot: HashMap<Name, u32> = HashMap::new();
+        let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
         }
@@ -536,7 +536,7 @@ impl Compiler<'_> {
         // Parameters that are captured need a heap slot; the others are the
         // frame's own argument slots.
         let mut param_env: Vec<(Name, u32)> = Vec::new();
-        let mut names_seen: HashSet<Name> = HashSet::new();
+        let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
         for p in &func.params {
             if captured.contains(p) && names_seen.insert(p.clone()) {
