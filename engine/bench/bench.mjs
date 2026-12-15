@@ -7,7 +7,7 @@
 // and write bench/baseline.json. Wall times are machine-dependent; the fuel and
 // memPeak columns are not.
 //
-//   node bench/bench.mjs [--reps N] [--no-write]
+//   node bench/bench.mjs [--reps N] [--no-write] [--programs DIR] [--out FILE]
 //
 // Needs: ../fabric-guest.wasm (scripts/build-wasm.sh), engine/target/release/ebench,
 //        engine/probe/target/wasm32-unknown-unknown/release/fabric_engine_probe.wasm
@@ -24,6 +24,10 @@ const repoRoot = dirname(engineRoot);
 const args = process.argv.slice(2);
 const reps = Number(args[args.indexOf("--reps") + 1]) || 5;
 const write = !args.includes("--no-write");
+// --programs DIR (under bench/, default "programs"); --out FILE (default baseline.json)
+const opt = (n, d) => (args.includes(n) ? args[args.indexOf(n) + 1] : d);
+const programsName = opt("--programs", "programs");
+const outName = opt("--out", "baseline.json");
 
 const paths = {
   quickjs: join(repoRoot, "fabric-guest.wasm"),
@@ -95,7 +99,7 @@ const best = (f) => {
   return { ...last, ms };
 };
 
-const progDir = join(here, "programs");
+const progDir = join(here, programsName);
 const names = readdirSync(progDir).filter((f) => f.endsWith(".js")).sort();
 const q = await quickjs();
 const p = await probe();
@@ -151,7 +155,7 @@ if (write) {
     geometricMeanEngine32OverQuickjs: +geo.toFixed(3),
     programs: rows,
   };
-  writeFileSync(join(here, "baseline.json"), JSON.stringify(out, null, 2) + "\n");
-  console.log("wrote bench/baseline.json");
+  writeFileSync(join(here, outName), JSON.stringify(out, null, 2) + "\n");
+  console.log(`wrote bench/${outName}`);
 }
 process.exit(bad.length ? 1 : 0);
