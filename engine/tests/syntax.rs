@@ -239,8 +239,6 @@ fn later_milestones_are_unsupported_not_misparsed() {
     must_be_unsupported(&[
         "class A {}",
         "x = class {}",
-        "(...a) => a",
-        "(a = 1) => a",
         "([a]) => a",
         "({a}) => a",
         "async function f() {}",
@@ -254,8 +252,6 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "[a, b] = c",
         "({a} = o)",
         "function f({a}) {}",
-        "function f(a = 1) {}",
-        "function f(...r) {}",
         "f(...a)",
         "[...a]",
         "({...a})",
@@ -342,9 +338,35 @@ fn arrow_parameter_covers_are_unsupported_not_errors() {
         "() => 1",
         "(a, b) => a",
     ]);
-    for src in ["(a, ...b) => 1", "(...a) => 1"] {
+    // Defaults and a rest parameter are built too; only patterns are not.
+    must_parse(&[
+        "(a, ...b) => 1",
+        "(...a) => 1",
+        "(a = 1) => a",
+        "(a, b = a) => b",
+        "function f(a = 1, ...r) {}",
+    ]);
+    for src in [
+        "([a]) => 1",
+        "({a}) => 1",
+        "(a, [b]) => 1",
+        "function f({a}) {}",
+        "function f(a, [b]) {}",
+    ] {
         assert_eq!(kind(src), Some(ErrKind::Unsupported), "{src}");
     }
+    must_reject(&[
+        "function f(...a, b) {}",
+        "function f(...a = []) {}",
+        "function f(...a,) {}",
+        "function f(a, ...a) {}",
+        "function f(a, a, b = 1) {}",
+        "function f(a = 1) { 'use strict'; }",
+        "function f(...a) { 'use strict'; }",
+        "(a, ...a) => 1",
+        "({ set s(...v) {} })",
+        "({ get g(a = 1) {} })",
+    ]);
     assert_eq!(kind("(a,)"), Some(ErrKind::Syntax));
     must_reject(&[
         "()",

@@ -97,6 +97,31 @@ pub struct Parser {
     last_unary_end: usize,
 }
 
+/// A parameter list as parsed: `(name, position, default)` items and an optional rest name.
+#[derive(Default)]
+struct ParamList {
+    items: Vec<(Name, usize, Option<Expr>)>,
+    rest: Option<(Name, usize)>,
+}
+
+impl ParamList {
+    /// No defaults and no rest: the only kind in which a `"use strict"` directive is allowed.
+    fn is_simple(&self) -> bool {
+        self.rest.is_none() && self.items.iter().all(|(_, _, d)| d.is_none())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn split(self) -> (Vec<Name>, Vec<Option<Expr>>, Option<Name>) {
+        let mut names = Vec::new();
+        let mut defaults = Vec::new();
+        for (n, _, d) in self.items {
+            names.push(n);
+            defaults.push(d);
+        }
+        (names, defaults, self.rest.map(|(n, _)| n))
+    }
+}
+
 /// Skip a whole template literal whose backtick the lexer is positioned at, substitutions
 /// included. A template token does not advance the lexer by itself.
 fn skip_template(lex: &mut Lexer) -> bool {
@@ -958,36 +983,14 @@ impl Parser {
         want_params: usize,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
-        let mut params: Vec<(Name, usize)> = Vec::new();
-        while !self.is_punct(")") {
-            if self.is_punct("...") {
-                return Err(self.unsupported("rest parameter"));
-            }
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring parameter"));
-            }
-            let at = self.cur.start;
-            let n = match self.cur.tok.clone() {
-                Tok::Name { name, .. } => {
-                    if KEYWORDS.contains(&name.as_str()) {
-                        return Err(self.err(format!("'{name}' is reserved")));
-                    }
-                    self.advance()?;
-                    Name::from(name)
-                }
-                _ => return Err(self.err("expected a parameter name")),
-            };
-            if self.is_punct("=") {
-                return Err(self.unsupported("default parameter"));
-            }
-            params.push((n, at));
-            if !self.is_punct(")") {
-                self.expect_punct(",")?;
-            }
-        }
-        self.advance()?;
-        if params.len() < min_params || (want_params != usize::MAX && params.len() != want_params) {
+        let params = self.param_list()?;
+        let strict_before = self.strict;
+        let count = params.items.len() + params.rest.is_some() as usize;
+        if count < min_params || (want_params != usize::MAX && count != want_params) {
             return Err(self.err("wrong number of parameters for an accessor"));
+        }
+        if want_params == 1 && params.rest.is_some() {
+            return Err(self.err("a setter cannot have a rest parameter"));
         }
         if !self.is_punct("{") {
             return Err(self.err("expected '{'"));
@@ -1020,7 +1023,28 @@ impl Parser {
                 });
             }
         }
-        for (i, (p, at)) in params.iter().enumerate() {
+        self.check_params(&params, strict, strict_before, false, start)?;
+        let (params, defaults, rest) = params.split();
+        Ok(Rc::new(Function {
+            name,
+            params,
+            defaults,
+            rest,
+            body,
+            strict,
+            arrow: false,
+            start: start as u32,
+            end: end as u32,
+        }))
+    }
+
+    /// The early errors on a parameter list, once the body (and so the function's own strictness)
+    /// is known: reserved names, duplicates, and `"use strict"` over a non-simple list.
+    fn check_params(&self, params: &ParamList, strict: bool, strict_before: bool, arrow: bool, start: usize) -> R<()> {
+        let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
+        let simple = params.is_simple();
+        let all: Vec<&(Name, usize, Option<Expr>)> = params.items.iter().collect();
+        for (i, (p, at, _)) in all.iter().enumerate() {
             if bad(p) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1028,23 +1052,32 @@ impl Parser {
                     pos: *at,
                 });
             }
-            if strict && params[..i].iter().any(|(q, _)| q == p) {
+            let dup = all[..i].iter().any(|(q, _, _)| q == p) || params.rest.as_ref().is_some_and(|(r, _)| r == p);
+            if dup && (strict || arrow || !simple) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
-                    msg: format!("duplicate parameter '{p}' in strict code"),
+                    msg: format!("duplicate parameter '{p}'"),
                     pos: *at,
                 });
             }
         }
-        Ok(Rc::new(Function {
-            name,
-            params: params.into_iter().map(|(n, _)| n).collect(),
-            body,
-            strict,
-            arrow: false,
-            start: start as u32,
-            end: end as u32,
-        }))
+        if let Some((r, at)) = &params.rest {
+            if bad(r) {
+                return Err(ParseError {
+                    kind: ErrKind::Syntax,
+                    msg: format!("'{r}' is not a valid parameter name here"),
+                    pos: *at,
+                });
+            }
+        }
+        if !simple && strict && !strict_before {
+            return Err(ParseError {
+                kind: ErrKind::Syntax,
+                msg: "a function with a non-simple parameter list cannot have a 'use strict' directive".into(),
+                pos: start,
+            });
+        }
+        Ok(())
     }
 
     /// Whether the token under the cursor is a `(` whose matching `)` is followed by `=>`.
@@ -1100,6 +1133,47 @@ impl Parser {
         Ok(Expr::Template { quasis, exprs })
     }
 
+    /// A parameter list, from just after the `(` through the `)`: names, `= default` initializers,
+    /// and a final `...rest`. Patterns stay unsupported.
+    fn param_list(&mut self) -> R<ParamList> {
+        let mut list = ParamList::default();
+        while !self.is_punct(")") {
+            if self.is_punct("...") {
+                self.advance()?;
+                if self.is_punct("[") || self.is_punct("{") {
+                    return Err(self.unsupported("destructuring parameter"));
+                }
+                list.rest = Some(self.param_name()?);
+                if self.is_punct("=") {
+                    return Err(self.err("a rest parameter cannot have an initializer"));
+                }
+                if !self.is_punct(")") {
+                    return Err(self.err("a rest parameter must be the last parameter"));
+                }
+                break;
+            }
+            if self.is_punct("[") || self.is_punct("{") {
+                return Err(self.unsupported("destructuring parameter"));
+            }
+            let (name, at) = self.param_name()?;
+            let default = if self.is_punct("=") {
+                self.advance()?;
+                self.enter()?;
+                let e = self.assign(true);
+                self.leave();
+                Some(e?)
+            } else {
+                None
+            };
+            list.items.push((name, at, default));
+            if !self.is_punct(")") {
+                self.expect_punct(",")?;
+            }
+        }
+        self.advance()?;
+        Ok(list)
+    }
+
     /// One plain parameter name (arrow parameters and function parameters alike).
     fn param_name(&mut self) -> R<(Name, usize)> {
         let at = self.cur.start;
@@ -1118,28 +1192,17 @@ impl Parser {
     /// `x => body`, `(a, b) => body`, `() => { ... }`.
     fn arrow_function(&mut self, allow_in: bool) -> R<Expr> {
         let start = self.cur.start;
-        let mut params: Vec<(Name, usize)> = Vec::new();
-        if self.is_punct("(") {
+        let params = if self.is_punct("(") {
             self.advance()?;
-            while !self.is_punct(")") {
-                if self.is_punct("...") {
-                    return Err(self.unsupported("rest parameter"));
-                }
-                if self.is_punct("[") || self.is_punct("{") {
-                    return Err(self.unsupported("destructuring parameter"));
-                }
-                params.push(self.param_name()?);
-                if self.is_punct("=") {
-                    return Err(self.unsupported("default parameter"));
-                }
-                if !self.is_punct(")") {
-                    self.expect_punct(",")?;
-                }
-            }
-            self.advance()?;
+            self.param_list()?
         } else {
-            params.push(self.param_name()?);
-        }
+            let (n, at) = self.param_name()?;
+            ParamList {
+                items: vec![(n, at, None)],
+                rest: None,
+            }
+        };
+        let strict_before = self.strict;
         if !self.is_punct("=>") || self.cur.nl_before {
             return Err(self.err("unexpected token before '=>'"));
         }
@@ -1173,26 +1236,13 @@ impl Parser {
         }
         // Parameter names are checked against the arrow's own strictness, and duplicates are
         // an error in every mode.
-        let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
-        for (i, (p, at)) in params.iter().enumerate() {
-            if bad(p) {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: format!("'{p}' is not a valid parameter name here"),
-                    pos: *at,
-                });
-            }
-            if params[..i].iter().any(|(q, _)| q == p) {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: format!("duplicate parameter '{p}' in an arrow function"),
-                    pos: *at,
-                });
-            }
-        }
+        self.check_params(&params, strict, strict_before, true, start)?;
+        let (params, defaults, rest) = params.split();
         Ok(Expr::Function(Rc::new(Function {
             name: None,
-            params: params.into_iter().map(|(n, _)| n).collect(),
+            params,
+            defaults,
+            rest,
             body,
             strict,
             arrow: true,

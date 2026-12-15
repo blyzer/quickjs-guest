@@ -480,6 +480,37 @@ test262: **10,465 pass** (was 10,080), 0 lost, 385 gained. `corpus/arrows.js` (6
 `corpus/templates.js` (57) agree with QuickJS; both are also in the native-against-wasm32 check, which now
 covers 483 programs.
 
+### Stage 4b: default and rest parameters
+
+`function f(a, b = a + 1, ...rest)`, on functions, methods' accessors and arrows. The AST keeps `params`
+(names), `defaults` (one optional initializer per name) and `rest`. The parser shares one parameter-list
+routine between functions and arrows and applies the early errors the grammar needs: a duplicate name
+is an error whenever the list has a default or a rest (and always in arrows and strict code), `"use strict"` over
+a non-simple list is an error, a rest parameter must be last with no initializer and no trailing comma, and a
+setter takes one plain parameter.
+
+- **Defaults** run on entry, in order, into the argument's own slot (`GetLocal i; JumpIfNotUndef done;
+  <initializer>; SetLocal i; Pop`), so an earlier parameter is visible to a later default, and a captured
+  parameter is copied to its heap slot right after its own default, before the next one runs. An anonymous
+  function used as a default is named after the parameter.
+- **Rest** takes the arguments past the named ones. `push_frame` builds the array before it drops the extra
+  arguments and stores it in the slot just after the named parameters; that slot is captured like any other
+  parameter when a closure needs it.
+- **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
+  rest, which is not the number of arguments the frame copies (`nparams`).
+- **Not modelled, reported as `Unsupported`:** a default that reads itself or a later parameter (the
+  specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
+  `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
+  so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
+  environments in ways the corpus does not reach; none of the 80 cases do.
+
+**Deliberate differences from QuickJS** (`tests/arrows.rs`): `function f(a, g = () => a) { a = 99; return g(); }`
+returns 99, as the specification says (the body has no `var a`, so the assignment is to the parameter that the
+closure also reads); QuickJS returns 1. `({ set s(...v) {} })` is a SyntaxError here; QuickJS accepts it.
+
+`corpus/params.js` has 80 cases: 76 agree with QuickJS, 4 are `Unsupported` (two reads of a later parameter,
+two object-literal method shorthands, which belong to the class stage).
+
 **Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
 then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
 `Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the

@@ -34,3 +34,14 @@ fn a_template_normalises_crlf_and_cr_to_lf() {
         assert!(matches!(&o, Outcome::Ok { value } if value == want), "{src:?}: {o:?}");
     }
 }
+
+#[test]
+fn parameters_follow_the_specification_where_quickjs_differs() {
+    // With no `var a` in the body, `a = 99` assigns the parameter itself, which the default's closure
+    // also sees: 99. QuickJS prints 1.
+    let o = run("function f(a, g = () => a) { a = 99; return g(); } f(1)");
+    assert!(matches!(&o, Outcome::Ok { value } if value == "99"), "{o:?}");
+    // A setter takes exactly one plain parameter; a rest parameter is a SyntaxError. QuickJS accepts it.
+    let o = run("var o = { set s(...v) {} }");
+    assert!(matches!(&o, Outcome::SyntaxError { .. }), "{o:?}");
+}

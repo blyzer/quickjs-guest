@@ -110,6 +110,7 @@ impl FreeCache {
         };
         let mut top: DetSet<Name> = DetSet::default();
         top.extend(f.params.iter().cloned());
+        top.extend(f.rest.iter().cloned());
         let mut vars = Vec::new();
         var_names(&f.body, &mut vars);
         top.extend(vars);
@@ -125,6 +126,10 @@ impl FreeCache {
             top.insert("%this".into());
         }
         w.scopes.push(top);
+        // A default initializer runs in the function's own scope, so what it reads counts too.
+        for e in f.defaults.iter().flatten() {
+            w.expr(e);
+        }
         w.stmts(&f.body);
         let r = Rc::new(w.out);
         self.memo.insert(key, r.clone());
@@ -133,6 +138,30 @@ impl FreeCache {
 
     /// The union of the free names of every function inside `stmts` (not
     /// looking inside those functions: their free sets already include theirs).
+    /// The free names of one expression (every name it reads that it does not bind itself).
+    pub fn expr_free(&mut self, e: &Expr) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: true,
+            out: DetSet::default(),
+        };
+        w.expr(e);
+        w.out
+    }
+
+    /// Like `nested_free`, for one expression: the free names of the functions inside it.
+    pub fn nested_free_expr(&mut self, e: &Expr) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: false,
+            out: DetSet::default(),
+        };
+        w.expr(e);
+        w.out
+    }
+
     pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
         let mut w = Walker {
             cache: self,
