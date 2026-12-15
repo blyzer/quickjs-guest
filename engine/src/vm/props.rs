@@ -2,6 +2,7 @@
 //! string exotics, key conversion, and the errors the engine itself throws.
 
 use super::desc::Desc;
+use super::buffer::TaKey;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -135,6 +136,14 @@ impl Vm {
                 }
                 _ => {}
             },
+            Class::Typed { .. } => match self.ta_key(h, key) {
+                TaKey::Index(i) => {
+                    let v = self.ta_element(h, i);
+                    return Ok(Some(OwnProp::data(v, PropFlags::DEFAULT)));
+                }
+                TaKey::Invalid => return Ok(None),
+                TaKey::Ordinary => {}
+            },
             Class::Primitive(Value::String(s)) => {
                 let s = *s;
                 match key {
@@ -212,6 +221,14 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            // A typed array answers every numeric key itself, and never asks its prototypes.
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Index(i) => return Ok(self.ta_element(cur, i)),
+                    TaKey::Invalid => return Ok(Value::Undefined),
+                    TaKey::Ordinary => {}
+                }
+            }
             if let Some(p) = self.own_prop(cur, key)? {
                 if !p.accessor {
                     return Ok(p.value);
@@ -393,6 +410,19 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Ordinary => {}
+                    // Found on a prototype: an ordinary set, which makes a property on `h`.
+                    TaKey::Index(_) if cur != h => {}
+                    k if cur == h => {
+                        let index = if let TaKey::Index(i) = k { Some(i) } else { None };
+                        self.ta_set_element(h, index, v)?;
+                        return Ok(true);
+                    }
+                    _ => return Ok(true),
+                }
+            }
             match self.own_prop(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {
@@ -501,6 +531,13 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Index(_) => return Ok(true),
+                    TaKey::Invalid => return Ok(false),
+                    TaKey::Ordinary => {}
+                }
+            }
             if self.own_prop(cur, key)?.is_some() {
                 return Ok(true);
             }
@@ -512,6 +549,13 @@ impl Vm {
     }
 
     pub fn delete_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        if let Class::Typed { .. } = self.heap.class(h) {
+            match self.ta_key(h, key) {
+                TaKey::Index(_) => return Ok(false),
+                TaKey::Invalid => return Ok(true),
+                TaKey::Ordinary => {}
+            }
+        }
         match (self.heap.class(h), key) {
             (Class::Array { elems, sparse, .. }, Key::Index(i)) => {
                 if (i as usize) < elems.len() {
@@ -555,6 +599,11 @@ impl Vm {
             Class::Primitive(Value::String(s)) => {
                 for i in 0..self.heap.str_len(*s) {
                     out.push((Key::Index(i), true));
+                }
+            }
+            Class::Typed { .. } => {
+                for i in 0..self.ta_of(h).map_or(0, |t| t.len) {
+                    out.push((Key::Index(i as u32), true));
                 }
             }
             _ => {}

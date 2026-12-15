@@ -870,3 +870,25 @@ epoch and beyond year 9999, parse and round-trips, subclassing and `Reflect.cons
 9,602 cases (9,600 agree, 2 unsupported, 0 mismatch). test262: **47.22%** of eligible tests (was 45.34%), 747
 gained, 0 lost. The realm grows by a prototype and a constructor, so the fuel and memory goldens and the benchmark
 baselines were regenerated on purpose.
+
+### Stage 5i: `ArrayBuffer`, typed arrays and `DataView`
+
+`Class::ArrayBuffer` owns its bytes (charged to the heap budget and returned on `transfer` and on death);
+`Class::Typed` and `Class::DataView` are views holding the buffer, a byte offset and a length. The nine element
+kinds (`Int8Array` to `Float64Array`) are little-endian with a canonical NaN. Integer-indexed exotic behaviour is in
+`props.rs`, `desc.rs` and `reflect.rs`. The constructors read `new.target.prototype` lazily so validation errors
+come first.
+
+**Resizable buffers.** `new ArrayBuffer(n, { maxByteLength })`, `resize`, `transfer` (keeps the maximum),
+`transferToFixedLength`. A typed array or DataView over a resizable buffer with no length tracks the buffer
+(`LEN_AUTO`); a fixed one goes out of bounds when the buffer shrinks below its end and comes back when it grows.
+Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` and `byteOffset` read 0.
+
+**Not built:** `BigInt64Array` and `BigUint64Array` (need BigInt), `Float16Array`, immutable buffers,
+`SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
+
+**Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
+tests on memory charge, limits, transfer, GC and byte layout. Differential 9,700 cases (9,698 agree, 2 unsupported,
+0 mismatch); native and wasm32 agree on all 932 programs. test262: **51.59%** of eligible (was 47.22%), 1,736
+gained, 0 lost. Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
+typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.

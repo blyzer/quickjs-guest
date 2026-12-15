@@ -228,9 +228,19 @@ impl Vm {
             Value::Object(n) => (nt, n),
             _ => (f, h),
         };
+        if matches!(self.heap.class(h), Class::Native(i) if self.natives[*i as usize].lazy) {
+            // This constructor reads `new.target.prototype` when it is ready for it.
+            self.lazy_nt = src;
+            return Ok(Value::Object(self.heap.new_object(Some(self.realm.object_proto))?));
+        }
         let proto = match self.get_obj(srch, Key::Atom(self.atoms.prototype), src)? {
             Value::Object(p) => p,
-            _ => self.realm.object_proto,
+            // `new.target.prototype` is no object: a built-in falls back to its own prototype
+            // (`GetPrototypeFromConstructor`'s intrinsic default).
+            _ => match (self.heap.class(h), self.heap.get_own(h, self.atoms.prototype)) {
+                (Class::Native(_), Some((Value::Object(p), _))) => p,
+                _ => self.realm.object_proto,
+            },
         };
         Ok(Value::Object(self.heap.new_object(Some(proto))?))
     }

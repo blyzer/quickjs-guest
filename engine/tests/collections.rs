@@ -146,12 +146,14 @@ fn json_output_is_charged_and_bounded() {
 
 #[test]
 fn a_weak_map_does_not_keep_dead_keys_alive() {
-    // Two million dead keys would not fit in the limit if the map held them.
+    // Three hundred thousand dead keys (about 90 MB) would not fit in the limit if the map held
+    // them. The limit leaves room for the entries a collection empties but the next insert has not
+    // yet compacted, so where the collector happens to run does not decide the result.
     let r = run_with(
         "var w = new WeakMap(); for (var i = 0; i < 300000; i++) w.set({i: i}, [i, i]); w.has({})",
         Limits {
             fuel: u64::MAX,
-            memory: 8 << 20,
+            memory: 16 << 20,
         },
     );
     assert_eq!(r.outcome, Outcome::Ok { value: "false".into() });
@@ -161,7 +163,7 @@ fn a_weak_map_does_not_keep_dead_keys_alive() {
         "var m = new Map(); for (var i = 0; i < 300000; i++) m.set({i: i}, [i, i]); 0",
         Limits {
             fuel: u64::MAX,
-            memory: 8 << 20,
+            memory: 16 << 20,
         },
     );
     assert!(matches!(r.outcome, Outcome::Trap(Trap::OutOfMemory)), "{:?}", r.outcome);

@@ -91,6 +91,23 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// An ArrayBuffer: its bytes, which an `ArrayBuffer.prototype.transfer` takes away.
+    ArrayBuffer(Box<Buf>),
+    /// An integer-indexed exotic object: element type (`vm::buffer::KINDS`), the buffer it views, and
+    /// where in it the elements start and how many there are. `len` is `LEN_AUTO` for an array
+    /// that follows the length of a resizable buffer.
+    Typed {
+        buf: Handle<Obj>,
+        kind: u8,
+        offset: u32,
+        len: u32,
+    },
+    /// A DataView over `len` bytes of `buf` from `offset` (`LEN_AUTO` follows a resizable buffer).
+    DataView {
+        buf: Handle<Obj>,
+        offset: u32,
+        len: u32,
+    },
     /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
     Date(f64),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
@@ -138,6 +155,17 @@ pub struct CollEntry {
     /// Strictly increasing along `entries`, so an iterator can find its place again after the
     /// entries were compacted.
     pub seq: u64,
+}
+
+/// `len` of a typed array or DataView that tracks the length of its resizable buffer.
+pub const LEN_AUTO: u32 = u32::MAX;
+
+/// The bytes of an ArrayBuffer. A detached buffer has no bytes and says so.
+pub struct Buf {
+    pub data: Vec<u8>,
+    pub detached: bool,
+    /// The most bytes a resizable buffer may grow to; `None` for a fixed-length buffer.
+    pub max: Option<u32>,
 }
 
 /// The state of a `Map` or `Set`: entries in insertion order and an open-addressing index over
@@ -198,6 +226,7 @@ impl Class {
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
             Class::Arguments { map, .. } => 4 * map.len() as u64,
+            Class::ArrayBuffer(b) => b.data.len() as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }

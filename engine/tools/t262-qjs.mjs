@@ -67,6 +67,8 @@ function parseMeta(src) {
   return m;
 }
 
+// The part of $262 the engine's runner offers too (src/bin/t262.rs), so both see the same host.
+const HOST_262 = "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 const RANK = { pass: 0, skip: 1, fail: 3 };
 const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
 
@@ -145,7 +147,7 @@ async function worker() {
         else {
           let hs = "";
           if (!raw) {
-            hs = read("assert.js") + "\n" + read("sta.js") + "\n";
+            hs = read("assert.js") + "\n" + read("sta.js") + "\n" + HOST_262 + "\n";
             if (meta.flags.includes("async")) hs += read("doneprintHandle.js") + "\n";
             for (const inc of meta.includes) hs += read(inc) + "\n";
           }

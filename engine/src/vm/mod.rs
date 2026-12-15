@@ -19,7 +19,9 @@ mod interp;
 mod iter;
 mod arguments;
 mod collection;
+mod buffer;
 mod date;
+mod typed;
 mod reflect;
 mod json;
 mod math;
@@ -83,6 +85,8 @@ pub(crate) struct NativeEntry {
     pub f: NativeFn,
     /// May be called with `new`.
     pub ctor: bool,
+    /// Reads `new.target.prototype` itself, after it has checked its arguments (`Vm::take_new_target`).
+    pub lazy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -141,6 +145,14 @@ pub struct Realm {
     pub string_iter_proto: Handle<Obj>,
     pub map_proto: Handle<Obj>,
     pub date_proto: Handle<Obj>,
+    pub array_buffer_proto: Handle<Obj>,
+    pub data_view_proto: Handle<Obj>,
+    /// `%TypedArray%.prototype`, and the prototype and constructor of each element type.
+    pub typed_array_proto: Handle<Obj>,
+    pub typed_protos: [Handle<Obj>; 9],
+    pub typed_ctors: [Value; 9],
+    pub typed_array_ctor: Value,
+    pub array_buffer_ctor: Value,
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
     pub set_iter_proto: Handle<Obj>,
@@ -206,6 +218,8 @@ pub struct Vm {
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
     pub(crate) pending_nt: Value,
+    /// The `new.target` of the lazy native constructor just entered; it takes it at once.
+    pub(crate) lazy_nt: Value,
     /// `new.target` of each frame that was called with `new`, innermost last. It is kept off
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
@@ -394,6 +408,9 @@ impl Vm {
             r.string_iter_proto,
             r.map_proto,
             r.date_proto,
+            r.array_buffer_proto,
+            r.data_view_proto,
+            r.typed_array_proto,
             r.set_proto,
             r.map_iter_proto,
             r.set_iter_proto,
@@ -410,6 +427,10 @@ impl Vm {
         ] {
             roots.push(Value::Object(h));
         }
+        roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
+        roots.extend(self.realm.typed_ctors);
+        roots.push(self.realm.typed_array_ctor);
+        roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
         self.heap.collect(&roots, &self.temp_atoms);

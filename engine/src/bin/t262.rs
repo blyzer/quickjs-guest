@@ -243,6 +243,9 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
     }
 }
 
+/// The part of `$262` this runner offers, in script.
+const HOST_262: &str = "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
+
 fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
     // Raw tests are run byte for byte: a hashbang must be the first characters.
     let mut source = String::new();
@@ -355,6 +358,10 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
             harness.push_str(&read_harness(&cfg.root, name));
             harness.push('\n');
         }
+        // The host object the harness asks for. Detaching a buffer is what `transfer` does to the
+        // one it takes from, so no host hook is needed.
+        harness.push_str(HOST_262);
+        harness.push('\n');
         if meta.flags.iter().any(|f| f == "async") {
             harness.push_str(&read_harness(&cfg.root, "doneprintHandle.js"));
             harness.push('\n');

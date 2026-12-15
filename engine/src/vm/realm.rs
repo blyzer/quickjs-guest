@@ -63,6 +63,13 @@ impl Vm {
         let string_iter_proto = proto(&mut heap, iterator_proto)?;
         let map_proto = proto(&mut heap, object_proto)?;
         let date_proto = proto(&mut heap, object_proto)?;
+        let array_buffer_proto = proto(&mut heap, object_proto)?;
+        let data_view_proto = proto(&mut heap, object_proto)?;
+        let typed_array_proto = proto(&mut heap, object_proto)?;
+        let mut typed_protos = [typed_array_proto; 9];
+        for p in typed_protos.iter_mut() {
+            *p = proto(&mut heap, typed_array_proto)?;
+        }
         let set_proto = proto(&mut heap, object_proto)?;
         let map_iter_proto = proto(&mut heap, iterator_proto)?;
         let set_iter_proto = proto(&mut heap, iterator_proto)?;
@@ -84,6 +91,7 @@ impl Vm {
             stack: Vec::new(),
             frames: Vec::new(),
             natives: vec![NativeEntry {
+                lazy: false,
                 f: native_noop,
                 ctor: false,
             }],
@@ -103,6 +111,13 @@ impl Vm {
                 string_iter_proto,
                 map_proto,
                 date_proto,
+                array_buffer_proto,
+                data_view_proto,
+                typed_array_proto,
+                typed_protos,
+                typed_ctors: [Value::Undefined; 9],
+                typed_array_ctor: Value::Undefined,
+                array_buffer_ctor: Value::Undefined,
                 set_proto,
                 map_iter_proto,
                 set_iter_proto,
@@ -125,6 +140,7 @@ impl Vm {
             now_ms: 0.0,
             native_depth: 0,
             pending_nt: Value::Undefined,
+            lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
             gcache: Vec::new(),
             ics: Vec::new(),
@@ -150,7 +166,7 @@ impl Vm {
 
     /// A native function object, defined on `target` under `name` unless `target` is None.
     pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
-        self.natives.push(NativeEntry { f, ctor });
+        self.natives.push(NativeEntry { f, ctor, lazy: false });
         let idx = (self.natives.len() - 1) as u32;
         let o = self
             .heap
@@ -227,6 +243,8 @@ impl Vm {
         self.install_collections()?;
         self.install_reflect()?;
         self.install_date()?;
+        self.install_buffers()?;
+        self.install_typed_arrays()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
@@ -312,6 +330,8 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Error => "Error",
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
+            Class::ArrayBuffer(_) => "ArrayBuffer",
+            Class::DataView { .. } => "DataView",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",

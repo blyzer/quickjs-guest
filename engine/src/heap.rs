@@ -863,7 +863,8 @@ impl Heap {
                                 push(&mut work, v);
                             }
                             match &o.class {
-                                Class::Ordinary | Class::Native(_) | Class::Error | Class::Date(_) => {}
+                                Class::Ordinary | Class::Native(_) | Class::Error | Class::Date(_) | Class::ArrayBuffer(_) => {}
+                                Class::Typed { buf, .. } | Class::DataView { buf, .. } => work.push(Edge::Obj(*buf)),
                                 Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
                                 Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
                                 Class::Env { parent, vars } => {
