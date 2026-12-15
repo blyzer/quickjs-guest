@@ -856,7 +856,16 @@ callbacks; deep recursion through generators ends in a `RangeError`, never a cra
 frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
 gives the bytes back. A generator that resumes itself is a `TypeError`.
 
-**Not built:** async generators, and `for await` (stage 6c).
+**Not built:** async generators, and `for await` (stage 6c), and the `GeneratorFunction` constructor (so
+`Object.getPrototypeOf(function*(){}).constructor` is `Function` here and `GeneratorFunction` in QuickJS).
+
+**Known limit: recursion through generators is about 59 levels deep.** Resuming a generator runs a nested
+interpreter loop, and a `yield*` to another generator or a `for-of` over one costs two levels of the native-depth
+cap (120), so `function* d(n) { if (n) yield* d(n - 1); }` throws a `RangeError` at about `d(60)` where QuickJS runs
+hundreds of levels. It ends in an error, not a crash (`tests/generators.rs` pins that). The fix is the one `new`
+already uses: when the callee is the intrinsic `next` and the receiver is a suspended generator, push its frame
+on the interpreter's own frame stack and let `yield` and `return` deliver the iterator result to the caller's
+frame, in `do_call`, `IterNext` and `YieldStar`. That is a stage of its own.
 
 **Verification.** `corpus/generators.js` has 73 cases: next, return and throw before the start, while
 suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
