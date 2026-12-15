@@ -155,6 +155,8 @@ impl Vm {
         }
         let atom = match key {
             Key::Atom(a) => a,
+            // No atom spells an index, so no ordinary object has this property.
+            Key::Index(_) if !self.heap.atoms.has_index_atoms() => return Ok(None),
             Key::Index(i) => match self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string())) {
                 Some(a) => a,
                 None => return Ok(None),
@@ -180,6 +182,22 @@ impl Vm {
             flags,
             accessor: true,
         }))
+    }
+
+    /// True when nothing on `h`'s prototype chain can intercept an index write: every prototype
+    /// is a dense array (its elements are plain writable data) or an ordinary object while no
+    /// atom spells an index.
+    pub(super) fn protos_inert_for_index(&self, h: Handle<Obj>) -> bool {
+        let mut cur = h;
+        while let Some(p) = self.heap.proto_of(cur) {
+            match self.heap.class(p) {
+                Class::Array { sparse: false, .. } => {}
+                Class::Ordinary | Class::Function { .. } | Class::Native(_) if !self.heap.atoms.has_index_atoms() => {}
+                _ => return false,
+            }
+            cur = p;
+        }
+        true
     }
 
     // ---- get ----------------------------------------------------------------
@@ -568,7 +586,7 @@ impl Vm {
             .new_object_of(Some(self.realm.function_proto), Class::Function { code: idx, env })?;
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
         self.heap
-            .define(f, self.atoms.length, Value::Number(code.nparams as f64), configurable)?;
+            .define(f, self.atoms.length, Value::Number(code.length as f64), configurable)?;
         let name = match code.name {
             Some(a) => self.heap.atom_chars(a).clone(),
             None => crate::chars::Chars::empty(),

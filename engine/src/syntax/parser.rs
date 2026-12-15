@@ -97,6 +97,70 @@ pub struct Parser {
     last_unary_end: usize,
 }
 
+/// A parameter list as parsed: `(name, position, default)` items and an optional rest name.
+#[derive(Default)]
+struct ParamList {
+    items: Vec<(Name, usize, Option<Expr>)>,
+    rest: Option<(Name, usize)>,
+}
+
+impl ParamList {
+    /// No defaults and no rest: the only kind in which a `"use strict"` directive is allowed.
+    fn is_simple(&self) -> bool {
+        self.rest.is_none() && self.items.iter().all(|(_, _, d)| d.is_none())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn split(self) -> (Vec<Name>, Vec<Option<Expr>>, Option<Name>) {
+        let mut names = Vec::new();
+        let mut defaults = Vec::new();
+        for (n, _, d) in self.items {
+            names.push(n);
+            defaults.push(d);
+        }
+        (names, defaults, self.rest.map(|(n, _)| n))
+    }
+}
+
+/// Skip a whole template literal whose backtick the lexer is positioned at, substitutions
+/// included. A template token does not advance the lexer by itself.
+fn skip_template(lex: &mut Lexer) -> bool {
+    let mut from = lex.pos + 1;
+    loop {
+        let chunk = match lex.template_chunk(from) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if chunk.tail {
+            return true;
+        }
+        let mut depth = 0u32;
+        loop {
+            let t = match lex.next_token() {
+                Ok(t) => t,
+                Err(_) => return false,
+            };
+            match t.tok {
+                Tok::Eof => return false,
+                Tok::Template => {
+                    if !skip_template(lex) {
+                        return false;
+                    }
+                }
+                Tok::Punct("{") => depth += 1,
+                Tok::Punct("}") => {
+                    if depth == 0 {
+                        from = t.end;
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Whether the parenthesis whose first token is `first` closes and is followed by `=>`.
 fn arrow_follows(mut lex: Lexer, first: Token) -> bool {
     let mut depth = 1u32;
@@ -104,6 +168,11 @@ fn arrow_follows(mut lex: Lexer, first: Token) -> bool {
     loop {
         match tok.tok {
             Tok::Eof => return false,
+            Tok::Template => {
+                if !skip_template(&mut lex) {
+                    return false;
+                }
+            }
             Tok::Punct("(") | Tok::Punct("[") | Tok::Punct("{") => depth += 1,
             Tok::Punct(")") | Tok::Punct("]") | Tok::Punct("}") => {
                 depth -= 1;
@@ -735,7 +804,22 @@ impl Parser {
             self.advance()?;
             let mut decls = self.declarators(kind, false)?;
             if self.is_word("of") {
-                return Err(self.unsupported("for-of"));
+                if decls.len() != 1 {
+                    return Err(self.err("for-of allows one binding"));
+                }
+                let d = decls.remove(0);
+                if d.init.is_some() {
+                    return Err(self.err("a for-of binding cannot have an initializer"));
+                }
+                self.advance()?;
+                let right = self.assign(true)?;
+                self.expect_punct(")")?;
+                let body = self.loop_body()?;
+                return Ok(Stmt::ForOf {
+                    left: ForTarget::Var(kind, d.name, None),
+                    right,
+                    body: Box::new(body),
+                });
             }
             if self.is_word("in") {
                 if decls.len() != 1 {
@@ -767,7 +851,16 @@ impl Parser {
             let start_tok = self.cur.clone();
             let e = self.expression(false)?;
             if self.is_word("of") {
-                return Err(self.unsupported("for-of"));
+                self.check_target(&e, &start_tok)?;
+                self.advance()?;
+                let right = self.assign(true)?;
+                self.expect_punct(")")?;
+                let body = self.loop_body()?;
+                return Ok(Stmt::ForOf {
+                    left: ForTarget::Expr(e),
+                    right,
+                    body: Box::new(body),
+                });
             }
             if self.is_word("in") {
                 self.check_target(&e, &start_tok)?;
@@ -902,7 +995,7 @@ impl Parser {
         if is_decl && name.is_none() {
             return Err(self.err("a function declaration needs a name"));
         }
-        self.function_rest(name, start, 0, usize::MAX)
+        self.function_rest(name, start, 0, usize::MAX, false)
     }
 
     /// Parameters and body. `want_params` is `usize::MAX` for any count.
@@ -912,38 +1005,17 @@ impl Parser {
         start: usize,
         min_params: usize,
         want_params: usize,
+        method: bool,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
-        let mut params: Vec<(Name, usize)> = Vec::new();
-        while !self.is_punct(")") {
-            if self.is_punct("...") {
-                return Err(self.unsupported("rest parameter"));
-            }
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring parameter"));
-            }
-            let at = self.cur.start;
-            let n = match self.cur.tok.clone() {
-                Tok::Name { name, .. } => {
-                    if KEYWORDS.contains(&name.as_str()) {
-                        return Err(self.err(format!("'{name}' is reserved")));
-                    }
-                    self.advance()?;
-                    Name::from(name)
-                }
-                _ => return Err(self.err("expected a parameter name")),
-            };
-            if self.is_punct("=") {
-                return Err(self.unsupported("default parameter"));
-            }
-            params.push((n, at));
-            if !self.is_punct(")") {
-                self.expect_punct(",")?;
-            }
-        }
-        self.advance()?;
-        if params.len() < min_params || (want_params != usize::MAX && params.len() != want_params) {
+        let params = self.param_list()?;
+        let strict_before = self.strict;
+        let count = params.items.len() + params.rest.is_some() as usize;
+        if count < min_params || (want_params != usize::MAX && count != want_params) {
             return Err(self.err("wrong number of parameters for an accessor"));
+        }
+        if want_params == 1 && params.rest.is_some() {
+            return Err(self.err("a setter cannot have a rest parameter"));
         }
         if !self.is_punct("{") {
             return Err(self.err("expected '{'"));
@@ -976,7 +1048,29 @@ impl Parser {
                 });
             }
         }
-        for (i, (p, at)) in params.iter().enumerate() {
+        // A method takes no duplicate parameters, as an arrow does.
+        self.check_params(&params, strict, strict_before, method, start)?;
+        let (params, defaults, rest) = params.split();
+        Ok(Rc::new(Function {
+            name,
+            params,
+            defaults,
+            rest,
+            body,
+            strict,
+            arrow: false,
+            start: start as u32,
+            end: end as u32,
+        }))
+    }
+
+    /// The early errors on a parameter list, once the body (and so the function's own strictness)
+    /// is known: reserved names, duplicates, and `"use strict"` over a non-simple list.
+    fn check_params(&self, params: &ParamList, strict: bool, strict_before: bool, arrow: bool, start: usize) -> R<()> {
+        let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
+        let simple = params.is_simple();
+        let all: Vec<&(Name, usize, Option<Expr>)> = params.items.iter().collect();
+        for (i, (p, at, _)) in all.iter().enumerate() {
             if bad(p) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -984,22 +1078,203 @@ impl Parser {
                     pos: *at,
                 });
             }
-            if strict && params[..i].iter().any(|(q, _)| q == p) {
+            let dup = all[..i].iter().any(|(q, _, _)| q == p) || params.rest.as_ref().is_some_and(|(r, _)| r == p);
+            if dup && (strict || arrow || !simple) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
-                    msg: format!("duplicate parameter '{p}' in strict code"),
+                    msg: format!("duplicate parameter '{p}'"),
                     pos: *at,
                 });
             }
         }
-        Ok(Rc::new(Function {
-            name,
-            params: params.into_iter().map(|(n, _)| n).collect(),
+        if let Some((r, at)) = &params.rest {
+            if bad(r) {
+                return Err(ParseError {
+                    kind: ErrKind::Syntax,
+                    msg: format!("'{r}' is not a valid parameter name here"),
+                    pos: *at,
+                });
+            }
+        }
+        if !simple && strict && !strict_before {
+            return Err(ParseError {
+                kind: ErrKind::Syntax,
+                msg: "a function with a non-simple parameter list cannot have a 'use strict' directive".into(),
+                pos: start,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the token under the cursor is a `(` whose matching `)` is followed by `=>`.
+    fn at_arrow_params(&self) -> bool {
+        if !self.is_punct("(") {
+            return false;
+        }
+        let mut lex = self.lex.clone();
+        match lex.next_token() {
+            Ok(first) => arrow_follows(lex, first),
+            Err(_) => false,
+        }
+    }
+
+    /// An untagged template literal. The lexer leaves the backtick unconsumed; the pieces between
+    /// substitutions are scanned on demand, and each substitution is an ordinary expression.
+    fn template_literal(&mut self) -> R<Expr> {
+        let open = self.cur.start;
+        let mut from = open + 1;
+        let mut quasis: Vec<Chars> = Vec::new();
+        let mut exprs: Vec<Expr> = Vec::new();
+        loop {
+            let chunk = self.lex.template_chunk(from)?;
+            let Some(cooked) = chunk.cooked else {
+                return Err(ParseError {
+                    kind: ErrKind::Syntax,
+                    msg: "invalid escape sequence in a template literal".into(),
+                    pos: open,
+                });
+            };
+            quasis.push(Chars::from_vec(cooked));
+            if chunk.tail {
+                break;
+            }
+            // The substitution: its first token comes from just after the `${`.
+            self.prev_end = self.lex.pos;
+            self.cur = self.lex.next_token()?;
+            if self.is_punct("}") {
+                return Err(self.err("an empty substitution in a template literal"));
+            }
+            self.enter()?;
+            let e = self.expression(true);
+            self.leave();
+            let e = e?;
+            if !self.is_punct("}") {
+                return Err(self.err("expected '}' to end a template substitution"));
+            }
+            exprs.push(e);
+            from = self.cur.end;
+        }
+        self.prev_end = self.lex.pos;
+        self.cur = self.lex.next_token()?;
+        Ok(Expr::Template { quasis, exprs })
+    }
+
+    /// A parameter list, from just after the `(` through the `)`: names, `= default` initializers,
+    /// and a final `...rest`. Patterns stay unsupported.
+    fn param_list(&mut self) -> R<ParamList> {
+        let mut list = ParamList::default();
+        while !self.is_punct(")") {
+            if self.is_punct("...") {
+                self.advance()?;
+                if self.is_punct("[") || self.is_punct("{") {
+                    return Err(self.unsupported("destructuring parameter"));
+                }
+                list.rest = Some(self.param_name()?);
+                if self.is_punct("=") {
+                    return Err(self.err("a rest parameter cannot have an initializer"));
+                }
+                if !self.is_punct(")") {
+                    return Err(self.err("a rest parameter must be the last parameter"));
+                }
+                break;
+            }
+            if self.is_punct("[") || self.is_punct("{") {
+                return Err(self.unsupported("destructuring parameter"));
+            }
+            let (name, at) = self.param_name()?;
+            let default = if self.is_punct("=") {
+                self.advance()?;
+                self.enter()?;
+                let e = self.assign(true);
+                self.leave();
+                Some(e?)
+            } else {
+                None
+            };
+            list.items.push((name, at, default));
+            if !self.is_punct(")") {
+                self.expect_punct(",")?;
+            }
+        }
+        self.advance()?;
+        Ok(list)
+    }
+
+    /// One plain parameter name (arrow parameters and function parameters alike).
+    fn param_name(&mut self) -> R<(Name, usize)> {
+        let at = self.cur.start;
+        match self.cur.tok.clone() {
+            Tok::Name { name, .. } => {
+                if KEYWORDS.contains(&name.as_str()) {
+                    return Err(self.err(format!("'{name}' is reserved")));
+                }
+                self.advance()?;
+                Ok((Name::from(name), at))
+            }
+            _ => Err(self.err("expected a parameter name")),
+        }
+    }
+
+    /// `x => body`, `(a, b) => body`, `() => { ... }`.
+    fn arrow_function(&mut self, allow_in: bool) -> R<Expr> {
+        let start = self.cur.start;
+        let params = if self.is_punct("(") {
+            self.advance()?;
+            self.param_list()?
+        } else {
+            let (n, at) = self.param_name()?;
+            ParamList {
+                items: vec![(n, at, None)],
+                rest: None,
+            }
+        };
+        let strict_before = self.strict;
+        if !self.is_punct("=>") || self.cur.nl_before {
+            return Err(self.err("unexpected token before '=>'"));
+        }
+        self.advance()?;
+        let (body, strict, end);
+        if self.is_punct("{") {
+            self.advance()?;
+            let saved_ctx = std::mem::replace(
+                &mut self.ctx,
+                FnCtx {
+                    in_function: true,
+                    ..FnCtx::default()
+                },
+            );
+            let saved_paren = self.last_paren_end;
+            let (b, s) = self.body(false)?;
+            self.last_paren_end = saved_paren;
+            self.ctx = saved_ctx;
+            if !self.is_punct("}") {
+                return Err(self.err("expected '}'"));
+            }
+            end = self.cur.end;
+            self.advance()?;
+            body = b;
+            strict = s;
+        } else {
+            let e = self.assign(allow_in)?;
+            end = self.prev_end;
+            body = vec![Stmt::Return(Some(e))];
+            strict = self.strict;
+        }
+        // Parameter names are checked against the arrow's own strictness, and duplicates are
+        // an error in every mode.
+        self.check_params(&params, strict, strict_before, true, start)?;
+        let (params, defaults, rest) = params.split();
+        Ok(Expr::Function(Rc::new(Function {
+            name: None,
+            params,
+            defaults,
+            rest,
             body,
             strict,
+            arrow: true,
             start: start as u32,
             end: end as u32,
-        }))
+        })))
     }
 
     // ---- expressions -------------------------------------------------------------
@@ -1064,13 +1339,20 @@ impl Parser {
         }
         if let Tok::Name { name, .. } = &self.cur.tok {
             if !KEYWORDS.contains(&name.as_str()) && matches!(self.peek()?.tok, Tok::Punct("=>")) {
-                return Err(self.unsupported("arrow function"));
+                return self.arrow_function(allow_in);
             }
+        }
+        if self.at_arrow_params() {
+            return self.arrow_function(allow_in);
         }
         let start_tok = self.cur.clone();
         let target = self.conditional(allow_in)?;
         if self.is_punct("=>") {
-            return Err(self.unsupported("arrow function"));
+            // `async (x) => ...` reads as a call to `async` up to here.
+            if matches!(&start_tok.tok, Tok::Name { name, .. } if name == "async") {
+                return Err(self.unsupported("async arrow function"));
+            }
+            return Err(self.err("unexpected '=>'"));
         }
         let Some(op) = self.assign_op() else { return Ok(target) };
         if matches!(target, Expr::Array(_) | Expr::Object(_))
@@ -1280,9 +1562,11 @@ impl Parser {
         let mut args = Vec::new();
         while !self.is_punct(")") {
             if self.is_punct("...") {
-                return Err(self.unsupported("spread argument"));
+                self.advance()?;
+                args.push(Expr::Spread(Box::new(self.assign(true)?)));
+            } else {
+                args.push(self.assign(true)?);
             }
-            args.push(self.assign(true)?);
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
             }
@@ -1320,7 +1604,14 @@ impl Parser {
             } else if self.is_punct("?.") {
                 return Err(self.unsupported("optional chaining"));
             } else if matches!(self.cur.tok, Tok::Template) {
-                return Err(self.unsupported("template literal"));
+                // A tagged template. Not built yet, but a template that never ends is a syntax
+                // error whatever it follows.
+                let mut l = self.lex.clone();
+                return Err(if skip_template(&mut l) {
+                    self.unsupported("tagged template")
+                } else {
+                    self.err("unterminated template literal")
+                });
             } else {
                 break;
             }
@@ -1396,7 +1687,7 @@ impl Parser {
                 self.advance()?;
                 Ok(Expr::Str(Chars::from_vec(value.clone())))
             }
-            Tok::Template => Err(self.unsupported("template literal")),
+            Tok::Template => self.template_literal(),
             Tok::Punct("/") | Tok::Punct("/=") => {
                 let mut re = self.lex.regex_from(t.start)?;
                 re.nl_before = t.nl_before;
@@ -1411,23 +1702,10 @@ impl Parser {
             }
             Tok::Punct("(") => {
                 self.advance()?;
-                if self.is_punct(")") {
-                    return Err(self.unsupported("arrow function"));
-                }
-                if self.is_punct("...") {
-                    return Err(self.unsupported("arrow function"));
-                }
-                let (lex0, cur0) = (self.lex.clone(), self.cur.clone());
                 let e = match self.expression(true) {
                     Ok(e) if self.is_punct(")") => e,
                     other => {
-                        // `(a, b,) =>` and `(a, ...b) =>` are arrow parameters, which a
-                        // later milestone owns; anything else here is a syntax error.
-                        let err = other.err().unwrap_or_else(|| self.err("expected ')'"));
-                        if err.kind == ErrKind::Syntax && arrow_follows(lex0, cur0) {
-                            return Err(self.unsupported("arrow function"));
-                        }
-                        return Err(err);
+                        return Err(other.err().unwrap_or_else(|| self.err("expected ')'")));
                     }
                 };
                 self.advance()?;
@@ -1479,11 +1757,13 @@ impl Parser {
                 items.push(None);
                 continue;
             }
-            if self.is_punct("...") {
-                return Err(self.unsupported("spread element"));
-            }
             self.link()?;
-            items.push(Some(self.assign(true)?));
+            if self.is_punct("...") {
+                self.advance()?;
+                items.push(Some(Expr::Spread(Box::new(self.assign(true)?))));
+            } else {
+                items.push(Some(self.assign(true)?));
+            }
             if !self.is_punct("]") {
                 self.expect_punct(",")?;
             }
@@ -1516,7 +1796,15 @@ impl Parser {
                 self.advance()?;
                 Ok(PropKey::Name(d.into()))
             }
-            Tok::Punct("[") => Err(self.unsupported("computed property name")),
+            Tok::Punct("[") => {
+                self.advance()?;
+                let e = self.assign(true)?;
+                if !self.is_punct("]") {
+                    return Err(self.err("expected ']'"));
+                }
+                self.advance()?;
+                Ok(PropKey::Computed(Box::new(e)))
+            }
             _ => Err(self.err("expected a property name")),
         }
     }
@@ -1559,9 +1847,9 @@ impl Parser {
                 self.advance()?;
                 let key = self.prop_key()?;
                 let f = if is_get {
-                    self.function_rest(None, start, 0, 0)?
+                    self.function_rest(None, start, 0, 0, true)?
                 } else {
-                    self.function_rest(None, start, 1, 1)?
+                    self.function_rest(None, start, 1, 1, true)?
                 };
                 props.push(if is_get { Prop::Get(key, f) } else { Prop::Set(key, f) });
             } else {
@@ -1572,11 +1860,22 @@ impl Parser {
                     let value = self.assign(true)?;
                     props.push(Prop::Init(key, value));
                 } else if self.is_punct("(") {
-                    return Err(self.unsupported("method definition"));
-                } else if matches!(key_tok.tok, Tok::Name { .. })
-                    && (self.is_punct(",") || self.is_punct("}") || self.is_punct("="))
+                    let f = self.function_rest(None, key_tok.start, 0, usize::MAX, true)?;
+                    props.push(Prop::Method(key, f));
+                } else if let (Tok::Name { name, escaped }, true) =
+                    (&key_tok.tok, self.is_punct(",") || self.is_punct("}"))
                 {
-                    return Err(self.unsupported("shorthand property"));
+                    // `{ a }` is `{ a: a }`, and `a` must be a valid reference here.
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
+                } else if matches!(key_tok.tok, Tok::Name { .. }) && self.is_punct("=") {
+                    return Err(self.unsupported("shorthand property with an initializer"));
                 } else {
                     return Err(self.err("expected a property value"));
                 }

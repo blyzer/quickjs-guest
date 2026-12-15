@@ -12,6 +12,7 @@ mod desc;
 mod free;
 mod function;
 mod interp;
+mod iter;
 mod math;
 mod number;
 mod string;
@@ -91,6 +92,10 @@ pub struct Atoms {
     pub writable: Atom,
     pub enumerable: Atom,
     pub configurable: Atom,
+    pub done: Atom,
+    pub next: Atom,
+    /// `return`
+    pub ret: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -119,6 +124,9 @@ pub struct Realm {
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
+    pub iterator_proto: Handle<Obj>,
+    pub array_iter_proto: Handle<Obj>,
+    pub string_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
@@ -346,6 +354,9 @@ impl Vm {
             r.object_proto,
             r.function_proto,
             r.array_proto,
+            r.iterator_proto,
+            r.array_iter_proto,
+            r.string_iter_proto,
             r.string_proto,
             r.number_proto,
             r.boolean_proto,

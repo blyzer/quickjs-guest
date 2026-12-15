@@ -98,6 +98,9 @@ enum Ctl {
     },
     /// A stack value owned by a loop (a `for-in` iterator).
     Slot,
+    /// A `for-of` loop's iterator and its `next` method (two stack values). Leaving the
+    /// loop early closes the iterator.
+    Iter,
 }
 
 struct Func {
@@ -111,6 +114,8 @@ struct Func {
     max_slot: u32,
     strict: bool,
     is_program: bool,
+    /// An arrow function: `this` comes from the function around it.
+    arrow: bool,
     completion: Option<u32>,
     next_kind: u32,
 }
@@ -185,6 +190,7 @@ impl Compiler<'_> {
                 let s = number_to_string(*n);
                 self.atom(&s)?
             }
+            PropKey::Computed(_) => unreachable!("a computed key has no atom"),
         })
     }
 
@@ -413,6 +419,7 @@ impl Compiler<'_> {
             max_slot: nparams,
             strict,
             is_program,
+            arrow: false,
             completion: None,
             next_kind: KIND_FIRST_JUMP,
         });
@@ -431,8 +438,11 @@ impl Compiler<'_> {
                 Op::JumpIfFalseKeep(l) => Op::JumpIfFalseKeep(pc(l)),
                 Op::JumpIfTrueKeep(l) => Op::JumpIfTrueKeep(pc(l)),
                 Op::JumpIfNotNullishKeep(l) => Op::JumpIfNotNullishKeep(pc(l)),
+                Op::JumpIfNotUndef(l) => Op::JumpIfNotUndef(pc(l)),
                 Op::TryEnter(l) => Op::TryEnter(pc(l)),
+                Op::TryEnterBelow(l) => Op::TryEnterBelow(pc(l)),
                 Op::ForInNext(l) => Op::ForInNext(pc(l)),
+                Op::IterNext(l) => Op::IterNext(pc(l)),
                 other => other,
             })
             .collect();
@@ -451,6 +461,8 @@ impl Compiler<'_> {
         Code {
             name,
             nparams,
+            length: nparams,
+            rest_slot: None,
             nlocals: f.max_slot,
             strict: f.strict,
             is_program: f.is_program,
@@ -520,14 +532,40 @@ impl Compiler<'_> {
         let idx = self.codes.len() as u32;
         self.codes.push(None);
         let nparams = func.params.len() as u32;
-        self.new_func(func.strict, false, nparams);
+        let rest_slot = func.rest.as_ref().map(|_| nparams);
+        // The rest parameter's array arrives in the slot right after the named parameters.
+        self.new_func(func.strict, false, nparams + rest_slot.is_some() as u32);
+        self.f().arrow = func.arrow;
 
-        let captured = self.free.nested_free(&func.body);
+        // A default initializer may only read the parameters before it: reading itself or a later one
+        // is a ReferenceError in the specification, which this compiler does not model.
+        for (i, d) in func.defaults.iter().enumerate() {
+            if let Some(e) = d {
+                let free = self.free.expr_free(e);
+                let later = func.params[i..].iter().chain(func.rest.iter());
+                if later.into_iter().any(|p| free.contains(p)) {
+                    return unsupported("a default parameter that reads itself or a later parameter");
+                }
+            }
+        }
+        let mut captured = self.free.nested_free(&func.body);
+        for e in func.defaults.iter().flatten() {
+            captured.extend(self.free.nested_free_expr(e));
+        }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
+        // An arrow function inside this one reads its `this` through a hidden captured variable.
+        let this_name: Name = Name::from("%this");
+        let capture_this = !func.arrow && captured.contains(&this_name);
+        if capture_this {
+            decls.push((this_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
+        }
+        if let Some(r) = &func.rest {
+            param_slot.insert(r.clone(), nparams);
         }
         let mut vars = Vec::new();
         var_names(&func.body, &mut vars);
@@ -538,7 +576,7 @@ impl Compiler<'_> {
         let mut param_env: Vec<(Name, u32)> = Vec::new();
         let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        for p in &func.params {
+        for p in func.params.iter().chain(func.rest.iter()) {
             if captured.contains(p) && names_seen.insert(p.clone()) {
                 decls.push((p.clone(), BKind::Var));
                 param_env.push((p.clone(), param_slot[p]));
@@ -590,9 +628,35 @@ impl Compiler<'_> {
             }
         }
         // The scope was just opened, so its own env (if any) is the current one.
-        for (p, slot) in &param_env {
-            self.emit(Op::GetLocal(*slot));
-            self.init_name(p, VarKind::Var)?;
+        // Parameters in order: a default is evaluated into the argument's own slot, and a captured
+        // parameter is then copied to its heap slot, so a later default sees the earlier ones.
+        for (i, p) in func.params.iter().enumerate() {
+            if let Some(d) = &func.defaults[i] {
+                let done = self.label();
+                self.emit(Op::GetLocal(i as u32));
+                self.emit(Op::JumpIfNotUndef(done));
+                let hint = self.atom(p)?;
+                self.expr_hint(d, Some(hint))?;
+                self.emit(Op::SetLocal(i as u32));
+                self.emit(Op::Pop);
+                self.bind(done);
+            }
+            if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
+                if *slot == i as u32 {
+                    self.emit(Op::GetLocal(*slot));
+                    self.init_name(p, VarKind::Var)?;
+                }
+            }
+        }
+        if let Some(r) = &func.rest {
+            if param_env.iter().any(|(n, _)| n == r) {
+                self.emit(Op::GetLocal(nparams));
+                self.init_name(r, VarKind::Var)?;
+            }
+        }
+        if capture_this {
+            self.emit(Op::This);
+            self.init_name(&this_name, VarKind::Var)?;
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
@@ -613,7 +677,17 @@ impl Compiler<'_> {
             Some(n) => Some(self.atom(n)?),
             None => hint,
         };
-        let code = self.finish(name, nparams, (func.start, func.end));
+        let mut code = self.finish(name, nparams, (func.start, func.end));
+        code.rest_slot = rest_slot;
+        code.length = func
+            .defaults
+            .iter()
+            .position(Option::is_some)
+            .unwrap_or(func.params.len()) as u32;
+        if func.arrow {
+            // Not a constructor and no `prototype`, like a method.
+            code.is_method = true;
+        }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
         Ok(idx)
@@ -762,6 +836,7 @@ impl Compiler<'_> {
                 body,
             } => self.for_stmt(s, init, test, update, body, labels),
             Stmt::ForIn { left, right, body } => self.for_in(s, left, right, body, labels),
+            Stmt::ForOf { left, right, body } => self.for_of(s, left, right, body, labels),
             Stmt::Break(label) => {
                 let (idx, target) = self.find_target(label.as_ref(), false)?;
                 self.jump_out(Some(idx), target, false)
@@ -785,7 +860,12 @@ impl Compiler<'_> {
                 all.push(name.clone());
                 if matches!(
                     &**body,
-                    Stmt::For { .. } | Stmt::ForIn { .. } | Stmt::While(..) | Stmt::DoWhile(..) | Stmt::Labeled(..)
+                    Stmt::For { .. }
+                        | Stmt::ForIn { .. }
+                        | Stmt::ForOf { .. }
+                        | Stmt::While(..)
+                        | Stmt::DoWhile(..)
+                        | Stmt::Labeled(..)
                 ) {
                     return self.stmt_inner(body, all);
                 }
@@ -833,11 +913,22 @@ impl Compiler<'_> {
     /// Leave the control entries above `target` (all of them for a `return`) and
     /// continue at `label`, running any `finally` blocks on the way.
     fn jump_out(&mut self, target: Option<usize>, label: Label, is_return: bool) -> CR<()> {
-        #[derive(Default, Clone, Copy)]
+        /// What leaving one control entry takes, innermost first.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Item {
+            Leave,
+            Env,
+            Drop,
+            FinBody,
+            Iter,
+        }
+        #[derive(Default, Clone)]
         struct Seg {
             leave: u32,
             drop: u32,
             envs: u32,
+            items: Vec<Item>,
+            iter: bool,
         }
         let lo = target.map_or(0, |i| i + 1);
         let mut segs = vec![Seg::default()];
@@ -845,10 +936,27 @@ impl Compiler<'_> {
         for c in self.f().ctl[lo..].iter().rev() {
             let seg = segs.last_mut().expect("a segment");
             match c {
-                Ctl::Try => seg.leave += 1,
-                Ctl::Scope { env: true } => seg.envs += 1,
-                Ctl::Slot => seg.drop += 1,
-                Ctl::FinBody => seg.drop += 2,
+                Ctl::Try => {
+                    seg.leave += 1;
+                    seg.items.push(Item::Leave);
+                }
+                Ctl::Scope { env: true } => {
+                    seg.envs += 1;
+                    seg.items.push(Item::Env);
+                }
+                Ctl::Slot => {
+                    seg.drop += 1;
+                    seg.items.push(Item::Drop);
+                }
+                Ctl::FinBody => {
+                    seg.drop += 2;
+                    seg.items.push(Item::FinBody);
+                }
+                Ctl::Iter => {
+                    seg.drop += 2;
+                    seg.iter = true;
+                    seg.items.push(Item::Iter);
+                }
                 Ctl::FinTry { table, entry } => {
                     fins.push((*table, *entry));
                     segs.push(Seg::default());
@@ -856,17 +964,56 @@ impl Compiler<'_> {
                 _ => {}
             }
         }
-        let first = segs[0];
-        for _ in 0..first.leave {
-            self.emit(Op::TryLeave);
-        }
-        if !is_return {
-            for _ in 0..first.drop {
-                self.emit(Op::Pop);
+        // Leave one segment's entries in order, innermost first, with `top` values above them
+        // (the return value, or a pending completion record). A `for-of` iterator is closed on
+        // the way. A `return` leaves its values in place, since the frame is dropped anyway, so
+        // `carry` counts the ones an earlier segment left; the result is the new count.
+        let leave_seg = |c: &mut Self, items: &[Item], top: u32, carry: u32| -> u32 {
+            let mut above = carry;
+            for it in items {
+                match it {
+                    Item::Leave => c.emit(Op::TryLeave),
+                    Item::Env => c.emit(Op::PopEnv),
+                    Item::Drop | Item::FinBody | Item::Iter => {
+                        let cells = if *it == Item::Drop { 1 } else { 2 };
+                        if *it == Item::Iter {
+                            c.emit(Op::IterClose(top + above));
+                        }
+                        for _ in 0..cells {
+                            if is_return {
+                                above += 1;
+                            } else if top == 0 {
+                                c.emit(Op::Pop);
+                            } else {
+                                c.emit(Op::Nip(top));
+                            }
+                        }
+                    }
+                }
             }
-        }
-        for _ in 0..first.envs {
-            self.emit(Op::PopEnv);
+            above
+        };
+        // What the segments before the one being left have left on the stack.
+        let mut carry = 0u32;
+        if segs[0].iter {
+            let items = segs[0].items.clone();
+            carry = leave_seg(self, &items, u32::from(is_return), 0);
+        } else {
+            if is_return {
+                carry = segs[0].drop;
+            }
+            let first = &segs[0];
+            for _ in 0..first.leave {
+                self.emit(Op::TryLeave);
+            }
+            if !is_return {
+                for _ in 0..first.drop {
+                    self.emit(Op::Pop);
+                }
+            }
+            for _ in 0..first.envs {
+                self.emit(Op::PopEnv);
+            }
         }
         if fins.is_empty() {
             self.emit(if is_return { Op::Return } else { Op::Jump(label) });
@@ -883,21 +1030,52 @@ impl Compiler<'_> {
         self.emit(Op::Num(kind as f64));
         self.emit(Op::Jump(fins[0].1));
         for (i, (table, _)) in fins.iter().enumerate() {
-            let next = segs[i + 1];
+            let next = &segs[i + 1];
             let last = i + 1 == fins.len();
-            let action = FinAction {
-                kind,
-                leave: if is_return && last { 0 } else { next.leave },
-                drop: if is_return { 0 } else { next.drop },
-                envs: if is_return && last { 0 } else { next.envs },
-                goto: if !last {
-                    fins[i + 1].1
+            let before = carry;
+            if is_return {
+                carry += next.drop;
+            }
+            let action = if next.iter {
+                // The segment holds a `for-of` iterator to close: run its exit as code that
+                // follows the `finally`, with the record kept on the stack.
+                let tramp = self.label();
+                self.bind(tramp);
+                let items = next.items.clone();
+                leave_seg(self, &items, 2, before);
+                if !last {
+                    self.emit(Op::Jump(fins[i + 1].1));
                 } else if is_return {
-                    GOTO_RETURN
+                    self.emit(Op::Pop);
+                    self.emit(Op::Return);
                 } else {
-                    label
-                },
-                keep: !last,
+                    self.emit(Op::Pop);
+                    self.emit(Op::Pop);
+                    self.emit(Op::Jump(label));
+                }
+                FinAction {
+                    kind,
+                    leave: 0,
+                    drop: 0,
+                    envs: 0,
+                    goto: tramp,
+                    keep: true,
+                }
+            } else {
+                FinAction {
+                    kind,
+                    leave: if is_return && last { 0 } else { next.leave },
+                    drop: if is_return { 0 } else { next.drop },
+                    envs: if is_return && last { 0 } else { next.envs },
+                    goto: if !last {
+                        fins[i + 1].1
+                    } else if is_return {
+                        GOTO_RETURN
+                    } else {
+                        label
+                    },
+                    keep: !last,
+                }
             };
             let t = &mut self.f().fin_tables[*table as usize];
             if !(is_return && t.iter().any(|a| a.kind == KIND_RETURN)) {
@@ -932,6 +1110,8 @@ impl Compiler<'_> {
                     )
                 })
                 .collect();
+            let names: Vec<Name> = decls.iter().map(|(n, _)| n.clone()).collect();
+            self.check_loop_var_conflict(&names, body)?;
             self.open_scope(&decls, &captured)?;
         }
         match init {
@@ -1002,6 +1182,7 @@ impl Compiler<'_> {
         self.emit(Op::ForInNext(end));
         if lexical {
             if let ForTarget::Var(k, n, _) = left {
+                self.check_loop_var_conflict(std::slice::from_ref(n), body)?;
                 let captured = self.free.nested_free(std::slice::from_ref(whole));
                 let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
                 self.open_scope(&[(n.clone(), kind)], &captured)?;
@@ -1025,6 +1206,71 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// A `var` in a loop body may not redeclare the loop's own `let`/`const` binding.
+    fn check_loop_var_conflict(&self, names: &[Name], body: &Stmt) -> CR<()> {
+        let mut hoisted = Vec::new();
+        var_names(std::slice::from_ref(body), &mut hoisted);
+        match names.iter().find(|n| hoisted.contains(n)) {
+            Some(n) => syntax(format!("Identifier '{n}' has already been declared")),
+            None => Ok(()),
+        }
+    }
+
+    fn for_of(&mut self, whole: &Stmt, left: &ForTarget, right: &Expr, body: &Stmt, labels: Vec<Name>) -> CR<()> {
+        self.set_completion_undefined();
+        let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
+        // The right side is evaluated outside the loop's scope.
+        self.expr(right)?;
+        self.emit(Op::GetIterator);
+        self.f().ctl.push(Ctl::Iter);
+        let (head, brk, done, handler) = (self.label(), self.label(), self.label(), self.label());
+        self.f().ctl.push(Ctl::Loop {
+            brk,
+            cont: head,
+            labels,
+        });
+        self.bind(head);
+        // An error from `next` or from the result's `done`/`value` does not close the iterator;
+        // one from the binding or the body does.
+        self.emit(Op::IterNext(done));
+        self.emit(Op::TryEnterBelow(handler));
+        self.f().ctl.push(Ctl::Try);
+        if lexical {
+            if let ForTarget::Var(k, n, _) = left {
+                self.check_loop_var_conflict(std::slice::from_ref(n), body)?;
+                let captured = self.free.nested_free(std::slice::from_ref(whole));
+                let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
+                self.open_scope(&[(n.clone(), kind)], &captured)?;
+                self.init_name(n, *k)?;
+            }
+        } else {
+            match left {
+                ForTarget::Var(_, n, _) => self.init_name(n, VarKind::Var)?,
+                ForTarget::Expr(e) => self.assign_to(e)?,
+            }
+        }
+        self.stmt(body)?;
+        if lexical {
+            self.close_scope();
+        }
+        self.f().ctl.pop(); // the handler
+        self.emit(Op::TryLeave);
+        self.emit(Op::Jump(head));
+        self.f().ctl.pop(); // the loop
+        self.f().ctl.pop(); // the iterator
+                            // iterator next exception
+        self.bind(handler);
+        self.emit(Op::IterCloseThrow);
+        self.emit(Op::Throw);
+        // `break` closes the iterator; running out of values does not.
+        self.bind(brk);
+        self.emit(Op::IterClose(0));
+        self.bind(done);
+        self.emit(Op::Pop);
+        self.emit(Op::Pop);
+        Ok(())
+    }
+
     /// Store the value on top of the stack (popping it) into an assignment target.
     fn assign_to(&mut self, target: &Expr) -> CR<()> {
         match target {
@@ -1043,8 +1289,7 @@ impl Compiler<'_> {
                 // value -> obj key value
                 self.expr(o)?;
                 self.expr(k)?;
-                self.emit(Op::Insert2);
-                self.emit(Op::Pop);
+                self.emit(Op::Rot3);
                 self.emit(Op::SetElem);
                 self.emit(Op::Pop);
             }
@@ -1224,12 +1469,24 @@ impl Compiler<'_> {
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
+            Expr::This if self.f().arrow => {
+                // The enclosing function's `this`, or the script's at the top level.
+                let n: Name = Name::from("%this");
+                match self.resolve(&n)? {
+                    Res::Global => self.emit(Op::GlobalThis),
+                    _ => self.load_name(&n)?,
+                }
+            }
             Expr::This => self.emit(Op::This),
             Expr::Ident(n) => self.load_name(n)?,
             Expr::Array(items) => {
                 self.emit(Op::NewArray);
                 for it in items {
                     match it {
+                        Some(Expr::Spread(e)) => {
+                            self.expr(e)?;
+                            self.emit(Op::ArraySpread);
+                        }
                         Some(e) => {
                             self.expr(e)?;
                             self.emit(Op::ArrayPush);
@@ -1238,10 +1495,42 @@ impl Compiler<'_> {
                     }
                 }
             }
+            Expr::Spread(_) => return syntax("unexpected spread element".into()),
             Expr::Object(props) => {
                 self.emit(Op::NewObject);
                 for p in props {
                     match p {
+                        Prop::Init(PropKey::Computed(ke), v) => {
+                            self.expr(ke)?;
+                            self.emit(Op::ToKey);
+                            self.expr(v)?;
+                            if matches!(v, Expr::Function(f) if f.name.is_none()) {
+                                self.emit(Op::SetFnName(0));
+                            }
+                            self.emit(Op::InitElem);
+                        }
+                        Prop::Method(k, f) => {
+                            let hint = match k {
+                                PropKey::Computed(ke) => {
+                                    self.expr(ke)?;
+                                    self.emit(Op::ToKey);
+                                    None
+                                }
+                                _ => Some(self.key_atom(k)?),
+                            };
+                            let idx = self.function(f, true, hint)?;
+                            if let Some(c) = self.codes[idx as usize].as_mut() {
+                                c.is_method = true;
+                            }
+                            self.emit(Op::Closure(idx));
+                            match hint {
+                                Some(a) => self.emit(Op::InitProp(a)),
+                                None => {
+                                    self.emit(Op::SetFnName(0));
+                                    self.emit(Op::InitElem);
+                                }
+                            }
+                        }
                         Prop::Init(k, v) => {
                             let is_proto = matches!(k, PropKey::Name(n) if &**n == "__proto__")
                                 || matches!(k, PropKey::Str(c) if c.to_rust_string() == "__proto__");
@@ -1255,17 +1544,27 @@ impl Compiler<'_> {
                             }
                         }
                         Prop::Get(k, f) | Prop::Set(k, f) => {
-                            let a = self.key_atom(k)?;
+                            let a = match k {
+                                PropKey::Computed(ke) => {
+                                    self.expr(ke)?;
+                                    self.emit(Op::ToKey);
+                                    None
+                                }
+                                _ => Some(self.key_atom(k)?),
+                            };
                             let idx = self.function(f, true, None)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
                             }
                             self.emit(Op::Closure(idx));
-                            self.emit(if matches!(p, Prop::Get(..)) {
-                                Op::InitGetter(a)
-                            } else {
-                                Op::InitSetter(a)
-                            });
+                            let get = matches!(p, Prop::Get(..));
+                            match a {
+                                Some(a) => self.emit(if get { Op::InitGetter(a) } else { Op::InitSetter(a) }),
+                                None => {
+                                    self.emit(Op::SetFnName(if get { 1 } else { 2 }));
+                                    self.emit(if get { Op::InitGetterElem } else { Op::InitSetterElem });
+                                }
+                            }
                         }
                     }
                 }
@@ -1273,6 +1572,21 @@ impl Compiler<'_> {
             Expr::Function(f) => {
                 let idx = self.function(f, true, hint)?;
                 self.emit(Op::Closure(idx));
+            }
+            Expr::Template { quasis, exprs } => {
+                let s = self.str_const(&quasis[0]);
+                self.emit(Op::Str(s));
+                for (i, e) in exprs.iter().enumerate() {
+                    self.expr(e)?;
+                    self.emit(Op::ToStr);
+                    self.emit(Op::Add);
+                    let q = &quasis[i + 1];
+                    if !q.is_empty() {
+                        let s = self.str_const(q);
+                        self.emit(Op::Str(s));
+                        self.emit(Op::Add);
+                    }
+                }
             }
             Expr::Unary(op, a) => self.unary(*op, a)?,
             Expr::Update {
@@ -1329,17 +1643,27 @@ impl Compiler<'_> {
                         self.emit(Op::Undef);
                     }
                 }
-                for a in args {
-                    self.expr(a)?;
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.spread_args(args)?;
+                    self.emit(Op::CallSpread);
+                } else {
+                    for a in args {
+                        self.expr(a)?;
+                    }
+                    self.emit(Op::Call(args.len() as u32));
                 }
-                self.emit(Op::Call(args.len() as u32));
             }
             Expr::New(callee, args) => {
                 self.expr(callee)?;
-                for a in args {
-                    self.expr(a)?;
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.spread_args(args)?;
+                    self.emit(Op::NewSpread);
+                } else {
+                    for a in args {
+                        self.expr(a)?;
+                    }
+                    self.emit(Op::New(args.len() as u32));
                 }
-                self.emit(Op::New(args.len() as u32));
             }
             Expr::Member(o, n) => {
                 self.expr(o)?;
@@ -1357,6 +1681,24 @@ impl Compiler<'_> {
                     if i + 1 < es.len() {
                         self.emit(Op::Pop);
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate call arguments, at least one a spread, into one array.
+    fn spread_args(&mut self, args: &[Expr]) -> CR<()> {
+        self.emit(Op::NewArray);
+        for a in args {
+            match a {
+                Expr::Spread(e) => {
+                    self.expr(e)?;
+                    self.emit(Op::ArraySpread);
+                }
+                e => {
+                    self.expr(e)?;
+                    self.emit(Op::ArrayPush);
                 }
             }
         }

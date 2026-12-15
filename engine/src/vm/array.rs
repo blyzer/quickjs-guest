@@ -41,7 +41,7 @@ fn name_key(vm: &mut Vm, s: &str) -> R<Key> {
     Ok(Key::Atom(vm.heap.intern_permanent(s)?))
 }
 
-fn len_of(vm: &mut Vm, o: Handle<Obj>) -> R<f64> {
+pub(super) fn len_of(vm: &mut Vm, o: Handle<Obj>) -> R<f64> {
     let v = vm.get_obj(o, Key::Atom(vm.atoms.length), Value::Object(o))?;
     to_length(vm, v)
 }
@@ -55,7 +55,7 @@ fn idx_key(vm: &mut Vm, i: f64) -> R<Key> {
     }
 }
 
-fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
+pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
     vm.heap.budget.charge(1)?;
     let k = idx_key(vm, i)?;
     vm.get_obj(o, k, Value::Object(o))
@@ -289,21 +289,14 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let what = vm.describe(mapfn);
         return Err(vm.type_error(&format!("{what} is not a function")));
     }
-    // A string iterates by code point, an array-like by code unit: they differ only for
-    // surrogate pairs, which need the iterator protocol.
-    if let Value::String(s) = items {
-        let c = vm.heap.flat(s)?;
-        if c.units().any(|u| (0xD800..0xE000).contains(&u)) {
-            return Err(Ex::Unsupported("Array.from over a string with surrogates"));
-        }
-    }
     scope(vm, |vm| {
         let src = vm.to_object(items)?;
         vm.temp_roots.push(Value::Object(src));
-        // Arrays and strings are iterable: `C` is constructed with no arguments and the
-        // elements are read until the live length runs out, which is what their (default)
-        // iterators do. Anything else is an array-like: `new C(len)`.
-        if matches!(items, Value::String(_)) || is_array(vm, items) {
+        // An iterable: `C` is constructed with no arguments and the iterator is drained.
+        // Anything else is an array-like: `new C(len)`.
+        let method = vm.get_value(items, Key::Atom(vm.realm.sym.iterator))?;
+        if !matches!(method, Value::Undefined | Value::Null) {
+            // The result object is made before the iterator is requested.
             let a = if is_constructor(vm, this) {
                 match vm.construct_value(this, &[])? {
                     Value::Object(o) => o,
@@ -313,15 +306,19 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 array_create(vm, 0.0)?
             };
             vm.temp_roots.push(Value::Object(a));
+            let (it, next) = vm.get_iterator_with(items, method)?;
+            vm.temp_roots.push(it);
+            vm.temp_roots.push(next);
             let mut k = 0.0;
-            while k < len_of(vm, src)? {
-                let mut v = get_i(vm, src, k)?;
+            vm.iterate_from(it, next, |vm, v| {
+                let mut v = v;
                 if mapping {
                     v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
                 }
                 create_i(vm, a, k, v)?;
                 k += 1.0;
-            }
+                Ok(())
+            })?;
             set_len(vm, a, k)?;
             return Ok(Value::Object(a));
         }
@@ -753,7 +750,33 @@ fn reduce_right(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 // ---- Array.prototype: mutating ------------------------------------------------------------
 
+/// `push` on a plain dense array whose prototypes cannot intercept an index write: append the
+/// elements directly. Anything else (holes, sparse, read-only length, frozen, exotic
+/// prototypes) takes the generic algorithm below.
+fn plain_dense_array(vm: &Vm, o: Handle<Obj>) -> bool {
+    match vm.heap.class(o) {
+        Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } => elems.len() == *len as usize && vm.heap.is_extensible(o) && vm.protos_inert_for_index(o),
+        _ => false,
+    }
+}
+
 fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    if let Value::Object(o) = this {
+        if plain_dense_array(vm, o) && vm.heap.array_len(o) + args.len < (1 << 28) {
+            for k in 0..args.len {
+                let v = vm.stack[args.base + k];
+                vm.heap.budget.charge(1)?;
+                let i = vm.heap.array_len(o);
+                vm.array_store(o, i as u32, v)?;
+            }
+            return Ok(Value::Number(vm.heap.array_len(o) as f64));
+        }
+    }
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         let items = vm.args_vec(args);
@@ -771,6 +794,17 @@ fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn pop(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    if let Value::Object(o) = this {
+        if plain_dense_array(vm, o) {
+            let n = vm.heap.array_len(o);
+            if n > 0 && !vm.heap.array_get(o, n - 1).is_empty() {
+                vm.heap.budget.charge(1)?;
+                let v = vm.heap.array_get(o, n - 1);
+                vm.array_truncate(o, (n - 1) as u32)?;
+                return Ok(v);
+            }
+        }
+    }
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         if len == 0.0 {

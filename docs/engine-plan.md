@@ -191,8 +191,8 @@ shadow stack of roots. Work goes in stages; each ends with the checks green.
 recursive-descent parser for ES5 plus `let`/`const`, `**`, `??` and logical
 assignment, with strict-mode early errors, ASI, labels, and a nesting limit that
 returns `TooDeep` instead of overflowing the native stack. Constructs that
-belong to a later stage (classes, arrows, generators, async, destructuring,
-spread, templates, modules, private names, `new.target`) are reported as
+belong to a later stage (classes, generators, async, destructuring,
+modules, private names, `new.target`) are reported as
 `Unsupported`, never misparsed. Measured with `t262 --parse-only` (the harness
 is parsed with each test): 19,573 pass, 102 fail, 20,034 unsupported, 0 crash of
 40,120 eligible tests. The remaining failures are known: 70 are scope early errors
@@ -447,10 +447,126 @@ passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 2
 `String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),
 `gc-live-set` (2.17x) and `prop-access` (2.57x) are still over.
 
-**Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
-then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
-`Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the
-differential corpus and both ratchets green.
+### Stage 4a: arrow functions and template literals
+
+**Arrows** (`x => e`, `(a, b) => { ... }`, trailing commas, expression and block bodies). An arrow has no
+`this` of its own, and the compiler does not need a new runtime concept for that: `this` becomes a hidden
+variable `%this`. Every non-arrow function that has an arrow inside it declares `%this` (only when an
+arrow actually reads it, found by the same free-variable analysis closures use) and sets it from `this` on
+entry; an arrow reads it like any captured variable, through any number of nested arrows. At the top level
+there is no function to capture from, so an arrow reads the global object through a new `GlobalThis` op.
+An arrow's code is marked `is_method`, which already means "not a constructor and no `prototype`".
+`arguments` and `new.target` inside an arrow stay unsupported, as they are everywhere.
+
+**Template literals** (untagged). The lexer returns a template token and the parser scans it on demand, the
+way it does regular expressions: `Lexer::template_chunk` reads one piece (up to the closing backtick or
+`${`) and reports its cooked text and raw text; each substitution is a normal expression. Escapes follow
+the spec (octal escapes and bad `\x`/`\u` are errors in an untagged template), `\r\n` and `\r` become `\n`,
+and the compiler uses a new `ToStr` op (ToString with the string hint, so `${obj}` calls `toString` before
+`valueOf` and `${symbol}` throws) and ordinary string concatenation. Tagged templates are `Unsupported`:
+the lexer already keeps the raw text for them.
+
+**A bug the new code found in old code.** `arrow_follows`, the scan that decides whether a `(` starts
+arrow parameters, ran only on an error path before; arrows put it on every parenthesis. It looped forever on
+a template token (a template token does not advance the lexer by itself). It now skips whole template
+literals, nested ones included.
+
+**Deliberate differences from QuickJS**
+- An arrow's expression body in a `for (` initializer does not take the `in` operator (the grammar's
+  `ConciseBody[?In]`): `for (var f = () => 'a' in o, ...)` is a SyntaxError here and QuickJS accepts it.
+  Covered by `tests/arrows.rs`.
+
+test262: **10,465 pass** (was 10,080), 0 lost, 385 gained. `corpus/arrows.js` (65 cases) and
+`corpus/templates.js` (57) agree with QuickJS; both are also in the native-against-wasm32 check, which now
+covers 483 programs.
+
+### Stage 4b: default and rest parameters
+
+`function f(a, b = a + 1, ...rest)`, on functions, methods' accessors and arrows. The AST keeps `params`
+(names), `defaults` (one optional initializer per name) and `rest`. The parser shares one parameter-list
+routine between functions and arrows and applies the early errors the grammar needs: a duplicate name
+is an error whenever the list has a default or a rest (and always in arrows and strict code), `"use strict"` over
+a non-simple list is an error, a rest parameter must be last with no initializer and no trailing comma, and a
+setter takes one plain parameter.
+
+- **Defaults** run on entry, in order, into the argument's own slot (`GetLocal i; JumpIfNotUndef done;
+  <initializer>; SetLocal i; Pop`), so an earlier parameter is visible to a later default, and a captured
+  parameter is copied to its heap slot right after its own default, before the next one runs. An anonymous
+  function used as a default is named after the parameter.
+- **Rest** takes the arguments past the named ones. `push_frame` builds the array before it drops the extra
+  arguments and stores it in the slot just after the named parameters; that slot is captured like any other
+  parameter when a closure needs it.
+- **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
+  rest, which is not the number of arguments the frame copies (`nparams`).
+- **Not modelled, reported as `Unsupported`:** a default that reads itself or a later parameter (the
+  specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
+  `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
+  so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
+  environments in ways the corpus does not reach; none of the 80 cases do.
+
+**Deliberate differences from QuickJS** (`tests/arrows.rs`): `function f(a, g = () => a) { a = 99; return g(); }`
+returns 99, as the specification says (the body has no `var a`, so the assignment is to the parameter that the
+closure also reads); QuickJS returns 1. `({ set s(...v) {} })` is a SyntaxError here; QuickJS accepts it.
+
+test262: **10,519 pass** (was 10,465), 0 lost, 54 gained.
+
+`corpus/params.js` has 80 cases: 76 agree with QuickJS, 4 are `Unsupported` (two reads of a later parameter,
+two object-literal method shorthands, which belong to the class stage).
+
+### Stage 5a: iterators, `for-of`, spread, computed keys and methods
+
+**The iterator protocol.** `GetIterator`, `IteratorStep`/`IteratorValue` and `IteratorClose` are VM
+helpers (`vm/iter.rs`) that the interpreter ops and the built-ins share. `%IteratorPrototype%`,
+`%ArrayIteratorPrototype%` and `%StringIteratorPrototype%` exist, with `next`, `@@toStringTag` and
+`@@iterator`; `Array.prototype.keys/values/entries/@@iterator` and `String.prototype[@@iterator]`
+(by code point) use them. An iterator is `Class::Iter { target, pos, kind }`, so it is plain heap
+data, and a finished one drops its target.
+
+**`for-of`.** The iterator and its `next` sit on the stack as two values under a `Ctl::Iter`
+entry. An error from `next`, from the result's `done` or from its `value` does not close the
+iterator; one from the binding or the body does, through a handler that runs `return` and drops
+its errors before rethrowing. Leaving the loop early (`break`, `continue` to an outer label,
+`return`) closes it with a normal completion, so an error or a non-object from `return` is an
+error. `jump_out` walks the control entries innermost first and emits each entry's exit in
+order. When a `finally` sits between the jump and an enclosing `for-of`, the iterator's exit
+runs as a trampoline after that `finally`, with the pending completion record kept on the stack.
+
+**Spread.** `[...a]`, `f(...a)` and `new C(...a)` build one argument array with `ArraySpread` and
+then call through `CallSpread`/`NewSpread`, which put the elements on the stack. A spread call is
+capped at 65,536 arguments (a `RangeError`), so a huge array can't flood the stack.
+`Array.from` follows the spec: it reads `@@iterator` once, drains the iterator, closes it if the map
+function throws, and falls back to an array-like only when there is no iterator.
+
+**Object literals.** Computed keys (`ToKey` converts the key once, before the value), method
+shorthand, shorthand properties and computed accessors. Anonymous functions under a computed key
+are named from it at run time (`SetFnName`, with the `get `/`set ` prefix for accessors).
+A method is not a constructor, has no `prototype`, and takes no duplicate parameters.
+
+**Two fixes found on the way.**
+- Assigning to `o[k]` as a `for-in` target stored nothing: the stack order was wrong. `Rot3` fixes it.
+- A `var` in a `for` loop body that redeclares the loop's own `let`/`const` is now the early
+  error it should be (for `for`, `for-in` and `for-of`).
+
+**test262:** **11,036 pass** (was 10,519), 0 lost, 517 gained; the parse-only ratchet has 0 regressions
+(2,827 more tests now parse, since arrows, templates, spread and `for-of` are no longer `Unsupported`).
+Speed is 1.82x QuickJS on the micro programs (bar 2x) and 2.20x on the larger workloads.
+The fuel and peak-memory baselines moved by the realm's new objects (155 fuel, about 6.6 KB) and were
+regenerated on purpose.
+
+**Verification.** `corpus/iterators.js` has 115 cases (111 agree, 4 are `Unsupported` for
+`arguments`), including `break`/`continue`/`return`/`throw` through nested loops and `finally`, a
+throwing or non-object `return`, a `next` that throws, GC pressure inside `next`, the body and
+`return`, and the computed-key order of evaluation.
+
+**Limits.** The spike's register lowering (`--features spike`) reports the new ops as unsupported and
+keeps those functions on the stack machine. Spread arguments are materialized as an array first.
+There is no fast path for arrays in `for-of` or spread yet; the plan is an inline cache keyed on
+the array iterator being unmodified, once correctness is settled.
+
+**Next:** destructuring and classes, then generators and `async`, then the regexp engine (which
+unlocks the regexp-dependent `String` methods). `Function` constructor, `Reflect`, `Error` extras
+and `arguments` are the other big test262 buckets. Each stage keeps the differential corpus and
+both ratchets green.
 
 ## Decision needed
 

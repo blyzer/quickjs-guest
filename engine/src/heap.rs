@@ -333,6 +333,12 @@ impl Heap {
         self.objs.get(h).unwrap_or_else(|| panic!("stale object handle {h:?}"))
     }
 
+    /// The class payload, for an in-place update that keeps its accounted size
+    /// (an iterator's position, say).
+    pub fn class_mut(&mut self, h: Handle<Obj>) -> &mut Class {
+        &mut self.obj_mut(h).class
+    }
+
     pub fn class(&self, h: Handle<Obj>) -> &Class {
         &self.obj(h).class
     }
@@ -418,6 +424,14 @@ impl Heap {
         match &self.obj(h).class {
             Class::Array { elems, .. } => elems.len(),
             _ => panic!("not an array"),
+        }
+    }
+
+    /// Like `array_len`, but 0 for an object that is not an array.
+    pub fn array_dense_len(&self, h: Handle<Obj>) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.len(),
+            _ => 0,
         }
     }
 
@@ -858,6 +872,7 @@ impl Heap {
                                     work.extend(set.map(Edge::Obj));
                                 }
                                 Class::Primitive(v) => push(&mut work, v),
+                                Class::Iter { target, .. } => push(&mut work, target),
                                 Class::Bound { target, this, args } => {
                                     work.push(Edge::Obj(*target));
                                     push(&mut work, this);

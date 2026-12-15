@@ -1,0 +1,118 @@
+{
+  "arch": "x64",
+  "geometricMean": 2.204,
+  "programs": [
+    {
+      "name": "array-pipeline",
+      "engineIr": 437738831,
+      "engineOwnIr": 431068788,
+      "quickjsIr": 271665102,
+      "ratio": 1.611,
+      "resultsAgree": true
+    },
+    {
+      "name": "binary-trees",
+      "engineIr": 1590214412,
+      "engineOwnIr": 1480403574,
+      "quickjsIr": 988547965,
+      "ratio": 1.609,
+      "resultsAgree": true
+    },
+    {
+      "name": "closures",
+      "engineIr": 689588492,
+      "engineOwnIr": 640470497,
+      "quickjsIr": 425520081,
+      "ratio": 1.621,
+      "resultsAgree": true
+    },
+    {
+      "name": "interpreter",
+      "engineIr": 1596198647,
+      "engineOwnIr": 1594516241,
+      "quickjsIr": 705661765,
+      "ratio": 2.262,
+      "resultsAgree": true
+    },
+    {
+      "name": "matmul",
+      "engineIr": 511292510,
+      "engineOwnIr": 509207599,
+      "quickjsIr": 141761021,
+      "ratio": 3.607,
+      "resultsAgree": true
+    },
+    {
+      "name": "nbody",
+      "engineIr": 3943335021,
+      "engineOwnIr": 3941558119,
+      "quickjsIr": 1141952194,
+      "ratio": 3.453,
+      "resultsAgree": true
+    },
+    {
+      "name": "objects-oop",
+      "engineIr": 1011232218,
+      "engineOwnIr": 1002117298,
+      "quickjsIr": 520895834,
+      "ratio": 1.941,
+      "resultsAgree": true
+    },
+    {
+      "name": "quicksort",
+      "engineIr": 1015563719,
+      "engineOwnIr": 1013814927,
+      "quickjsIr": 436782884,
+      "ratio": 2.325,
+      "resultsAgree": true
+    },
+    {
+      "name": "sieve",
+      "engineIr": 1997832309,
+      "engineOwnIr": 1996180430,
+      "quickjsIr": 622568339,
+      "ratio": 3.209,
+      "resultsAgree": true
+    },
+    {
+      "name": "string-scan",
+      "engineIr": 333437484,
+      "engineOwnIr": 236893601,
+      "quickjsIr": 178620928,
+      "ratio": 1.867,
+      "resultsAgree": true
+    },
+    {
+      "name": "string-sort",
+      "engineIr": 205842735,
+      "engineOwnIr": 171547349,
+      "quickjsIr": 89978161,
+      "ratio": 2.288,
+      "resultsAgree": true
+    },
+    {
+      "name": "text-processing",
+      "engineIr": 473609061,
+      "engineOwnIr": 383099077,
+      "quickjsIr": 205641529,
+      "ratio": 2.303,
+      "resultsAgree": true
+    },
+    {
+      "name": "tokenizer",
+      "engineIr": 668522309,
+      "engineOwnIr": 604691578,
+      "quickjsIr": 370208888,
+      "ratio": 1.806,
+      "resultsAgree": true
+    },
+    {
+      "name": "word-count",
+      "engineIr": 597326059,
+      "engineOwnIr": 479280732,
+      "quickjsIr": 285858900,
+      "ratio": 2.09,
+      "resultsAgree": true
+    }
+  ]
+}

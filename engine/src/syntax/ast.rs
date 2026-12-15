@@ -75,6 +75,11 @@ pub enum Stmt {
         right: Expr,
         body: Box<Stmt>,
     },
+    ForOf {
+        left: ForTarget,
+        right: Expr,
+        body: Box<Stmt>,
+    },
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
     Break(Option<Name>),
@@ -95,9 +100,16 @@ pub enum Stmt {
 #[derive(Debug)]
 pub struct Function {
     pub name: Option<Name>,
+    /// The named parameters, in order (the rest parameter is separate).
     pub params: Vec<Name>,
+    /// `defaults[i]` is the initializer of `params[i]`, if it has one; same length as `params`.
+    pub defaults: Vec<Option<Expr>>,
+    /// `...name`, always last.
+    pub rest: Option<Name>,
     pub body: Vec<Stmt>,
     pub strict: bool,
+    /// An arrow function: no `this`, `arguments` or `new.target` of its own, and not a constructor.
+    pub arrow: bool,
     /// Source offsets of the whole function text, for `Function.prototype.toString`.
     pub start: u32,
     pub end: u32,
@@ -160,11 +172,15 @@ pub enum PropKey {
     Name(Name),
     Str(Chars),
     Num(f64),
+    /// `[expr]`
+    Computed(Box<Expr>),
 }
 
 #[derive(Debug)]
 pub enum Prop {
     Init(PropKey, Expr),
+    /// `key(params) { body }`
+    Method(PropKey, Rc<Function>),
     Get(PropKey, Rc<Function>),
     Set(PropKey, Rc<Function>),
 }
@@ -184,8 +200,15 @@ pub enum Expr {
     This,
     Ident(Name),
     Array(Vec<Option<Expr>>),
+    /// `...e` in an array literal, a call or `new`; only those places accept it.
+    Spread(Box<Expr>),
     Object(Vec<Prop>),
     Function(Rc<Function>),
+    /// An untagged template literal: `quasis.len() == exprs.len() + 1`.
+    Template {
+        quasis: Vec<Chars>,
+        exprs: Vec<Expr>,
+    },
     Unary(UnaryOp, Box<Expr>),
     Update {
         increment: bool,

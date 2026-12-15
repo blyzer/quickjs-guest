@@ -41,7 +41,7 @@ fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
             }
             var_names_stmt(body, out);
         }
-        Stmt::ForIn { left, body, .. } => {
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
             if let ForTarget::Var(VarKind::Var, n, _) = left {
                 push_unique(out, n);
             }
@@ -110,6 +110,7 @@ impl FreeCache {
         };
         let mut top: DetSet<Name> = DetSet::default();
         top.extend(f.params.iter().cloned());
+        top.extend(f.rest.iter().cloned());
         let mut vars = Vec::new();
         var_names(&f.body, &mut vars);
         top.extend(vars);
@@ -121,7 +122,14 @@ impl FreeCache {
             top.insert(n.clone());
         }
         top.insert("arguments".into());
+        if !f.arrow {
+            top.insert("%this".into());
+        }
         w.scopes.push(top);
+        // A default initializer runs in the function's own scope, so what it reads counts too.
+        for e in f.defaults.iter().flatten() {
+            w.expr(e);
+        }
         w.stmts(&f.body);
         let r = Rc::new(w.out);
         self.memo.insert(key, r.clone());
@@ -130,6 +138,30 @@ impl FreeCache {
 
     /// The union of the free names of every function inside `stmts` (not
     /// looking inside those functions: their free sets already include theirs).
+    /// The free names of one expression (every name it reads that it does not bind itself).
+    pub fn expr_free(&mut self, e: &Expr) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: true,
+            out: DetSet::default(),
+        };
+        w.expr(e);
+        w.out
+    }
+
+    /// Like `nested_free`, for one expression: the free names of the functions inside it.
+    pub fn nested_free_expr(&mut self, e: &Expr) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: false,
+            out: DetSet::default(),
+        };
+        w.expr(e);
+        w.out
+    }
+
     pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
         let mut w = Walker {
             cache: self,
@@ -240,7 +272,7 @@ impl Walker<'_> {
                     self.scopes.pop();
                 }
             }
-            Stmt::ForIn { left, right, body } => {
+            Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
                 self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
@@ -314,20 +346,25 @@ impl Walker<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Num(_)
-            | Expr::Str(_)
-            | Expr::BigInt(_)
-            | Expr::Regex { .. }
-            | Expr::Bool(_)
-            | Expr::Null
-            | Expr::This => {}
+            Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex { .. } | Expr::Bool(_) | Expr::Null => {}
+            // An arrow function reads the `this` of the function around it, so `this` is a
+            // reference to a hidden variable that every non-arrow function declares.
+            Expr::This => self.reference(&Name::from("%this")),
             Expr::Ident(n) => self.reference(n),
+            Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
+            Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
                 for p in props {
+                    let key = match p {
+                        Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => k,
+                    };
+                    if let PropKey::Computed(e) = key {
+                        self.expr(e);
+                    }
                     match p {
                         Prop::Init(_, e) => self.expr(e),
-                        Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
+                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
                 }
             }
