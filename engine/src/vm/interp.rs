@@ -659,6 +659,7 @@ impl Vm {
                 (f.code.clone(), f.pc, f.base)
             };
             let strict = code.strict;
+            let ops: &[Op] = &code.ops;
             macro_rules! tri {
                 ($e:expr) => {
                     match $e {
@@ -765,7 +766,7 @@ impl Vm {
                     self.frames.last_mut().expect("a frame").pc = pc;
                     self.collect();
                 }
-                let op = code.ops[pc];
+                let op = ops[pc];
                 #[cfg(feature = "spike_count")]
                 {
                     self.dispatched += 1;
@@ -829,17 +830,6 @@ impl Vm {
                         let c = self.frames.last().expect("a frame").callee;
                         self.stack.push(c);
                     }
-                    Op::MakeArguments(mapped) => {
-                        let list = self.stack.pop().expect("the arguments array");
-                        // The array is dropped from the stack now: keep it alive until the object holds a copy.
-                        let keep = self.temp_roots.len();
-                        self.temp_roots.push(list);
-                        let r = self.make_arguments(list, mapped);
-                        self.temp_roots.truncate(keep);
-                        let o = r?;
-                        self.stack.push(o);
-                    }
-
                     // ---- variables
                     Op::GetLocal(s) => {
                         let v = self.stack[base + s as usize];
@@ -922,10 +912,6 @@ impl Vm {
                         let c = tri!(self.heap.clone_env(e).map_err(Ex::from));
                         self.frames.last_mut().expect("a frame").env = Some(c);
                     }
-                    Op::ConstAssign(_) => {
-                        let e = self.type_error("Assignment to constant variable.");
-                        tri!(Err::<(), Ex>(e));
-                    }
                     Op::GetGlobal(a) => match tri!(self.global_get(a)) {
                         Some(v) => self.stack.push(v),
                         None => {
@@ -934,87 +920,10 @@ impl Vm {
                             tri!(Err::<(), Ex>(e));
                         }
                     },
-                    Op::TypeofGlobal(a) => {
-                        let v = tri!(self.global_get(a)).unwrap_or(Value::Undefined);
-                        let t = self.typeof_str(v);
-                        let s = tri!(self.new_str(t));
-                        self.stack.push(s);
-                    }
                     Op::SetGlobal(a, strict) => {
                         let v = *self.stack.last().expect("a value");
                         tri!(self.global_set(a, v, strict));
                     }
-                    Op::DeleteGlobal(a) => {
-                        let r = if self.heap.get_own(self.global_lex, a).is_some() {
-                            false
-                        } else {
-                            let key = self.key_of_atom(a);
-                            let g = self.global;
-                            tri!(self.delete_property(g, key))
-                        };
-                        self.stack.push(Value::Bool(r));
-                    }
-                    Op::DeclGlobalVar(a) => {
-                        if self.heap.get_own(self.global_lex, a).is_some() {
-                            let n = self.atom_text(a);
-                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                            tri!(Err::<(), Ex>(e));
-                        }
-                        let g = self.global;
-                        if self.heap.get_own(g, a).is_none() {
-                            let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
-                            tri!(self.heap.define(g, a, Value::Undefined, flags).map_err(Ex::from));
-                        }
-                    }
-                    Op::DeclGlobalFn(a) => {
-                        let f = pop!();
-                        if self.heap.get_own(self.global_lex, a).is_some() {
-                            let n = self.atom_text(a);
-                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                            tri!(Err::<(), Ex>(e));
-                        }
-                        let g = self.global;
-                        let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
-                        match self.heap.get_own(g, a) {
-                            Some((_, old)) if !old.configurable() && !old.writable() => {
-                                let n = self.atom_text(a);
-                                let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
-                                tri!(Err::<(), Ex>(e));
-                            }
-                            Some((_, old)) if !old.configurable() => {
-                                tri!(self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from));
-                            }
-                            _ => tri!(self.heap.define(g, a, f, flags).map_err(Ex::from)),
-                        }
-                    }
-                    Op::DeclGlobalLex(a, is_const) => {
-                        let g = self.global;
-                        let clash = self.heap.get_own(self.global_lex, a).is_some()
-                            || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
-                        if clash {
-                            let n = self.atom_text(a);
-                            let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                            tri!(Err::<(), Ex>(e));
-                        }
-                        let flags = if is_const {
-                            PropFlags(0)
-                        } else {
-                            PropFlags(PropFlags::WRITABLE)
-                        };
-                        tri!(self
-                            .heap
-                            .define(self.global_lex, a, Value::Empty, flags)
-                            .map_err(Ex::from));
-                    }
-                    Op::InitGlobalLex(a) => {
-                        let v = pop!();
-                        let flags = self
-                            .heap
-                            .get_own(self.global_lex, a)
-                            .map_or(PropFlags(PropFlags::WRITABLE), |(_, f)| f);
-                        tri!(self.heap.define(self.global_lex, a, v, flags).map_err(Ex::from));
-                    }
-
                     // ---- properties
                     Op::GetProp(a, ic) => {
                         let base = top!();
@@ -1090,18 +999,6 @@ impl Vm {
                         }
                         self.stack.push(v);
                     }
-                    Op::DeleteProp(a) => {
-                        let base = pop!();
-                        let r = tri!(self.delete_op(base, Key::Atom(a), strict));
-                        self.stack.push(Value::Bool(r));
-                    }
-                    Op::DeleteElem => {
-                        let k = pop!();
-                        let base = pop!();
-                        let key = tri!(self.to_key(k));
-                        let r = tri!(self.delete_op(base, key, strict));
-                        self.stack.push(Value::Bool(r));
-                    }
                     Op::NewObject => {
                         let o = tri!(self.heap.new_object(Some(self.realm.object_proto)).map_err(Ex::from));
                         self.stack.push(Value::Object(o));
@@ -1117,13 +1014,6 @@ impl Vm {
                         };
                         let n = self.heap.array_len(arr);
                         tri!(self.heap.array_set(arr, n, v).map_err(Ex::from));
-                    }
-                    Op::ArrayHole => {
-                        let Some(Value::Object(arr)) = self.stack.last().copied() else {
-                            unreachable!("an array")
-                        };
-                        let n = self.heap.array_len(arr);
-                        tri!(self.heap.array_resize(arr, n + 1).map_err(Ex::from));
                     }
                     Op::InitProp(a) => {
                         let v = pop!();
@@ -1170,22 +1060,24 @@ impl Vm {
                     | Op::DClose(..)
                     | Op::DAbort(..)
                     | Op::ObjRest(..)
-                    | Op::ObjSpread => {
+                    | Op::ObjSpread
+                    | Op::DeleteElem
+                    | Op::DeleteGlobal(..)
+                    | Op::InitGlobalLex(..)
+                    | Op::MakeArguments(..)
+                    | Op::ConstAssign(..)
+                    | Op::TypeofGlobal(..)
+                    | Op::DeclGlobalVar(..)
+                    | Op::ArrayHole
+                    | Op::DeclGlobalLex(..)
+                    | Op::DeclGlobalFn(..)
+                    | Op::InitProto
+                    | Op::DeleteProp(..)
+                    | Op::ForInPrep => {
                         // Out of line: these are rare, and a big arm here costs the hot ops
                         // registers and code layout.
                         if let Some(t) = tri!(self.rare_op(op)) {
                             pc = t as usize;
-                        }
-                    }
-                    Op::InitProto => {
-                        let v = pop!();
-                        let Some(Value::Object(o)) = self.stack.last().copied() else {
-                            unreachable!("an object")
-                        };
-                        match v {
-                            Value::Object(p) => self.heap.set_proto(o, Some(p)),
-                            Value::Null => self.heap.set_proto(o, None),
-                            _ => {}
                         }
                     }
                     Op::InitGetter(a) | Op::InitSetter(a) => {
@@ -1600,11 +1492,6 @@ impl Vm {
                         self.stack.push(v);
                         pc += 1;
                     }
-                    Op::ForInPrep => {
-                        let v = pop!();
-                        let it = tri!(self.for_in_prep(v));
-                        self.stack.push(it);
-                    }
                     Op::ForInNext(t) => {
                         let Some(Value::Object(it)) = self.stack.last().copied() else {
                             unreachable!("an iterator")
@@ -1806,6 +1693,135 @@ impl Vm {
                     return Err(self.no_super_call());
                 }
                 self.stack.push(t);
+            }
+            Op::MakeArguments(mapped) => {
+                let list = self.stack.pop().expect("the arguments array");
+                // The array is dropped from the stack now: keep it alive until the object holds a copy.
+                let keep = self.temp_roots.len();
+                self.temp_roots.push(list);
+                let r = self.make_arguments(list, mapped);
+                self.temp_roots.truncate(keep);
+                let o = r?;
+                self.stack.push(o);
+            }
+
+            Op::ConstAssign(_) => {
+                let e = self.type_error("Assignment to constant variable.");
+                return Err(e);
+            }
+            Op::TypeofGlobal(a) => {
+                let v = (self.global_get(a))?.unwrap_or(Value::Undefined);
+                let t = self.typeof_str(v);
+                let s = (self.new_str(t))?;
+                self.stack.push(s);
+            }
+            Op::DeleteGlobal(a) => {
+                let r = if self.heap.get_own(self.global_lex, a).is_some() {
+                    false
+                } else {
+                    let key = self.key_of_atom(a);
+                    let g = self.global;
+                    (self.delete_property(g, key))?
+                };
+                self.stack.push(Value::Bool(r));
+            }
+            Op::DeclGlobalVar(a) => {
+                if self.heap.get_own(self.global_lex, a).is_some() {
+                    let n = self.atom_text(a);
+                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                    return Err(e);
+                }
+                let g = self.global;
+                if self.heap.get_own(g, a).is_none() {
+                    let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
+                    (self.heap.define(g, a, Value::Undefined, flags).map_err(Ex::from))?;
+                }
+            }
+            Op::DeclGlobalFn(a) => {
+                let f = self.stack.pop().expect("a value");
+                if self.heap.get_own(self.global_lex, a).is_some() {
+                    let n = self.atom_text(a);
+                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                    return Err(e);
+                }
+                let g = self.global;
+                let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
+                match self.heap.get_own(g, a) {
+                    Some((_, old)) if !old.configurable() && !old.writable() => {
+                        let n = self.atom_text(a);
+                        let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
+                        return Err(e);
+                    }
+                    Some((_, old)) if !old.configurable() => {
+                        (self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from))?;
+                    }
+                    _ => (self.heap.define(g, a, f, flags).map_err(Ex::from))?,
+                }
+            }
+            Op::DeclGlobalLex(a, is_const) => {
+                let g = self.global;
+                let clash = self.heap.get_own(self.global_lex, a).is_some()
+                    || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
+                if clash {
+                    let n = self.atom_text(a);
+                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
+                    return Err(e);
+                }
+                let flags = if is_const {
+                    PropFlags(0)
+                } else {
+                    PropFlags(PropFlags::WRITABLE)
+                };
+                (self
+                    .heap
+                    .define(self.global_lex, a, Value::Empty, flags)
+                    .map_err(Ex::from))?;
+            }
+            Op::InitGlobalLex(a) => {
+                let v = self.stack.pop().expect("a value");
+                let flags = self
+                    .heap
+                    .get_own(self.global_lex, a)
+                    .map_or(PropFlags(PropFlags::WRITABLE), |(_, f)| f);
+                (self.heap.define(self.global_lex, a, v, flags).map_err(Ex::from))?;
+            }
+
+            Op::DeleteProp(a) => {
+                let strict = self.frames.last().expect("a frame").code.strict;
+                let base = self.stack.pop().expect("a value");
+                let r = (self.delete_op(base, Key::Atom(a), strict))?;
+                self.stack.push(Value::Bool(r));
+            }
+            Op::DeleteElem => {
+                let strict = self.frames.last().expect("a frame").code.strict;
+                let k = self.stack.pop().expect("a value");
+                let base = self.stack.pop().expect("a value");
+                let key = (self.to_key(k))?;
+                let r = (self.delete_op(base, key, strict))?;
+                self.stack.push(Value::Bool(r));
+            }
+            Op::ArrayHole => {
+                let Some(Value::Object(arr)) = self.stack.last().copied() else {
+                    unreachable!("an array")
+                };
+                let n = self.heap.array_len(arr);
+                (self.heap.array_resize(arr, n + 1).map_err(Ex::from))?;
+            }
+            Op::InitProto => {
+                let v = self.stack.pop().expect("a value");
+                let Some(Value::Object(o)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                match v {
+                    Value::Object(p) => self.heap.set_proto(o, Some(p)),
+                    Value::Null => self.heap.set_proto(o, None),
+                    _ => {}
+                }
+            }
+            Op::ForInPrep => {
+                let v = self.stack.pop().expect("a value");
+                let it = (self.for_in_prep(v))?;
+                self.stack.push(it);
             }
             _ => unreachable!("not a rare op"),
         }

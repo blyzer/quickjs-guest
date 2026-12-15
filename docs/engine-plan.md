@@ -963,12 +963,26 @@ worse (+7%), so it was reverted.
 
 On the merged tree the other session's `Promise` commit (`b853746`) already sat 2% to 4% over the committed
 `bench/ir-baseline.json` on eleven workloads (`sieve` 1613M against a baseline of 1551M, `objects-oop` +4.0%,
-`quicksort` +3.7%, `tokenizer` +3.3%), before any async code. The merged tree is below that head on those workloads
-(`sieve` 1573M, `objects-oop` 814M, `quicksort` 800M, `tokenizer` 560M), so the mitigations above paid for the async
-ops and then some. `bench/ir-baseline.json` was re-recorded for the merged tree: the geometric mean against QuickJS
-is 1.86x. The compiler's choice here is brittle: any further op will land on the same cliff or another, and fixing
-that properly is a structural change to the loop (split it into a hot loop of the common ops and a cold one for the
-rest, or dispatch with tail calls), which I did not start. That is the thing to look at next for speed.
+`quicksort` +3.7%, `tokenizer` +3.3%), before any async code, so the merged tree was at 1.86x.
+
+**The `run_loop` split, and what actually fixed it.** Two changes recovered all of it and a little more (engine's
+own instructions, native x86-64, before and after: `matmul` 379.1M to 364.2M, `sieve` 1,573M to 1,504M, `quicksort`
+800.0M to 771.8M, `nbody` 2,063M to 1,989M, `interpreter` 1,238M to 1,203M, `objects-oop` 813.8M to 802.5M; the
+geometric mean against QuickJS is back to 1.82x and every workload is under the baseline from before the async stage):
+
+1. **The op slice is a local.** `let ops: &[Op] = &code.ops;` once per frame, and the loop reads `ops[pc]`. The loop
+   had been going through `code` (an `Rc<Code>` held on the stack) for the slice's pointer and length on every op, three
+   dependent loads before the bounds check. By itself this is worth 1.0% to 1.6% on every workload.
+2. **Thirteen cold arms moved out of the hot `match`** into the existing out-of-line `rare_op`: `MakeArguments`,
+   `TypeofGlobal`, `DeleteGlobal`, `DeclGlobalVar`/`Fn`/`Lex`, `InitGlobalLex`, `DeleteProp`, `DeleteElem`,
+   `ArrayHole`, `InitProto`, `ForInPrep` and `ConstAssign`. Alone this was no better (+0.5%: the function is not
+   slow because of its size); together with (1) it is worth another 2% to 3%.
+
+It is still a lottery, not a design: a second batch of eight more arms (`ForInNext`, `InitGetter`/`Setter`,
+`InitElem`, `In`, `Instanceof`, `ToStr`, `Callee`, `GlobalThis`) made `matmul` 1.7% worse and was dropped. Whatever
+the next op costs is found by measuring, not predicted, and `tools/irbench.mjs --check` is what catches it. The
+structural alternatives (a hot loop of the common ops and a cold one for the rest, or tail-call dispatch) were not
+needed to get here and were not tried.
 
 ## Decision needed
 
