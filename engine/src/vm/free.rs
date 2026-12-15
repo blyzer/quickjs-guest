@@ -41,7 +41,7 @@ fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
             }
             var_names_stmt(body, out);
         }
-        Stmt::ForIn { left, body, .. } => {
+        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
             if let ForTarget::Var(VarKind::Var, n, _) = left {
                 push_unique(out, n);
             }
@@ -272,7 +272,7 @@ impl Walker<'_> {
                     self.scopes.pop();
                 }
             }
-            Stmt::ForIn { left, right, body } => {
+            Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
                 self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
@@ -353,11 +353,18 @@ impl Walker<'_> {
             Expr::Ident(n) => self.reference(n),
             Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
+            Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
                 for p in props {
+                    let key = match p {
+                        Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => k,
+                    };
+                    if let PropKey::Computed(e) = key {
+                        self.expr(e);
+                    }
                     match p {
                         Prop::Init(_, e) => self.expr(e),
-                        Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
+                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
                 }
             }

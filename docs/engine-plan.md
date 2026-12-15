@@ -191,8 +191,8 @@ shadow stack of roots. Work goes in stages; each ends with the checks green.
 recursive-descent parser for ES5 plus `let`/`const`, `**`, `??` and logical
 assignment, with strict-mode early errors, ASI, labels, and a nesting limit that
 returns `TooDeep` instead of overflowing the native stack. Constructs that
-belong to a later stage (classes, arrows, generators, async, destructuring,
-spread, templates, modules, private names, `new.target`) are reported as
+belong to a later stage (classes, generators, async, destructuring,
+modules, private names, `new.target`) are reported as
 `Unsupported`, never misparsed. Measured with `t262 --parse-only` (the harness
 is parsed with each test): 19,573 pass, 102 fail, 20,034 unsupported, 0 crash of
 40,120 eligible tests. The remaining failures are known: 70 are scope early errors
@@ -513,10 +513,54 @@ test262: **10,519 pass** (was 10,465), 0 lost, 54 gained.
 `corpus/params.js` has 80 cases: 76 agree with QuickJS, 4 are `Unsupported` (two reads of a later parameter,
 two object-literal method shorthands, which belong to the class stage).
 
-**Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
-then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
-`Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the
-differential corpus and both ratchets green.
+### Stage 5a: iterators, `for-of`, spread, computed keys and methods
+
+**The iterator protocol.** `GetIterator`, `IteratorStep`/`IteratorValue` and `IteratorClose` are VM
+helpers (`vm/iter.rs`) that the interpreter ops and the built-ins share. `%IteratorPrototype%`,
+`%ArrayIteratorPrototype%` and `%StringIteratorPrototype%` exist, with `next`, `@@toStringTag` and
+`@@iterator`; `Array.prototype.keys/values/entries/@@iterator` and `String.prototype[@@iterator]`
+(by code point) use them. An iterator is `Class::Iter { target, pos, kind }`, so it is plain heap
+data, and a finished one drops its target.
+
+**`for-of`.** The iterator and its `next` sit on the stack as two values under a `Ctl::Iter`
+entry. An error from `next`, from the result's `done` or from its `value` does not close the
+iterator; one from the binding or the body does, through a handler that runs `return` and drops
+its errors before rethrowing. Leaving the loop early (`break`, `continue` to an outer label,
+`return`) closes it with a normal completion, so an error or a non-object from `return` is an
+error. `jump_out` walks the control entries innermost first and emits each entry's exit in
+order. When a `finally` sits between the jump and an enclosing `for-of`, the iterator's exit
+runs as a trampoline after that `finally`, with the pending completion record kept on the stack.
+
+**Spread.** `[...a]`, `f(...a)` and `new C(...a)` build one argument array with `ArraySpread` and
+then call through `CallSpread`/`NewSpread`, which put the elements on the stack. A spread call is
+capped at 65,536 arguments (a `RangeError`), so a huge array can't flood the stack.
+`Array.from` follows the spec: it reads `@@iterator` once, drains the iterator, closes it if the map
+function throws, and falls back to an array-like only when there is no iterator.
+
+**Object literals.** Computed keys (`ToKey` converts the key once, before the value), method
+shorthand, shorthand properties and computed accessors. Anonymous functions under a computed key
+are named from it at run time (`SetFnName`, with the `get `/`set ` prefix for accessors).
+A method is not a constructor, has no `prototype`, and takes no duplicate parameters.
+
+**Two fixes found on the way.**
+- Assigning to `o[k]` as a `for-in` target stored nothing: the stack order was wrong. `Rot3` fixes it.
+- A `var` in a `for` loop body that redeclares the loop's own `let`/`const` is now the early
+  error it should be (for `for`, `for-in` and `for-of`).
+
+**Verification.** `corpus/iterators.js` has 114 cases (110 agree, 4 are `Unsupported` for
+`arguments`), including `break`/`continue`/`return`/`throw` through nested loops and `finally`, a
+throwing or non-object `return`, a `next` that throws, GC pressure inside `next`, the body and
+`return`, and the computed-key order of evaluation.
+
+**Limits.** The spike's register lowering (`--features spike`) reports the new ops as unsupported and
+keeps those functions on the stack machine. Spread arguments are materialized as an array first.
+There is no fast path for arrays in `for-of` or spread yet; the plan is an inline cache keyed on
+the array iterator being unmodified, once correctness is settled.
+
+**Next:** destructuring and classes, then generators and `async`, then the regexp engine (which
+unlocks the regexp-dependent `String` methods). `Function` constructor, `Reflect`, `Error` extras
+and `arguments` are the other big test262 buckets. Each stage keeps the differential corpus and
+both ratchets green.
 
 ## Decision needed
 
