@@ -5,8 +5,8 @@
 //! the machine (`Vm::set_now`): `Date.now()` and `new Date()` read it and never the host's, so a
 //! run is reproducible. It starts at 0.
 
-use super::realm::HIDDEN;
 use super::ops::Hint;
+use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::shape::PropFlags;
 use crate::value::{Class, Value};
@@ -206,7 +206,13 @@ fn locale_date(f: &Fields) -> String {
 
 fn locale_time(f: &Fields) -> String {
     let h12 = if f.hour % 12 == 0 { 12 } else { f.hour % 12 };
-    format!("{:02}:{:02}:{:02} {}", h12, f.min, f.sec, if f.hour < 12 { "AM" } else { "PM" })
+    format!(
+        "{:02}:{:02}:{:02} {}",
+        h12,
+        f.min,
+        f.sec,
+        if f.hour < 12 { "AM" } else { "PM" }
+    )
 }
 
 // ---- parsing ---------------------------------------------------------------------
@@ -351,7 +357,9 @@ fn parse_legacy(s: &str) -> f64 {
         if c == b' ' || c == b',' || c == b'\t' {
             i += 1;
         } else if c == b'(' {
-            let Some(close) = b[i..].iter().position(|&x| x == b')') else { return NAN };
+            let Some(close) = b[i..].iter().position(|&x| x == b')') else {
+                return NAN;
+            };
             i += close + 1;
         } else if c.is_ascii_alphabetic() {
             let n = b[i..].iter().take_while(|x| x.is_ascii_alphabetic()).count();
@@ -652,7 +660,11 @@ fn components(vm: &mut Vm, args: Argv) -> R<f64> {
     }
     let y = v[0];
     let yi = to_integer_of(y);
-    let year = if !y.is_nan() && (0.0..=99.0).contains(&yi) { 1900.0 + yi } else { y };
+    let year = if !y.is_nan() && (0.0..=99.0).contains(&yi) {
+        1900.0 + yi
+    } else {
+        y
+    };
     Ok(make_date(make_day(year, v[1], v[2]), make_time(v[3], v[4], v[5], v[6])))
 }
 
@@ -808,7 +820,11 @@ fn set_year(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 /// A string form of `this`, or `Invalid Date`.
 fn render(vm: &mut Vm, this: Value, form: fn(&Fields) -> String) -> R<Value> {
     let t = this_time(vm, this)?;
-    let s = if t.is_nan() { "Invalid Date".to_string() } else { form(&fields(t)) };
+    let s = if t.is_nan() {
+        "Invalid Date".to_string()
+    } else {
+        form(&fields(t))
+    };
     vm.new_str(&s)
 }
 

@@ -643,9 +643,14 @@ impl Vm {
     /// A closure over `env` for the code at `idx` (a code-table index).
     pub(super) fn make_closure(&mut self, idx: u32, env: Option<Handle<Obj>>) -> R<Value> {
         let code = self.codes[idx as usize].clone();
+        let fproto = if code.is_generator {
+            self.realm.generator_function_proto
+        } else {
+            self.realm.function_proto
+        };
         let f = self
             .heap
-            .new_object_of(Some(self.realm.function_proto), Class::Function { code: idx, env })?;
+            .new_object_of(Some(fproto), Class::Function { code: idx, env })?;
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
         self.heap
             .define(f, self.atoms.length, Value::Number(code.length as f64), configurable)?;
@@ -656,7 +661,17 @@ impl Vm {
         let name = self.heap.new_str(name)?;
         self.heap
             .define(f, self.atoms.name, Value::String(name), configurable)?;
-        if !code.is_method && code.class_kind == 0 {
+        if code.is_generator {
+            // Each generator function has its own prototype for its generator objects. It has
+            // no `constructor`.
+            let proto = self.heap.new_object(Some(self.realm.generator_proto))?;
+            self.heap.define(
+                f,
+                self.atoms.prototype,
+                Value::Object(proto),
+                PropFlags(PropFlags::WRITABLE),
+            )?;
+        } else if !code.is_method && code.class_kind == 0 {
             let proto = self.heap.new_object(Some(self.realm.object_proto))?;
             let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
             self.heap

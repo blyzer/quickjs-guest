@@ -23,13 +23,19 @@ fn the_clock_starts_at_the_epoch_and_never_reads_the_host() {
     assert_eq!(ok("Date.now()"), "0");
     assert_eq!(ok("new Date().getTime()"), "0");
     assert_eq!(ok("new Date().toISOString()"), "\"1970-01-01T00:00:00.000Z\"");
-    assert_eq!(ok("var a = Date.now(); var s = 0; for (var i = 0; i < 1000; i++) s += i; Date.now() - a"), "0");
+    assert_eq!(
+        ok("var a = Date.now(); var s = 0; for (var i = 0; i < 1000; i++) s += i; Date.now() - a"),
+        "0"
+    );
 }
 
 #[test]
 fn the_zone_is_utc() {
     assert_eq!(ok("new Date(0).getTimezoneOffset()"), "0");
-    assert_eq!(ok("var d = new Date(1e12); d.getHours() === d.getUTCHours() && d.getDate() === d.getUTCDate()"), "true");
+    assert_eq!(
+        ok("var d = new Date(1e12); d.getHours() === d.getUTCHours() && d.getDate() === d.getUTCDate()"),
+        "true"
+    );
 }
 
 #[test]

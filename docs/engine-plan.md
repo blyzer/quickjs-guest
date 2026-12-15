@@ -684,7 +684,7 @@ U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) 
 more than a few fields; `corpus/classes.js` now has a case with ten.
 
 **Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
-blocks, generator and async methods, `accessor` fields, `super` in an object-literal method, `super()` and
+blocks, async methods (generator methods came with stage 6a), `accessor` fields, `super` in an object-literal method, `super()` and
 `new.target` inside an arrow function, `super.x = v` and `delete super.x`.
 
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
@@ -825,6 +825,78 @@ function, strict and non-simple parameters, `callee`, a long-lived object under 
 agreeing. The full differential is 9,539 cases (9,537 agree, 2 unsupported, 0 mismatch). test262: **45.34%** of
 eligible tests (was 39.40%), 2,354 gained, 0 lost. Fuel and memory of every benchmark program are unchanged.
 
+### Stage 6a: generators
+
+**What runs.** `function*` declarations and expressions, generator methods in object literals and classes
+(plain, computed and `static`), `yield`, `yield*` over any iterable, and the generator object's `next`,
+`return` and `throw`. `yield` is a reserved word inside a generator, in its parameters and in arrows nested in
+it, and an ordinary identifier elsewhere in sloppy code. Generator functions are not constructors; each has
+its own `prototype` (writable, not configurable, no `constructor`) that inherits from `%GeneratorPrototype%`,
+and they inherit from `%GeneratorFunction.prototype%`. There is no `GeneratorFunction` constructor global.
+
+**How a generator is stored.** A generator is a heap object (`Class::Generator`) holding plain data: the code
+index, the saved pc, the scope, `this`, the callee, the open `try` handlers (their stack heights relative to
+the saved slice) and the slice of the operand stack the frame owned. Nothing in it is a Rust pointer or a
+native stack, so a snapshot of the heap is a snapshot of the suspended generators, the collector traces the
+values in it, and it is charged in the cost model like an array of the same size (a fixed part plus 16 bytes
+a slot).
+
+**How it runs.** `GenStart`, the first op of a generator's body (after the parameters and their defaults, so
+a parameter error throws at the call), copies the frame into a generator object, pops the frame and returns
+the object as if the call had returned. `yield` copies the frame back into the generator it belongs to and
+hands the value out. `next`, `return` and `throw` copy the slice back onto the stack, push the frame and run a
+nested interpreter loop until the body yields or ends. The resumed `yield` finds `received mode` on the
+stack: `ResumeNext` continues with the value, `ResumeThrow` throws it, and anything else is a `return`, which
+leaves through the enclosing `finally` blocks like any other. `yield*` is one op that stays on itself: it
+forwards the received value, `throw` or `return` to the delegate and, while the delegate is not done, hands
+the delegate's own result object out unwrapped, as the specification requires.
+
+**Resources.** Resuming runs one nested loop, so it shares the native-depth limit (120) with `super(...)` and
+callbacks; deep recursion through generators ends in a `RangeError`, never a crash. Saving and restoring a
+frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
+gives the bytes back. A generator that resumes itself is a `TypeError`.
+
+**Not built:** async generators, and `for await` (stage 6c), and the `GeneratorFunction` constructor (so
+`Object.getPrototypeOf(function*(){}).constructor` is `Function` here and `GeneratorFunction` in QuickJS).
+
+**Known limit: recursion through generators is about 59 levels deep.** Resuming a generator runs a nested
+interpreter loop, and a `yield*` to another generator or a `for-of` over one costs two levels of the native-depth
+cap (120), so `function* d(n) { if (n) yield* d(n - 1); }` throws a `RangeError` at about `d(60)` where QuickJS runs
+hundreds of levels. It ends in an error, not a crash (`tests/generators.rs` pins that). The fix is the one `new`
+already uses: when the callee is the intrinsic `next` and the receiver is a suspended generator, push its frame
+on the interpreter's own frame stack and let `yield` and `return` deliver the iterator result to the caller's
+frame, in `do_call`, `IterNext` and `YieldStar`. That is a stage of its own.
+
+**Verification.** `corpus/generators.js` has 73 cases: next, return and throw before the start, while
+suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
+three, with arrays, strings and generators and a delegate with no `throw`; closures and local state across
+yields; spread, destructuring and `Array.from` from a generator; early exit from `for-of`; the prototype
+chains and property attributes; generator methods in classes and objects; GC while many generators are
+suspended. 70 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
+`tests/generators.rs` covers those early errors, the memory and fuel accounting, collections while suspended,
+re-entrance and the depth limits. The full differential, with the other stages merged in, is 1,625 cases
+(1,620 agree, 5 unsupported, 0 mismatches), and native and wasm32 agree on 1,242 programs (the generator, `JSON`
+and collection corpora are all part of the determinism check now). test262: **21,246 pass** (18,739 on the branch before
+this stage, 14,985 on `main`) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains
+are mostly in `language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and
+`for-of` (101); the `class` directories (1,042) and object literals (285) gained mostly through their
+generator-method fixtures. `built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the
+realm, so the goldens and both fuel and memory baselines were re-recorded on purpose.
+
+**The instruction gate.** The stages merged into this branch since `main` (collections, `Reflect`, `arguments`, `Date`
+and this one) together put the allocation-heavy workloads over the 1% gate on the engine's own instructions in
+`bench/ir-baseline.json`: against the baseline recorded on `main`, `binary-trees` is +2.7%, `closures` +2.1%,
+`text-processing` +2.1%, `word-count` +1.6%, `array-pipeline` +1.5%, and `objects-oop`, `string-sort`,
+`string-scan` and `tokenizer` between +0.4% and +1.0%; `interpreter`, `matmul`, `nbody`, `quicksort` and `sieve` moved
+−0.5% to −1.9%. The geometric mean against QuickJS is 1.82x, as it was. `callgrind` on `binary-trees` points at the
+collector and the allocator, not the interpreter: `Class` now has several more variants that own heap data
+(`Collection`, `Generator`, `Arguments`), so its drop glue is no longer small enough to be inlined into the sweep (a
+call per freed object, +4.7 M of 1.3 G instructions), and the marking loop in `collect` is larger. Moving the
+weak-collection ephemeron pass into two cold functions and forcing `push` inline recovered part of it. I did not find
+the rest in the time I gave it, so the baseline was re-recorded on purpose (the policy in `docs/vs-quickjs.md`) and the
+number above is the cost to look at: a good next step is to put the rare classes behind one boxed variant so the
+common drop glue stays small. The register spike declines generators.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The
@@ -888,7 +960,7 @@ Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` 
 `SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
 
 **Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
-tests on memory charge, limits, transfer, GC and byte layout. Differential 9,700 cases (9,698 agree, 2 unsupported,
-0 mismatch); native and wasm32 agree on all 932 programs. test262: **51.59%** of eligible (was 47.22%), 1,736
-gained, 0 lost. Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
+tests on memory charge, limits, transfer, GC and byte layout. On the tree merged with generators: differential 9,773
+cases (9,768 agree, 5 unsupported, 0 mismatch); native and wasm32 agree on all 1,242 programs. test262: **57.91%** of
+eligible, 0 lost (typed arrays alone took it from 47.22% to 51.59%, 1,736 tests, before the merge). Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
 typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.

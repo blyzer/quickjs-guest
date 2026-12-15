@@ -160,7 +160,10 @@ fn a_field_initializer_may_not_name_arguments() {
     assert_eq!(err("class A { x = arguments; }"), "SyntaxError");
     assert_eq!(err("class A { x = () => arguments; }"), "SyntaxError");
     // A function inside has its own `arguments`.
-    assert_eq!(ok("class A { x = function () { return arguments.length; }; } new A().x(1, 2)"), "2");
+    assert_eq!(
+        ok("class A { x = function () { return arguments.length; }; } new A().x(1, 2)"),
+        "2"
+    );
 }
 
 #[test]
@@ -174,7 +177,6 @@ fn what_is_not_built_is_unsupported_not_guessed() {
     for src in [
         "class A { #p = 1 }",
         "class A { static { } }",
-        "class A { *g() {} }",
         "class A { async m() {} }",
         "var o = { m() { return super.x; } }",
         "class A extends Object { constructor() { var f = () => super(); f(); } }",

@@ -58,7 +58,12 @@ fn hashing_a_long_string_key_is_charged_by_its_length() {
         "var k = 'a'.repeat(20000); var m = new Map([[k, 1]]); for (var i = 0; i < 50; i++) m.get(k);",
         Limits::default(),
     );
-    assert!(long.fuel_used > short.fuel_used + 20_000, "{} vs {}", long.fuel_used, short.fuel_used);
+    assert!(
+        long.fuel_used > short.fuel_used + 20_000,
+        "{} vs {}",
+        long.fuel_used,
+        short.fuel_used
+    );
 }
 
 #[test]
@@ -66,7 +71,8 @@ fn memory_comes_back_when_a_collection_shrinks_or_dies() {
     // The peak is what is held at the most; building and dropping a big map again and again must
     // not raise it above one round's worth.
     let one = "var m = new Map(); for (var i = 0; i < 5000; i++) m.set(i, i); m.size";
-    let many = "for (var r = 0; r < 8; r++) { var m = new Map(); for (var i = 0; i < 5000; i++) m.set(i, i); m.clear(); } 0";
+    let many =
+        "for (var r = 0; r < 8; r++) { var m = new Map(); for (var i = 0; i < 5000; i++) m.set(i, i); m.clear(); } 0";
     let a = run_with(one, Limits::default());
     let b = run_with(many, Limits::default());
     assert!(
@@ -99,7 +105,10 @@ fn a_run_is_the_same_twice() {
     let a = run_with(src, Limits::default());
     let b = run_with(src, Limits::default());
     assert_eq!(a.outcome, b.outcome);
-    assert_eq!((a.fuel_used, a.mem_peak, a.collections, a.fingerprint), (b.fuel_used, b.mem_peak, b.collections, b.fingerprint));
+    assert_eq!(
+        (a.fuel_used, a.mem_peak, a.collections, a.fingerprint),
+        (b.fuel_used, b.mem_peak, b.collections, b.fingerprint)
+    );
 }
 
 #[test]
@@ -116,12 +125,22 @@ fn json_nesting_is_capped_instead_of_overflowing_the_stack() {
         "var s = ''; for (var i = 0; i < 100000; i++) s += '['; var r; try { JSON.parse(s); } catch (e) { r = e.name; } r",
         Limits::default(),
     );
-    assert_eq!(r.outcome, Outcome::Ok { value: "\"RangeError\"".into() });
+    assert_eq!(
+        r.outcome,
+        Outcome::Ok {
+            value: "\"RangeError\"".into()
+        }
+    );
     let r = run_with(
         "var a = []; for (var i = 0; i < 100000; i++) a = [a]; var r; try { JSON.stringify(a); } catch (e) { r = e.name; } r",
         Limits::default(),
     );
-    assert_eq!(r.outcome, Outcome::Ok { value: "\"RangeError\"".into() });
+    assert_eq!(
+        r.outcome,
+        Outcome::Ok {
+            value: "\"RangeError\"".into()
+        }
+    );
 }
 
 #[test]
@@ -182,7 +201,12 @@ fn a_weak_map_keeps_a_value_alive_while_its_key_is_reachable() {
             memory: 4 << 20,
         },
     );
-    assert_eq!(r.outcome, Outcome::Ok { value: "[2000,1999]".into() });
+    assert_eq!(
+        r.outcome,
+        Outcome::Ok {
+            value: "[2000,1999]".into()
+        }
+    );
     assert!(r.collections > 0, "no collection ran");
 }
 

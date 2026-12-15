@@ -204,6 +204,8 @@ pub struct Function {
     pub strict: bool,
     /// An arrow function: no `this`, `arguments` or `new.target` of its own, and not a constructor.
     pub arrow: bool,
+    /// A generator (`function*`, `*m() {}`): calling it makes a generator object.
+    pub generator: bool,
     /// Source offsets of the whole function text, for `Function.prototype.toString`.
     pub start: u32,
     pub end: u32,
@@ -326,6 +328,8 @@ pub enum Expr {
     Member(Box<Expr>, Name),
     Index(Box<Expr>, Box<Expr>),
     Seq(Vec<Expr>),
+    /// `yield`, `yield e`, and (with the flag) `yield* e`, in a generator.
+    Yield(Option<Box<Expr>>, bool),
     /// `[a, b] = value` and `({a} = value)`: its value is the right side.
     AssignPattern(Box<Pattern>, Box<Expr>),
     Class(Rc<Class>),

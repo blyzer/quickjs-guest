@@ -117,6 +117,8 @@ pub enum Class {
         pos: u32,
         kind: u8,
     },
+    /// A generator: its saved frame and operand stack while it is suspended.
+    Generator(Box<GenState>),
     /// An arguments object. A sloppy function with simple parameters has a mapped one: `map[i]`
     /// is the slot in `env` that argument `i` shares with its parameter, or `ARG_UNMAPPED`.
     Arguments {
@@ -200,6 +202,54 @@ impl Coll {
     }
 }
 
+/// Where a generator is in its life.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GenPhase {
+    /// Created; the body has not run.
+    Start,
+    /// Stopped at a `yield`.
+    Suspended,
+    /// Its body is running (a re-entrant `next` is a TypeError).
+    Running,
+    Done,
+}
+
+/// A suspended generator: the frame, as plain data, and the slice of the operand stack it
+/// owned (callee, `this`, locals and temporaries). The code is an index into the code table,
+/// so a snapshot of the heap holds all of it.
+pub struct GenState {
+    pub phase: GenPhase,
+    pub code: u32,
+    pub pc: u32,
+    pub env: Option<Handle<Obj>>,
+    pub this: Value,
+    pub callee: Value,
+    /// Open `try` handlers: handler pc, stack height relative to the saved slice, scope.
+    pub handlers: Vec<(u32, u32, Option<Handle<Obj>>)>,
+    pub stack: Vec<Value>,
+}
+
+impl GenState {
+    /// The state of a generator whose body is running: its frame is on the interpreter's stacks.
+    pub fn running() -> GenState {
+        GenState {
+            phase: GenPhase::Running,
+            code: 0,
+            pc: 0,
+            env: None,
+            this: Value::Undefined,
+            callee: Value::Undefined,
+            handlers: Vec::new(),
+            stack: Vec::new(),
+        }
+    }
+}
+
+/// Bytes of a generator's fixed part in the cost model.
+pub const GEN_BYTES: u64 = 96;
+/// Bytes of one saved `try` handler.
+pub const HANDLER_BYTES: u64 = 16;
+
 pub struct Obj {
     pub shape: Handle<Shape>,
     pub slots: Vec<Value>,
@@ -220,11 +270,18 @@ impl Class {
     }
 
     /// Heap bytes of the payload, in the cost model.
+    pub fn extra_size_of_gen(g: &GenState) -> u64 {
+        GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
+    }
+
     pub fn extra_size(&self) -> u64 {
         match self {
             Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
+            Class::Generator(g) => {
+                GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
+            }
             Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::ArrayBuffer(b) => b.data.len() as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,

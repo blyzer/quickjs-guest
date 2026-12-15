@@ -482,6 +482,7 @@ impl Walker<'_> {
             Expr::This => self.reference(&Name::from("%this")),
             Expr::Ident(n) => self.reference(n),
             Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
+            Expr::Yield(a, _) => a.iter().for_each(|e| self.expr(e)),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {

@@ -81,7 +81,11 @@ fn a_function_that_names_arguments_compiles_and_gets_the_array_of_arguments() {
     let m = compile("function f(a) { return arguments; }").unwrap();
     let f = &m.codes[1];
     assert!(f.args_slot.is_some(), "the frame must keep every argument");
-    assert!(f.ops.iter().any(|o| matches!(o, Op::MakeArguments(true))), "{:?}", f.ops);
+    assert!(
+        f.ops.iter().any(|o| matches!(o, Op::MakeArguments(true))),
+        "{:?}",
+        f.ops
+    );
     // A strict function, or one with a default, gets the unmapped object.
     let m = compile("function f(a) { 'use strict'; return arguments; }").unwrap();
     assert!(m.codes[1].ops.iter().any(|o| matches!(o, Op::MakeArguments(false))));

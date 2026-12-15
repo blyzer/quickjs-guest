@@ -35,12 +35,8 @@ impl Vm {
             self.method(r, n, len, f)?;
         }
         let tag = self.new_str("Reflect")?;
-        self.heap.define(
-            r,
-            self.realm.sym.to_string_tag,
-            tag,
-            PropFlags(PropFlags::CONFIGURABLE),
-        )?;
+        self.heap
+            .define(r, self.realm.sym.to_string_tag, tag, PropFlags(PropFlags::CONFIGURABLE))?;
         Ok(())
     }
 
@@ -143,7 +139,9 @@ impl Vm {
                 };
                 self.with_root(v, |vm| vm.define_own_property(r, key, &d))
             }
-            None => self.with_root(v, |vm| vm.define_own_property(r, key, &Desc::data(v, PropFlags::DEFAULT))),
+            None => self.with_root(v, |vm| {
+                vm.define_own_property(r, key, &Desc::data(v, PropFlags::DEFAULT))
+            }),
         }
     }
 }
@@ -180,7 +178,10 @@ fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (mut f, mut nt) = (f, nt);
     let mut items = items;
     while let Value::Object(h) = f {
-        let crate::value::Class::Bound { target, args: bound, .. } = vm.heap.class(h) else {
+        let crate::value::Class::Bound {
+            target, args: bound, ..
+        } = vm.heap.class(h)
+        else {
             break;
         };
         let same = matches!(nt, Value::Object(n) if n == h);

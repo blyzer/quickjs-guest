@@ -153,6 +153,20 @@ pub enum Op {
     SuperCallSpread,
     /// `-> new.target`
     NewTarget,
+    /// In a generator, once the parameters are bound: make the generator object around the
+    /// running frame and return it to the caller.
+    GenStart,
+    /// `value ->`: suspend the generator and hand `value` to whoever resumed it. When it is resumed
+    /// the stack holds `received mode` (mode 0 `next`, 1 `throw`, 2 `return`).
+    Yield,
+    /// `received mode`: after a resume. Mode 0 pops the mode and jumps; any other leaves both.
+    ResumeNext(Label),
+    /// `received mode`: mode 1 pops the mode and falls through to a `throw`; mode 2 jumps.
+    ResumeThrow(Label),
+    /// `iterator next received mode -> value`: one step of `yield*`. While the inner iterator is not
+    /// done this suspends the generator on the same instruction; when it is, it leaves the value,
+    /// jumping to the label when the generator was asked to return.
+    YieldStar(Label),
     /// `this` in a derived class's constructor: a ReferenceError until `super(...)` has returned.
     ThisChecked,
 
@@ -322,6 +336,8 @@ pub struct Code {
     pub is_method: bool,
     /// 0 for a function; 1 for a base class's constructor, 2 for a derived class's.
     pub class_kind: u8,
+    /// A generator function: calling it makes a generator object.
+    pub is_generator: bool,
     /// Set when entering the function needs more than the common path: it has a rest parameter
     /// or is a class constructor. One flag so an ordinary call tests one field, not two.
     pub rare_entry: bool,

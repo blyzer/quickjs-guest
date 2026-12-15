@@ -36,7 +36,7 @@ impl Vm {
     /// A key as a collection stores it: `-0` becomes `+0`.
     fn coll_key(v: Value) -> Value {
         match v {
-            Value::Number(n) if n == 0.0 => Value::Number(0.0),
+            Value::Number(0.0) => Value::Number(0.0),
             _ => v,
         }
     }
@@ -249,7 +249,11 @@ impl Vm {
 
     fn make_coll_iter(&mut self, h: Handle<Obj>, kind: u8, map: bool) -> R<Value> {
         let epoch = self.coll_epoch(h);
-        let proto = if map { self.realm.map_iter_proto } else { self.realm.set_iter_proto };
+        let proto = if map {
+            self.realm.map_iter_proto
+        } else {
+            self.realm.set_iter_proto
+        };
         let o = self.heap.new_object_of(
             Some(proto),
             Class::CollIter {
@@ -437,7 +441,9 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         return Err(vm.type_error(&format!("{what} is not a function")));
     }
     let proto = vm.realm.map_proto;
-    let m = vm.heap.new_object_of(Some(proto), Class::Collection(Box::new(Coll::new(true))))?;
+    let m = vm
+        .heap
+        .new_object_of(Some(proto), Class::Collection(Box::new(Coll::new(true))))?;
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(Value::Object(m));
     let mut k = 0f64;
@@ -660,10 +666,7 @@ fn coll_iter_next(vm: &mut Vm, this: Value, map: bool) -> R<Value> {
     };
     let new_epoch = vm.coll_epoch(h);
     if let Class::CollIter {
-        next_seq,
-        hint,
-        epoch,
-        ..
+        next_seq, hint, epoch, ..
     } = vm.heap.class_mut(it)
     {
         *next_seq = seq + 1;
@@ -674,7 +677,9 @@ fn coll_iter_next(vm: &mut Vm, this: Value, map: bool) -> R<Value> {
         (KEYS, _) => k,
         (VALUES, true) => v,
         (VALUES, false) => k,
-        (_, true) => vm.with_root(k, |vm| vm.with_root(v, |vm| Ok(Value::Object(vm.new_array(vec![k, v])?))))?,
+        (_, true) => vm.with_root(k, |vm| {
+            vm.with_root(v, |vm| Ok(Value::Object(vm.new_array(vec![k, v])?)))
+        })?,
         (_, false) => vm.with_root(k, |vm| Ok(Value::Object(vm.new_array(vec![k, k])?)))?,
     };
     vm.with_root(out, |vm| vm.iter_result(out, false))

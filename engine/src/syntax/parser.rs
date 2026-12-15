@@ -85,6 +85,10 @@ struct FnCtx {
     super_call: bool,
     /// A class field's initializer, and arrows inside it: `arguments` is a SyntaxError there.
     in_field: bool,
+    /// The body of a generator: `yield` is an operator and not a name.
+    in_generator: bool,
+    /// A generator's parameter list: `yield` may not be used at all.
+    in_gen_params: bool,
     labels: Vec<Label>,
     pending_labels: usize,
     iteration: u32,
@@ -407,11 +411,17 @@ impl Parser {
 
     // ---- names ---------------------------------------------------------------
 
+    /// Whether `name` cannot be a binding or reference here: a reserved word, or `yield` inside
+    /// a generator.
+    fn reserved(&self, name: &str) -> bool {
+        is_reserved_word(name, self.strict) || (name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params))
+    }
+
     /// An identifier used as a binding or reference.
     fn identifier(&mut self) -> R<Name> {
         match self.cur.tok.clone() {
             Tok::Name { name, escaped } => {
-                if is_reserved_word(&name, self.strict) {
+                if self.reserved(&name) {
                     return Err(self.err(if escaped {
                         format!("'{name}' is reserved and cannot be written with an escape")
                     } else {
@@ -834,7 +844,7 @@ impl Parser {
                     props.push(PatProp { key, target, default });
                 } else if let Tok::Name { name, escaped } = &key_tok.tok {
                     // `{ a }` and `{ a = 1 }` bind the name `a`, which must be a valid binding.
-                    if is_reserved_word(name, self.strict) {
+                    if self.reserved(name) {
                         return Err(self.err(if *escaped {
                             format!("'{name}' is reserved and cannot be written with an escape")
                         } else {
@@ -1253,8 +1263,9 @@ impl Parser {
     fn function(&mut self, is_decl: bool) -> R<Rc<Function>> {
         let start = self.cur.start;
         self.expect_word("function")?;
-        if self.is_punct("*") {
-            return Err(self.unsupported("generator"));
+        let generator = self.is_punct("*");
+        if generator {
+            self.advance()?;
         }
         let name = if matches!(self.cur.tok, Tok::Name { .. }) {
             // The name is checked against the strictness of the function itself
@@ -1267,6 +1278,16 @@ impl Parser {
                             if escaped { " (escaped)" } else { "" }
                         )));
                     }
+                    // A declaration's name is bound in the enclosing code, an expression's in
+                    // the function itself, and `yield` is reserved wherever a generator is.
+                    let in_gen = if is_decl {
+                        self.ctx.in_generator || self.ctx.in_gen_params
+                    } else {
+                        generator
+                    };
+                    if name == "yield" && in_gen {
+                        return Err(self.err("'yield' is reserved here"));
+                    }
                     self.advance()?;
                     Some(Name::from(name))
                 }
@@ -1278,7 +1299,7 @@ impl Parser {
         if is_decl && name.is_none() {
             return Err(self.err("a function declaration needs a name"));
         }
-        self.function_rest(name, start, 0, usize::MAX, false)
+        self.function_rest(name, start, 0, usize::MAX, false, generator)
     }
 
     /// Parameters and body. `want_params` is `usize::MAX` for any count.
@@ -1289,6 +1310,7 @@ impl Parser {
         min_params: usize,
         want_params: usize,
         method: bool,
+        generator: bool,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
         let (super_prop, super_call) = match self.class_fn.take() {
@@ -1301,10 +1323,18 @@ impl Parser {
             new_target: true,
             super_prop,
             super_call,
+            in_generator: generator,
             ..FnCtx::default()
         };
         // The parameters are parsed in the function's own context: a default may use `super.x`.
-        let outer_ctx = std::mem::replace(&mut self.ctx, fn_ctx());
+        let outer_ctx = std::mem::replace(
+            &mut self.ctx,
+            FnCtx {
+                in_generator: false,
+                in_gen_params: generator,
+                ..fn_ctx()
+            },
+        );
         let params = self.param_list();
         self.ctx = outer_ctx;
         let params = params?;
@@ -1354,6 +1384,7 @@ impl Parser {
             body,
             strict,
             arrow: false,
+            generator,
             start: start as u32,
             end: end as u32,
         }))
@@ -1530,6 +1561,9 @@ impl Parser {
                 if KEYWORDS.contains(&name.as_str()) {
                     return Err(self.err(format!("'{name}' is reserved")));
                 }
+                if name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params) {
+                    return Err(self.err("'yield' is reserved here"));
+                }
                 self.advance()?;
                 Ok((Name::from(name), at))
             }
@@ -1542,7 +1576,12 @@ impl Parser {
         let start = self.cur.start;
         let params = if self.is_punct("(") {
             self.advance()?;
-            self.param_list()?
+            // A generator's arrow parameters may not use `yield` either.
+            let saved = self.ctx.in_gen_params;
+            self.ctx.in_gen_params = saved || self.ctx.in_generator;
+            let p = self.param_list();
+            self.ctx.in_gen_params = saved;
+            p?
         } else {
             let (n, at) = self.param_name()?;
             ParamList {
@@ -1586,7 +1625,10 @@ impl Parser {
             body = b;
             strict = s;
         } else {
-            let e = self.assign(allow_in)?;
+            let was_gen = std::mem::replace(&mut self.ctx.in_generator, false);
+            let e = self.assign(allow_in);
+            self.ctx.in_generator = was_gen;
+            let e = e?;
             end = self.prev_end;
             body = vec![Stmt::Return(Some(e))];
             strict = self.strict;
@@ -1605,6 +1647,7 @@ impl Parser {
             body,
             strict,
             arrow: true,
+            generator: false,
             start: start as u32,
             end: end as u32,
         })))
@@ -1667,7 +1710,45 @@ impl Parser {
         })
     }
 
+    /// Whether the token under the cursor can begin an AssignmentExpression, which decides whether
+    /// `yield` has an operand.
+    fn at_expression_start(&self) -> bool {
+        match &self.cur.tok {
+            Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "of" | "instanceof"),
+            Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } => true,
+            Tok::Punct(p) => matches!(
+                *p,
+                "(" | "[" | "{" | "+" | "-" | "!" | "~" | "++" | "--" | "/" | "/=" | "`" | "..."
+            ),
+            _ => false,
+        }
+    }
+
+    /// `yield`, `yield expr`, and `yield* expr`, in a generator body.
+    fn yield_expression(&mut self, allow_in: bool) -> R<Expr> {
+        if self.ctx.in_gen_params {
+            return Err(self.err("'yield' is not allowed in a generator's parameters"));
+        }
+        self.advance()?;
+        if self.cur.nl_before {
+            return Ok(Expr::Yield(None, false));
+        }
+        if self.is_punct("*") {
+            self.advance()?;
+            let e = self.assign(allow_in)?;
+            return Ok(Expr::Yield(Some(Box::new(e)), true));
+        }
+        if self.at_expression_start() {
+            let e = self.assign(allow_in)?;
+            return Ok(Expr::Yield(Some(Box::new(e)), false));
+        }
+        Ok(Expr::Yield(None, false))
+    }
+
     fn assign_inner(&mut self, allow_in: bool) -> R<Expr> {
+        if self.is_word("yield") && (self.ctx.in_generator || self.ctx.in_gen_params) {
+            return self.yield_expression(allow_in);
+        }
         if self.is_word("yield") && self.strict {
             return Err(self.err("'yield' is reserved in strict code"));
         }
@@ -2057,13 +2138,17 @@ impl Parser {
                 }
             }
             let member_start = if is_static { self.cur.start } else { member_start };
-            if self.is_punct("*") {
-                return Err(self.unsupported("generator method"));
+            let generator = self.is_punct("*");
+            if generator {
+                self.advance()?;
+                if self.is_punct("#") {
+                    return Err(self.hash_error());
+                }
             }
             let ends_name =
                 |t: &Tok| matches!(t, Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}"));
             let mut accessor = None;
-            if let Tok::Name { name, escaped: false } = &self.cur.tok {
+            if let (false, Tok::Name { name, escaped: false }) = (generator, &self.cur.tok) {
                 if name == "get" || name == "set" || name == "async" {
                     let is_async = name == "async";
                     let is_get = name == "get";
@@ -2086,7 +2171,7 @@ impl Parser {
                 }
             }
             if self.is_punct("*") {
-                return Err(self.unsupported("generator method"));
+                return Err(self.err("unexpected '*' after an accessor keyword"));
             }
             let key = self.prop_key()?;
             let key_name = match &key {
@@ -2098,13 +2183,20 @@ impl Parser {
             if is_static && key_name.as_deref() == Some("prototype") {
                 return Err(self.err("a static class member may not be named 'prototype'"));
             }
+            if generator && (is_ctor_name || !self.is_punct("(")) {
+                return Err(if is_ctor_name {
+                    self.err("a class constructor may not be a generator")
+                } else {
+                    self.err("expected '(' after a generator method name")
+                });
+            }
             if self.is_punct("(") || accessor.is_some() {
                 let flags_call = is_ctor_name && accessor.is_none() && derived;
                 self.class_fn = Some((true, flags_call));
                 let f = match accessor {
-                    Some(true) => self.function_rest(None, member_start, 0, 0, true)?,
-                    Some(false) => self.function_rest(None, member_start, 1, 1, true)?,
-                    None => self.function_rest(None, member_start, 0, usize::MAX, true)?,
+                    Some(true) => self.function_rest(None, member_start, 0, 0, true, false)?,
+                    Some(false) => self.function_rest(None, member_start, 1, 1, true, false)?,
+                    None => self.function_rest(None, member_start, 0, usize::MAX, true, generator)?,
                 };
                 if is_ctor_name {
                     if accessor.is_some() {
@@ -2190,6 +2282,7 @@ impl Parser {
                 body,
                 strict: true,
                 arrow: false,
+                generator: false,
                 start: start32,
                 end: end32,
             })
@@ -2453,11 +2546,13 @@ impl Parser {
                 props.push(Prop::Spread(e));
                 continue;
             }
-            if self.is_punct("*") {
-                return Err(self.unsupported("generator method"));
+            let lit_start = self.cur.start;
+            let generator = self.is_punct("*");
+            if generator {
+                self.advance()?;
             }
             let accessor = match &self.cur.tok {
-                Tok::Name { name, escaped: false } if name == "get" || name == "set" => {
+                Tok::Name { name, escaped: false } if !generator && (name == "get" || name == "set") => {
                     let next = self.peek()?;
                     let continues = matches!(
                         next.tok,
@@ -2469,7 +2564,7 @@ impl Parser {
                         Some(name == "get")
                     }
                 }
-                Tok::Name { name, escaped: false } if name == "async" => {
+                Tok::Name { name, escaped: false } if !generator && name == "async" => {
                     let next = self.peek()?;
                     if !matches!(
                         next.tok,
@@ -2486,9 +2581,9 @@ impl Parser {
                 self.advance()?;
                 let key = self.prop_key()?;
                 let f = if is_get {
-                    self.function_rest(None, start, 0, 0, true)?
+                    self.function_rest(None, start, 0, 0, true, false)?
                 } else {
-                    self.function_rest(None, start, 1, 1, true)?
+                    self.function_rest(None, start, 1, 1, true, false)?
                 };
                 props.push(if is_get { Prop::Get(key, f) } else { Prop::Set(key, f) });
             } else {
@@ -2499,13 +2594,15 @@ impl Parser {
                     let value = self.assign(true)?;
                     props.push(Prop::Init(key, value));
                 } else if self.is_punct("(") {
-                    let f = self.function_rest(None, key_tok.start, 0, usize::MAX, true)?;
+                    let f = self.function_rest(None, lit_start, 0, usize::MAX, true, generator)?;
                     props.push(Prop::Method(key, f));
+                } else if generator {
+                    return Err(self.err("expected '(' after a generator method name"));
                 } else if let (Tok::Name { name, escaped }, true) =
                     (&key_tok.tok, self.is_punct(",") || self.is_punct("}"))
                 {
                     // `{ a }` is `{ a: a }`, and `a` must be a valid reference here.
-                    if is_reserved_word(name, self.strict) {
+                    if self.reserved(name) {
                         return Err(self.err(if *escaped {
                             format!("'{name}' is reserved and cannot be written with an escape")
                         } else {
@@ -2514,7 +2611,7 @@ impl Parser {
                     }
                     props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
                 } else if let (Tok::Name { name, escaped }, true) = (&key_tok.tok, self.is_punct("=")) {
-                    if is_reserved_word(name, self.strict) {
+                    if self.reserved(name) {
                         return Err(self.err(if *escaped {
                             format!("'{name}' is reserved and cannot be written with an escape")
                         } else {

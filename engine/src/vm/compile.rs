@@ -2,7 +2,6 @@
 //! inner function references lives in a heap scope instead (see `free`). The
 //! compiler also does the early errors that need scopes, such as redeclaration.
 
-use crate::value::ARG_UNMAPPED;
 use super::code::*;
 use super::free::*;
 use crate::atom::Atom;
@@ -12,6 +11,7 @@ use crate::chars::{DetMap, DetSet};
 use crate::heap::Heap;
 use crate::num::number_to_string;
 use crate::syntax::ast::*;
+use crate::value::ARG_UNMAPPED;
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -896,6 +896,9 @@ impl Compiler<'_> {
                 Op::TryEnterBelow(l) => Op::TryEnterBelow(pc(l)),
                 Op::ForInNext(l) => Op::ForInNext(pc(l)),
                 Op::IterNext(l) => Op::IterNext(pc(l)),
+                Op::ResumeNext(l) => Op::ResumeNext(pc(l)),
+                Op::ResumeThrow(l) => Op::ResumeThrow(pc(l)),
+                Op::YieldStar(l) => Op::YieldStar(pc(l)),
                 other => other,
             })
             .collect();
@@ -923,6 +926,7 @@ impl Compiler<'_> {
             is_program: f.is_program,
             is_method: false,
             class_kind: f.role.class_kind,
+            is_generator: false,
             rare_entry: f.role.class_kind != 0,
             base: 0,
             source: 0,
@@ -1003,7 +1007,8 @@ impl Compiler<'_> {
             declared.extend(lexical_names(&func.body).into_iter().map(|(n, _)| n));
             let mut vn = Vec::new();
             var_names(&func.body, &mut vn);
-            !declared.iter().any(|n| &**n == "arguments") && (own.contains("arguments") || vn.iter().any(|n| &**n == "arguments"))
+            !declared.iter().any(|n| &**n == "arguments")
+                && (own.contains("arguments") || vn.iter().any(|n| &**n == "arguments"))
         };
         let simple_params = func.defaults.iter().all(Option::is_none)
             && func.patterns.iter().all(Option::is_none)
@@ -1222,6 +1227,9 @@ impl Compiler<'_> {
             self.emit(Op::Closure(gi));
             self.init_name(&n, VarKind::Var)?;
         }
+        if func.generator {
+            self.emit(Op::GenStart);
+        }
         self.stmts(&func.body)?;
         self.emit(Op::Undef);
         self.emit(Op::Return);
@@ -1242,6 +1250,11 @@ impl Compiler<'_> {
         if func.arrow {
             // Not a constructor and no `prototype`, like a method.
             code.is_method = true;
+        }
+        if func.generator {
+            // Not a constructor either; its `prototype` is made by `make_closure`.
+            code.is_method = true;
+            code.is_generator = true;
         }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
@@ -2264,6 +2277,37 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.expr(k)?;
                 self.emit(Op::GetElem);
+            }
+            Expr::Yield(arg, false) => {
+                match arg {
+                    Some(e) => self.expr(e)?,
+                    None => self.emit(Op::Undef),
+                }
+                self.emit(Op::Yield);
+                // Resumed with `received mode`: `next` continues with the value, `throw` throws it,
+                // and `return` returns it through any `finally` blocks around the `yield`.
+                let (next, ret) = (self.label(), self.label());
+                self.emit(Op::ResumeNext(next));
+                self.emit(Op::ResumeThrow(ret));
+                self.emit(Op::Throw);
+                self.bind(ret);
+                self.jump_out(None, 0, true)?;
+                self.bind(next);
+            }
+            Expr::Yield(arg, true) => {
+                let Some(e) = arg else {
+                    unreachable!("yield* has an operand")
+                };
+                self.expr(e)?;
+                self.emit(Op::GetIterator);
+                self.emit(Op::Undef);
+                self.emit(Op::Num(0.0));
+                let (ret, end) = (self.label(), self.label());
+                self.emit(Op::YieldStar(ret));
+                self.emit(Op::Jump(end));
+                self.bind(ret);
+                self.jump_out(None, 0, true)?;
+                self.bind(end);
             }
             Expr::Seq(es) => {
                 for (i, e) in es.iter().enumerate() {
