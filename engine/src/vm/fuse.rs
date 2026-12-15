@@ -1,12 +1,29 @@
-//! The control: cheap superinstructions for the stack machine.
+//! Superinstructions for the stack machine, applied to every function when it loads.
 //!
 //! A fused op replaces the first instruction of its pattern and skips the rest, so
 //! the code keeps its length and every jump target stays valid. A pattern is
 //! only fused when nothing jumps into its middle. Each fused op costs one unit of
-//! fuel, like any instruction, so fuel under `Fused` is lower than under `Stack`.
+//! fuel, like any instruction, so fuel is lower than for the unfused code.
 
-use super::lower::bk_of;
-use crate::vm::code::{Bk, Code, Op, GOTO_RETURN};
+use super::code::{Bk, Code, Op, GOTO_RETURN};
+
+/// The specialised operator an op stands for, if it is one.
+pub(super) fn bk_of(op: Op) -> Option<Bk> {
+    Some(match op {
+        Op::Add => Bk::Add,
+        Op::Sub => Bk::Sub,
+        Op::Mul => Bk::Mul,
+        Op::Div => Bk::Div,
+        Op::Rem => Bk::Rem,
+        Op::Lt => Bk::Lt,
+        Op::Gt => Bk::Gt,
+        Op::Le => Bk::Le,
+        Op::Ge => Bk::Ge,
+        Op::StrictEq => Bk::StrictEq,
+        Op::StrictNe => Bk::StrictNe,
+        _ => return None,
+    })
+}
 
 fn is_cmp(bk: Bk) -> bool {
     matches!(bk, Bk::Lt | Bk::Gt | Bk::Le | Bk::Ge | Bk::StrictEq | Bk::StrictNe)
@@ -58,9 +75,9 @@ pub fn fuse(code: &mut Code) {
             }
             (Op::SetGlobal(a, st), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetGlobalPop(a, st)), 1),
             (Op::SetLocal(s), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetLocalPop(s)), 1),
-            (Op::SetProp(a), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetPropPop(a)), 1),
-            (Op::GetGlobal(g), Some(Op::GetProp(a)), _) if free(pc + 1) => (Some(Op::GetGlobalProp(g, a)), 1),
-            (Op::GetLocal(s), Some(Op::GetProp(a)), _) if free(pc + 1) => (Some(Op::GetLocalProp(s, a)), 1),
+            (Op::SetProp(a, ic), Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetPropPop(a, ic)), 1),
+            (Op::GetGlobal(g), Some(Op::GetProp(a, ic)), _) if free(pc + 1) => (Some(Op::GetGlobalProp(g, a, ic)), 1),
+            (Op::GetLocal(s), Some(Op::GetProp(a, ic)), _) if free(pc + 1) => (Some(Op::GetLocalProp(s, a, ic)), 1),
             _ => (None, 0),
         };
         match new {

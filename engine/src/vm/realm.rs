@@ -112,6 +112,7 @@ impl Vm {
             rng: Vm::default_rng(),
             native_depth: 0,
             gcache: Vec::new(),
+            ics: Vec::new(),
             #[cfg(feature = "spike")]
             rcodes: Vec::new(),
             #[cfg(feature = "spike")]

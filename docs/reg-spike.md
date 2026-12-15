@@ -39,7 +39,7 @@ Three modes, chosen per machine with `reg::set_mode` (`--mode stack|fused|reg` o
 `probe_set_mode` in the wasm probe):
 
 * `stack`: the shipped interpreter, unchanged.
-* `fused`: the control. A peephole pass over the same bytecode: compare-and-jump (`Lt; JumpIfFalse`),
+* `fused`: the control, **now also the shipped default** (`vm/fuse.rs`; the `spike` build starts in this mode). A peephole pass over the same bytecode: compare-and-jump (`Lt; JumpIfFalse`),
   constant operands (`Num(c); Add`, and `GetLocal; Num; Add`), store-and-pop (`SetGlobal; Pop`,
   `SetLocal; Pop`, `SetProp; Pop`), and `GetGlobal; GetProp`, `GetLocal; GetProp`. A fused op replaces the
   first instruction of its pattern and skips the rest, so code length and every jump target are unchanged.

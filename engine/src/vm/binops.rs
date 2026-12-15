@@ -1,5 +1,5 @@
-//! Operator semantics shared by the fused stack ops and the register ops, so the
-//! two machines run the same code for the same operator.
+//! Operator semantics shared by the fused stack ops and (under the `spike` feature)
+//! the register ops, so the two machines run the same code for the same operator.
 
 use crate::value::Value;
 use crate::vm::code::Bk;

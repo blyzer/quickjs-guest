@@ -319,6 +319,34 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
+**Fused ops and operator fast paths (landed).** The peephole pass (`vm/fuse.rs`) now runs on every function
+when it loads, and the fused ops (`BinK`, `JNotK`, `JNot`, `LocalBinK`, `SetGlobalPop`, `SetLocalPop`,
+`SetPropPop`, `GetGlobalProp`, `GetLocalProp`) are ordinary ops, not behind the `spike` feature (which now
+starts in `fused` mode, so it matches the shipped interpreter). Alongside them, the operators write their
+result over their left operand instead of popping and pushing, `+`, `==`, `===`, unary `-`, `++`, `--` and the
+bit operators take a number-number path with no call, and `a[i]` on a dense array reads the element directly
+(charging the one object visit that `get_obj` charges, so fuel is unchanged by that path).
+Fused ops are one instruction, so **fuel is lower than before** (the benchmark programs use 15% to 24% less);
+that is the only fuel change, and the fuel and peak-memory baselines were regenerated for it on purpose. Native
+instructions retired against QuickJS (geometric mean over the 14 workloads): 2.16x before, 1.99x now, with
+`matmul` 3.36x to 2.68x and `quicksort` 2.11x to 1.87x. The three slowest are property-heavy (`nbody` 3.07x,
+`sieve` 2.79x, `matmul` 2.68x): the time there is in `own_prop`, `get_obj` and shape lookup, so the next
+step is the inline cache. Wall-clock time on the micro programs is about 1.8x QuickJS and moves within the
+noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
+
+**Property inline caches (landed).** `vm/ic.rs`. Every `GetProp`, `SetProp` and fused form gets a cache site
+when its code loads (a table in the machine, 64 bytes per site in the memory model). A site remembers the
+receiver's *shape* and the slot, so a hit is a shape compare and a slot read. It caches an own data property, a
+data property of the receiver's direct prototype (checking the `proto` link and the prototype's shape too), and
+an own writable data property for a write. A shared shape is immutable and a shape handle carries a generation,
+so a cached entry cannot go stale; private (dictionary) shapes, accessors and `length` are never cached, and a
+site that keeps missing gives up after 8 fills. A hit charges the fuel the slow path charged, so **fuel is
+identical with and without the cache** (checked on every benchmark program); only peak memory moved, by the
+site table. `corpus/ic.js` has 31 cases that change a cached property's shape, prototype, attributes or
+kind after the site is hot. Instructions against QuickJS (geometric mean, 14 workloads): 1.99x to 1.82x, `nbody`
+3.07x to 1.80x, `objects-oop` 1.79x to 1.53x; wall clock on the micro programs 1.70x, on the larger workloads 1.91x.
+`matmul` (2.68x) and `sieve` (2.55x) are now dispatch-bound: array element access and the operand stack.
+
 ### Stage 3c: `Symbol`
 
 A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new
@@ -563,10 +591,47 @@ keeps those functions on the stack machine. Spread arguments are materialized as
 There is no fast path for arrays in `for-of` or spread yet; the plan is an inline cache keyed on
 the array iterator being unmodified, once correctness is settled.
 
-**Next:** destructuring and classes, then generators and `async`, then the regexp engine (which
-unlocks the regexp-dependent `String` methods). `Function` constructor, `Reflect`, `Error` extras
-and `arguments` are the other big test262 buckets. Each stage keeps the differential corpus and
-both ratchets green.
+### Stage 5b: destructuring
+
+**Patterns.** `Pattern` is a name, an assignment target (`a.b`, `a[i]`), an array pattern or an object
+pattern, each with defaults and an optional rest. They work in `var`/`let`/`const` declarations, function
+and arrow parameters (including a rest pattern), `catch` parameters, the heads of `for`, `for-in` and
+`for-of`, and assignment (`[a, b] = [b, a]`, `({a} = o)`). Object literals gained `{...x}`. The parser reads an
+assignment pattern as the expression it looks like first and converts it (`cover_pattern`), with the usual
+early errors: `{a = 1}` outside a pattern, a rest that is not last or is followed by a comma, a
+parenthesized literal as a pattern (`[({a})] = x`), a repeated name in a `let`/`const`/`catch`/parameter
+pattern. A parenthesized array or object literal, and a spread followed by a comma, are marked in the AST
+with a one-element sequence, which evaluates the same and is never a valid pattern.
+
+**Compiling.** `bind_pattern` consumes the value on top of the stack, in declaration mode (`init_name`) or
+assignment mode (`store_name`). A pattern's temporaries live in frame slots that are released when it ends,
+so a long function with many patterns does not grow its frame. An object pattern copies its source into a
+slot, reads each property with `GetProp` (a plain name) or `GetElem` (a string, number or computed key,
+evaluated once), and a rest element leaves out the keys it named (`ObjRest`). An array pattern keeps its
+iterator, `next` and a done flag in three slots and runs inside a handler: `DStep` and `DRest` read from it,
+`DClose` closes it after a normal end, and `DAbort` closes it while an exception passes, dropping errors from
+`return` as the specification says. The done flag is set before `next` is called, so an error from `next`
+itself does not close the iterator, while an error from a default or a store does. A member target
+(`[o.x] = v`) evaluates its object and key before the value is fetched, as the specification orders it.
+
+**Differences from QuickJS** (each has a unit test in `tests/destructuring.rs`, not a corpus case):
+- `{...'ab'}` is `{0: 'a', 1: 'b'}` here and `{}` in QuickJS, which ignores every primitive source in an object
+  spread. `Object.assign` agrees with the specification in both.
+- `function f([a]) { let a; }` and `catch ([a]) { let a; }` are SyntaxErrors here, as the specification says;
+  QuickJS accepts both.
+- A default that reads the name of its own or a later parameter, including one a pattern binds, is
+  `Unsupported`: the temporal dead zone of parameters is not modelled.
+
+**Verification.** `corpus/destructuring.js` has 111 cases, all agreeing with QuickJS (iterator closing on every
+path, getter order, defaults, nested patterns, member targets, `for` heads, closures per iteration, early
+errors). The full differential is 1,006 cases with 0 mismatches and 6 `Unsupported`. Native and wasm32 agree
+on 848 programs. Fuel and peak memory of every existing benchmark program are unchanged, and the
+instruction count against QuickJS is still 1.82x. test262: **12,965 pass** (was 11,036), 0 lost, 1,929 gained;
+the parse-only ratchet is 24,512 (was 22,410), 0 lost.
+
+**Next:** classes, then generators and `async`, then the regexp engine (which unlocks the regexp-dependent
+`String` methods). `Function` constructor, `Reflect`, `Error` extras, `JSON`, `Map`/`Set` and `arguments` are the
+other big test262 buckets. Each stage keeps the differential corpus and both ratchets green.
 
 ## Decision needed
 

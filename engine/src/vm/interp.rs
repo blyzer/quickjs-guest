@@ -475,6 +475,19 @@ impl Vm {
                 self.stack.pop().expect("the operand stack is not empty")
             };
         }
+        // Replace the top of the operand stack: a unary or binary op writes its result over its
+        // (left) operand instead of popping it and pushing the result.
+        macro_rules! top {
+            () => {
+                *self.stack.last().expect("the operand stack is not empty")
+            };
+        }
+        macro_rules! set_top {
+            ($v:expr) => {{
+                let v = $v;
+                *self.stack.last_mut().expect("the operand stack is not empty") = v;
+            }};
+        }
         'frames: loop {
             #[cfg(feature = "spike")]
             if self.frames.last().expect("a frame is running").reg.is_some() {
@@ -806,25 +819,39 @@ impl Vm {
                     }
 
                     // ---- properties
-                    Op::GetProp(a) => {
-                        let base = pop!();
-                        let v = tri!(self.get_value(base, Key::Atom(a)));
-                        self.stack.push(v);
+                    Op::GetProp(a, ic) => {
+                        let base = top!();
+                        let v = tri!(self.get_prop_ic(base, a, ic));
+                        set_top!(v);
                     }
-                    Op::SetProp(a) => {
+                    Op::SetProp(a, ic) => {
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_value(base, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(base, a, v, ic, strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
                         let k = pop!();
-                        let base = pop!();
+                        let base = top!();
                         let v = match (base, k) {
                             (Value::Object(h), Value::Number(n))
                                 if (0.0..4294967295.0).contains(&n) && n.fract() == 0.0 =>
                             {
-                                tri!(self.get_obj(h, Key::Index(n as u32), base))
+                                // A present element of a dense array is an own plain data
+                                // property: read it without a key, a shape or the prototype chain.
+                                let i = n as usize;
+                                let hit = if i < self.heap.array_dense_len(h) {
+                                    self.heap.array_get(h, i)
+                                } else {
+                                    Value::Empty
+                                };
+                                if hit.is_empty() {
+                                    tri!(self.get_obj(h, Key::Index(n as u32), base))
+                                } else {
+                                    // The one object visited, as `get_obj` would charge it.
+                                    tri!(self.heap.budget.charge(1).map_err(Ex::from));
+                                    hit
+                                }
                             }
                             (Value::Undefined | Value::Null | Value::Empty, _) => {
                                 let key = tri!(self.key_lenient(k));
@@ -835,7 +862,7 @@ impl Vm {
                                 tri!(self.get_value(base, key))
                             }
                         };
-                        self.stack.push(v);
+                        set_top!(v);
                     }
                     Op::SetElem => {
                         let v = pop!();
@@ -928,7 +955,14 @@ impl Vm {
                     | Op::ToKey
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
-                    | Op::InitSetterElem => {
+                    | Op::InitSetterElem
+                    | Op::RequireCoercible
+                    | Op::DStep(..)
+                    | Op::DRest(..)
+                    | Op::DClose(..)
+                    | Op::DAbort(..)
+                    | Op::ObjRest(..)
+                    | Op::ObjSpread => {
                         // Out of line: these are rare, and a big arm here costs the hot ops
                         // registers and code layout.
                         if let Some(t) = tri!(self.rare_op(op)) {
@@ -1003,13 +1037,16 @@ impl Vm {
                     // ---- operators
                     Op::Add => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.add(a, b));
-                        self.stack.push(r);
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
+                            _ => tri!(self.add(a, b)),
+                        };
+                        set_top!(r);
                     }
                     Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
                         let b = pop!();
-                        let a = pop!();
+                        let a = top!();
                         let (x, y) = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => (x, y),
                             _ => {
@@ -1025,13 +1062,19 @@ impl Vm {
                             Op::Rem => js_rem(x, y),
                             _ => js_pow(x, y),
                         };
-                        self.stack.push(Value::Number(r));
+                        set_top!(Value::Number(r));
                     }
                     Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
                         let b = pop!();
-                        let a = pop!();
-                        let x = tri!(self.to_number(a));
-                        let y = tri!(self.to_number(b));
+                        let a = top!();
+                        let x = match a {
+                            Value::Number(x) => x,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        let y = match b {
+                            Value::Number(y) => y,
+                            _ => tri!(self.to_number(b)),
+                        };
                         let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
                         let r = match op {
                             Op::Shl => (xi << yu) as f64,
@@ -1041,11 +1084,11 @@ impl Vm {
                             Op::BitOr => (xi | to_int32(y)) as f64,
                             _ => (xi ^ to_int32(y)) as f64,
                         };
-                        self.stack.push(Value::Number(r));
+                        set_top!(Value::Number(r));
                     }
                     Op::Lt | Op::Gt | Op::Le | Op::Ge => {
                         let b = pop!();
-                        let a = pop!();
+                        let a = top!();
                         let r = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => match op {
                                 Op::Lt => x < y,
@@ -1060,19 +1103,25 @@ impl Vm {
                                 _ => tri!(self.less_than(a, b, true)) == Some(false),
                             },
                         };
-                        self.stack.push(Value::Bool(r));
+                        set_top!(Value::Bool(r));
                     }
                     Op::Eq | Op::Ne => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.loose_equals(a, b));
-                        self.stack.push(Value::Bool(r == matches!(op, Op::Eq)));
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => x == y,
+                            _ => tri!(self.loose_equals(a, b)),
+                        };
+                        set_top!(Value::Bool(r == matches!(op, Op::Eq)));
                     }
                     Op::StrictEq | Op::StrictNe => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.strict_equals(a, b));
-                        self.stack.push(Value::Bool(r == matches!(op, Op::StrictEq)));
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => x == y,
+                            _ => tri!(self.strict_equals(a, b)),
+                        };
+                        set_top!(Value::Bool(r == matches!(op, Op::StrictEq)));
                     }
                     Op::In => {
                         let o = pop!();
@@ -1087,24 +1136,33 @@ impl Vm {
                         self.stack.push(Value::Bool(r));
                     }
                     Op::Neg => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(-n));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(-n));
                     }
                     Op::Plus | Op::ToNumeric => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(n));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(n));
                     }
                     Op::Not => {
-                        let a = pop!();
+                        let a = top!();
                         let b = self.to_boolean(a);
-                        self.stack.push(Value::Bool(!b));
+                        set_top!(Value::Bool(!b));
                     }
                     Op::BitNot => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(!to_int32(n) as f64));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(!to_int32(n) as f64));
                     }
                     Op::ToStr => {
                         let a = pop!();
@@ -1118,10 +1176,12 @@ impl Vm {
                         self.stack.push(s);
                     }
                     Op::Inc | Op::Dec => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack
-                            .push(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
                     }
 
                     // ---- control
@@ -1230,15 +1290,13 @@ impl Vm {
                             }
                         }
                     }
-                    // ---- fused ops (the spike's control; see reg/fuse.rs)
-                    #[cfg(feature = "spike")]
+                    // ---- fused ops (see fuse.rs)
                     Op::BinK(bk, c) => {
-                        let a = pop!();
+                        let a = top!();
                         let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
-                        self.stack.push(r);
+                        set_top!(r);
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
                     Op::JNotK(bk, c, t) => {
                         let a = pop!();
                         if !tri!(self.cmp_bk(bk, a, Value::Number(c))) {
@@ -1247,7 +1305,6 @@ impl Vm {
                             pc += 2;
                         }
                     }
-                    #[cfg(feature = "spike")]
                     Op::JNot(bk, t) => {
                         let b = pop!();
                         let a = pop!();
@@ -1257,34 +1314,29 @@ impl Vm {
                             pc += 1;
                         }
                     }
-                    #[cfg(feature = "spike")]
                     Op::LocalBinK(bk, s, c) => {
                         let a = self.stack[base + s as usize];
                         let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
                         self.stack.push(r);
                         pc += 2;
                     }
-                    #[cfg(feature = "spike")]
                     Op::SetGlobalPop(a, st) => {
                         let v = pop!();
                         tri!(self.global_set(a, v, st));
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
                     Op::SetLocalPop(s) => {
                         let v = pop!();
                         self.stack[base + s as usize] = v;
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::SetPropPop(a) => {
+                    Op::SetPropPop(a, ic) => {
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_value(o, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(o, a, v, ic, strict));
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::GetGlobalProp(g, a) => {
+                    Op::GetGlobalProp(g, a, ic) => {
                         let o = match tri!(self.global_get(g)) {
                             Some(v) => v,
                             None => {
@@ -1293,14 +1345,13 @@ impl Vm {
                                 tri!(Err::<Value, Ex>(e))
                             }
                         };
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::GetLocalProp(s, a) => {
+                    Op::GetLocalProp(s, a, ic) => {
                         let o = self.stack[base + s as usize];
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }
@@ -1349,6 +1400,41 @@ impl Vm {
                 let n = self.stack.len();
                 let (it, exc) = (self.stack[n - 3], self.stack[n - 1]);
                 self.iterator_close_throw(it, exc)?;
+            }
+            Op::RequireCoercible => {
+                let v = *self.stack.last().expect("a value");
+                if matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+                    let what = if matches!(v, Value::Null) { "null" } else { "undefined" };
+                    return Err(self.type_error(&format!("Cannot destructure '{what}' as it is {what}.")));
+                }
+            }
+            Op::DStep(i, nx, dn) => {
+                let v = self.d_step(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DRest(i, nx, dn) => {
+                let v = self.d_rest(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DClose(i, dn) => self.d_close(i, dn)?,
+            Op::DAbort(i, dn) => {
+                let exc = *self.stack.last().expect("an exception");
+                self.d_abort(i, dn, exc)?;
+            }
+            Op::ObjRest(src, n) => {
+                let at = self.stack.len() - n as usize;
+                let keys: Vec<Value> = self.stack.split_off(at);
+                let base = self.frames.last().expect("a frame").base;
+                let from = self.stack[base + src as usize];
+                let v = self.obj_rest(from, &keys)?;
+                self.stack.push(v);
+            }
+            Op::ObjSpread => {
+                let src = self.stack.pop().expect("a value");
+                let Some(Value::Object(dst)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                self.copy_data_properties(dst, src, &[])?;
             }
             Op::Nip(n) => {
                 let at = self.stack.len() - 1 - n as usize;

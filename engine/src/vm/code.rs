@@ -79,9 +79,10 @@ pub enum Op {
     InitGlobalLex(Atom),
 
     // ---- properties and literals
-    GetProp(Atom),
+    /// `obj -> obj.a`; the `u32` names the site's inline cache (assigned when the code loads).
+    GetProp(Atom, u32),
     /// `obj value -> value`
-    SetProp(Atom),
+    SetProp(Atom, u32),
     GetElem,
     /// `obj key value -> value`
     SetElem,
@@ -100,6 +101,22 @@ pub enum Op {
     /// `obj key fn -> obj`: an accessor under a computed key.
     InitGetterElem,
     InitSetterElem,
+    /// `v -> v`: a TypeError when `v` is undefined or null (the value being destructured).
+    RequireCoercible,
+    /// `-> value`: the next value of the iterator in the three local slots (iterator, `next`,
+    /// done flag), `undefined` once it is done.
+    DStep(u32, u32, u32),
+    /// `-> array`: every value the iterator has left.
+    DRest(u32, u32, u32),
+    /// Close the iterator (iterator slot, done slot) unless it is done: a normal completion.
+    DClose(u32, u32),
+    /// `exc -> exc`: close the iterator unless it is done, dropping errors, as an exception passes.
+    DAbort(u32, u32),
+    /// `k1 .. kn -> object`: a new object with the own enumerable properties of the local slot's
+    /// value, except the n keys.
+    ObjRest(u32, u32),
+    /// `obj src -> obj`: copy the own enumerable properties of `src` onto `obj`.
+    ObjSpread,
     /// `key -> key`: the property key a computed name converts to (`ToPropertyKey`, once).
     ToKey,
     /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `).
@@ -193,40 +210,30 @@ pub enum Op {
     /// `callee array -> result`: `new` with the array's elements as arguments.
     NewSpread,
 
-    // ---- fused ops (spike control, `reg::fuse`). Each sits where its first
+    // ---- fused ops (`fuse.rs`). Each sits where its first
     // instruction was and skips the rest, so the code keeps its length and
     // every jump target stays valid. Charged as one instruction.
     /// `Num(c); Add` and friends: `a -> a op c`.
-    #[cfg(feature = "spike")]
     BinK(Bk, f64),
     /// `Num(c); Lt; JumpIfFalse(t)` and friends: pop `a`, jump if `!(a op c)`.
-    #[cfg(feature = "spike")]
     JNotK(Bk, f64, Label),
     /// `Lt; JumpIfFalse(t)` and friends: pop `a b`, jump if `!(a op b)`.
-    #[cfg(feature = "spike")]
     JNot(Bk, Label),
     /// `GetLocal(s); Num(c); op`.
-    #[cfg(feature = "spike")]
     LocalBinK(Bk, u32, f64),
     /// `SetGlobal(a); Pop`.
-    #[cfg(feature = "spike")]
     SetGlobalPop(Atom, bool),
     /// `SetLocal(s); Pop`.
-    #[cfg(feature = "spike")]
     SetLocalPop(u32),
     /// `SetProp(a); Pop`.
-    #[cfg(feature = "spike")]
-    SetPropPop(Atom),
+    SetPropPop(Atom, u32),
     /// `GetGlobal(g); GetProp(a)`.
-    #[cfg(feature = "spike")]
-    GetGlobalProp(Atom, Atom),
+    GetGlobalProp(Atom, Atom, u32),
     /// `GetLocal(s); GetProp(a)`.
-    #[cfg(feature = "spike")]
-    GetLocalProp(u32, Atom),
+    GetLocalProp(u32, Atom, u32),
 }
 
-/// The binary operators the fused stack ops and the register ops specialize.
-#[cfg(feature = "spike")]
+/// The binary operators the fused stack ops (and the spike's register ops) specialize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bk {
     Add,

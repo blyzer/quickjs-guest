@@ -95,30 +95,59 @@ pub struct Parser {
     has_regex: bool,
     last_paren_end: usize,
     last_unary_end: usize,
+    /// `{a = 1}` shorthands seen in object literals and not yet turned into a pattern.
+    cover_inits: usize,
 }
 
-/// A parameter list as parsed: `(name, position, default)` items and an optional rest name.
+/// One parameter as parsed: its name (a hidden one for a pattern), position, default and pattern.
+struct ParamItem {
+    name: Name,
+    at: usize,
+    default: Option<Expr>,
+    pattern: Option<Pattern>,
+}
+
+/// A parameter list as parsed: the items and an optional rest parameter.
 #[derive(Default)]
 struct ParamList {
-    items: Vec<(Name, usize, Option<Expr>)>,
-    rest: Option<(Name, usize)>,
+    items: Vec<ParamItem>,
+    rest: Option<(Name, usize, Option<Pattern>)>,
+}
+
+/// What a parameter list becomes in the tree.
+struct SplitParams {
+    params: Vec<Name>,
+    defaults: Vec<Option<Expr>>,
+    patterns: Vec<Option<Pattern>>,
+    rest: Option<Name>,
+    rest_pattern: Option<Pattern>,
 }
 
 impl ParamList {
-    /// No defaults and no rest: the only kind in which a `"use strict"` directive is allowed.
+    /// No defaults, no rest and no patterns: the only kind in which a `"use strict"` directive
+    /// is allowed.
     fn is_simple(&self) -> bool {
-        self.rest.is_none() && self.items.iter().all(|(_, _, d)| d.is_none())
+        self.rest.is_none() && self.items.iter().all(|i| i.default.is_none() && i.pattern.is_none())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn split(self) -> (Vec<Name>, Vec<Option<Expr>>, Option<Name>) {
-        let mut names = Vec::new();
-        let mut defaults = Vec::new();
-        for (n, _, d) in self.items {
-            names.push(n);
-            defaults.push(d);
+    fn split(self) -> SplitParams {
+        let mut out = SplitParams {
+            params: Vec::new(),
+            defaults: Vec::new(),
+            patterns: Vec::new(),
+            rest: None,
+            rest_pattern: None,
+        };
+        for i in self.items {
+            out.params.push(i.name);
+            out.defaults.push(i.default);
+            out.patterns.push(i.pattern);
         }
-        (names, defaults, self.rest.map(|(n, _)| n))
+        if let Some((n, _, p)) = self.rest {
+            out.rest = Some(n);
+            out.rest_pattern = p;
+        }
+        out
     }
 }
 
@@ -231,6 +260,7 @@ impl Parser {
             height: 0,
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
+            cover_inits: 0,
         })
     }
 
@@ -513,17 +543,9 @@ impl Parser {
     fn declarators(&mut self, kind: VarKind, allow_in: bool) -> R<Vec<Declarator>> {
         let mut out = Vec::new();
         loop {
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring"));
-            }
-            let at = self.cur.start;
-            let name = self.binding_name()?;
-            if kind != VarKind::Var && &*name == "let" {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: "'let' cannot be a lexical binding name".into(),
-                    pos: at,
-                });
+            let target = self.binding_pattern(kind != VarKind::Var)?;
+            if kind != VarKind::Var {
+                self.check_unique(&target)?;
             }
             let init = if self.eat_punct("=")? {
                 Some(self.assign(allow_in)?)
@@ -533,7 +555,10 @@ impl Parser {
             if init.is_none() && kind == VarKind::Const && allow_in {
                 return Err(self.err("a const declaration needs an initializer"));
             }
-            out.push(Declarator { name, init });
+            if init.is_none() && !target.is_simple() && allow_in {
+                return Err(self.err("a destructuring declaration needs an initializer"));
+            }
+            out.push(Declarator { target, init });
             if !self.eat_punct(",")? {
                 break;
             }
@@ -690,8 +715,247 @@ impl Parser {
             return self.labeled(pending);
         }
         let e = self.expression(true)?;
+        if self.cover_inits != 0 {
+            return Err(self.err("a shorthand property initializer is only valid in a pattern"));
+        }
         self.semicolon()?;
         Ok(Stmt::Expr(e))
+    }
+
+    // ---- destructuring patterns --------------------------------------------------
+
+    /// A binding pattern: a name, `[a, , b = 1, ...rest]` or `{a, b: c = 1, [k]: d, ...rest}`.
+    /// `lexical` is true for `let`, `const` and `class` bindings, which cannot be named `let`.
+    /// A lexical pattern (`let`, `const`, a `catch` parameter) may not bind a name twice.
+    fn check_unique(&self, p: &Pattern) -> R<()> {
+        let mut all = Vec::new();
+        p.bound(&mut all);
+        for (i, n) in all.iter().enumerate() {
+            if all[..i].contains(n) {
+                return Err(self.err(format!("Identifier '{n}' has already been declared")));
+            }
+        }
+        Ok(())
+    }
+
+    fn binding_pattern(&mut self, lexical: bool) -> R<Pattern> {
+        self.enter()?;
+        let r = self.binding_pattern_inner(lexical);
+        self.leave();
+        r
+    }
+
+    fn binding_ident(&mut self, lexical: bool) -> R<Name> {
+        let at = self.cur.start;
+        let name = self.binding_name()?;
+        if lexical && &*name == "let" {
+            return Err(ParseError {
+                kind: ErrKind::Syntax,
+                msg: "'let' cannot be a lexical binding name".into(),
+                pos: at,
+            });
+        }
+        Ok(name)
+    }
+
+    fn binding_pattern_inner(&mut self, lexical: bool) -> R<Pattern> {
+        if self.is_punct("[") {
+            self.advance()?;
+            let mut elems: Vec<Option<PatElem>> = Vec::new();
+            let mut rest = None;
+            while !self.is_punct("]") {
+                if self.is_punct(",") {
+                    self.advance()?;
+                    elems.push(None);
+                    continue;
+                }
+                if self.is_punct("...") {
+                    self.advance()?;
+                    rest = Some(Box::new(self.binding_pattern(lexical)?));
+                    if !self.is_punct("]") {
+                        return Err(self.err("a rest element must be last"));
+                    }
+                    break;
+                }
+                let target = self.binding_pattern(lexical)?;
+                let default = if self.eat_punct("=")? {
+                    Some(self.assign(true)?)
+                } else {
+                    None
+                };
+                elems.push(Some(PatElem { target, default }));
+                if !self.is_punct("]") {
+                    self.expect_punct(",")?;
+                }
+            }
+            self.expect_punct("]")?;
+            return Ok(Pattern::Array(elems, rest));
+        }
+        if self.is_punct("{") {
+            self.advance()?;
+            let mut props: Vec<PatProp> = Vec::new();
+            let mut rest = None;
+            while !self.is_punct("}") {
+                if self.is_punct("...") {
+                    self.advance()?;
+                    rest = Some(Box::new(Pattern::Name(self.binding_ident(lexical)?)));
+                    if !self.is_punct("}") {
+                        return Err(self.err("a rest property must be last"));
+                    }
+                    break;
+                }
+                let key_tok = self.cur.clone();
+                let key = self.prop_key()?;
+                if self.eat_punct(":")? {
+                    let target = self.binding_pattern(lexical)?;
+                    let default = if self.eat_punct("=")? {
+                        Some(self.assign(true)?)
+                    } else {
+                        None
+                    };
+                    props.push(PatProp { key, target, default });
+                } else if let Tok::Name { name, escaped } = &key_tok.tok {
+                    // `{ a }` and `{ a = 1 }` bind the name `a`, which must be a valid binding.
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    if self.strict && (name == "eval" || name == "arguments") {
+                        return Err(self.err(format!("'{name}' cannot be a binding name in strict code")));
+                    }
+                    if lexical && name == "let" {
+                        return Err(self.err("'let' cannot be a lexical binding name"));
+                    }
+                    let default = if self.eat_punct("=")? {
+                        Some(self.assign(true)?)
+                    } else {
+                        None
+                    };
+                    props.push(PatProp {
+                        key,
+                        target: Pattern::Name(name.as_str().into()),
+                        default,
+                    });
+                } else {
+                    return Err(self.err("expected ':' in an object pattern"));
+                }
+                if !self.is_punct("}") {
+                    self.expect_punct(",")?;
+                }
+            }
+            self.expect_punct("}")?;
+            return Ok(Pattern::Object(props, rest));
+        }
+        Ok(Pattern::Name(self.binding_ident(lexical)?))
+    }
+
+    /// The array or object literal `e`, read as the target of an assignment.
+    fn cover_pattern(&mut self, e: Expr) -> R<Pattern> {
+        match e {
+            Expr::Ident(n) => {
+                if self.strict && (&*n == "eval" || &*n == "arguments") {
+                    return Err(self.err(format!("cannot assign to '{n}' in strict code")));
+                }
+                Ok(Pattern::Name(n))
+            }
+            Expr::Member(..) | Expr::Index(..) => Ok(Pattern::Target(Box::new(e))),
+            Expr::Array(items) => {
+                let n = items.len();
+                let mut elems = Vec::new();
+                let mut rest = None;
+                for (i, it) in items.into_iter().enumerate() {
+                    match it {
+                        None => elems.push(None),
+                        Some(Expr::Spread(inner)) => {
+                            if i + 1 != n {
+                                return Err(self.err("a rest element must be last"));
+                            }
+                            rest = Some(Box::new(self.cover_pattern(*inner)?));
+                        }
+                        Some(x) => elems.push(Some(self.cover_elem(x)?)),
+                    }
+                }
+                Ok(Pattern::Array(elems, rest))
+            }
+            Expr::Object(props) => {
+                let n = props.len();
+                let mut out = Vec::new();
+                let mut rest = None;
+                for (i, p) in props.into_iter().enumerate() {
+                    match p {
+                        Prop::Init(key, v) => {
+                            let el = self.cover_elem(v)?;
+                            out.push(PatProp {
+                                key,
+                                target: el.target,
+                                default: el.default,
+                            });
+                        }
+                        Prop::ShorthandInit(name, d) => {
+                            self.cover_inits -= 1;
+                            if self.strict && (&*name == "eval" || &*name == "arguments") {
+                                return Err(self.err(format!("cannot assign to '{name}' in strict code")));
+                            }
+                            out.push(PatProp {
+                                key: PropKey::Name(name.clone()),
+                                target: Pattern::Name(name),
+                                default: Some(d),
+                            });
+                        }
+                        Prop::Spread(inner) => {
+                            if i + 1 != n {
+                                return Err(self.err("a rest property must be last"));
+                            }
+                            let t = self.cover_pattern(inner)?;
+                            if !matches!(t, Pattern::Name(_) | Pattern::Target(_)) {
+                                return Err(self.err("a rest property needs a simple target"));
+                            }
+                            rest = Some(Box::new(t));
+                        }
+                        _ => return Err(self.err("invalid destructuring assignment target")),
+                    }
+                }
+                Ok(Pattern::Object(out, rest))
+            }
+            _ => Err(self.err("invalid destructuring assignment target")),
+        }
+    }
+
+    /// One element of an assignment pattern: a target with an optional default.
+    fn cover_elem(&mut self, e: Expr) -> R<PatElem> {
+        match e {
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                let t = self.cover_pattern(*target)?;
+                Ok(PatElem {
+                    target: t,
+                    default: Some(*value),
+                })
+            }
+            Expr::AssignPattern(p, v) => Ok(PatElem {
+                target: *p,
+                default: Some(*v),
+            }),
+            other => Ok(PatElem {
+                target: self.cover_pattern(other)?,
+                default: None,
+            }),
+        }
+    }
+
+    /// The left side of `for (... in ...)` or `for (... of ...)` when it is an expression.
+    fn for_expr_target(&mut self, e: Expr, at: &Token) -> R<ForTarget> {
+        if matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end {
+            return Ok(ForTarget::Pattern(self.cover_pattern(e)?));
+        }
+        self.check_target(&e, at)?;
+        Ok(ForTarget::Expr(e))
     }
 
     fn is_label_start(&self) -> R<bool> {
@@ -816,7 +1080,7 @@ impl Parser {
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForOf {
-                    left: ForTarget::Var(kind, d.name, None),
+                    left: ForTarget::Var(kind, d.target, None),
                     right,
                     body: Box::new(body),
                 });
@@ -826,7 +1090,7 @@ impl Parser {
                     return Err(self.err("for-in allows one binding"));
                 }
                 let d = decls.remove(0);
-                if d.init.is_some() && (self.strict || kind != VarKind::Var) {
+                if d.init.is_some() && (self.strict || kind != VarKind::Var || !d.target.is_simple()) {
                     return Err(self.err("a for-in binding cannot have an initializer here"));
                 }
                 self.advance()?;
@@ -834,45 +1098,47 @@ impl Parser {
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForIn {
-                    left: ForTarget::Var(kind, d.name, d.init.map(Box::new)),
+                    left: ForTarget::Var(kind, d.target, d.init.map(Box::new)),
                     right,
                     body: Box::new(body),
                 });
             }
-            if kind == VarKind::Const {
-                for d in &decls {
-                    if d.init.is_none() {
-                        return Err(self.err("a const declaration needs an initializer"));
-                    }
+            for d in &decls {
+                if d.init.is_none() && (kind == VarKind::Const || !d.target.is_simple()) {
+                    return Err(self.err("a declaration here needs an initializer"));
                 }
             }
             init = Some(ForInit::Var(kind, decls));
         } else {
             let start_tok = self.cur.clone();
             let e = self.expression(false)?;
-            if self.is_word("of") {
-                self.check_target(&e, &start_tok)?;
+            if self.is_word("of") || self.is_word("in") {
+                let is_of = self.is_word("of");
+                let left = self.for_expr_target(e, &start_tok)?;
                 self.advance()?;
-                let right = self.assign(true)?;
+                let right = if is_of {
+                    self.assign(true)?
+                } else {
+                    self.expression(true)?
+                };
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
-                return Ok(Stmt::ForOf {
-                    left: ForTarget::Expr(e),
-                    right,
-                    body: Box::new(body),
+                return Ok(if is_of {
+                    Stmt::ForOf {
+                        left,
+                        right,
+                        body: Box::new(body),
+                    }
+                } else {
+                    Stmt::ForIn {
+                        left,
+                        right,
+                        body: Box::new(body),
+                    }
                 });
             }
-            if self.is_word("in") {
-                self.check_target(&e, &start_tok)?;
-                self.advance()?;
-                let right = self.expression(true)?;
-                self.expect_punct(")")?;
-                let body = self.loop_body()?;
-                return Ok(Stmt::ForIn {
-                    left: ForTarget::Expr(e),
-                    right,
-                    body: Box::new(body),
-                });
+            if self.cover_inits != 0 {
+                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
             }
             init = Some(ForInit::Expr(e));
         }
@@ -907,10 +1173,9 @@ impl Parser {
         if self.eat_word("catch")? {
             let mut param = None;
             if self.eat_punct("(")? {
-                if self.is_punct("[") || self.is_punct("{") {
-                    return Err(self.unsupported("destructuring"));
-                }
-                param = Some(self.binding_name()?);
+                let p = self.binding_pattern(false)?;
+                self.check_unique(&p)?;
+                param = Some(p);
                 self.expect_punct(")")?;
             }
             self.expect_punct("{")?;
@@ -1050,12 +1315,14 @@ impl Parser {
         }
         // A method takes no duplicate parameters, as an arrow does.
         self.check_params(&params, strict, strict_before, method, start)?;
-        let (params, defaults, rest) = params.split();
+        let sp = params.split();
         Ok(Rc::new(Function {
             name,
-            params,
-            defaults,
-            rest,
+            params: sp.params,
+            defaults: sp.defaults,
+            rest: sp.rest,
+            patterns: sp.patterns,
+            rest_pattern: sp.rest_pattern,
             body,
             strict,
             arrow: false,
@@ -1069,8 +1336,29 @@ impl Parser {
     fn check_params(&self, params: &ParamList, strict: bool, strict_before: bool, arrow: bool, start: usize) -> R<()> {
         let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
         let simple = params.is_simple();
-        let all: Vec<&(Name, usize, Option<Expr>)> = params.items.iter().collect();
-        for (i, (p, at, _)) in all.iter().enumerate() {
+        // Every name the list binds, a pattern's included, with the position to report.
+        let mut all: Vec<(Name, usize)> = Vec::new();
+        for it in &params.items {
+            match &it.pattern {
+                Some(p) => {
+                    let mut ns = Vec::new();
+                    p.bound(&mut ns);
+                    all.extend(ns.into_iter().map(|n| (n, it.at)));
+                }
+                None => all.push((it.name.clone(), it.at)),
+            }
+        }
+        if let Some((r, at, pat)) = &params.rest {
+            match pat {
+                Some(p) => {
+                    let mut ns = Vec::new();
+                    p.bound(&mut ns);
+                    all.extend(ns.into_iter().map(|n| (n, *at)));
+                }
+                None => all.push((r.clone(), *at)),
+            }
+        }
+        for (i, (p, at)) in all.iter().enumerate() {
             if bad(p) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1078,20 +1366,11 @@ impl Parser {
                     pos: *at,
                 });
             }
-            let dup = all[..i].iter().any(|(q, _, _)| q == p) || params.rest.as_ref().is_some_and(|(r, _)| r == p);
+            let dup = all[..i].iter().any(|(q, _)| q == p);
             if dup && (strict || arrow || !simple) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
                     msg: format!("duplicate parameter '{p}'"),
-                    pos: *at,
-                });
-            }
-        }
-        if let Some((r, at)) = &params.rest {
-            if bad(r) {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: format!("'{r}' is not a valid parameter name here"),
                     pos: *at,
                 });
             }
@@ -1159,17 +1438,22 @@ impl Parser {
         Ok(Expr::Template { quasis, exprs })
     }
 
-    /// A parameter list, from just after the `(` through the `)`: names, `= default` initializers,
-    /// and a final `...rest`. Patterns stay unsupported.
+    /// A parameter list, from just after the `(` through the `)`: names or patterns, `= default`
+    /// initializers, and a final `...rest`. A pattern parameter is a hidden name (`%p0`, ...) that
+    /// receives the argument, plus the pattern that takes it apart when the function starts.
     fn param_list(&mut self) -> R<ParamList> {
         let mut list = ParamList::default();
         while !self.is_punct(")") {
             if self.is_punct("...") {
                 self.advance()?;
                 if self.is_punct("[") || self.is_punct("{") {
-                    return Err(self.unsupported("destructuring parameter"));
+                    let at = self.cur.start;
+                    let pat = self.binding_pattern(false)?;
+                    list.rest = Some((Name::from("%rest"), at, Some(pat)));
+                } else {
+                    let (n, at) = self.param_name()?;
+                    list.rest = Some((n, at, None));
                 }
-                list.rest = Some(self.param_name()?);
                 if self.is_punct("=") {
                     return Err(self.err("a rest parameter cannot have an initializer"));
                 }
@@ -1178,10 +1462,14 @@ impl Parser {
                 }
                 break;
             }
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring parameter"));
-            }
-            let (name, at) = self.param_name()?;
+            let (name, at, pattern) = if self.is_punct("[") || self.is_punct("{") {
+                let at = self.cur.start;
+                let pat = self.binding_pattern(false)?;
+                (Name::from(format!("%p{}", list.items.len())), at, Some(pat))
+            } else {
+                let (n, at) = self.param_name()?;
+                (n, at, None)
+            };
             let default = if self.is_punct("=") {
                 self.advance()?;
                 self.enter()?;
@@ -1191,7 +1479,12 @@ impl Parser {
             } else {
                 None
             };
-            list.items.push((name, at, default));
+            list.items.push(ParamItem {
+                name,
+                at,
+                default,
+                pattern,
+            });
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
             }
@@ -1224,7 +1517,12 @@ impl Parser {
         } else {
             let (n, at) = self.param_name()?;
             ParamList {
-                items: vec![(n, at, None)],
+                items: vec![ParamItem {
+                    name: n,
+                    at,
+                    default: None,
+                    pattern: None,
+                }],
                 rest: None,
             }
         };
@@ -1263,12 +1561,14 @@ impl Parser {
         // Parameter names are checked against the arrow's own strictness, and duplicates are
         // an error in every mode.
         self.check_params(&params, strict, strict_before, true, start)?;
-        let (params, defaults, rest) = params.split();
+        let sp = params.split();
         Ok(Expr::Function(Rc::new(Function {
             name: None,
-            params,
-            defaults,
-            rest,
+            params: sp.params,
+            defaults: sp.defaults,
+            rest: sp.rest,
+            patterns: sp.patterns,
+            rest_pattern: sp.rest_pattern,
             body,
             strict,
             arrow: true,
@@ -1296,9 +1596,19 @@ impl Parser {
 
     fn assign(&mut self, allow_in: bool) -> R<Expr> {
         self.enter()?;
+        let before = self.cover_inits;
         let r = self.assign_inner(allow_in);
         self.leave();
-        r
+        let e = r?;
+        // A `{a = 1}` that did not become part of a pattern is a syntax error. A bare array or
+        // object literal may still be converted by whatever contains it, unless it was parenthesized.
+        if self.cover_inits > before {
+            let open = matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end;
+            if !open {
+                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
+            }
+        }
+        Ok(e)
     }
 
     fn assign_op(&self) -> Option<AssignOp> {
@@ -1359,7 +1669,10 @@ impl Parser {
             && op == AssignOp::Assign
             && self.prev_end != self.last_paren_end
         {
-            return Err(self.unsupported("destructuring assignment"));
+            let pat = self.cover_pattern(target)?;
+            self.advance()?;
+            let value = self.assign(allow_in)?;
+            return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
         self.check_target(&target, &start_tok)?;
         self.advance()?;
@@ -1710,7 +2023,12 @@ impl Parser {
                 };
                 self.advance()?;
                 self.last_paren_end = self.prev_end;
-                Ok(e)
+                // A parenthesized array or object literal is a value, never an assignment pattern:
+                // a one-element sequence says so to `cover_pattern` and evaluates the same.
+                Ok(match e {
+                    Expr::Array(_) | Expr::Object(_) => Expr::Seq(vec![e]),
+                    e => e,
+                })
             }
             Tok::Punct("[") => self.array_literal(),
             Tok::Punct("{") => self.object_literal(),
@@ -1758,7 +2076,8 @@ impl Parser {
                 continue;
             }
             self.link()?;
-            if self.is_punct("...") {
+            let spread = self.is_punct("...");
+            if spread {
                 self.advance()?;
                 items.push(Some(Expr::Spread(Box::new(self.assign(true)?))));
             } else {
@@ -1766,6 +2085,14 @@ impl Parser {
             }
             if !self.is_punct("]") {
                 self.expect_punct(",")?;
+                if spread && self.is_punct("]") {
+                    // `[...a,]` is a fine literal but never a pattern: a one-element sequence (the
+                    // same value) tells `cover_pattern` so.
+                    if let Some(Some(Expr::Spread(inner))) = items.last_mut() {
+                        let e = std::mem::replace(&mut **inner, Expr::Null);
+                        **inner = Expr::Seq(vec![e]);
+                    }
+                }
             }
         }
         self.advance()?;
@@ -1814,8 +2141,21 @@ impl Parser {
         let mut props: Vec<Prop> = Vec::new();
         while !self.is_punct("}") {
             self.link()?;
-            if self.is_punct("*") || self.is_punct("...") {
-                return Err(self.unsupported("generator method or spread property"));
+            if self.is_punct("...") {
+                self.advance()?;
+                let mut e = self.assign(true)?;
+                if !self.is_punct("}") {
+                    self.expect_punct(",")?;
+                    if self.is_punct("}") {
+                        // `{...a,}`: as above, never a pattern.
+                        e = Expr::Seq(vec![e]);
+                    }
+                }
+                props.push(Prop::Spread(e));
+                continue;
+            }
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
             }
             let accessor = match &self.cur.tok {
                 Tok::Name { name, escaped: false } if name == "get" || name == "set" => {
@@ -1874,8 +2214,18 @@ impl Parser {
                         }));
                     }
                     props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
-                } else if matches!(key_tok.tok, Tok::Name { .. }) && self.is_punct("=") {
-                    return Err(self.unsupported("shorthand property with an initializer"));
+                } else if let (Tok::Name { name, escaped }, true) = (&key_tok.tok, self.is_punct("=")) {
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    self.advance()?;
+                    let default = self.assign(true)?;
+                    self.cover_inits += 1;
+                    props.push(Prop::ShorthandInit(name.as_str().into(), default));
                 } else {
                     return Err(self.err("expected a property value"));
                 }

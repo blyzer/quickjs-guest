@@ -151,6 +151,34 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
     })
 }
 
+/// How a pattern stores what it matches.
+#[derive(Clone, Copy)]
+enum Bind {
+    /// Initialize the bindings of a declaration.
+    Decl(VarKind),
+    /// Assign to existing bindings or member expressions.
+    Assign,
+}
+
+/// What `prep_target` left on the stack for a member-expression target.
+#[derive(Clone, Copy)]
+enum Prepared {
+    No,
+    Member(Atom),
+    Index,
+}
+
+/// A property key of an object pattern.
+#[derive(Clone, Copy)]
+enum KeyRef {
+    /// A plain name: its atom and its string constant (for a rest element to leave out).
+    Name(Atom, u32),
+    Str(u32),
+    Num(f64),
+    /// A computed key, evaluated once into this frame slot.
+    Slot(u32),
+}
+
 impl Compiler<'_> {
     // ---- plumbing ---------------------------------------------------------
 
@@ -405,6 +433,221 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    // ---- destructuring --------------------------------------------------------
+
+    /// Bind (or assign) the value on top of the stack to a pattern, consuming it.
+    fn bind_pattern(&mut self, p: &Pattern, mode: Bind) -> CR<()> {
+        self.enter()?;
+        let r = self.bind_pattern_inner(p, mode);
+        self.depth -= 1;
+        r
+    }
+
+    fn bind_pattern_inner(&mut self, p: &Pattern, mode: Bind) -> CR<()> {
+        match p {
+            Pattern::Name(n) => match mode {
+                Bind::Decl(k) => self.init_name(n, k)?,
+                Bind::Assign => {
+                    self.store_name(n)?;
+                    self.emit(Op::Pop);
+                }
+            },
+            Pattern::Target(e) => self.assign_to(e)?,
+            Pattern::Array(elems, rest) => {
+                let saved = self.f().next_slot;
+                let (it, nx, dn) = (self.alloc_slot(), self.alloc_slot(), self.alloc_slot());
+                // The iterator, its `next` and whether it is done live in frame slots, so the
+                // handler below can close it whatever the stack looks like when an error comes.
+                self.emit(Op::GetIterator);
+                self.emit(Op::InitLocal(nx));
+                self.emit(Op::InitLocal(it));
+                self.emit(Op::False);
+                self.emit(Op::InitLocal(dn));
+                let (handler, end) = (self.label(), self.label());
+                self.emit(Op::TryEnter(handler));
+                for e in elems {
+                    match e {
+                        None => {
+                            self.emit(Op::DStep(it, nx, dn));
+                            self.emit(Op::Pop);
+                        }
+                        Some(PatElem { target, default }) => {
+                            let prep = self.prep_target(target)?;
+                            self.emit(Op::DStep(it, nx, dn));
+                            self.finish_elem(target, default, prep, mode)?;
+                        }
+                    }
+                }
+                if let Some(r) = rest {
+                    let prep = self.prep_target(r)?;
+                    self.emit(Op::DRest(it, nx, dn));
+                    self.store_prepared(r, prep, mode)?;
+                }
+                self.emit(Op::TryLeave);
+                self.emit(Op::DClose(it, dn));
+                self.emit(Op::Jump(end));
+                self.bind(handler);
+                self.emit(Op::DAbort(it, dn));
+                self.emit(Op::Throw);
+                self.bind(end);
+                self.f().next_slot = saved;
+            }
+            Pattern::Object(props, rest) => {
+                let saved = self.f().next_slot;
+                let src = self.alloc_slot();
+                self.emit(Op::RequireCoercible);
+                self.emit(Op::InitLocal(src));
+                // The keys the pattern named, for a rest element to leave out.
+                let mut named: Vec<KeyRef> = Vec::new();
+                for pp in props {
+                    let key = match &pp.key {
+                        PropKey::Name(n) => KeyRef::Name(self.atom(n)?, self.str_const(&Chars::from_text(n))),
+                        PropKey::Str(c) => KeyRef::Str(self.str_const(c)),
+                        PropKey::Num(f) => KeyRef::Num(*f),
+                        PropKey::Computed(e) => {
+                            self.expr(e)?;
+                            self.emit(Op::ToKey);
+                            let t = self.alloc_slot();
+                            self.emit(Op::InitLocal(t));
+                            KeyRef::Slot(t)
+                        }
+                    };
+                    let prep = self.prep_target(&pp.target)?;
+                    self.emit(Op::GetLocal(src));
+                    match key {
+                        KeyRef::Name(a, _) => self.emit(Op::GetProp(a, 0)),
+                        _ => {
+                            self.push_key(key);
+                            self.emit(Op::GetElem);
+                        }
+                    }
+                    self.finish_elem(&pp.target, &pp.default, prep, mode)?;
+                    if rest.is_some() {
+                        named.push(key);
+                    }
+                }
+                if let Some(r) = rest {
+                    let prep = self.prep_target(r)?;
+                    for k in &named {
+                        self.push_key(*k);
+                    }
+                    self.emit(Op::ObjRest(src, named.len() as u32));
+                    self.store_prepared(r, prep, mode)?;
+                }
+                self.f().next_slot = saved;
+            }
+        }
+        Ok(())
+    }
+
+    /// Push a key as a value.
+    fn push_key(&mut self, k: KeyRef) {
+        match k {
+            KeyRef::Name(_, i) | KeyRef::Str(i) => self.emit(Op::Str(i)),
+            KeyRef::Num(f) => self.emit(Op::Num(f)),
+            KeyRef::Slot(t) => self.emit(Op::GetLocal(t)),
+        }
+    }
+
+    /// An assignment target that is a member expression has its object (and key) evaluated before
+    /// the value it will receive is fetched; leave them on the stack for `store_prepared`.
+    fn prep_target(&mut self, p: &Pattern) -> CR<Prepared> {
+        match p {
+            Pattern::Target(e) => match &**e {
+                Expr::Member(o, n) => {
+                    self.expr(o)?;
+                    Ok(Prepared::Member(self.atom(n)?))
+                }
+                Expr::Index(o, k) => {
+                    self.expr(o)?;
+                    self.expr(k)?;
+                    Ok(Prepared::Index)
+                }
+                _ => syntax("Invalid destructuring assignment target".into()),
+            },
+            _ => Ok(Prepared::No),
+        }
+    }
+
+    /// The value is on top of whatever `prep_target` pushed: store it and drop it.
+    fn store_prepared(&mut self, p: &Pattern, prep: Prepared, mode: Bind) -> CR<()> {
+        match prep {
+            Prepared::Member(a) => {
+                self.emit(Op::SetProp(a, 0));
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::Index => {
+                self.emit(Op::SetElem);
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::No => self.bind_pattern(p, mode),
+        }
+    }
+
+    /// An element's value is on top: apply its default if it is undefined, then store it.
+    fn finish_elem(&mut self, target: &Pattern, default: &Option<Expr>, prep: Prepared, mode: Bind) -> CR<()> {
+        if let Some(d) = default {
+            let l = self.label();
+            self.emit(Op::Dup);
+            self.emit(Op::JumpIfNotUndef(l));
+            self.emit(Op::Pop);
+            let hint = match target {
+                Pattern::Name(n) => Some(self.atom(n)?),
+                _ => None,
+            };
+            self.expr_hint(d, hint)?;
+            self.bind(l);
+        }
+        self.store_prepared(target, prep, mode)
+    }
+
+    /// `var`/`let`/`const` declarators.
+    fn declarators(&mut self, kind: VarKind, decls: &[Declarator]) -> CR<()> {
+        for d in decls {
+            match (&d.target, &d.init) {
+                (Pattern::Name(n), Some(e)) => {
+                    let hint = self.name_hint(n)?;
+                    self.expr_hint(e, hint)?;
+                    self.init_name(n, kind)?;
+                }
+                (Pattern::Name(n), None) => {
+                    if kind == VarKind::Var {
+                        continue;
+                    }
+                    self.emit(Op::Undef);
+                    self.init_name(n, kind)?;
+                }
+                (pat, Some(e)) => {
+                    self.expr(e)?;
+                    self.bind_pattern(pat, Bind::Decl(kind))?;
+                }
+                (_, None) => return syntax("Missing initializer in destructuring declaration".into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// The loop variable of a `for-in`/`for-of`: the value is on top of the stack.
+    fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<()> {
+        match left {
+            ForTarget::Var(k @ (VarKind::Let | VarKind::Const), pat, _) => {
+                let mut names = Vec::new();
+                pat.names(&mut names);
+                self.check_loop_var_conflict(&names, body)?;
+                let captured = self.free.nested_free(std::slice::from_ref(whole));
+                let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
+                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, kind)).collect();
+                self.open_scope(&decls, &captured)?;
+                self.bind_pattern(pat, Bind::Decl(*k))
+            }
+            ForTarget::Var(_, pat, _) => self.bind_pattern(pat, Bind::Decl(VarKind::Var)),
+            ForTarget::Expr(e) => self.assign_to(e),
+            ForTarget::Pattern(p) => self.bind_pattern(p, Bind::Assign),
+        }
+    }
+
     // ---- functions and the program ------------------------------------------
 
     fn new_func(&mut self, strict: bool, is_program: bool, nparams: u32) {
@@ -542,8 +785,19 @@ impl Compiler<'_> {
         for (i, d) in func.defaults.iter().enumerate() {
             if let Some(e) = d {
                 let free = self.free.expr_free(e);
-                let later = func.params[i..].iter().chain(func.rest.iter());
-                if later.into_iter().any(|p| free.contains(p)) {
+                // The names this and the later parameters bind (a pattern binds its own names).
+                let mut later: Vec<Name> = Vec::new();
+                for j in i..func.params.len() {
+                    match &func.patterns[j] {
+                        Some(pat) => pat.names(&mut later),
+                        None => later.push(func.params[j].clone()),
+                    }
+                }
+                match &func.rest_pattern {
+                    Some(pat) => pat.names(&mut later),
+                    None => later.extend(func.rest.iter().cloned()),
+                }
+                if later.iter().any(|p| free.contains(p)) {
                     return unsupported("a default parameter that reads itself or a later parameter");
                 }
             }
@@ -551,6 +805,9 @@ impl Compiler<'_> {
         let mut captured = self.free.nested_free(&func.body);
         for e in func.defaults.iter().flatten() {
             captured.extend(self.free.nested_free_expr(e));
+        }
+        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+            captured.extend(self.free.nested_free_pattern(pat));
         }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
@@ -569,6 +826,10 @@ impl Compiler<'_> {
         }
         let mut vars = Vec::new();
         var_names(&func.body, &mut vars);
+        // The names a parameter pattern binds are variables of the function.
+        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+            pat.names(&mut vars);
+        }
         let funcs = function_decls(&func.body);
         let lex = lexical_names(&func.body);
         // Parameters that are captured need a heap slot; the others are the
@@ -635,11 +896,18 @@ impl Compiler<'_> {
                 let done = self.label();
                 self.emit(Op::GetLocal(i as u32));
                 self.emit(Op::JumpIfNotUndef(done));
-                let hint = self.atom(p)?;
-                self.expr_hint(d, Some(hint))?;
+                let hint = match &func.patterns[i] {
+                    Some(_) => None,
+                    None => Some(self.atom(p)?),
+                };
+                self.expr_hint(d, hint)?;
                 self.emit(Op::SetLocal(i as u32));
                 self.emit(Op::Pop);
                 self.bind(done);
+            }
+            if let Some(pat) = &func.patterns[i] {
+                self.emit(Op::GetLocal(i as u32));
+                self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
             if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
                 if *slot == i as u32 {
@@ -648,7 +916,10 @@ impl Compiler<'_> {
                 }
             }
         }
-        if let Some(r) = &func.rest {
+        if let Some(pat) = &func.rest_pattern {
+            self.emit(Op::GetLocal(nparams));
+            self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
+        } else if let Some(r) = &func.rest {
             if param_env.iter().any(|(n, _)| n == r) {
                 self.emit(Op::GetLocal(nparams));
                 self.init_name(r, VarKind::Var)?;
@@ -762,20 +1033,7 @@ impl Compiler<'_> {
                 }
                 Ok(())
             }
-            Stmt::Var(kind, decls) => {
-                for d in decls {
-                    match &d.init {
-                        Some(e) => {
-                            let hint = self.name_hint(&d.name)?;
-                            self.expr_hint(e, hint)?;
-                        }
-                        None if *kind == VarKind::Var => continue,
-                        None => self.emit(Op::Undef),
-                    }
-                    self.init_name(&d.name, *kind)?;
-                }
-                Ok(())
-            }
+            Stmt::Var(kind, decls) => self.declarators(*kind, decls),
             Stmt::Function(_) => Ok(()),
             Stmt::Return(e) => {
                 match e {
@@ -1101,33 +1359,17 @@ impl Compiler<'_> {
         };
         if let Some((k, ds)) = lexical {
             let captured = self.free.nested_free(std::slice::from_ref(whole));
-            let decls: Vec<(Name, BKind)> = ds
-                .iter()
-                .map(|d| {
-                    (
-                        d.name.clone(),
-                        if k == VarKind::Const { BKind::Const } else { BKind::Let },
-                    )
-                })
-                .collect();
-            let names: Vec<Name> = decls.iter().map(|(n, _)| n.clone()).collect();
+            let mut names: Vec<Name> = Vec::new();
+            for d in ds {
+                d.target.names(&mut names);
+            }
+            let bk = if k == VarKind::Const { BKind::Const } else { BKind::Let };
+            let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
             self.check_loop_var_conflict(&names, body)?;
             self.open_scope(&decls, &captured)?;
         }
         match init {
-            Some(ForInit::Var(k, ds)) => {
-                for d in ds {
-                    match &d.init {
-                        Some(e) => {
-                            let hint = self.name_hint(&d.name)?;
-                            self.expr_hint(e, hint)?;
-                        }
-                        None if *k == VarKind::Var => continue,
-                        None => self.emit(Op::Undef),
-                    }
-                    self.init_name(&d.name, *k)?;
-                }
-            }
+            Some(ForInit::Var(k, ds)) => self.declarators(*k, ds)?,
             Some(ForInit::Expr(e)) => {
                 self.expr(e)?;
                 self.emit(Op::Pop);
@@ -1163,7 +1405,7 @@ impl Compiler<'_> {
     fn for_in(&mut self, whole: &Stmt, left: &ForTarget, right: &Expr, body: &Stmt, labels: Vec<Name>) -> CR<()> {
         self.set_completion_undefined();
         // `for (var x = init in o)` (Annex B) evaluates the initializer first.
-        if let ForTarget::Var(VarKind::Var, n, Some(init)) = left {
+        if let ForTarget::Var(VarKind::Var, Pattern::Name(n), Some(init)) = left {
             self.expr(init)?;
             self.init_name(n, VarKind::Var)?;
         }
@@ -1180,20 +1422,7 @@ impl Compiler<'_> {
         });
         self.bind(head);
         self.emit(Op::ForInNext(end));
-        if lexical {
-            if let ForTarget::Var(k, n, _) = left {
-                self.check_loop_var_conflict(std::slice::from_ref(n), body)?;
-                let captured = self.free.nested_free(std::slice::from_ref(whole));
-                let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
-                self.open_scope(&[(n.clone(), kind)], &captured)?;
-                self.init_name(n, *k)?;
-            }
-        } else {
-            match left {
-                ForTarget::Var(_, n, _) => self.init_name(n, VarKind::Var)?,
-                ForTarget::Expr(e) => self.assign_to(e)?,
-            }
-        }
+        self.for_bind(whole, left, body)?;
         self.stmt(body)?;
         if lexical {
             self.close_scope();
@@ -1235,20 +1464,7 @@ impl Compiler<'_> {
         self.emit(Op::IterNext(done));
         self.emit(Op::TryEnterBelow(handler));
         self.f().ctl.push(Ctl::Try);
-        if lexical {
-            if let ForTarget::Var(k, n, _) = left {
-                self.check_loop_var_conflict(std::slice::from_ref(n), body)?;
-                let captured = self.free.nested_free(std::slice::from_ref(whole));
-                let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
-                self.open_scope(&[(n.clone(), kind)], &captured)?;
-                self.init_name(n, *k)?;
-            }
-        } else {
-            match left {
-                ForTarget::Var(_, n, _) => self.init_name(n, VarKind::Var)?,
-                ForTarget::Expr(e) => self.assign_to(e)?,
-            }
-        }
+        self.for_bind(whole, left, body)?;
         self.stmt(body)?;
         if lexical {
             self.close_scope();
@@ -1282,7 +1498,7 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.emit(Op::Swap);
                 let a = self.atom(n)?;
-                self.emit(Op::SetProp(a));
+                self.emit(Op::SetProp(a, 0));
                 self.emit(Op::Pop);
             }
             Expr::Index(o, k) => {
@@ -1422,15 +1638,24 @@ impl Compiler<'_> {
         self.bind(handler);
         // The exception is on the stack.
         match &catch.param {
-            Some(p) => {
-                if lexical_names(&catch.body).iter().any(|(n, _)| n == p)
-                    || function_decls(&catch.body).iter().any(|g| g.name.as_ref() == Some(p))
-                {
-                    return syntax(format!("Identifier '{p}' has already been declared"));
+            Some(pat) => {
+                let mut names = Vec::new();
+                pat.names(&mut names);
+                let mut body_vars = Vec::new();
+                var_names(&catch.body, &mut body_vars);
+                for p in &names {
+                    if lexical_names(&catch.body).iter().any(|(n, _)| n == p)
+                        || function_decls(&catch.body).iter().any(|g| g.name.as_ref() == Some(p))
+                        || (!matches!(pat, Pattern::Name(_)) && body_vars.contains(p))
+                    {
+                        return syntax(format!("Identifier '{p}' has already been declared"));
+                    }
                 }
-                let captured = self.free.nested_free(&catch.body);
-                self.open_scope(&[(p.clone(), BKind::Var)], &captured)?;
-                self.init_name(p, VarKind::Var)?;
+                let mut captured = self.free.nested_free(&catch.body);
+                captured.extend(self.free.nested_free_pattern(pat));
+                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Var)).collect();
+                self.open_scope(&decls, &captured)?;
+                self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
                 self.block(&catch.body)?;
                 self.close_scope();
             }
@@ -1459,6 +1684,12 @@ impl Compiler<'_> {
 
     fn expr_inner(&mut self, e: &Expr, hint: Option<Atom>) -> CR<()> {
         match e {
+            Expr::AssignPattern(pat, value) => {
+                // `[a, b] = v` is `v`, and the pattern is stored from a copy.
+                self.expr(value)?;
+                self.emit(Op::Dup);
+                self.bind_pattern(pat, Bind::Assign)?;
+            }
             Expr::Num(n) => self.emit(Op::Num(*n)),
             Expr::Str(c) => {
                 let i = self.str_const(c);
@@ -1500,6 +1731,13 @@ impl Compiler<'_> {
                 self.emit(Op::NewObject);
                 for p in props {
                     match p {
+                        Prop::Spread(src) => {
+                            self.expr(src)?;
+                            self.emit(Op::ObjSpread);
+                        }
+                        Prop::ShorthandInit(..) => {
+                            return syntax("Invalid shorthand property initializer".into());
+                        }
                         Prop::Init(PropKey::Computed(ke), v) => {
                             self.expr(ke)?;
                             self.emit(Op::ToKey);
@@ -1628,7 +1866,7 @@ impl Compiler<'_> {
                         self.expr(o)?;
                         self.emit(Op::Dup);
                         let a = self.atom(n)?;
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         self.emit(Op::Swap);
                     }
                     Expr::Index(o, k) => {
@@ -1668,7 +1906,7 @@ impl Compiler<'_> {
             Expr::Member(o, n) => {
                 self.expr(o)?;
                 let a = self.atom(n)?;
-                self.emit(Op::GetProp(a));
+                self.emit(Op::GetProp(a, 0));
             }
             Expr::Index(o, k) => {
                 self.expr(o)?;
@@ -1787,15 +2025,15 @@ impl Compiler<'_> {
                 let a = self.atom(n)?;
                 self.expr(o)?;
                 self.emit(Op::Dup);
-                self.emit(Op::GetProp(a));
+                self.emit(Op::GetProp(a, 0));
                 if prefix {
                     self.emit(step);
-                    self.emit(Op::SetProp(a));
+                    self.emit(Op::SetProp(a, 0));
                 } else {
                     self.emit(Op::ToNumeric);
                     self.emit(Op::Insert1);
                     self.emit(step);
-                    self.emit(Op::SetProp(a));
+                    self.emit(Op::SetProp(a, 0));
                     self.emit(Op::Pop);
                 }
             }
@@ -1850,22 +2088,22 @@ impl Compiler<'_> {
                 match op {
                     AssignOp::Assign => {
                         self.expr(value)?;
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                     }
                     AssignOp::Op(b) => {
                         self.emit(Op::Dup);
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         self.expr(value)?;
                         self.emit(binary_op(b));
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                     }
                     AssignOp::Logical(l) => {
                         self.emit(Op::Dup);
-                        self.emit(Op::GetProp(a));
+                        self.emit(Op::GetProp(a, 0));
                         let (short, end) = (self.label(), self.label());
                         self.emit(logical_jump(l, short));
                         self.expr(value)?;
-                        self.emit(Op::SetProp(a));
+                        self.emit(Op::SetProp(a, 0));
                         self.emit(Op::Jump(end));
                         self.bind(short);
                         self.emit(Op::Swap);
