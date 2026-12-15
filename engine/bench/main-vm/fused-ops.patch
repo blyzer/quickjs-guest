@@ -1,0 +1,211 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 6a73ef4..8ce9a43 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,6 +6,10 @@ publish = false
+ license = "MIT"
+ description = "Rust WASM host around QuickJS-NG. Callers load the built module; they do not link the engine."
+ 
++[features]
++fused = []
++sweep64 = []
++
+ [lib]
+ crate-type = ["cdylib"]
+ 
+diff --git a/src/vm/compile.rs b/src/vm/compile.rs
+index 1a67e8e..64dddca 100644
+--- a/src/vm/compile.rs
++++ b/src/vm/compile.rs
+@@ -101,6 +101,38 @@ pub enum Op {
+     /// Push the receiver of the running function, coerced as sloppy code does.
+     This,
+     Return,
++    /// Fused: compare the top two, then `JumpIfFalse` to this target.
++    LtJf(i32),
++    GtJf(i32),
++    LeJf(i32),
++    GeJf(i32),
++    /// Fused: `Load(slot)`, `Const(k)`, then the operator `kind`.
++    LoadKBin(u16, u16, u8),
++    /// Fused: `Store(slot)`, `Pop`.
++    StorePop(u16),
++}
++
++/// Rewrite the first op of each fusable run. The later ops stay in place and
++/// a jump into the middle of a run still executes them unfused.
++pub fn fuse(code: &mut [Op]) {
++    let n = code.len();
++    for i in 0..n {
++        let jf = match code.get(i + 1) { Some(Op::JumpIfFalse(t)) => Some(*t), _ => None };
++        match (code[i], jf) {
++            (Op::Lt, Some(t)) => { code[i] = Op::LtJf(t); continue; }
++            (Op::Gt, Some(t)) => { code[i] = Op::GtJf(t); continue; }
++            (Op::Le, Some(t)) => { code[i] = Op::LeJf(t); continue; }
++            (Op::Ge, Some(t)) => { code[i] = Op::GeJf(t); continue; }
++            _ => {}
++        }
++        if let (Op::Load(a), Some(Op::Const(k)), Some(b)) = (code[i], code.get(i + 1).copied(), code.get(i + 2).copied()) {
++            let kind = match b { Op::Add => 0, Op::Sub => 1, Op::Mul => 2, Op::Rem => 3, Op::Lt => 4, Op::Gt => 5, Op::Le => 6, Op::Ge => 7, _ => 255 };
++            if kind != 255 { code[i] = Op::LoadKBin(a, k, kind); continue; }
++        }
++        if let (Op::Store(a), Some(Op::Pop)) = (code[i], code.get(i + 1).copied()) {
++            code[i] = Op::StorePop(a);
++        }
++    }
+ }
+ 
+ /// A function body stored for the life of the session. Its id is the index in
+@@ -238,7 +270,7 @@ pub fn compile(
+         })
+         .collect();
+     Ok(Compiled {
+-        code: compiler.code,
++        code: { let mut c = compiler.code; #[cfg(feature = "fused")] fuse(&mut c); c },
+         consts: compiler.consts,
+         slots: compiler.slots,
+         names: compiler.names,
+@@ -1331,7 +1363,7 @@ fn compile_function(
+         name: name.to_string(),
+         param_count: params.len(),
+         param_slots,
+-        code: compiler.code,
++        code: { let mut c = compiler.code; #[cfg(feature = "fused")] fuse(&mut c); c },
+         consts: compiler.consts,
+         names: compiler.names,
+         slots: compiler.slots,
+diff --git a/src/vm/interp.rs b/src/vm/interp.rs
+index 0425c55..d0f7bc6 100644
+--- a/src/vm/interp.rs
++++ b/src/vm/interp.rs
+@@ -22,7 +22,7 @@ pub fn run(machine: &mut Machine, program: &Compiled, session: u32) -> Executed
+     machine.live_consts = program.consts.clone();
+     machine.cells.extend(program.cells.iter().copied());
+     machine.frames.push(Frame {
+-        stack: Vec::new(),
++        stack: Vec::with_capacity(32),
+         bindings: program.slots.clone(),
+         this: Value::Undef,
+         boxes: Vec::new(),
+@@ -123,7 +123,7 @@ fn invoke_with(
+         None
+     };
+     machine.frames.push(Frame {
+-        stack: Vec::new(),
++        stack: Vec::with_capacity(32),
+         bindings,
+         this,
+         boxes,
+@@ -258,6 +258,11 @@ fn drive(
+     loop {
+         // Drop held QuickJS values that no frame still names. The operand
+         // stack and bindings are traced, so this is safe between instructions.
++        #[cfg(feature = "sweep64")]
++        if machine.budget.steps % 64 == 0 {
++            unsafe { crate::sweep_held(session) };
++        }
++        #[cfg(not(feature = "sweep64"))]
+         unsafe { crate::sweep_held(session) };
+         let op = match source {
+             Source::Script(program) => program.code.get(ip).copied(),
+@@ -274,6 +279,78 @@ fn drive(
+             };
+         };
+         charge(&mut machine.budget, session)?;
++        #[cfg(feature = "fused")]
++        let op = match op {
++            Op::LtJf(t) | Op::GtJf(t) | Op::LeJf(t) | Op::GeJf(t) => {
++                let st = &mut machine.frames[index].stack;
++                let n = st.len();
++                if n >= 2 {
++                    if let (Value::Num(a), Value::Num(b)) = (st[n - 2], st[n - 1]) {
++                        st.truncate(n - 2);
++                        let bit = match op {
++                            Op::LtJf(_) => a < b,
++                            Op::GtJf(_) => a > b,
++                            Op::LeJf(_) => a <= b,
++                            _ => a >= b,
++                        };
++                        ip = if bit { ip + 2 } else { t as usize };
++                        continue;
++                    }
++                }
++                match op {
++                    Op::LtJf(_) => Op::Lt,
++                    Op::GtJf(_) => Op::Gt,
++                    Op::LeJf(_) => Op::Le,
++                    _ => Op::Ge,
++                }
++            }
++            Op::LoadKBin(slot, k, kind) => {
++                let left = machine.frames[index].bindings.get(slot as usize).and_then(|b| {
++                    if b.init && !b.live { Some(b.value) } else { None }
++                });
++                let mut fast = None;
++                if let Some(Value::Num(a)) = left {
++                    if let Ok(Value::Num(b)) = const_at(machine, &source, k) {
++                        fast = Some(match kind {
++                            0 => Value::Num(a + b),
++                            1 => Value::Num(a - b),
++                            2 => Value::Num(a * b),
++                            3 => Value::Num(a % b),
++                            4 => Value::Bool(a < b),
++                            5 => Value::Bool(a > b),
++                            6 => Value::Bool(a <= b),
++                            _ => Value::Bool(a >= b),
++                        });
++                    }
++                }
++                if let Some(value) = fast {
++                    machine.frames[index].stack.push(value);
++                    ip += 3;
++                    continue;
++                }
++                Op::Load(slot)
++            }
++            Op::StorePop(slot) => {
++                let ok = machine.frames[index]
++                    .bindings
++                    .get(slot as usize)
++                    .map(|b| b.kind != Kind::Const && (index != 0 || b.kind != Kind::Var))
++                    .unwrap_or(false);
++                if ok && !machine.frames[index].stack.is_empty() {
++                    let value = machine.frames[index].stack.pop().unwrap();
++                    let b = &mut machine.frames[index].bindings[slot as usize];
++                    b.value = value;
++                    b.init = true;
++                    b.opaque = false;
++                    b.live = false;
++                    b.dirty = true;
++                    ip += 2;
++                    continue;
++                }
++                Op::Store(slot)
++            }
++            other => other,
++        };
+         match op {
+             Op::Const(slot) => {
+                 let value = const_at(machine, &source, slot)?;
+@@ -660,6 +737,9 @@ fn drive(
+                 pop(machine, index)?;
+                 machine.frames[index].stack.push(value);
+             }
++            Op::LtJf(_) | Op::GtJf(_) | Op::LeJf(_) | Op::GeJf(_) | Op::LoadKBin(..) | Op::StorePop(_) => {
++                return Err(Fail::Unsupported)
++            }
+             Op::Return => {
+                 return Ok(pop(machine, index).unwrap_or(Value::Undef));
+             }
+@@ -668,7 +748,11 @@ fn drive(
+     }
+ }
+ 
++pub static DISPATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++#[unsafe(no_mangle)]
++pub extern "C" fn qg_dbg_dispatched() -> f64 { DISPATCHED.load(std::sync::atomic::Ordering::Relaxed) as f64 }
+ fn charge(budget: &mut Budget, session: u32) -> Result<(), Fail> {
++    DISPATCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     budget.steps = budget.steps.saturating_add(1);
+     if budget.steps > budget.limit {
+         return Err(Fail::Error("instruction budget exceeded".to_string()));
