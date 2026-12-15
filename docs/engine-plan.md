@@ -1067,6 +1067,58 @@ what it had that this did not was ported:
   memory returns when calls finish, unreachable suspended calls are collected, a chain of 20,000 awaits, deep
   recursion ends in an error, repeat runs cost the same).
 
+### Stage 6c: async generators, `for await` and the `Function` constructors
+
+**What runs.** `async function*` declarations and expressions, `async *m() {}` in object literals and classes,
+`yield`, `yield*` and `await` inside them, `for await (… of …)` over async iterables and (through an
+`AsyncFromSyncIterator`) sync ones, `%AsyncIteratorPrototype%`, `%AsyncGeneratorFunction%` and its prototype, and real
+`Function`, `AsyncFunction`, `GeneratorFunction` and `AsyncGeneratorFunction` constructors (`Function` was a no-op).
+
+**How an async generator runs.** It is a stage-6a generator: the frame is saved as plain heap data. `GenState` gains
+an optional `AgData` (the queue of waiting `next`, `throw` and `return` calls, whether the body is executing, whether a
+`return(v)` is waiting for `v`). It stays on the object while the frame is taken out to run, so identity and the
+memory accounting do not change. Each call returns a promise and queues a request (`AGREQ_BYTES`, returned when it is
+served); `ag_drain` serves the queue front to back. The body stops either at an `await` (the ordinary `Yield` op, as in
+an async function) or at a `yield` (`YieldAsync`, which sets `Vm::ag_yield`); the driver tells them apart by that flag.
+An await registers a reaction on the awaited promise and leaves the generator marked executing, so calls that arrive
+meanwhile only queue. A yield fulfills the front request with `{ value, done: false }` and the loop goes on to the
+next request. `yield v` awaits `v` first, `return v` awaits `v`, and a `return` sent to a suspended generator awaits
+the value before it runs the `finally` blocks, as the spec says.
+
+**`for await`.** Compiled to a loop over `[iterator next]` with four ops: `GetAsyncIterator`, `AsyncIterCall`, the
+await, and `AsyncIterStep`. Leaving the loop by `break`, `return` or an outer `continue` calls the iterator's `return`
+and awaits it (`AsyncIterReturn`, `AsyncIterCloseCheck`); leaving by a throw does the same and drops every error
+(`AsyncIterReturnQuiet`). An error from `next` or from the result does not close the iterator.
+
+**`yield*`.** The spec's loop, compiled with `[iterator next received mode]` on the stack and four small ops
+(`AsyncYsCall`, `AsyncYsStep`, `AsyncYsUnwrap`, `AsyncYsFinish`): each step is awaited, a `return` sent to the
+generator is awaited before it is passed on, a missing `throw` closes the delegate and throws a TypeError, and a
+missing `return` returns the awaited value.
+
+**`Function` and friends.** The source text is built as the spec does and must parse as exactly one function expression,
+so a parameter or body cannot close the function early and append code. It runs as a global script and is charged as
+source and compiled code. Held back from stage 6b until now because `wellKnownIntrinsicObjects.js` builds
+`async function* () {}` through `Function`. Not built: the `newTarget` prototype lookup for subclasses of these
+constructors.
+
+**Where it follows the specification and QuickJS does not** (pinned in `tests/async_gen.rs`, not in the differential
+corpus): `return(v)` on a finished generator drains the requests queued behind it once `v` has settled (QuickJS never
+settles them); an error thrown by `next` in `for await` does not close the iterator (QuickJS calls `return`); the text
+of a dynamic function cannot close the function early (QuickJS accepts it); and `async await => 1` is a SyntaxError (its
+parameter is a `BindingIdentifier[+Await]`; QuickJS accepts it; pinned in `tests/syntax.rs`).
+
+**Verification.** `corpus/async-gen.js` has 53 cases and `corpus/function-ctor.js` 14, all agreeing with QuickJS and run
+natively and on wasm32 by the determinism check. `tests/async_gen.rs` has 10 tests: a loop that never ends runs out of
+fuel, requests that pile up run out of memory, memory returns when requests are served, unreachable suspended
+generators with waiting requests are collected, 10,000 yields through `for await`, nested delegation, and repeatable
+cost. test262: `language/statements/async-generator` 98%, `expressions/async-generator` 98%, `statements/for-await-of`
+99.9%, `built-ins/AsyncGeneratorPrototype`, `AsyncFromSyncIteratorPrototype`, `AsyncGeneratorFunction`, `AsyncFunction`
+and `GeneratorFunction` 100%.
+
+**Not built / left.** Private names (the class-element fixtures are mostly waiting on them), a `yield` inside an array
+destructuring pattern does not close the pattern's iterator when the generator is told to return (the same failure
+exists for sync generators), `Array.fromAsync`, and top-level `await`.
+
 ### Stage 6a: `Promise`, the job queue and `AggregateError`
 
 `Class::Promise` holds the state, the result and the reactions waiting on it. The functions a promise hands out (the

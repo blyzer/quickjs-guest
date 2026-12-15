@@ -12,7 +12,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
-use crate::value::{
+use crate::value::{AgData, AgReq, AG_BYTES, AGREQ_BYTES, 
     Class, GenPhase, GenState, Obj, Str, StrRepr, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN,
     OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
@@ -370,19 +370,24 @@ impl Heap {
             panic!("a generator")
         };
         let old = Class::extra_size_of_gen(b);
-        let st = std::mem::replace(&mut **b, GenState::running());
+        let mut st = std::mem::replace(&mut **b, GenState::running());
+        // An async generator's request queue stays on the object while its body runs.
+        b.ag = st.ag.take();
         let new = Class::extra_size_of_gen(b);
         self.budget.release(old - new);
         st
     }
 
     /// Store a generator's state, charging for the payload it now holds.
-    pub fn gen_put(&mut self, h: Handle<Obj>, st: GenState) -> Result<(), Trap> {
-        let old = match &self.obj(h).class {
-            Class::Generator(b) => Class::extra_size_of_gen(b),
+    pub fn gen_put(&mut self, h: Handle<Obj>, mut st: GenState) -> Result<(), Trap> {
+        let (old, kept) = match &self.obj(h).class {
+            Class::Generator(b) => (
+                Class::extra_size_of_gen(b),
+                b.ag.as_ref().map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64),
+            ),
             _ => panic!("a generator"),
         };
-        let new = Class::extra_size_of_gen(&st);
+        let new = Class::extra_size_of_gen(&st) + kept;
         if new > old {
             self.budget.charge(Budget::copy_fuel(st.stack.len() as u64))?;
             self.alloc_charge(new - old)?;
@@ -390,11 +395,56 @@ impl Heap {
         let Class::Generator(b) = &mut self.obj_mut(h).class else {
             panic!("a generator")
         };
+        st.ag = b.ag.take();
         **b = st;
         if new < old {
             self.budget.release(old - new);
         }
         Ok(())
+    }
+
+    /// Mark an object as an async generator and give it its (empty) request queue.
+    pub fn ag_init(&mut self, h: Handle<Obj>) -> Result<(), Trap> {
+        self.alloc_charge(AG_BYTES)?;
+        let Class::Generator(b) = &mut self.obj_mut(h).class else {
+            panic!("a generator")
+        };
+        b.ag = Some(Box::new(AgData {
+            queue: std::collections::VecDeque::new(),
+            executing: false,
+            awaiting_return: false,
+        }));
+        Ok(())
+    }
+
+    pub fn ag(&self, h: Handle<Obj>) -> Option<&AgData> {
+        match &self.obj(h).class {
+            Class::Generator(b) => b.ag.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn ag_mut(&mut self, h: Handle<Obj>) -> Option<&mut AgData> {
+        match &mut self.obj_mut(h).class {
+            Class::Generator(b) => b.ag.as_deref_mut(),
+            _ => None,
+        }
+    }
+
+    /// Queue a request, charging for it.
+    pub fn ag_enqueue(&mut self, h: Handle<Obj>, r: AgReq) -> Result<(), Trap> {
+        self.alloc_charge(AGREQ_BYTES)?;
+        self.ag_mut(h).expect("an async generator").queue.push_back(r);
+        Ok(())
+    }
+
+    /// Take the request at the front, giving its bytes back.
+    pub fn ag_dequeue(&mut self, h: Handle<Obj>) -> Option<AgReq> {
+        let r = self.ag_mut(h)?.queue.pop_front();
+        if r.is_some() {
+            self.budget.release(AGREQ_BYTES);
+        }
+        r
     }
 
     pub fn gen_phase(&self, h: Handle<Obj>) -> Option<GenPhase> {
@@ -937,6 +987,12 @@ impl Heap {
                                         push(&mut work, &g.callee);
                                         g.stack.iter().for_each(|v| push(&mut work, v));
                                         g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
+                                        if let Some(a) = &g.ag {
+                                            for r in &a.queue {
+                                                push(&mut work, &r.value);
+                                                work.push(Edge::Obj(r.promise));
+                                            }
+                                        }
                                     }
                                     Class::Collection(c) => {
                                         if c.weak {

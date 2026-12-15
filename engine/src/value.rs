@@ -265,7 +265,33 @@ pub struct GenState {
     /// Open `try` handlers: handler pc, stack height relative to the saved slice, scope.
     pub handlers: Vec<(u32, u32, Option<Handle<Obj>>)>,
     pub stack: Vec<Value>,
+    /// Present on an async generator: the requests waiting for it (`vm::async_gen`). It stays on
+    /// the object while its frame is taken out to run.
+    pub ag: Option<Box<AgData>>,
 }
+
+/// One `next`, `throw` or `return` call waiting on an async generator.
+#[derive(Clone, Copy)]
+pub struct AgReq {
+    /// 0 next, 1 throw, 2 return.
+    pub mode: u8,
+    pub value: Value,
+    /// The promise the call returned.
+    pub promise: Handle<Obj>,
+}
+
+/// What an async generator keeps besides its frame.
+pub struct AgData {
+    pub queue: std::collections::VecDeque<AgReq>,
+    /// The body is running or waiting on an `await` (the frame is `Suspended` either way).
+    pub executing: bool,
+    /// A `return(v)` on a finished generator is waiting for `v` to settle.
+    pub awaiting_return: bool,
+}
+
+/// Bytes of an async generator's extra part, and of one queued request.
+pub const AG_BYTES: u64 = 48;
+pub const AGREQ_BYTES: u64 = 40;
 
 impl GenState {
     /// The state of a generator whose body is running: its frame is on the interpreter's stacks.
@@ -279,6 +305,7 @@ impl GenState {
             callee: Value::Undefined,
             handlers: Vec::new(),
             stack: Vec::new(),
+            ag: None,
         }
     }
 }
@@ -309,7 +336,10 @@ impl Class {
 
     /// Heap bytes of the payload, in the cost model.
     pub fn extra_size_of_gen(g: &GenState) -> u64 {
-        GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
+        GEN_BYTES
+            + SLOT_BYTES * g.stack.len() as u64
+            + HANDLER_BYTES * g.handlers.len() as u64
+            + g.ag.as_ref().map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64)
     }
 
     pub fn extra_size(&self) -> u64 {
@@ -317,9 +347,7 @@ impl Class {
             Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
-            Class::Generator(g) => {
-                GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
-            }
+            Class::Generator(g) => Class::extra_size_of_gen(g),
             Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::ArrayBuffer(b) => b.data.len() as u64,
             Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,

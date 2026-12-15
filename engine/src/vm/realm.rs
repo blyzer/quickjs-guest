@@ -68,6 +68,10 @@ impl Vm {
         let string_iter_proto = proto(&mut heap, iterator_proto)?;
         let generator_proto = proto(&mut heap, iterator_proto)?;
         let generator_function_proto = proto(&mut heap, function_proto)?;
+        let async_iterator_proto = proto(&mut heap, object_proto)?;
+        let async_generator_proto = proto(&mut heap, async_iterator_proto)?;
+        let async_generator_function_proto = proto(&mut heap, function_proto)?;
+        let async_from_sync_proto = proto(&mut heap, async_iterator_proto)?;
         let map_proto = proto(&mut heap, object_proto)?;
         let date_proto = proto(&mut heap, object_proto)?;
         let array_buffer_proto = proto(&mut heap, object_proto)?;
@@ -120,6 +124,10 @@ impl Vm {
                 array_iter_proto,
                 generator_proto,
                 generator_function_proto,
+                async_iterator_proto,
+                async_generator_proto,
+                async_generator_function_proto,
+                async_from_sync_proto,
                 string_iter_proto,
                 map_proto,
                 date_proto,
@@ -147,7 +155,7 @@ impl Vm {
                 async_function_proto,
                 promise_proto,
                 promise_ctor: Value::Undefined,
-                promise_fns: [Value::Undefined; 16],
+                promise_fns: [Value::Undefined; 24],
             },
             atoms,
             temp_roots: Vec::new(),
@@ -162,6 +170,7 @@ impl Vm {
             gen_stack: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             gen_yielded: None,
+            ag_yield: false,
             gcache: Vec::new(),
             ics: Vec::new(),
             #[cfg(feature = "spike")]
@@ -266,13 +275,14 @@ impl Vm {
         self.install_date()?;
         self.install_promises()?;
         self.install_async()?;
+        self.install_async_gen()?;
         self.install_buffers()?;
         self.install_typed_arrays()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
         let fa = self.heap.intern_permanent("Function")?;
-        let function = self.native("Function", 1, native_noop, true)?;
+        let function = self.native("Function", 1, super::function::function_ctor, true)?;
         self.heap.define(
             function,
             self.atoms.prototype,
@@ -285,6 +295,37 @@ impl Vm {
         self.method(fp, "call", 1, function_call)?;
         self.method(fp, "apply", 2, function_apply)?;
         self.install_function(function)?;
+        // %AsyncFunction%, %GeneratorFunction% and %AsyncGeneratorFunction% are not globals; they
+        // are reached through the prototype of a function of that kind. Each inherits from
+        // `Function`.
+        for (name, f, proto) in [
+            (
+                "AsyncFunction",
+                super::function::async_function_ctor as NativeFn,
+                self.realm.async_function_proto,
+            ),
+            (
+                "GeneratorFunction",
+                super::function::generator_function_ctor,
+                self.realm.generator_function_proto,
+            ),
+            (
+                "AsyncGeneratorFunction",
+                super::function::async_generator_function_ctor,
+                self.realm.async_generator_function_proto,
+            ),
+        ] {
+            let c = self.native(name, 1, f, true)?;
+            self.heap.set_proto(c, Some(function));
+            self.heap
+                .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
+            self.heap.define(
+                proto,
+                self.atoms.constructor,
+                Value::Object(c),
+                PropFlags(PropFlags::CONFIGURABLE),
+            )?;
+        }
 
         // Errors
         let ep = self.realm.error_proto;

@@ -643,7 +643,9 @@ impl Vm {
     /// A closure over `env` for the code at `idx` (a code-table index).
     pub(super) fn make_closure(&mut self, idx: u32, env: Option<Handle<Obj>>) -> R<Value> {
         let code = self.codes[idx as usize].clone();
-        let fproto = if code.is_generator {
+        let fproto = if code.is_generator && code.is_async {
+            self.realm.async_generator_function_proto
+        } else if code.is_generator {
             self.realm.generator_function_proto
         } else if code.is_async {
             self.realm.async_function_proto
@@ -666,7 +668,12 @@ impl Vm {
         if code.is_generator {
             // Each generator function has its own prototype for its generator objects. It has
             // no `constructor`.
-            let proto = self.heap.new_object(Some(self.realm.generator_proto))?;
+            let parent = if code.is_async {
+                self.realm.async_generator_proto
+            } else {
+                self.realm.generator_proto
+            };
+            let proto = self.heap.new_object(Some(parent))?;
             self.heap.define(
                 f,
                 self.atoms.prototype,

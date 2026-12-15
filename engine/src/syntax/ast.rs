@@ -166,6 +166,8 @@ pub enum Stmt {
         left: ForTarget,
         right: Expr,
         body: Box<Stmt>,
+        /// `for await (… of …)`: the iterator is an async one and each step is awaited.
+        is_await: bool,
     },
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),

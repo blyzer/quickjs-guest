@@ -177,7 +177,6 @@ fn what_is_not_built_is_unsupported_not_guessed() {
     for src in [
         "class A { #p = 1 }",
         "class A { static { } }",
-        "class A { async *m() {} }",
         "var o = { m() { return super.x; } }",
         "class A extends Object { constructor() { var f = () => super(); f(); } }",
         "class A { constructor() { var f = () => new.target; f(); } } new A()",
