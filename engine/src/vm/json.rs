@@ -90,7 +90,11 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let v = vm.json_value(&mut p, 0)?;
     p.skip_ws();
     if let Some(c) = p.peek() {
-        return Err(vm.syntax_error(&format!("Unexpected token {} in JSON at position {}", unit_text(c), p.i)));
+        return Err(vm.syntax_error(&format!(
+            "Unexpected token {} in JSON at position {}",
+            unit_text(c),
+            p.i
+        )));
     }
     if !vm.is_callable(reviver) {
         return Ok(v);
@@ -114,7 +118,11 @@ impl Vm {
     fn json_unexpected(&mut self, p: &P) -> super::Ex {
         match p.peek() {
             None => self.syntax_error("Unexpected end of JSON input"),
-            Some(c) => self.syntax_error(&format!("Unexpected token {} in JSON at position {}", unit_text(c), p.i)),
+            Some(c) => self.syntax_error(&format!(
+                "Unexpected token {} in JSON at position {}",
+                unit_text(c),
+                p.i
+            )),
         }
     }
 
@@ -338,7 +346,11 @@ impl Vm {
                     (ks.len() as u64, ks)
                 };
                 for i in 0..len {
-                    let k = if is_array { Key::Index(i as u32) } else { keys[i as usize] };
+                    let k = if is_array {
+                        Key::Index(i as u32)
+                    } else {
+                        keys[i as usize]
+                    };
                     let el = vm.json_internalize(o, k, reviver, depth + 1)?;
                     if matches!(el, Value::Undefined) {
                         vm.delete_property(o, k)?;
@@ -547,9 +559,8 @@ impl Vm {
                 0x0d => q.extend([0x5c, 0x72]),
                 0x09 => q.extend([0x5c, 0x74]),
                 c if c < 0x20 || (0xd800..=0xdfff).contains(&c) => {
-                    let pair = (0xd800..=0xdbff).contains(&c)
-                        && i < units.len()
-                        && (0xdc00..=0xdfff).contains(&units[i]);
+                    let pair =
+                        (0xd800..=0xdbff).contains(&c) && i < units.len() && (0xdc00..=0xdfff).contains(&units[i]);
                     if pair {
                         q.push(c);
                         q.push(units[i]);
@@ -616,7 +627,11 @@ impl Vm {
         self.json_push(st, &[open])?;
         let mut any = false;
         for i in 0..len {
-            let k = if is_array { Key::Index(i as u32) } else { keys[i as usize] };
+            let k = if is_array {
+                Key::Index(i as u32)
+            } else {
+                keys[i as usize]
+            };
             let prep = self.json_prep(st, k, o)?;
             if matches!(prep, Prep::Skip) && !is_array {
                 continue;
