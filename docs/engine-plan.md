@@ -277,6 +277,41 @@ Constraint to remember when the engine becomes the default: a built-in that ends
 Either every such case must be made supported first, or the fallback has to check that
 the run had no effects, as the current hybrid does.
 
+### Stage 3b: `Array`
+
+`Array` (the constructor, `isArray`, `of`, `from`) and every `Array.prototype` method in
+`vm/array.rs`: `at`, `concat`, `copyWithin`, `every`, `fill`, `filter`, `find*`, `flat`,
+`flatMap`, `forEach`, `includes`, `indexOf`, `join`, `lastIndexOf`, `map`, `pop`, `push`,
+`reduce`, `reduceRight`, `reverse`, `shift`, `slice`, `some`, `sort`, `splice`,
+`toLocaleString`, `toReversed`, `toSorted`, `toSpliced`, `toString`, `unshift` and `with`.
+They are written against `Get`/`Set`/`HasProperty`/`DeleteProperty`, as the specification
+is, so they work on any array-like. Every value held across a call back into script is
+rooted, and the stress cases in `corpus/arrays.js` allocate heavily inside callbacks, a sort
+comparator, a `toString` and getters. `sort` is a stable merge sort whose comparator may throw.
+
+The dense-array limit is gone. An array keeps its low indices in a dense vector (plain
+data, holes allowed) and every other index as an ordinary property, so it can hold accessor
+elements, read-only and non-configurable elements, a read-only `length`, and a length up to
+2^32 - 1 that costs nothing until elements exist. Defining attributes in the middle moves
+the elements after it into properties (the invariant: an index below the dense length lives
+in the dense vector, any other in the properties). `length` follows `ArraySetLength`,
+including its two conversions of the value and stopping a cut at a non-configurable element.
+`Object.freeze`, `seal` and `preventExtensions` now work on arrays.
+
+test262: **7,228 pass** (was 5,030); `built-ins/Array` alone went from 0 to 2,022. 8,368
+differential cases agree with QuickJS, 65 of them new.
+
+Not built, because they need other stages: `entries`/`keys`/`values` and `Array.from` over
+iterables (iterators), `Array.fromAsync`. (`Symbol.species` and `Symbol.isConcatSpreadable`
+arrived with Stage 3c.)
+`Array.from` on a string with surrogates is `Unsupported`, because iterating by code point
+needs the iterator protocol. A generic method that must index past 2^32 - 2 is
+`Unsupported`, since keys stop there. A `join` over a cyclic array overflows to a
+`RangeError`, where QuickJS returns an empty string. `flat` follows nesting only 100 deep
+(it recurses natively) and then throws a `RangeError`; QuickJS goes deeper. `push` onto a
+length of 2^32 - 1 is `Unsupported`, where the specification makes a plain property and
+throws a `RangeError`.
+
 **Register bytecode spike (measured, not adopted).** `docs/reg-spike.md`: a register interpreter lowered from
 this bytecode, against the stack machine with the cheap fixes applied. On the benchmark set it is 3% faster
 than the fused stack machine (wasm32), nowhere near the 15% rule, and it does not help the three programs
@@ -284,7 +319,48 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
-**Next:** the standard library, in the order test262 rewards: `Array`, `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
+### Stage 3c: `Symbol`
+
+A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new
+key type, makes the shape and property-lookup machinery work unchanged, and lets the existing
+atom collector free it. Atom entries carry `symbol` and `has_description` flags; a symbol atom
+is never in the string-to-atom map, so no string can ever collide with it, and `key_of_atom`
+never parses a symbol's description as an index (`Symbol('0')` is not `0`). The collector marks
+the atom of every `Value::Symbol` it reaches, so a symbol key or value stays alive exactly as
+long as something holds it, and its id is reused after a sweep like any other atom.
+
+- **`Symbol`** is callable and not constructible (`new Symbol` is a `TypeError`), with
+  `Symbol.for`/`Symbol.keyFor` and the 13 well-known symbols as read-only statics.
+  `Symbol.prototype` has `toString`, `valueOf`, a `description` getter, `@@toPrimitive` and
+  `@@toStringTag`. `Object(sym)` makes a wrapper object with `Symbol.prototype`.
+- **Conversions:** a symbol converts to boolean (true), to object (a wrapper), and to a property
+  key; `+sym`, `sym + ''` and `String`-style conversion throw a `TypeError`, as the spec says.
+  `ToPrimitive` now honours `@@toPrimitive` (hint `default`/`number`/`string`; an object result
+  or a non-callable method is a `TypeError`) before the ordinary `valueOf`/`toString` order.
+- **Where symbols show up:** own keys come out as indices, then strings, then symbols.
+  `Object.getOwnPropertySymbols` is real; `getOwnPropertyNames`, `keys`, `values`, `entries` and
+  `for-in` skip symbols; `assign`, `getOwnPropertyDescriptors`, `defineProperties`, `freeze` and
+  `seal` include them. `JSON` rendering omits them.
+- **Protocols wired in:** `@@toStringTag` in `Object.prototype.toString`; `@@hasInstance` in
+  `instanceof` (with `Function.prototype[@@hasInstance]` doing `OrdinaryHasInstance`, skipped when it
+  is the intrinsic one, so the common path is unchanged); `Array[@@species]` and a real
+  `ArraySpeciesCreate` for every method that makes a result array; `@@isConcatSpreadable` in `concat`.
+- **Registry:** `Symbol.for` makes **permanent** atoms so the registry can never dangle. Its cost is
+  charged to the memory budget, and it is bounded by that budget, not by collection: a script that
+  registers a million distinct keys keeps a million symbols. The lookup is linear in the number of
+  registered symbols (charged as fuel). That is acceptable for the registries real code builds; a hash
+  index is the fix if one ever matters.
+
+test262: **7,455 pass** (was 7,228); `built-ins/Symbol` went from 0 to 69. 8,436 differential cases
+agree with QuickJS, 35 of them new in `corpus/symbols.js`; `tests/symbols.rs` covers collection of
+symbol keys, id reuse, the registry across collections, descriptor and `this` checks, and
+determinism. The benchmark is unchanged (1.73x QuickJS on the last run, bar 2x).
+
+Not built: `@@match`, `@@replace`, `@@search`, `@@split`, `@@iterator` and `@@asyncIterator` exist as symbols but
+nothing reads them yet: they arrive with the regexp engine, strings and iterators. A symbol-keyed
+property on an array element index is not special; a symbol never becomes an index.
+
+**Next:** the standard library, in the order test262 rewards: `String`, `Number`/`Math`/`Boolean`, then
 classes, arrows, destructuring, spread, templates, generators and async, and the
 regexp engine. Each stage keeps the differential corpus and both ratchets green.
 

@@ -6,7 +6,7 @@
 //! instead of being guessed.
 
 use super::props::OwnProp;
-use super::{Ex, Key, Vm, R};
+use super::{Key, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
@@ -145,12 +145,21 @@ impl Vm {
     /// `[[DefineOwnProperty]]`: false when the rules refuse the change.
     pub fn define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         let is_array = matches!(self.heap.class(h), Class::Array { .. });
+        if is_array && key == Key::Atom(self.atoms.length) {
+            return self.array_define_length(h, d);
+        }
         let cur = self.own_prop(h, key)?;
         let Some(cur) = cur else {
             if !self.heap.is_extensible(h) {
                 return Ok(false);
             }
-            return self.create_with(h, key, d, is_array);
+            if let (true, Key::Index(i)) = (is_array, key) {
+                // A new element past a read-only `length` is refused.
+                if i >= self.heap.array_length(h) && self.heap.array_len_ro(h) {
+                    return Ok(false);
+                }
+            }
+            return self.create_with(h, key, d);
         };
 
         // ValidateAndApplyPropertyDescriptor, for a property that exists.
@@ -207,34 +216,6 @@ impl Vm {
                 return Ok(true);
             }
         }
-        if is_array {
-            match key {
-                Key::Index(_) => {
-                    let value = if to_accessor {
-                        return Err(Ex::Unsupported("accessor on an array element"));
-                    } else {
-                        d.value.unwrap_or(cur.value)
-                    };
-                    let writable = d.writable.unwrap_or(cur.flags.writable());
-                    if !(writable && enumerable && configurable) {
-                        return Err(Ex::Unsupported("array element with non-default attributes"));
-                    }
-                    self.define_data(h, key, value, PropFlags::DEFAULT)?;
-                    return Ok(true);
-                }
-                Key::Atom(a) if a == self.atoms.length => {
-                    if d.writable == Some(false) {
-                        return Err(Ex::Unsupported("read-only array length"));
-                    }
-                    if let Some(v) = d.value {
-                        self.set_array_length(h, v)?;
-                    }
-                    return Ok(true);
-                }
-                _ => {}
-            }
-        }
-
         if to_accessor {
             let getter = match d.get {
                 Some(g) => Self::handle_of(g),
@@ -246,9 +227,8 @@ impl Vm {
                 None if kind_change => None,
                 None => cur.setter,
             };
-            let a = self.key_atom(key)?;
             let flags = Self::flags_of(false, enumerable, configurable);
-            self.heap.define_accessor(h, a, getter, setter, flags)?;
+            self.define_accessor_prop(h, key, getter, setter, flags)?;
         } else {
             let value = match d.value {
                 Some(v) => v,
@@ -258,9 +238,7 @@ impl Vm {
             let writable = d
                 .writable
                 .unwrap_or(if kind_change { false } else { cur.flags.writable() });
-            let a = self.key_atom(key)?;
-            self.heap
-                .define(h, a, value, Self::flags_of(writable, enumerable, configurable))?;
+            self.define_data(h, key, value, Self::flags_of(writable, enumerable, configurable))?;
         }
         Ok(true)
     }
@@ -280,27 +258,53 @@ impl Vm {
     }
 
     /// Create a property that does not exist yet; absent fields default to false.
-    fn create_with(&mut self, h: Handle<Obj>, key: Key, d: &Desc, is_array: bool) -> R<bool> {
+    fn create_with(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         let enumerable = d.enumerable.unwrap_or(false);
         let configurable = d.configurable.unwrap_or(false);
         if d.is_accessor() {
-            if is_array && matches!(key, Key::Index(_)) {
-                return Err(Ex::Unsupported("accessor on an array element"));
-            }
-            let a = self.key_atom(key)?;
             let flags = Self::flags_of(false, enumerable, configurable);
             let get = d.get.and_then(Self::handle_of);
             let set = d.set.and_then(Self::handle_of);
-            self.heap.define_accessor(h, a, get, set, flags)?;
+            self.define_accessor_prop(h, key, get, set, flags)?;
         } else {
             let writable = d.writable.unwrap_or(false);
             let flags = Self::flags_of(writable, enumerable, configurable);
-            if is_array && matches!(key, Key::Index(_)) && flags != PropFlags::DEFAULT {
-                return Err(Ex::Unsupported("array element with non-default attributes"));
-            }
             self.define_data(h, key, d.value.unwrap_or(Value::Undefined), flags)?;
         }
         Ok(true)
+    }
+
+    /// `ArraySetLength`, which is how an array's `length` is defined and assigned.
+    pub(super) fn array_define_length(&mut self, h: Handle<Obj>, d: &Desc) -> R<bool> {
+        // The value is converted twice, as the specification says, before anything is checked.
+        let new_len = match d.value {
+            Some(v) => {
+                let n32 = super::ops::to_uint32(self.to_number(v)?);
+                let num = self.to_number(v)?;
+                if n32 as f64 != num {
+                    return Err(self.range_error("Invalid array length"));
+                }
+                Some(n32)
+            }
+            None => None,
+        };
+        if d.configurable == Some(true) || d.enumerable == Some(true) || d.is_accessor() {
+            return Ok(false);
+        }
+        if self.heap.array_len_ro(h) {
+            if d.writable == Some(true) {
+                return Ok(false);
+            }
+            return Ok(new_len.is_none_or(|n| n == self.heap.array_length(h)));
+        }
+        let mut ok = true;
+        if let Some(n) = new_len {
+            ok = self.array_truncate(h, n)?;
+        }
+        if d.writable == Some(false) {
+            self.heap.array_make_len_ro(h);
+        }
+        Ok(ok)
     }
 
     /// `Object.defineProperty` semantics: refused changes are a `TypeError`.

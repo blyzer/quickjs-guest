@@ -22,7 +22,7 @@ impl Vm {
     fn render_value(&mut self, v: Value, stack: &mut Vec<Handle<Obj>>, out: &mut String, in_array: bool) -> R<bool> {
         self.heap.budget.charge(1)?;
         match v {
-            Value::Undefined | Value::Empty => {
+            Value::Undefined | Value::Empty | Value::Symbol(_) => {
                 if in_array {
                     out.push_str("null");
                     return Ok(true);
@@ -59,12 +59,14 @@ impl Vm {
                 stack.push(h);
                 if let Class::Array { .. } = self.heap.class(h) {
                     out.push('[');
-                    for i in 0..self.heap.array_len(h) {
+                    let mut i = 0;
+                    while i < self.heap.array_length(h) {
                         if i > 0 {
                             out.push(',');
                         }
-                        let e = self.heap.array_get(h, i);
+                        let e = self.get_obj(h, Key::Index(i), v)?;
                         self.render_value(e, stack, out, true)?;
+                        i += 1;
                     }
                     out.push(']');
                 } else {

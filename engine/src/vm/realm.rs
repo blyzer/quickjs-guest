@@ -31,11 +31,31 @@ impl Vm {
             enumerable: heap.intern_permanent("enumerable")?,
             configurable: heap.intern_permanent("configurable")?,
         };
+        let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
+            let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
+            heap.atoms.new_symbol(Some(&d), true, &mut heap.budget)
+        };
+        let sym = super::WellKnown {
+            iterator: well_known(&mut heap, "iterator")?,
+            async_iterator: well_known(&mut heap, "asyncIterator")?,
+            has_instance: well_known(&mut heap, "hasInstance")?,
+            is_concat_spreadable: well_known(&mut heap, "isConcatSpreadable")?,
+            match_: well_known(&mut heap, "match")?,
+            match_all: well_known(&mut heap, "matchAll")?,
+            replace: well_known(&mut heap, "replace")?,
+            search: well_known(&mut heap, "search")?,
+            species: well_known(&mut heap, "species")?,
+            split: well_known(&mut heap, "split")?,
+            to_primitive: well_known(&mut heap, "toPrimitive")?,
+            to_string_tag: well_known(&mut heap, "toStringTag")?,
+            unscopables: well_known(&mut heap, "unscopables")?,
+        };
         let object_proto = heap.new_object(None)?;
         let proto = |heap: &mut Heap, parent: Handle<Obj>| heap.new_object(Some(parent));
         let function_proto = heap.new_object_of(Some(object_proto), Class::Native(0))?;
-        let array_proto = heap.new_object_of(Some(object_proto), Class::Array { elems: Vec::new() })?;
+        let array_proto = heap.new_object_of(Some(object_proto), Class::array(Vec::new()))?;
         let string_proto = heap.new_object_of(Some(object_proto), Class::Primitive(Value::Undefined))?;
+        let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
         let error_proto = proto(&mut heap, object_proto)?;
@@ -59,6 +79,9 @@ impl Vm {
             global,
             global_lex,
             realm: Realm {
+                sym,
+                symbol_proto,
+                default_has_instance: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -76,6 +99,7 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
+            symbol_registry: Vec::new(),
             native_depth: 0,
             gcache: Vec::new(),
             #[cfg(feature = "spike")]
@@ -121,7 +145,7 @@ impl Vm {
     }
 
     /// A global constructor wired to its prototype.
-    fn constructor(&mut self, name: &str, len: u32, f: NativeFn, proto: Handle<Obj>) -> R<Handle<Obj>> {
+    pub(super) fn constructor(&mut self, name: &str, len: u32, f: NativeFn, proto: Handle<Obj>) -> R<Handle<Obj>> {
         let c = self.native(name, len, f, true)?;
         self.heap
             .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
@@ -166,6 +190,9 @@ impl Vm {
         self.method(op, "isPrototypeOf", 1, object_is_prototype_of)?;
         self.method(object, "getPrototypeOf", 1, object_get_prototype_of)?;
         self.install_object(object)?;
+
+        self.install_array()?;
+        self.install_symbol()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
@@ -238,24 +265,29 @@ fn object_has_own(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
-    let tag = match this {
-        Value::Undefined => "Undefined",
-        Value::Null => "Null",
-        Value::Bool(_) => "Boolean",
-        Value::Number(_) => "Number",
-        Value::String(_) => "String",
-        Value::Empty => "Undefined",
-        Value::Object(h) => match vm.heap.class(h) {
+    match this {
+        Value::Undefined | Value::Empty => return vm.new_str("[object Undefined]"),
+        Value::Null => return vm.new_str("[object Null]"),
+        _ => {}
+    }
+    let o = vm.to_object(this)?;
+    vm.with_root(Value::Object(o), |vm| {
+        let builtin = match vm.heap.class(o) {
             Class::Array { .. } => "Array",
-            Class::Function { .. } | Class::Native(_) => "Function",
+            Class::Function { .. } | Class::Native(_) | Class::Bound { .. } => "Function",
             Class::Error => "Error",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",
             _ => "Object",
-        },
-    };
-    vm.new_str(&format!("[object {tag}]"))
+        };
+        let tag = vm.get_obj(o, Key::Atom(vm.realm.sym.to_string_tag), Value::Object(o))?;
+        let tag = match tag {
+            Value::String(t) => vm.heap.to_rust_string(t)?,
+            _ => builtin.to_string(),
+        };
+        vm.new_str(&format!("[object {tag}]"))
+    })
 }
 
 fn object_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {

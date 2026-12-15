@@ -1,6 +1,7 @@
 //! Values and the heap cells they point at.
 
 use crate::arena::Handle;
+use crate::atom::Atom;
 use crate::chars::Chars;
 use crate::shape::Shape;
 use std::rc::Rc;
@@ -12,6 +13,8 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     String(Handle<Str>),
+    /// A symbol is an atom no string equals; the value keeps the atom alive.
+    Symbol(Atom),
     Object(Handle<Obj>),
     /// Internal, never visible to a script: an uninitialized binding (the
     /// temporal dead zone) or an array hole.
@@ -50,9 +53,17 @@ impl Str {
 /// the heap, so a snapshot of the heap is a snapshot of the program.
 pub enum Class {
     Ordinary,
-    /// Dense elements; `Value::Empty` marks a hole.
+    /// An array. Indices below `elems.len()` live in `elems` (all plain writable, enumerable,
+    /// configurable data; `Value::Empty` marks a hole). Every other index lives in the
+    /// object's ordinary properties, which is where accessors, read-only elements and far-away
+    /// indices go. `len` is the `length`, never below `elems.len()`.
     Array {
         elems: Vec<Value>,
+        len: u32,
+        /// Some index above `elems` may be stored as an ordinary property.
+        sparse: bool,
+        /// `length` is not writable.
+        len_ro: bool,
     },
     /// A closure: an index into the interpreter's code table, and its captured scope.
     Function {
@@ -91,10 +102,20 @@ pub struct Obj {
 }
 
 impl Class {
+    /// A fresh array holding exactly `elems`.
+    pub fn array(elems: Vec<Value>) -> Class {
+        Class::Array {
+            len: elems.len() as u32,
+            elems,
+            sparse: false,
+            len_ro: false,
+        }
+    }
+
     /// Heap bytes of the payload, in the cost model.
     pub fn extra_size(&self) -> u64 {
         match self {
-            Class::Array { elems } => SLOT_BYTES * elems.len() as u64,
+            Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
             _ => 0,
