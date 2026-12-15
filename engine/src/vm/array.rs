@@ -21,7 +21,7 @@ const MAX_FLATTEN_DEPTH: u32 = 100;
 
 // ---- abstract operations ---------------------------------------------------------
 
-fn to_integer(vm: &mut Vm, v: Value) -> R<f64> {
+pub(super) fn to_integer(vm: &mut Vm, v: Value) -> R<f64> {
     let n = vm.to_number(v)?;
     Ok(if n.is_nan() {
         0.0
@@ -32,7 +32,7 @@ fn to_integer(vm: &mut Vm, v: Value) -> R<f64> {
     })
 }
 
-fn to_length(vm: &mut Vm, v: Value) -> R<f64> {
+pub(super) fn to_length(vm: &mut Vm, v: Value) -> R<f64> {
     let n = to_integer(vm, v)?;
     Ok(n.clamp(0.0, MAX_SAFE))
 }

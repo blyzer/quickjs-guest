@@ -100,6 +100,18 @@ impl Budget {
         Ok(())
     }
 
+    /// Whether `bytes` more would fit, without accounting for them. Used before building a
+    /// large temporary in Rust memory, so a too-large request fails before it allocates.
+    #[inline]
+    pub fn check_fits(&self, bytes: u64) -> Result<(), Trap> {
+        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        if total > self.mem_limit {
+            Err(Trap::OutOfMemory)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Account for `bytes` kept outside the heap for the life of the machine.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
         let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);

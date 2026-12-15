@@ -12,6 +12,7 @@ mod desc;
 mod free;
 mod function;
 mod interp;
+mod string;
 mod symbol;
 #[cfg(feature = "spike")]
 pub use interp::reg;

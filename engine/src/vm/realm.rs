@@ -193,6 +193,7 @@ impl Vm {
 
         self.install_array()?;
         self.install_symbol()?;
+        self.install_string()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
