@@ -15,6 +15,8 @@ cargo build --release --quiet
 ( cd probe && cargo build --release --quiet --target wasm32-unknown-unknown )
 echo "== native and wasm32 agree"
 node tools/determinism.mjs
+echo "== fuel and peak memory of the benchmark programs equal the committed baselines"
+node tools/baseline-check.mjs
 echo "== differential corpus and operator matrix against QuickJS"
 node tools/diff.mjs --matrix
 if [ -n "${TEST262:-}" ]; then

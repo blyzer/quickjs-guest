@@ -670,8 +670,7 @@ impl Vm {
                 }};
             }
             loop {
-                tri!(self.heap.budget.charge(1).map_err(Ex::from));
-                if self.heap.should_collect() {
+                if tri!(self.heap.budget.step().map_err(Ex::from)) && self.heap.should_collect() {
                     self.frames.last_mut().expect("a frame").pc = pc;
                     self.collect();
                 }
