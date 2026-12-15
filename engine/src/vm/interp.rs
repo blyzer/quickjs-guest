@@ -8,9 +8,9 @@ use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
 use crate::chars::Chars;
+use crate::chars::DetSet;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
-use std::collections::HashSet;
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -162,6 +162,7 @@ impl Vm {
                 let t = self.heap.to_rust_string(s).unwrap_or_default();
                 format!("\"{t}\"")
             }
+            Value::Symbol(a) => format!("Symbol({})", self.heap.symbol_description_text(a)),
             Value::Object(_) => "object".into(),
         }
     }
@@ -409,11 +410,14 @@ impl Vm {
         if !matches!(v, Value::Undefined | Value::Null | Value::Empty) {
             let obj = self.to_object(v)?;
             elems[1] = Value::Object(obj);
-            let mut seen: HashSet<Atom> = HashSet::new();
+            let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
             while let Some(o) = cur {
                 for (k, enumerable) in self.own_keys(o)? {
                     let a = self.key_atom(k)?;
+                    if self.heap.atoms.is_symbol(a) {
+                        continue;
+                    }
                     if seen.insert(a) && enumerable {
                         let c = self.heap.atom_chars(a).clone();
                         elems.push(Value::String(self.heap.new_str(c)?));

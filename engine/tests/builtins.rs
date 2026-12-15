@@ -377,9 +377,11 @@ fn source_text_and_code_count_against_the_memory_limit() {
 
 #[test]
 fn a_huge_array_length_costs_nothing_until_elements_exist() {
-    // A length of 2^32 - 1 must not materialize four billion holes: it fits in a few KiB.
+    // A length of 2^32 - 1 must not materialize four billion holes: past the realm's own
+    // footprint (which grows with every built-in), a few KiB are enough.
+    let base = Vm::run("0", Limits::default()).mem_peak;
     let limits = Limits {
-        memory: 64 * 1024,
+        memory: base + 16 * 1024,
         ..Limits::default()
     };
     let out = Vm::run(

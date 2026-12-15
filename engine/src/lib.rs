@@ -14,6 +14,7 @@ pub mod chars;
 pub mod heap;
 pub mod lang;
 pub mod num;
+pub mod numfmt;
 pub mod selftest;
 pub mod shape;
 pub mod syntax;

@@ -70,13 +70,21 @@ impl Vm {
         self.temp_atoms.truncate(mark);
     }
 
-    /// Own keys as property keys, optionally only the enumerable ones.
-    fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool) -> R<Vec<Key>> {
+    /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
+    fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
         let all = self.own_keys(h)?;
         Ok(all
             .into_iter()
             .filter(|(_, e)| *e || !only_enumerable)
             .map(|(k, _)| k)
+            .filter(|k| {
+                let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(*a));
+                match kind {
+                    KeyKind::All => true,
+                    KeyKind::Strings => !sym,
+                    KeyKind::Symbols => sym,
+                }
+            })
             .collect())
     }
 
@@ -103,7 +111,7 @@ impl Vm {
     fn define_all(&mut self, o: Handle<Obj>, props: Value) -> R<()> {
         let p = self.to_object(props)?;
         self.with_root(Value::Object(p), |vm| {
-            let keys = vm.own_key_list(p, false)?;
+            let keys = vm.own_key_list(p, false, KeyKind::All)?;
             let keep = vm.temp_roots.len();
             let atoms = vm.root_keys(&keys);
             let mut descs: Vec<(Key, Desc)> = Vec::new();
@@ -134,7 +142,7 @@ impl Vm {
     /// `SetIntegrityLevel`: `frozen` also makes data properties read-only.
     fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
         self.heap.set_extensible(o, false);
-        for k in self.own_key_list(o, false)? {
+        for k in self.own_key_list(o, false, KeyKind::All)? {
             let Some(cur) = self.own_prop(o, k)? else { continue };
             let mut d = Desc {
                 configurable: Some(false),
@@ -153,7 +161,7 @@ impl Vm {
         if self.heap.is_extensible(o) {
             return Ok(false);
         }
-        for k in self.own_key_list(o, false)? {
+        for k in self.own_key_list(o, false, KeyKind::All)? {
             let Some(cur) = self.own_prop(o, k)? else { continue };
             if cur.flags.configurable() {
                 return Ok(false);
@@ -191,16 +199,24 @@ impl Vm {
 
 // ---- reading ----------------------------------------------------------------------
 
+/// Which own keys a built-in wants.
+#[derive(Clone, Copy)]
+enum KeyKind {
+    All,
+    Strings,
+    Symbols,
+}
+
 fn get_own_property_names(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let keys = vm.own_key_list(o, false)?;
+    let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     vm.keys_array(&keys)
 }
 
 fn get_own_property_symbols(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    vm.to_object(vm.arg(args, 0))?;
-    // There are no symbols yet, so no object has a symbol-keyed property.
-    Ok(Value::Object(vm.new_array(Vec::new())?))
+    let o = vm.to_object(vm.arg(args, 0))?;
+    let keys = vm.own_key_list(o, false, KeyKind::Symbols)?;
+    vm.keys_array(&keys)
 }
 
 fn get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -216,7 +232,7 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
     let o = vm.to_object(vm.arg(args, 0))?;
     let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(result), |vm| {
-        for k in vm.own_key_list(o, false)? {
+        for k in vm.own_key_list(o, false, KeyKind::All)? {
             if let Some(p) = vm.own_prop(o, k)? {
                 let d = vm.descriptor_object(&p)?;
                 vm.define_data(result, k, d, PropFlags::DEFAULT)?;
@@ -228,7 +244,7 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
 
 fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let ks = vm.own_key_list(o, true)?;
+    let ks = vm.own_key_list(o, true, KeyKind::Strings)?;
     vm.keys_array(&ks)
 }
 
@@ -236,7 +252,7 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
     let out = vm.new_array(Vec::new())?;
-    let keys = vm.own_key_list(o, false)?;
+    let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     let atoms = vm.root_keys(&keys);
     let r = vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
@@ -343,7 +359,7 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             continue;
         }
         let from = vm.to_object(src)?;
-        let keys = vm.own_key_list(from, false)?;
+        let keys = vm.own_key_list(from, false, KeyKind::All)?;
         let atoms = vm.root_keys(&keys);
         let r: R<()> = (|| {
             for k in keys {

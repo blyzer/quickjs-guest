@@ -12,6 +12,10 @@ mod desc;
 mod free;
 mod function;
 mod interp;
+mod math;
+mod number;
+mod string;
+mod symbol;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;
@@ -89,7 +93,29 @@ pub struct Atoms {
     pub configurable: Atom,
 }
 
+/// The well-known symbols, created with the realm and never collected.
+#[derive(Clone, Copy)]
+pub struct WellKnown {
+    pub iterator: Atom,
+    pub async_iterator: Atom,
+    pub has_instance: Atom,
+    pub is_concat_spreadable: Atom,
+    pub match_: Atom,
+    pub match_all: Atom,
+    pub replace: Atom,
+    pub search: Atom,
+    pub species: Atom,
+    pub split: Atom,
+    pub to_primitive: Atom,
+    pub to_string_tag: Atom,
+    pub unscopables: Atom,
+}
+
 pub struct Realm {
+    pub sym: WellKnown,
+    pub symbol_proto: Handle<Obj>,
+    /// The intrinsic `Function.prototype[@@hasInstance]`, which `instanceof` skips calling.
+    pub default_has_instance: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -145,6 +171,10 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
+    pub(crate) symbol_registry: Vec<Atom>,
+    /// `Math.random`'s state: part of the machine, so a run is reproducible.
+    pub(crate) rng: [u64; 2],
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
@@ -158,9 +188,9 @@ pub struct Vm {
     pub dispatched: u64,
     /// Dispatch counts per instruction kind, for `vmrun --hist` (`spike_count` builds).
     #[cfg(feature = "spike_count")]
-    pub(crate) hist: std::collections::HashMap<std::mem::Discriminant<code::Op>, (String, u64)>,
+    pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
-    pub(crate) rhist: std::collections::HashMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
@@ -183,6 +213,12 @@ impl GlobalSlot {
         writable: false,
     };
 }
+
+/// What compiled code and source text cost in the memory model. Constants on purpose (see
+/// `exec_module`); a test checks they are not under-estimates on the host.
+pub const CODE_OP_BYTES: u64 = 16;
+pub const CODE_BASE_BYTES: u64 = 160;
+pub const SOURCE_CHAR_BYTES: u64 = 4;
 
 /// Script call depth, and native (re-entrant) depth.
 pub const MAX_FRAMES: usize = 1000;
@@ -256,17 +292,17 @@ impl Vm {
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
         // Source text and compiled code live as long as the machine; count them.
+        // Fixed per-item costs, not `size_of`: struct sizes differ between wasm32 and x86-64,
+        // and the cost model must be identical on every target.
         let code_bytes: u64 = module
             .codes
             .iter()
             .map(|c| {
-                (c.ops.len() * std::mem::size_of::<code::Op>()
-                    + c.strs.iter().map(|s| s.byte_size() as usize).sum::<usize>()
-                    + std::mem::size_of::<code::Code>()) as u64
+                c.ops.len() as u64 * CODE_OP_BYTES + c.strs.iter().map(|s| s.byte_size()).sum::<u64>() + CODE_BASE_BYTES
             })
             .sum();
         let source_chars: Vec<char> = source.chars().collect();
-        let source_bytes = (source_chars.len() * std::mem::size_of::<char>()) as u64;
+        let source_bytes = source_chars.len() as u64 * SOURCE_CHAR_BYTES;
         self.heap.budget.reserve_external(code_bytes + source_bytes)?;
         self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
@@ -358,4 +394,16 @@ impl Vm {
 /// Run `source` on a fresh machine: the one entry point the harnesses use.
 pub fn run(source: &str, limits: Limits) -> Report {
     Vm::run(source, limits)
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn the_cost_constants_are_not_under_estimates() {
+        assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
+        assert!(std::mem::size_of::<code::Code>() as u64 <= CODE_BASE_BYTES);
+        assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);
+    }
 }

@@ -1,6 +1,7 @@
 //! Values and the heap cells they point at.
 
 use crate::arena::Handle;
+use crate::atom::Atom;
 use crate::chars::Chars;
 use crate::shape::Shape;
 use std::rc::Rc;
@@ -12,6 +13,8 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     String(Handle<Str>),
+    /// A symbol is an atom no string equals; the value keeps the atom alive.
+    Symbol(Atom),
     Object(Handle<Obj>),
     /// Internal, never visible to a script: an uninitialized binding (the
     /// temporal dead zone) or an array hole.

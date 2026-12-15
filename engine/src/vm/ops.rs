@@ -38,7 +38,8 @@ pub fn js_pow(base: f64, exp: f64) -> f64 {
     if (base == 1.0 || base == -1.0) && exp.is_infinite() {
         return f64::NAN;
     }
-    base.powf(exp)
+    // libm, not `powf`: the platform's pow differs in the last bit between targets.
+    libm::pow(base, exp)
 }
 
 impl Vm {
@@ -56,7 +57,7 @@ impl Vm {
             Value::Bool(b) => b,
             Value::Number(n) => !(n == 0.0 || n.is_nan()),
             Value::String(s) => self.heap.str_len(s) > 0,
-            Value::Object(_) => true,
+            Value::Symbol(_) | Value::Object(_) => true,
         }
     }
 
@@ -67,6 +68,7 @@ impl Vm {
             Value::Bool(_) => "boolean",
             Value::Number(_) => "number",
             Value::String(_) => "string",
+            Value::Symbol(_) => "symbol",
             Value::Object(_) => {
                 if self.is_callable(v) {
                     "function"
@@ -79,6 +81,24 @@ impl Vm {
 
     pub fn to_primitive(&mut self, v: Value, hint: Hint) -> R<Value> {
         let Value::Object(h) = v else { return Ok(v) };
+        // An object may name its own conversion, `@@toPrimitive`.
+        let exotic = self.get_obj(h, Key::Atom(self.realm.sym.to_primitive), v)?;
+        if !matches!(exotic, Value::Undefined | Value::Null) {
+            if !self.is_callable(exotic) {
+                return Err(self.type_error("Symbol.toPrimitive is not a function"));
+            }
+            let name = match hint {
+                Hint::Default => "default",
+                Hint::Number => "number",
+                Hint::String => "string",
+            };
+            let hint_value = self.new_str(name)?;
+            let r = self.call_value(exotic, v, &[hint_value])?;
+            if matches!(r, Value::Object(_)) {
+                return Err(self.type_error("Cannot convert object to primitive value"));
+            }
+            return Ok(r);
+        }
         // A Date asks for a string by default; nothing else here is a Date yet.
         let order = if hint == Hint::String {
             [self.atoms.to_string, self.atoms.value_of]
@@ -108,6 +128,7 @@ impl Vm {
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 string_to_number(&c.to_units())
             }
+            Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a number")),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::Number)?;
                 self.to_number(p)?
@@ -122,6 +143,7 @@ impl Vm {
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
             Value::Number(n) => self.heap.new_str_from(&number_to_string(n))?,
+            Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
                 self.to_string(p)?
@@ -144,6 +166,9 @@ impl Vm {
             Value::String(_) => Ok(self
                 .heap
                 .new_object_of(Some(self.realm.string_proto), Class::Primitive(v))?),
+            Value::Symbol(_) => Ok(self
+                .heap
+                .new_object_of(Some(self.realm.symbol_proto), Class::Primitive(v))?),
         }
     }
 
@@ -154,6 +179,7 @@ impl Vm {
                 let a = self.heap.atom_of_str(s)?;
                 Ok(self.key_of_atom(a))
             }
+            Value::Symbol(a) => Ok(Key::Atom(a)),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
                 self.to_key(p)
@@ -168,6 +194,9 @@ impl Vm {
 
     /// An atom is an array index when its text is a canonical one.
     pub fn key_of_atom(&self, a: crate::atom::Atom) -> Key {
+        if self.heap.atoms.is_symbol(a) {
+            return Key::Atom(a);
+        }
         let c = self.heap.atom_chars(a);
         // Almost every name starts with a non-digit: answer without copying it.
         if c.is_empty() || !(b'0' as u16..=b'9' as u16).contains(&c.unit(0)) || c.len() > 10 {
@@ -185,6 +214,7 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
             (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
+            (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             _ => false,
         })
@@ -258,8 +288,29 @@ impl Vm {
         let Value::Object(c) = ctor else {
             return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
         };
+        // `ctor[@@hasInstance]` decides, and the default one is the ordinary algorithm.
+        let method = self.get_obj(c, Key::Atom(self.realm.sym.has_instance), ctor)?;
+        if !matches!(method, Value::Undefined | Value::Null) {
+            if !self.is_callable(method) {
+                return Err(self.type_error("Symbol.hasInstance is not a function"));
+            }
+            let default = self.realm.default_has_instance;
+            if !self.strict_equals(method, default)? {
+                let r = self.call_value(method, ctor, &[v])?;
+                return Ok(self.to_boolean(r));
+            }
+        }
         if !self.is_callable(ctor) {
             return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
+        }
+        self.ordinary_has_instance(ctor, v)
+    }
+
+    /// `OrdinaryHasInstance(ctor, v)`.
+    pub fn ordinary_has_instance(&mut self, ctor: Value, v: Value) -> R<bool> {
+        let Value::Object(c) = ctor else { return Ok(false) };
+        if !self.is_callable(ctor) {
+            return Ok(false);
         }
         // A bound function answers for its target.
         let (mut c, mut ctor) = (c, ctor);

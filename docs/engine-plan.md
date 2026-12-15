@@ -302,8 +302,8 @@ test262: **7,228 pass** (was 5,030); `built-ins/Array` alone went from 0 to 2,02
 differential cases agree with QuickJS, 65 of them new.
 
 Not built, because they need other stages: `entries`/`keys`/`values` and `Array.from` over
-iterables (iterators), `Symbol.species` and `Symbol.isConcatSpreadable` (symbols; until then
-a species lookup always finds nothing, so results are plain arrays), `Array.fromAsync`.
+iterables (iterators), `Array.fromAsync`. (`Symbol.species` and `Symbol.isConcatSpreadable`
+arrived with Stage 3c.)
 `Array.from` on a string with surrogates is `Unsupported`, because iterating by code point
 needs the iterator protocol. A generic method that must index past 2^32 - 2 is
 `Unsupported`, since keys stop there. A `join` over a cyclic array overflows to a
@@ -319,9 +319,138 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
-**Next:** the standard library, in the order test262 rewards: `String`, `Number`/`Math`/`Boolean`, `Symbol`, then
-classes, arrows, destructuring, spread, templates, generators and async, and the
-regexp engine. Each stage keeps the differential corpus and both ratchets green.
+### Stage 3c: `Symbol`
+
+A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new
+key type, makes the shape and property-lookup machinery work unchanged, and lets the existing
+atom collector free it. Atom entries carry `symbol` and `has_description` flags; a symbol atom
+is never in the string-to-atom map, so no string can ever collide with it, and `key_of_atom`
+never parses a symbol's description as an index (`Symbol('0')` is not `0`). The collector marks
+the atom of every `Value::Symbol` it reaches, so a symbol key or value stays alive exactly as
+long as something holds it, and its id is reused after a sweep like any other atom.
+
+- **`Symbol`** is callable and not constructible (`new Symbol` is a `TypeError`), with
+  `Symbol.for`/`Symbol.keyFor` and the 13 well-known symbols as read-only statics.
+  `Symbol.prototype` has `toString`, `valueOf`, a `description` getter, `@@toPrimitive` and
+  `@@toStringTag`. `Object(sym)` makes a wrapper object with `Symbol.prototype`.
+- **Conversions:** a symbol converts to boolean (true), to object (a wrapper), and to a property
+  key; `+sym`, `sym + ''` and `String`-style conversion throw a `TypeError`, as the spec says.
+  `ToPrimitive` now honours `@@toPrimitive` (hint `default`/`number`/`string`; an object result
+  or a non-callable method is a `TypeError`) before the ordinary `valueOf`/`toString` order.
+- **Where symbols show up:** own keys come out as indices, then strings, then symbols.
+  `Object.getOwnPropertySymbols` is real; `getOwnPropertyNames`, `keys`, `values`, `entries` and
+  `for-in` skip symbols; `assign`, `getOwnPropertyDescriptors`, `defineProperties`, `freeze` and
+  `seal` include them. `JSON` rendering omits them.
+- **Protocols wired in:** `@@toStringTag` in `Object.prototype.toString`; `@@hasInstance` in
+  `instanceof` (with `Function.prototype[@@hasInstance]` doing `OrdinaryHasInstance`, skipped when it
+  is the intrinsic one, so the common path is unchanged); `Array[@@species]` and a real
+  `ArraySpeciesCreate` for every method that makes a result array; `@@isConcatSpreadable` in `concat`.
+- **Registry:** `Symbol.for` makes **permanent** atoms so the registry can never dangle. Its cost is
+  charged to the memory budget, and it is bounded by that budget, not by collection: a script that
+  registers a million distinct keys keeps a million symbols. The lookup is linear in the number of
+  registered symbols (charged as fuel). That is acceptable for the registries real code builds; a hash
+  index is the fix if one ever matters.
+
+test262: **7,455 pass** (was 7,228); `built-ins/Symbol` went from 0 to 69. 8,436 differential cases
+agree with QuickJS, 35 of them new in `corpus/symbols.js`; `tests/symbols.rs` covers collection of
+symbol keys, id reuse, the registry across collections, descriptor and `this` checks, and
+determinism. The benchmark is unchanged (1.73x QuickJS on the last run, bar 2x).
+
+Not built: `@@match`, `@@replace`, `@@search`, `@@split`, `@@iterator` and `@@asyncIterator` exist as symbols but
+nothing reads them yet: they arrive with the regexp engine, strings and iterators. A symbol-keyed
+property on an array element index is not special; a symbol never becomes an index.
+
+### Stage 3d: `String`
+
+`src/vm/string.rs`: the `String` constructor (`String(sym)` is allowed, `new String` makes a wrapper with
+an exotic own `length` and index properties), `fromCharCode`/`fromCodePoint`/`raw`, and the prototype:
+`at`, `charAt`, `charCodeAt`, `codePointAt`, `concat`, `endsWith`, `includes`, `indexOf`,
+`lastIndexOf`, `isWellFormed`, `toWellFormed`, `padStart`/`padEnd`, `repeat`, `slice`, `startsWith`,
+`substring`, `substr`, `toString`, `valueOf`, `trim*`, `toLowerCase`/`toUpperCase` (Latin-1 and the
+BMP simple mappings), and the legacy HTML methods.
+
+- **Pattern methods** (`replace`, `replaceAll`, `split`, `match`, `matchAll`, `search`) look up the
+  protocol symbol method **only when the argument is an object**, as the current spec says. The string
+  forms of `replace`, `replaceAll` and `split` are real. The string fallbacks of `match`, `matchAll`
+  and `search` build a RegExp, so they are `Unsupported("regular expression")` until the regexp engine exists.
+- **`localeCompare` and `normalize`** are ASCII-only; any other input is `Unsupported`, not a guess.
+- **Cost:** `repeat`, `padStart`/`padEnd` and any result past the string cap end the run with
+  `Trap::StringTooLong`, and the memory use is checked before the buffer is built.
+
+test262: 8,449 pass after this stage (+994), 0 regressions; `corpus/strings.js` has 52 differential
+cases, all agreeing with QuickJS, and `tests/strings.rs` has 8 tests.
+
+### Stage 3e: `Number`, `Boolean`, the global parse functions
+
+`src/vm/number.rs` and `src/numfmt.rs`. `Number` (constructor, the constants, `isFinite`, `isInteger`,
+`isNaN`, `isSafeInteger`, `parseFloat`, `parseInt`) and `Number.prototype` (`toString(radix)`,
+`toFixed`, `toExponential`, `toPrecision`, `toLocaleString`, `valueOf`); `Boolean` and its prototype; and
+the globals `parseFloat`, `parseInt`, `isNaN`, `isFinite` (`Number.parseFloat === parseFloat`, as in the
+spec). `Number.prototype` and `Boolean.prototype` are primitive wrappers, as specified.
+
+`numfmt.rs` holds a small arbitrary-precision integer (`Big`) so `toFixed`, `toExponential`,
+`toPrecision` and radix output are **exact** rather than rounded through a double. `toString(radix)`
+prints the integer part exactly and the fraction with the shortest digits that round-trip.
+
+- **Deliberate difference:** `(2**53).toString(3)` is exact here; QuickJS is off in the last digits
+  (checked with Python integers). The case is not in the differential corpus.
+
+### Stage 3f: `Math`, and determinism of floating-point
+
+`src/vm/math.rs`: the constants and every function, including `hypot` (scaled to avoid overflow),
+`fround`, `imul`, `clz32`, `max`/`min` (with the `-0` and NaN rules) and `random`.
+
+- **Why the `libm` dependency.** `f64::sin`, `exp`, `powf` and friends call the platform libm, so native
+  and wasm32 can differ in the last bit, which breaks the plan's "identical results on any platform"
+  rule. The engine now depends on the pure-Rust `libm` crate (the only dependency) for the transcendental
+  functions and for `**`, so both targets run the same code. Results agree with QuickJS to the printed
+  precision in the differential corpus (`corpus/math.js`, 20 cases).
+- **`Math.random` is deterministic.** It is xorshift128+ seeded from a fixed default, state held in the
+  VM, reseedable with `Vm::seed_random`. Two runs of the same program give the same numbers, which is the
+  point; a host that wants entropy seeds it.
+
+**A determinism check that did not check enough, and what it found.** The earlier "native and wasm32
+agree" claim ran only the M0 evaluator, because `jsr` and `determinism.mjs` still drove `lang::run`, not
+the VM. Running the VM natively against the wasm probe over 358 corpus programs showed peak memory
+differing by about 40 bytes on **every** program: `exec_module` charged memory with
+`std::mem::size_of::<Op>()` and `size_of::<Code>()`, which depend on the target. That came in with the
+Object stage (PR #12). It is fixed with fixed per-item constants (`CODE_OP_BYTES`, `CODE_BASE_BYTES`,
+`SOURCE_CHAR_BYTES`) and a unit test in `cost_tests`. `jsr` now runs the VM, and `tools/determinism.mjs`
+compares status, text, fuel, peak memory and collection count for every case of the corpus files
+(358 programs; they all agree). Also found by the broader run: `Array.from` produced a `Number` wrapper
+for `Array.from.call(Object, [])` once `Number.prototype.constructor` existed; `array_from` now treats
+arrays and strings as iterables, constructs `C` with no arguments and reads to the live length.
+
+**wasm64.** The same check runs against a `wasm64-unknown-unknown` build of the probe
+(`node tools/determinism.mjs --wasm64`): all 361 corpus programs and the four self-test fingerprints
+agree with native, on result, fuel, peak memory and collection count. Notes:
+
+- wasm64 is a tier-3 Rust target, so the probe builds with `cargo +nightly build --release --target
+  wasm64-unknown-unknown -Zbuild-std=std,panic_abort`.
+- Node 22's V8 rejects the module (`invalid table elements limits flags`, the 64-bit table form), so the
+  harness runs it in the playwright Chromium (158), which accepts it. Pointers and lengths cross the
+  boundary as BigInt.
+- Native x86-64 already has a 64-bit `usize`, so native-against-wasm32 already covers pointer-width
+  differences; wasm64 adds the check that a 64-bit *wasm* build, with its own allocator and memory
+  model, gives the same numbers. It is its own CI job (`wasm64` in `.github/workflows/engine.yml`): a
+  pinned nightly with `rust-src`, and a pinned playwright with its Chromium. The pins are deliberate, so
+  a new nightly or browser cannot turn the job red by itself; bump them on purpose.
+- **Hash maps.** std's `HashMap` and `HashSet` seed their hasher from the operating system, so their
+  iteration order differs between runs and platforms. The engine's only iteration was order-independent
+  (it copies a set into another set), so nothing was wrong, but it was safe by accident. Every map and
+  set is now `chars::DetMap`/`DetSet` (a fixed FNV hasher), and `engine/clippy.toml` makes clippy reject
+  the `std` types, so a new one fails CI instead of becoming a latent nondeterminism bug.
+- Not measured: wasm64 speed and size.
+
+test262: **10,080 pass** (25.38% of eligible; was 7,455 after Symbol), **0 regressions**, 2,625 newly
+passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 28, `Math` 162, `Number` 268,
+`String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),
+`gc-live-set` (2.17x) and `prop-access` (2.57x) are still over.
+
+**Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
+then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
+`Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the
+differential corpus and both ratchets green.
 
 ## Decision needed
 

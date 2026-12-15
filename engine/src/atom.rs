@@ -6,8 +6,7 @@
 //! the table without bound by inventing keys.
 
 use crate::budget::{Budget, Trap};
-use crate::chars::{Chars, FnvBuild};
-use std::collections::HashMap;
+use crate::chars::{Chars, DetMap};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -26,12 +25,17 @@ struct Entry {
     chars: Rc<Chars>,
     marked: bool,
     permanent: bool,
+    /// A symbol: unique, never in `map`, and `chars` is its description (empty for none).
+    symbol: bool,
+    /// For a symbol: it was given a description (which may be empty).
+    has_description: bool,
 }
 
 pub struct AtomTable {
     entries: Vec<Option<Entry>>,
     free: Vec<u32>,
-    map: HashMap<Rc<Chars>, u32, FnvBuild>,
+    map: DetMap<Rc<Chars>, u32>,
+    symbols: usize,
 }
 
 impl AtomTable {
@@ -39,16 +43,17 @@ impl AtomTable {
         AtomTable {
             entries: Vec::new(),
             free: Vec::new(),
-            map: HashMap::default(),
+            map: DetMap::default(),
+            symbols: 0,
         }
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.symbols
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.len() == 0
     }
 
     pub fn lookup(&self, chars: &Chars) -> Option<Atom> {
@@ -72,16 +77,54 @@ impl AtomTable {
             chars: rc.clone(),
             marked: false,
             permanent,
+            symbol: false,
+            has_description: false,
         };
-        let index = if let Some(i) = self.free.pop() {
+        let index = self.place(entry);
+        self.map.insert(rc, index);
+        Ok(Atom(index))
+    }
+
+    fn place(&mut self, entry: Entry) -> u32 {
+        if let Some(i) = self.free.pop() {
             self.entries[i as usize] = Some(entry);
             i
         } else {
             self.entries.push(Some(entry));
             (self.entries.len() - 1) as u32
-        };
-        self.map.insert(rc, index);
+        }
+    }
+
+    /// A new symbol: an atom no string equals. `description` is `None` for `Symbol()`.
+    pub fn new_symbol(
+        &mut self,
+        description: Option<&Chars>,
+        permanent: bool,
+        budget: &mut Budget,
+    ) -> Result<Atom, Trap> {
+        let chars = description.cloned().unwrap_or_else(Chars::empty);
+        budget.reserve(ATOM_BASE + chars.byte_size())?;
+        let index = self.place(Entry {
+            chars: Rc::new(chars),
+            marked: false,
+            permanent,
+            symbol: true,
+            has_description: description.is_some(),
+        });
+        self.symbols += 1;
         Ok(Atom(index))
+    }
+
+    pub fn is_symbol(&self, a: Atom) -> bool {
+        matches!(self.entries.get(a.0 as usize), Some(Some(e)) if e.symbol)
+    }
+
+    /// A symbol's description, or `None` when it has none (or `a` is not a symbol).
+    pub fn symbol_description(&self, a: Atom) -> Option<&Chars> {
+        match self.entries.get(a.0 as usize) {
+            Some(Some(e)) if e.symbol && e.has_description => Some(&e.chars),
+            _ => None,
+        }
     }
 
     pub fn chars(&self, a: Atom) -> &Chars {
@@ -118,7 +161,11 @@ impl AtomTable {
             if drop_it {
                 if let Some(e) = self.entries[i].take() {
                     bytes += ATOM_BASE + e.chars.byte_size();
-                    self.map.remove(&e.chars);
+                    if e.symbol {
+                        self.symbols -= 1;
+                    } else {
+                        self.map.remove(&e.chars);
+                    }
                 }
                 self.free.push(i as u32);
                 freed += 1;

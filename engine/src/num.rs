@@ -47,7 +47,7 @@ pub fn number_to_string(x: f64) -> String {
     }
 }
 
-fn is_js_space(u: u16) -> bool {
+pub fn is_js_space(u: u16) -> bool {
     matches!(
         u,
         0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x20 | 0xA0 | 0x1680 | 0x2000
