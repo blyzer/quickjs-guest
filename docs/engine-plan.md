@@ -547,7 +547,13 @@ A method is not a constructor, has no `prototype`, and takes no duplicate parame
 - A `var` in a `for` loop body that redeclares the loop's own `let`/`const` is now the early
   error it should be (for `for`, `for-in` and `for-of`).
 
-**Verification.** `corpus/iterators.js` has 114 cases (110 agree, 4 are `Unsupported` for
+**test262:** **11,036 pass** (was 10,519), 0 lost, 517 gained; the parse-only ratchet has 0 regressions
+(2,827 more tests now parse, since arrows, templates, spread and `for-of` are no longer `Unsupported`).
+Speed is 1.82x QuickJS on the micro programs (bar 2x) and 2.20x on the larger workloads.
+The fuel and peak-memory baselines moved by the realm's new objects (155 fuel, about 6.6 KB) and were
+regenerated on purpose.
+
+**Verification.** `corpus/iterators.js` has 115 cases (111 agree, 4 are `Unsupported` for
 `arguments`), including `break`/`continue`/`return`/`throw` through nested loops and `finally`, a
 throwing or non-object `return`, a `next` that throws, GC pressure inside `next`, the body and
 `return`, and the computed-key order of evaluation.
