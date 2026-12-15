@@ -188,9 +188,9 @@ pub struct Vm {
     pub dispatched: u64,
     /// Dispatch counts per instruction kind, for `vmrun --hist` (`spike_count` builds).
     #[cfg(feature = "spike_count")]
-    pub(crate) hist: std::collections::HashMap<std::mem::Discriminant<code::Op>, (String, u64)>,
+    pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
-    pub(crate) rhist: std::collections::HashMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }

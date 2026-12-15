@@ -8,9 +8,9 @@ use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
 use crate::chars::Chars;
+use crate::chars::DetSet;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
-use std::collections::HashSet;
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -410,7 +410,7 @@ impl Vm {
         if !matches!(v, Value::Undefined | Value::Null | Value::Empty) {
             let obj = self.to_object(v)?;
             elems[1] = Value::Object(obj);
-            let mut seen: HashSet<Atom> = HashSet::new();
+            let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
             while let Some(o) = cur {
                 for (k, enumerable) in self.own_keys(o)? {

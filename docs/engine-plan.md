@@ -432,8 +432,14 @@ agree with native, on result, fuel, peak memory and collection count. Notes:
   boundary as BigInt.
 - Native x86-64 already has a 64-bit `usize`, so native-against-wasm32 already covers pointer-width
   differences; wasm64 adds the check that a 64-bit *wasm* build, with its own allocator and memory
-  model, gives the same numbers. It is **not a CI step**: it needs nightly with `rust-src` and a browser,
-  and I did not want that in the default job. Run it by hand before a release.
+  model, gives the same numbers. It is its own CI job (`wasm64` in `.github/workflows/engine.yml`): a
+  pinned nightly with `rust-src`, and a pinned playwright with its Chromium. The pins are deliberate, so
+  a new nightly or browser cannot turn the job red by itself; bump them on purpose.
+- **Hash maps.** std's `HashMap` and `HashSet` seed their hasher from the operating system, so their
+  iteration order differs between runs and platforms. The engine's only iteration was order-independent
+  (it copies a set into another set), so nothing was wrong, but it was safe by accident. Every map and
+  set is now `chars::DetMap`/`DetSet` (a fixed FNV hasher), and `engine/clippy.toml` makes clippy reject
+  the `std` types, so a new one fails CI instead of becoming a latent nondeterminism bug.
 - Not measured: wasm64 speed and size.
 
 test262: **10,080 pass** (25.38% of eligible; was 7,455 after Symbol), **0 regressions**, 2,625 newly

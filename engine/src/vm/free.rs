@@ -3,14 +3,14 @@
 //! outside themselves. A variable that no nested function references stays in a
 //! frame slot; one that does is captured and lives in a heap scope.
 
+use crate::chars::{DetMap, DetSet};
 use crate::syntax::ast::*;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Memo of the free names of each function, keyed by the function node.
 #[derive(Default)]
 pub struct FreeCache {
-    memo: HashMap<*const Function, Rc<HashSet<Name>>>,
+    memo: DetMap<*const Function, Rc<DetSet<Name>>>,
 }
 
 fn push_unique(out: &mut Vec<Name>, n: &Name) {
@@ -90,14 +90,14 @@ pub fn function_decls(stmts: &[Stmt]) -> Vec<Rc<Function>> {
 struct Walker<'a> {
     cache: &'a mut FreeCache,
     /// With `track`, names bound by the scopes being walked; without it, empty.
-    scopes: Vec<HashSet<Name>>,
+    scopes: Vec<DetSet<Name>>,
     track: bool,
-    out: HashSet<Name>,
+    out: DetSet<Name>,
 }
 
 impl FreeCache {
     /// Names `f` references that it does not declare itself.
-    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<HashSet<Name>> {
+    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<DetSet<Name>> {
         let key = Rc::as_ptr(f);
         if let Some(r) = self.memo.get(&key) {
             return r.clone();
@@ -106,9 +106,9 @@ impl FreeCache {
             cache: self,
             scopes: Vec::new(),
             track: true,
-            out: HashSet::new(),
+            out: DetSet::default(),
         };
-        let mut top: HashSet<Name> = HashSet::new();
+        let mut top: DetSet<Name> = DetSet::default();
         top.extend(f.params.iter().cloned());
         let mut vars = Vec::new();
         var_names(&f.body, &mut vars);
@@ -130,12 +130,12 @@ impl FreeCache {
 
     /// The union of the free names of every function inside `stmts` (not
     /// looking inside those functions: their free sets already include theirs).
-    pub fn nested_free(&mut self, stmts: &[Stmt]) -> HashSet<Name> {
+    pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: false,
-            out: HashSet::new(),
+            out: DetSet::default(),
         };
         w.stmts(stmts);
         w.out
@@ -164,7 +164,7 @@ impl Walker<'_> {
 
     fn block(&mut self, stmts: &[Stmt]) {
         if self.track {
-            let mut s: HashSet<Name> = HashSet::new();
+            let mut s: DetSet<Name> = DetSet::default();
             s.extend(lexical_names(stmts).into_iter().map(|(n, _)| n));
             s.extend(function_decls(stmts).iter().filter_map(|g| g.name.clone()));
             self.scopes.push(s);
@@ -218,7 +218,7 @@ impl Walker<'_> {
             } => {
                 let lexical = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
                 if self.track && lexical {
-                    let mut s = HashSet::new();
+                    let mut s = DetSet::default();
                     if let Some(ForInit::Var(_, ds)) = init {
                         s.extend(ds.iter().map(|d| d.name.clone()));
                     }
@@ -245,7 +245,7 @@ impl Walker<'_> {
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
                     if let ForTarget::Var(_, n, _) = left {
-                        self.scopes.push(HashSet::from([n.clone()]));
+                        self.scopes.push(DetSet::from_iter([n.clone()]));
                     }
                 }
                 match left {
@@ -270,7 +270,7 @@ impl Walker<'_> {
                 self.block(block);
                 if let Some(c) = catch {
                     if self.track {
-                        let mut s: HashSet<Name> = HashSet::new();
+                        let mut s: DetSet<Name> = DetSet::default();
                         s.extend(c.param.iter().cloned());
                         self.scopes.push(s);
                     }
@@ -286,7 +286,7 @@ impl Walker<'_> {
             Stmt::Switch(d, cases) => {
                 self.expr(d);
                 if self.track {
-                    let mut s: HashSet<Name> = HashSet::new();
+                    let mut s: DetSet<Name> = DetSet::default();
                     for c in cases {
                         s.extend(lexical_names(&c.body).into_iter().map(|(n, _)| n));
                         s.extend(function_decls(&c.body).iter().filter_map(|g| g.name.clone()));

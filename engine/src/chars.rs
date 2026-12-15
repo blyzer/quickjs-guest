@@ -178,3 +178,12 @@ impl Hasher for Fnv {
 }
 
 pub type FnvBuild = BuildHasherDefault<Fnv>;
+
+/// The only hash map and set the engine uses. `std`'s default `RandomState` seeds every map from the
+/// operating system, so iteration order would differ between runs and platforms; this hasher is fixed, so
+/// even code that did iterate would see the same order everywhere. `clippy.toml` forbids the `std` types
+/// outside this alias, which keeps it that way.
+#[allow(clippy::disallowed_types)]
+pub type DetMap<K, V> = std::collections::HashMap<K, V, FnvBuild>;
+#[allow(clippy::disallowed_types)]
+pub type DetSet<T> = std::collections::HashSet<T, FnvBuild>;
