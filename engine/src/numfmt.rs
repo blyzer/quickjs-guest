@@ -119,9 +119,9 @@ impl Big {
         let n = self.0.len().max(o.0.len());
         self.0.resize(n, 0);
         let mut carry = 0u64;
-        for i in 0..n {
-            let t = self.0[i] as u64 + *o.0.get(i).unwrap_or(&0) as u64 + carry;
-            self.0[i] = t as u32;
+        for (i, limb) in self.0.iter_mut().enumerate() {
+            let t = *limb as u64 + *o.0.get(i).unwrap_or(&0) as u64 + carry;
+            *limb = t as u32;
             carry = t >> 32;
         }
         if carry > 0 {
@@ -132,15 +132,15 @@ impl Big {
     /// `self -= o`; the caller guarantees `self >= o`.
     fn sub(&mut self, o: &Big) {
         let mut borrow = 0i64;
-        for i in 0..self.0.len() {
-            let mut t = self.0[i] as i64 - borrow - *o.0.get(i).unwrap_or(&0) as i64;
+        for (i, limb) in self.0.iter_mut().enumerate() {
+            let mut t = *limb as i64 - borrow - *o.0.get(i).unwrap_or(&0) as i64;
             if t < 0 {
                 t += 1 << 32;
                 borrow = 1;
             } else {
                 borrow = 0;
             }
-            self.0[i] = t as u32;
+            *limb = t as u32;
         }
         self.trim();
     }
