@@ -206,7 +206,7 @@ fn call3(vm: &mut Vm, f: Value, this_arg: Value, a: Value, i: f64, o: Handle<Obj
     vm.call_value(f, this_arg, &[a, Value::Number(i), Value::Object(o)])
 }
 
-fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
+pub(super) fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
     if let (Value::Number(x), Value::Number(y)) = (a, b) {
         if x.is_nan() && y.is_nan() {
             return Ok(true);

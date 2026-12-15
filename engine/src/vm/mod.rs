@@ -8,6 +8,7 @@
 mod array;
 mod binops;
 pub mod code;
+mod collection;
 pub mod compile;
 mod desc;
 mod destruct;
@@ -139,6 +140,10 @@ pub struct Realm {
     /// `%GeneratorFunction.prototype%`, the prototype of generator functions.
     pub generator_function_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
+    pub map_proto: Handle<Obj>,
+    pub set_proto: Handle<Obj>,
+    pub map_iter_proto: Handle<Obj>,
+    pub set_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
@@ -393,6 +398,10 @@ impl Vm {
             r.generator_proto,
             r.generator_function_proto,
             r.string_iter_proto,
+            r.map_proto,
+            r.set_proto,
+            r.map_iter_proto,
+            r.set_iter_proto,
             r.string_proto,
             r.number_proto,
             r.boolean_proto,

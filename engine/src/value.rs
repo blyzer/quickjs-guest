@@ -100,6 +100,68 @@ pub enum Class {
     },
     /// A generator: its saved frame and operand stack while it is suspended.
     Generator(Box<GenState>),
+    /// A `Map` or a `Set` (`vm::collection`).
+    Collection(Box<Coll>),
+    /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
+    /// the first entry it has not yet produced, a position hint valid while the collection's
+    /// `epoch` has not moved, and `keys`/`values`/`entries`.
+    CollIter {
+        target: Value,
+        next_seq: u64,
+        hint: u32,
+        epoch: u32,
+        kind: u8,
+        map: bool,
+    },
+}
+
+/// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
+pub const COLL_ENTRY_BYTES: u64 = 48;
+pub const COLL_SLOT_BYTES: u64 = 4;
+/// An empty slot in a collection's index.
+pub const COLL_EMPTY: u32 = u32::MAX;
+
+/// One entry in insertion order. A deleted entry keeps its place (and its `seq`) with an `Empty`
+/// key until the table is next rebuilt.
+pub struct CollEntry {
+    pub key: Value,
+    pub val: Value,
+    pub hash: u32,
+    /// Strictly increasing along `entries`, so an iterator can find its place again after the
+    /// entries were compacted.
+    pub seq: u64,
+}
+
+/// The state of a `Map` or `Set`: entries in insertion order and an open-addressing index over
+/// them (indices into `entries`). Nothing here depends on addresses or on a random seed.
+pub struct Coll {
+    pub map: bool,
+    /// A `WeakMap` or `WeakSet`: the collector drops an entry once its key is unreachable.
+    pub weak: bool,
+    pub entries: Vec<CollEntry>,
+    pub table: Vec<u32>,
+    pub live: u32,
+    pub next_seq: u64,
+    /// Bumped whenever entries move to other positions (compaction, `clear`).
+    pub epoch: u32,
+}
+
+impl Coll {
+    pub fn new(map: bool) -> Coll {
+        Coll::with(map, false)
+    }
+
+    pub fn with(map: bool, weak: bool) -> Coll {
+        Coll {
+            map,
+            weak,
+            entries: Vec::new(),
+            table: Vec::new(),
+            live: 0,
+            next_seq: 0,
+            epoch: 0,
+        }
+    }
 }
 
 /// Where a generator is in its life.
@@ -182,6 +244,7 @@ impl Class {
             Class::Generator(g) => {
                 GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
             }
+            Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }
     }

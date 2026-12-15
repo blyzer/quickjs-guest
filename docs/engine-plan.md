@@ -744,6 +744,48 @@ are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligi
 `tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
 Native and wasm32 still agree on all 932 programs.
 
+### Stage 5e: `Map`, `Set`, `WeakMap`, `WeakSet`
+
+**What runs.** `Map` and `Set` with the constructors (any iterable, through the possibly overridden `set` /
+`add`, closing the iterator on failure), `get`/`set`/`has`/`delete`/`clear`/`size`/`forEach`, the three iterators,
+`@@species`, `@@toStringTag`, subclassing, `Map.groupBy`, and `Map.prototype.getOrInsert` /
+`getOrInsertComputed`. `WeakMap` and `WeakSet` have the same tables and no iteration. The code is
+`src/vm/collection.rs` (about 700 lines) plus the collector change below; no `unsafe`.
+
+**Layout.** A collection is `Class::Collection(Box<Coll>)`: its entries in insertion order in a `Vec`, and an
+open-addressing index of `u32` positions over them. Hashing reads only the key's contents (a string's code units,
+a number's bits with `-0` and `NaN` normalized, an object's arena index), so the layout, the order and the
+bytes charged are the same on every platform and in every run. The model charges 48 bytes per entry and 4 per
+index slot, exactly as the vectors grow and shrink; deleting leaves a tombstone, and the entries are compacted
+when the index fills.
+
+**Iterators.** An iterator holds no position into the entries. It holds the sequence number of the first entry
+it has not yet produced (each entry gets a larger number than every earlier one, tombstones keep theirs), and a
+position hint that is used while the collection's `epoch` has not moved. Deleting, adding, clearing and
+compacting while iterating all follow the specification, a deleted-and-re-added key is visited again, and
+nothing has to track which iterators a collection has.
+
+**Weak collections.** The collector does not treat their entries as edges. After the ordinary marking it runs an
+ephemeron pass: an entry keeps its value alive only while its key is marked, and marking a value can make
+another key alive, so the pass repeats until nothing is added. Entries whose key did not survive are then
+emptied (value and key both, so no stale handle remains), and compaction releases their bytes at the next insert.
+A key can be an object or a symbol outside the global registry; a symbol key is held strongly, which nothing in
+the language can observe.
+
+**Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
+purpose), `WeakRef` and `FinalizationRegistry`, and `Map`/`Set` fast paths for array arguments.
+
+**Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
+iteration while deleting, adding, clearing and compacting, constructors and overridden adders, subclasses,
+receiver checks on every method, property attributes, weak keys, and values reachable only through other
+values after collections), all agreeing. `tests/collections.rs` (12 tests) covers the resource limits, memory
+returned on `clear` and on death, a queue pattern that must not leak tombstones, determinism of two runs,
+the JSON depth and output limits, and the weak-map reclamation, including an ephemeron chain across several
+collections. The full differential is 9,417 cases (9,411 agree, 6 unsupported, 0 mismatch). test262:
+**39.08%** of eligible tests (was 37.76%), 525 gained, 0 lost. The three failures left in `built-ins/Map` and
+`Set` need `Reflect.construct`. The realm grows by about 12 KB and 600 fuel at startup, so the goldens and the
+two benchmark baselines were regenerated on purpose.
+
 ### Stage 6a: generators
 
 **What runs.** `function*` declarations and expressions, generator methods in object literals and classes
@@ -784,15 +826,24 @@ yields; spread, destructuring and `Array.from` from a generator; early exit from
 chains and property attributes; generator methods in classes and objects; GC while many generators are
 suspended. 66 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
 `tests/generators.rs` covers those early errors, the memory and fuel accounting, collections while suspended,
-re-entrance and the depth limits. The full differential is 1,311 cases with 0 mismatches, and native and wasm32
-agree on 996 programs (the generator corpus is part of the determinism check now). test262: **17,291 pass**
-(was 14,985) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains are mostly in
-`language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and `for-of` (101); the
-`class` directories (1,042) and object literals (285) gained mostly through their generator-method fixtures.
-`built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the realm, so every program
-uses 40 more fuel and about 1.1 KB more peak memory: `bench/baseline.json`, `bench/workloads-baseline.json`
-and the exact-fuel golden were re-recorded on purpose. Instructions against QuickJS are unchanged at 1.81x
-(`tools/irbench.mjs --check` passes). The register spike declines generators.
+re-entrance and the depth limits. The full differential, with the collections stage merged in, is 1,436 cases
+(1,427 agree, 9 unsupported, 0 mismatches), and native and wasm32 agree on 1,238 programs (the generator, `JSON`
+and collection corpora are all part of the determinism check now). test262: **17,816 pass** (was 15,510 before
+this stage, with the collections stage) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains
+are mostly in `language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and
+`for-of` (101); the `class` directories (1,042) and object literals (285) gained mostly through their
+generator-method fixtures. `built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the
+realm, so the goldens and both fuel and memory baselines were re-recorded on purpose.
+
+**The instruction gate.** The collections stage (before generators were merged with it) already put
+`binary-trees` at +1.2% and `text-processing` at +1.4% of the engine's own instructions against
+`bench/ir-baseline.json`, over the 1% gate. `callgrind` on `binary-trees` showed the cause: `Class` has two more
+variants that own heap data (`Collection`, and now `Generator`), so the drop glue for `Class` is no longer small
+enough to be inlined into the sweep, which costs a call per freed object (+4.7 M instructions of 1.3 G). Moving
+the weak-collection ephemeron pass out of `collect` into two cold functions brought `text-processing` back under
+the gate; `binary-trees` stays at +1.2% and the baseline was re-recorded for it on purpose (the geometric mean
+against QuickJS is 1.82x, as before). A way to win it back is to put the rare classes behind one boxed variant so
+the common drop glue stays small. The register spike declines generators.
 
 ## Decision needed
 

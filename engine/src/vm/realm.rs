@@ -64,6 +64,10 @@ impl Vm {
         let string_iter_proto = proto(&mut heap, iterator_proto)?;
         let generator_proto = proto(&mut heap, iterator_proto)?;
         let generator_function_proto = proto(&mut heap, function_proto)?;
+        let map_proto = proto(&mut heap, object_proto)?;
+        let set_proto = proto(&mut heap, object_proto)?;
+        let map_iter_proto = proto(&mut heap, iterator_proto)?;
+        let set_iter_proto = proto(&mut heap, iterator_proto)?;
         let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
@@ -99,6 +103,10 @@ impl Vm {
                 generator_proto,
                 generator_function_proto,
                 string_iter_proto,
+                map_proto,
+                set_proto,
+                map_iter_proto,
+                set_iter_proto,
                 string_proto,
                 number_proto,
                 boolean_proto,
@@ -219,6 +227,7 @@ impl Vm {
         self.install_number()?;
         self.install_math()?;
         self.install_json()?;
+        self.install_collections()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
