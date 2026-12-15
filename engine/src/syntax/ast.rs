@@ -182,6 +182,8 @@ pub enum Stmt {
     Block(Vec<Stmt>),
     With(Expr, Box<Stmt>),
     Debugger,
+    /// `class A { ... }`: a lexical declaration of its name.
+    Class(Rc<Class>),
 }
 
 #[derive(Debug)]
@@ -326,4 +328,53 @@ pub enum Expr {
     Seq(Vec<Expr>),
     /// `[a, b] = value` and `({a} = value)`: its value is the right side.
     AssignPattern(Box<Pattern>, Box<Expr>),
+    Class(Rc<Class>),
+    /// `super(...args)` in a derived class constructor.
+    SuperCall(Vec<Expr>),
+    /// The constructor a default derived class constructor passes its own arguments to: the
+    /// array in the hidden rest parameter is spread without touching the iterator protocol.
+    SuperForward(Box<Expr>),
+    /// `super.name`
+    SuperMember(Name),
+    /// `super[expr]`
+    SuperIndex(Box<Expr>),
+    /// `new.target`
+    NewTarget,
+    /// Define an own data property of `this`: a class field. The key is a constant or a hidden
+    /// variable holding a computed key already converted to a property key.
+    DefineField(Box<Expr>, Option<Box<Expr>>),
+}
+
+/// A class declaration or expression.
+#[derive(Debug)]
+pub struct Class {
+    pub name: Option<Name>,
+    pub heritage: Option<Expr>,
+    /// The constructor: the explicit one, or the default made by the parser. Its source range is
+    /// the whole class, which is what `toString` of the class returns.
+    pub ctor: Rc<Function>,
+    pub members: Vec<ClassMember>,
+    /// Runs the instance fields on `this`, if there are any.
+    pub init: Option<Rc<Function>>,
+    /// Runs the static fields on the constructor, if there are any.
+    pub static_init: Option<Rc<Function>>,
+    /// The hidden variables that hold computed field keys, in order.
+    pub field_keys: Vec<Name>,
+}
+
+#[derive(Debug)]
+pub struct ClassMember {
+    pub is_static: bool,
+    pub key: PropKey,
+    pub kind: MemberKind,
+}
+
+#[derive(Debug)]
+pub enum MemberKind {
+    Method(Rc<Function>),
+    Get(Rc<Function>),
+    Set(Rc<Function>),
+    /// A field. A computed key is evaluated with the other computed keys, in order, and kept in
+    /// this hidden variable for the initializer function.
+    Field(Option<Name>),
 }

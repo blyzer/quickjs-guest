@@ -54,7 +54,7 @@ fn is_whitespace(c: char) -> bool {
 }
 
 pub fn id_start(c: char) -> bool {
-    c == '$' || c == '_' || c.is_ascii_alphabetic() || (c as u32 > 0x7f && c.is_alphabetic())
+    c == '$' || c == '_' || c.is_ascii_alphabetic() || (c as u32 > 0x7f && (c.is_alphabetic() || is_other_id_start(c)))
 }
 
 pub fn id_part(c: char) -> bool {
@@ -62,7 +62,17 @@ pub fn id_part(c: char) -> bool {
         || c.is_ascii_digit()
         || c == '\u{200c}'
         || c == '\u{200d}'
-        || (c as u32 > 0x7f && (c.is_alphanumeric() || is_mark(c)))
+        || (c as u32 > 0x7f && (c.is_alphanumeric() || is_mark(c) || is_other_id_continue(c)))
+}
+
+/// The code points Unicode's `Other_ID_Start` adds to `ID_Start`.
+fn is_other_id_start(c: char) -> bool {
+    matches!(c as u32, 0x1885 | 0x1886 | 0x2118 | 0x212e | 0x309b | 0x309c)
+}
+
+/// The code points Unicode's `Other_ID_Continue` adds to `ID_Continue`.
+fn is_other_id_continue(c: char) -> bool {
+    matches!(c as u32, 0xb7 | 0x387 | 0x1369..=0x1371 | 0x19da | 0x30fb | 0xff65)
 }
 
 /// Combining marks and connector punctuation, which `char` does not classify.

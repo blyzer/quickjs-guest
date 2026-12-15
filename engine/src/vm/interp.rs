@@ -2,6 +2,7 @@
 //! continues in the same loop, so call depth is a counter, not native stack.
 
 use super::code::*;
+use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::{Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
 use crate::arena::Handle;
@@ -41,6 +42,7 @@ impl Vm {
             callee: Value::Undefined,
             handlers: Vec::new(),
             construct: false,
+            new_target: Value::Undefined,
             #[cfg(feature = "spike")]
             reg,
         });
@@ -74,7 +76,7 @@ impl Vm {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let this = self.new_this_for(f)?;
+        let this = self.new_this_for(f, Value::Undefined)?;
         let f_idx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
@@ -167,8 +169,10 @@ impl Vm {
         }
     }
 
-    /// The object a constructor call starts with.
-    fn new_this_for(&mut self, f: Value) -> R<Value> {
+    /// The object a constructor call starts with. `nt` is the `new.target` whose `prototype`
+    /// the object gets (`undefined` means `f` itself). A derived class's constructor starts with
+    /// no object at all: `super(...)` makes it.
+    fn new_this_for(&mut self, f: Value, nt: Value) -> R<Value> {
         let Value::Object(h) = f else {
             let what = self.describe(f);
             return Err(self.type_error(&format!("{what} is not a constructor")));
@@ -180,18 +184,63 @@ impl Vm {
             f = Value::Object(h);
         }
         let ok = match self.heap.class(h) {
-            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Function { code, .. } => {
+                let c = &self.codes[*code as usize];
+                if c.class_kind == 2 {
+                    return Ok(Value::Empty);
+                }
+                !c.is_method
+            }
             Class::Native(i) => self.natives[*i as usize].ctor,
             _ => false,
         };
         if !ok {
             return Err(self.type_error("not a constructor"));
         }
-        let proto = match self.get_obj(h, Key::Atom(self.atoms.prototype), f)? {
+        let (src, srch) = match nt {
+            Value::Object(n) => (nt, n),
+            _ => (f, h),
+        };
+        let proto = match self.get_obj(srch, Key::Atom(self.atoms.prototype), src)? {
             Value::Object(p) => p,
             _ => self.realm.object_proto,
         };
         Ok(Value::Object(self.heap.new_object(Some(proto))?))
+    }
+
+    /// Whether `h` can be used with `new`.
+    pub(super) fn is_constructor(&self, h: Handle<Obj>) -> bool {
+        let mut h = h;
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            h = *target;
+        }
+        match self.heap.class(h) {
+            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Native(i) => self.natives[*i as usize].ctor,
+            _ => false,
+        }
+    }
+
+    /// The ReferenceError for `this` read in a derived constructor before `super(...)` ran.
+    fn no_super_call(&mut self) -> Ex {
+        self.reference_error(
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        )
+    }
+
+    /// The value `new` gives back from a derived class's constructor that returned `v`.
+    fn derived_result(&mut self, f: &Frame, v: Value) -> R<Value> {
+        match v {
+            Value::Object(_) => Ok(v),
+            Value::Undefined => {
+                if matches!(f.this, Value::Empty) {
+                    Err(self.no_super_call())
+                } else {
+                    Ok(f.this)
+                }
+            }
+            _ => Err(self.type_error("Derived constructors may only return object or undefined")),
+        }
     }
 
     /// Push the frame for a call whose callee, `this` and arguments are on the stack.
@@ -207,6 +256,13 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let code = self.codes[code_idx as usize].clone();
+        if code.class_kind != 0 && !construct {
+            let n = code
+                .name
+                .map(|a| self.heap.atom_chars(a).to_rust_string())
+                .unwrap_or_default();
+            return Err(self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'")));
+        }
         let base = f_idx + 2;
         let np = code.nparams as usize;
         // A rest parameter takes the arguments past the named ones, as an array.
@@ -243,6 +299,14 @@ impl Vm {
             };
         }
         let callee = self.stack[f_idx];
+        let new_target = if construct {
+            match std::mem::replace(&mut self.pending_nt, Value::Undefined) {
+                Value::Undefined => callee,
+                t => t,
+            }
+        } else {
+            Value::Undefined
+        };
         self.frames.push(Frame {
             code,
             pc: 0,
@@ -253,6 +317,7 @@ impl Vm {
             callee,
             handlers: Vec::new(),
             construct,
+            new_target,
             #[cfg(feature = "spike")]
             reg,
         });
@@ -549,7 +614,7 @@ impl Vm {
                     let argc: u32 = $argc;
                     let f_idx = self.stack.len() - argc as usize - 1;
                     let callee = self.stack[f_idx];
-                    let this = tri!(self.new_this_for(callee));
+                    let this = tri!(self.new_this_for(callee, Value::Undefined));
                     self.stack.insert(f_idx + 1, this);
                     let cls = match callee {
                         Value::Object(h) => match self.heap.class(h) {
@@ -571,6 +636,37 @@ impl Vm {
                     let r = tri!(self.call_at(f_idx, argc as usize, Some(this)));
                     self.stack.truncate(f_idx);
                     self.stack.push(r);
+                }};
+            }
+            // What a constructor frame that has just been popped hands back. A derived class's
+            // constructor checks its result in the caller's context, so an error is raised from
+            // there, not from the frame that finished.
+            macro_rules! construct_ret {
+                ($f:expr, $v:expr) => {{
+                    let (f, v): (&Frame, Value) = ($f, $v);
+                    if !f.construct {
+                        v
+                    } else if f.code.class_kind != 2 {
+                        if matches!(v, Value::Object(_)) {
+                            v
+                        } else {
+                            f.this
+                        }
+                    } else {
+                        match self.derived_result(f, v) {
+                            Ok(v) => v,
+                            Err(ex) => {
+                                self.stack.truncate(f.ret_sp);
+                                if self.frames.len() < entry {
+                                    return Err(ex);
+                                }
+                                match self.unwind(ex, entry) {
+                                    Ok(()) => continue 'frames,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
                 }};
             }
             loop {
@@ -633,6 +729,9 @@ impl Vm {
                     }
                     Op::This => {
                         let t = self.frames.last().expect("a frame").this;
+                        if matches!(t, Value::Empty) {
+                            tri!(Err::<(), Ex>(self.no_super_call()));
+                        }
                         self.stack.push(t);
                     }
                     Op::GlobalThis => {
@@ -954,6 +1053,16 @@ impl Vm {
                     | Op::Rot3
                     | Op::ArraySpread
                     | Op::ToKey
+                    | Op::ClassDef(..)
+                    | Op::ClassMember(..)
+                    | Op::ClassMemberElem(_)
+                    | Op::DefField
+                    | Op::ProtoOf
+                    | Op::SuperGetProp(_)
+                    | Op::SuperGetElem
+                    | Op::SuperCall(_)
+                    | Op::SuperCallSpread
+                    | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
                     | Op::InitSetterElem
@@ -1018,11 +1127,7 @@ impl Vm {
                     Op::Return => {
                         let v = pop!();
                         let f = self.frames.pop().expect("a frame");
-                        let v = if f.construct && !matches!(v, Value::Object(_)) {
-                            f.this
-                        } else {
-                            v
-                        };
+                        let v = construct_ret!(&f, v);
                         self.stack.truncate(f.ret_sp);
                         if self.frames.len() < entry {
                             return Ok(v);
@@ -1275,11 +1380,7 @@ impl Vm {
                                 }
                                 if action.goto == GOTO_RETURN {
                                     let f = self.frames.pop().expect("a frame");
-                                    let v = if f.construct && !matches!(value, Value::Object(_)) {
-                                        f.this
-                                    } else {
-                                        value
-                                    };
+                                    let v = construct_ret!(&f, value);
                                     self.stack.truncate(f.ret_sp);
                                     if self.frames.len() < entry {
                                         return Ok(v);
@@ -1489,9 +1590,202 @@ impl Vm {
                 let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
                 self.heap.define_accessor(o, a, get, set, flags).map_err(Ex::from)?;
             }
+            Op::ClassDef(ci, has_heritage) => self.class_def(ci, has_heritage != 0)?,
+            Op::ClassMember(kind, a) => {
+                let f = self.stack.pop().expect("a value");
+                let Some(Value::Object(t)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.key_of_atom(a);
+                self.class_member(t, key, kind, f)?;
+            }
+            Op::ClassMemberElem(kind) => {
+                let f = self.stack.pop().expect("a value");
+                let k = self.stack.pop().expect("a value");
+                let Some(Value::Object(t)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.to_key(k)?;
+                self.class_member(t, key, kind, f)?;
+            }
+            Op::DefField => {
+                let v = self.stack.pop().expect("a value");
+                let k = self.stack.pop().expect("a value");
+                let Some(Value::Object(o)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.to_key(k)?;
+                // CreateDataPropertyOrThrow: a frozen `this`, or a non-configurable property such as a
+                // class's own `prototype`, is a TypeError.
+                if !self.define_own_property(o, key, &Desc::data(v, PropFlags::DEFAULT))? {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot define property {k}, object is not extensible")));
+                }
+            }
+            Op::ProtoOf => {
+                let Some(Value::Object(o)) = self.stack.pop() else {
+                    unreachable!("an object")
+                };
+                let p = match self.heap.proto_of(o) {
+                    Some(p) => Value::Object(p),
+                    None => Value::Null,
+                };
+                self.stack.push(p);
+            }
+            Op::SuperGetProp(a) => {
+                let n = self.stack.len();
+                let (proto, this) = (self.stack[n - 2], self.stack[n - 1]);
+                let key = self.key_of_atom(a);
+                let r = self.super_get(proto, key, this)?;
+                self.stack.truncate(n - 2);
+                self.stack.push(r);
+            }
+            Op::SuperGetElem => {
+                let n = self.stack.len();
+                let (proto, this, k) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+                let key = self.to_key(k)?;
+                let r = self.super_get(proto, key, this)?;
+                self.stack.truncate(n - 3);
+                self.stack.push(r);
+            }
+            Op::SuperCall(argc) => self.super_call(argc as usize)?,
+            Op::SuperCallSpread => {
+                let argc = self.spread_onto_stack()?;
+                self.super_call(argc as usize)?;
+            }
+            Op::NewTarget => {
+                let t = self.frames.last().expect("a frame").new_target;
+                self.stack.push(t);
+            }
             _ => unreachable!("not a rare op"),
         }
         Ok(None)
+    }
+
+    /// `[heritage] -> ctor proto`: the constructor and prototype object of a class.
+    fn class_def(&mut self, ci: u32, has_heritage: bool) -> R<()> {
+        let (parent_proto, ctor_parent) = if has_heritage {
+            let h = *self.stack.last().expect("a value");
+            let r = match h {
+                Value::Null => (None, self.realm.function_proto),
+                Value::Object(ho) if self.is_constructor(ho) => {
+                    match self.get_obj(ho, Key::Atom(self.atoms.prototype), h)? {
+                        Value::Object(p) => (Some(p), ho),
+                        Value::Null => (None, ho),
+                        _ => {
+                            return Err(self.type_error("Class extends value does not have valid prototype property"));
+                        }
+                    }
+                }
+                _ => {
+                    let d = self.describe(h);
+                    return Err(self.type_error(&format!("Class extends value {d} is not a constructor or null")));
+                }
+            };
+            self.stack.pop();
+            r
+        } else {
+            (Some(self.realm.object_proto), self.realm.function_proto)
+        };
+        let (base, env) = {
+            let f = self.frames.last().expect("a frame");
+            (f.code.base, f.env)
+        };
+        let proto = self.heap.new_object(parent_proto)?;
+        let Value::Object(f) = self.make_closure(base + ci, env)? else {
+            unreachable!("a closure")
+        };
+        self.heap.set_proto(f, Some(ctor_parent));
+        self.heap
+            .define(f, self.atoms.prototype, Value::Object(proto), PropFlags(0))?;
+        let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
+        self.heap
+            .define(proto, self.atoms.constructor, Value::Object(f), hidden)?;
+        self.stack.push(Value::Object(f));
+        self.stack.push(Value::Object(proto));
+        Ok(())
+    }
+
+    /// Define a method (kind 0), getter (1) or setter (2) of a class: not enumerable. A property
+    /// that cannot be redefined (`static prototype() {}` is refused earlier, `static ['prototype']()`
+    /// only now) is a TypeError.
+    fn class_member(&mut self, t: Handle<Obj>, key: Key, kind: u8, f: Value) -> R<()> {
+        let d = match kind {
+            0 => Desc::data(f, PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE)),
+            1 => Desc {
+                get: Some(f),
+                enumerable: Some(false),
+                configurable: Some(true),
+                ..Desc::default()
+            },
+            _ => Desc {
+                set: Some(f),
+                enumerable: Some(false),
+                configurable: Some(true),
+                ..Desc::default()
+            },
+        };
+        if !self.define_own_property(t, key, &d)? {
+            let k = self.key_text(key);
+            return Err(self.type_error(&format!("Cannot redefine property: {k}")));
+        }
+        Ok(())
+    }
+
+    /// `super.key` with the receiver `this`, looked up from `proto` (the home object's prototype).
+    fn super_get(&mut self, proto: Value, key: Key, this: Value) -> R<Value> {
+        match proto {
+            Value::Object(p) => self.get_obj(p, key, this),
+            _ => {
+                let k = self.key_text(key);
+                Err(self.type_error(&format!("Cannot read properties of null (reading '{k}')")))
+            }
+        }
+    }
+
+    /// `super(a1 .. an)`: the arguments are on the stack. Constructs the parent with this
+    /// frame's `new.target`, binds the result as `this`, and leaves it on the stack.
+    fn super_call(&mut self, argc: usize) -> R<()> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let (callee, nt) = {
+            let f = self.frames.last().expect("a frame");
+            (f.callee, f.new_target)
+        };
+        let parent = match callee {
+            Value::Object(c) => self.heap.proto_of(c),
+            _ => None,
+        };
+        let Some(parent) = parent.filter(|p| self.is_constructor(*p)) else {
+            return Err(self.type_error("Super constructor is not a constructor"));
+        };
+        let pv = Value::Object(parent);
+        let this = self.new_this_for(pv, nt)?;
+        let f_idx = self.stack.len() - argc;
+        self.stack.insert(f_idx, this);
+        self.stack.insert(f_idx, pv);
+        self.pending_nt = nt;
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, argc, Some(this));
+        self.native_depth -= 1;
+        self.pending_nt = Value::Undefined;
+        self.stack.truncate(f_idx);
+        let r = r?;
+        // A built-in parent makes its own object: give it the new target's prototype.
+        if let (Value::Object(o), Value::Object(n)) = (r, nt) {
+            if matches!(self.heap.class(parent), Class::Native(_)) {
+                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(p));
+                }
+            }
+        }
+        if !matches!(self.frames.last().expect("a frame").this, Value::Empty) {
+            return Err(self.reference_error("Super constructor may only be called once"));
+        }
+        self.frames.last_mut().expect("a frame").this = r;
+        self.stack.push(r);
+        Ok(())
     }
 
     /// Give the function `f` the name its computed key `key` implies.

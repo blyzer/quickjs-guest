@@ -51,6 +51,10 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "tail-call-optimization",
     // Explicit resource management (`using`): not yet stable across engines.
     "explicit-resource-management",
+    // The legacy own `caller` and `arguments` properties of sloppy functions (Annex B-like host
+    // behaviour). Here they are the spec's throwing accessors on `Function.prototype`, so a read
+    // of `f.caller` is a TypeError, which these tests do not expect.
+    "caller",
 ];
 
 #[derive(Default, Debug)]
