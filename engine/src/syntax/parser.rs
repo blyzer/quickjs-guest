@@ -804,7 +804,22 @@ impl Parser {
             self.advance()?;
             let mut decls = self.declarators(kind, false)?;
             if self.is_word("of") {
-                return Err(self.unsupported("for-of"));
+                if decls.len() != 1 {
+                    return Err(self.err("for-of allows one binding"));
+                }
+                let d = decls.remove(0);
+                if d.init.is_some() {
+                    return Err(self.err("a for-of binding cannot have an initializer"));
+                }
+                self.advance()?;
+                let right = self.assign(true)?;
+                self.expect_punct(")")?;
+                let body = self.loop_body()?;
+                return Ok(Stmt::ForOf {
+                    left: ForTarget::Var(kind, d.name, None),
+                    right,
+                    body: Box::new(body),
+                });
             }
             if self.is_word("in") {
                 if decls.len() != 1 {
@@ -836,7 +851,16 @@ impl Parser {
             let start_tok = self.cur.clone();
             let e = self.expression(false)?;
             if self.is_word("of") {
-                return Err(self.unsupported("for-of"));
+                self.check_target(&e, &start_tok)?;
+                self.advance()?;
+                let right = self.assign(true)?;
+                self.expect_punct(")")?;
+                let body = self.loop_body()?;
+                return Ok(Stmt::ForOf {
+                    left: ForTarget::Expr(e),
+                    right,
+                    body: Box::new(body),
+                });
             }
             if self.is_word("in") {
                 self.check_target(&e, &start_tok)?;
@@ -971,7 +995,7 @@ impl Parser {
         if is_decl && name.is_none() {
             return Err(self.err("a function declaration needs a name"));
         }
-        self.function_rest(name, start, 0, usize::MAX)
+        self.function_rest(name, start, 0, usize::MAX, false)
     }
 
     /// Parameters and body. `want_params` is `usize::MAX` for any count.
@@ -981,6 +1005,7 @@ impl Parser {
         start: usize,
         min_params: usize,
         want_params: usize,
+        method: bool,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
         let params = self.param_list()?;
@@ -1023,7 +1048,8 @@ impl Parser {
                 });
             }
         }
-        self.check_params(&params, strict, strict_before, false, start)?;
+        // A method takes no duplicate parameters, as an arrow does.
+        self.check_params(&params, strict, strict_before, method, start)?;
         let (params, defaults, rest) = params.split();
         Ok(Rc::new(Function {
             name,
@@ -1536,9 +1562,11 @@ impl Parser {
         let mut args = Vec::new();
         while !self.is_punct(")") {
             if self.is_punct("...") {
-                return Err(self.unsupported("spread argument"));
+                self.advance()?;
+                args.push(Expr::Spread(Box::new(self.assign(true)?)));
+            } else {
+                args.push(self.assign(true)?);
             }
-            args.push(self.assign(true)?);
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
             }
@@ -1729,11 +1757,13 @@ impl Parser {
                 items.push(None);
                 continue;
             }
-            if self.is_punct("...") {
-                return Err(self.unsupported("spread element"));
-            }
             self.link()?;
-            items.push(Some(self.assign(true)?));
+            if self.is_punct("...") {
+                self.advance()?;
+                items.push(Some(Expr::Spread(Box::new(self.assign(true)?))));
+            } else {
+                items.push(Some(self.assign(true)?));
+            }
             if !self.is_punct("]") {
                 self.expect_punct(",")?;
             }
@@ -1766,7 +1796,15 @@ impl Parser {
                 self.advance()?;
                 Ok(PropKey::Name(d.into()))
             }
-            Tok::Punct("[") => Err(self.unsupported("computed property name")),
+            Tok::Punct("[") => {
+                self.advance()?;
+                let e = self.assign(true)?;
+                if !self.is_punct("]") {
+                    return Err(self.err("expected ']'"));
+                }
+                self.advance()?;
+                Ok(PropKey::Computed(Box::new(e)))
+            }
             _ => Err(self.err("expected a property name")),
         }
     }
@@ -1809,9 +1847,9 @@ impl Parser {
                 self.advance()?;
                 let key = self.prop_key()?;
                 let f = if is_get {
-                    self.function_rest(None, start, 0, 0)?
+                    self.function_rest(None, start, 0, 0, true)?
                 } else {
-                    self.function_rest(None, start, 1, 1)?
+                    self.function_rest(None, start, 1, 1, true)?
                 };
                 props.push(if is_get { Prop::Get(key, f) } else { Prop::Set(key, f) });
             } else {
@@ -1822,11 +1860,22 @@ impl Parser {
                     let value = self.assign(true)?;
                     props.push(Prop::Init(key, value));
                 } else if self.is_punct("(") {
-                    return Err(self.unsupported("method definition"));
-                } else if matches!(key_tok.tok, Tok::Name { .. })
-                    && (self.is_punct(",") || self.is_punct("}") || self.is_punct("="))
+                    let f = self.function_rest(None, key_tok.start, 0, usize::MAX, true)?;
+                    props.push(Prop::Method(key, f));
+                } else if let (Tok::Name { name, escaped }, true) =
+                    (&key_tok.tok, self.is_punct(",") || self.is_punct("}"))
                 {
-                    return Err(self.unsupported("shorthand property"));
+                    // `{ a }` is `{ a: a }`, and `a` must be a valid reference here.
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
+                } else if matches!(key_tok.tok, Tok::Name { .. }) && self.is_punct("=") {
+                    return Err(self.unsupported("shorthand property with an initializer"));
                 } else {
                     return Err(self.err("expected a property value"));
                 }

@@ -75,6 +75,11 @@ pub enum Stmt {
         right: Expr,
         body: Box<Stmt>,
     },
+    ForOf {
+        left: ForTarget,
+        right: Expr,
+        body: Box<Stmt>,
+    },
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
     Break(Option<Name>),
@@ -167,11 +172,15 @@ pub enum PropKey {
     Name(Name),
     Str(Chars),
     Num(f64),
+    /// `[expr]`
+    Computed(Box<Expr>),
 }
 
 #[derive(Debug)]
 pub enum Prop {
     Init(PropKey, Expr),
+    /// `key(params) { body }`
+    Method(PropKey, Rc<Function>),
     Get(PropKey, Rc<Function>),
     Set(PropKey, Rc<Function>),
 }
@@ -191,6 +200,8 @@ pub enum Expr {
     This,
     Ident(Name),
     Array(Vec<Option<Expr>>),
+    /// `...e` in an array literal, a call or `new`; only those places accept it.
+    Spread(Box<Expr>),
     Object(Vec<Prop>),
     Function(Rc<Function>),
     /// An untagged template literal: `quasis.len() == exprs.len() + 1`.

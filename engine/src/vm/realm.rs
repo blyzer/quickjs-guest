@@ -30,6 +30,9 @@ impl Vm {
             writable: heap.intern_permanent("writable")?,
             enumerable: heap.intern_permanent("enumerable")?,
             configurable: heap.intern_permanent("configurable")?,
+            done: heap.intern_permanent("done")?,
+            next: heap.intern_permanent("next")?,
+            ret: heap.intern_permanent("return")?,
         };
         let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
             let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
@@ -55,6 +58,9 @@ impl Vm {
         let function_proto = heap.new_object_of(Some(object_proto), Class::Native(0))?;
         let array_proto = heap.new_object_of(Some(object_proto), Class::array(Vec::new()))?;
         let string_proto = heap.new_object_of(Some(object_proto), Class::Primitive(Value::Undefined))?;
+        let iterator_proto = proto(&mut heap, object_proto)?;
+        let array_iter_proto = proto(&mut heap, iterator_proto)?;
+        let string_iter_proto = proto(&mut heap, iterator_proto)?;
         let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
@@ -85,6 +91,9 @@ impl Vm {
                 object_proto,
                 function_proto,
                 array_proto,
+                iterator_proto,
+                array_iter_proto,
+                string_iter_proto,
                 string_proto,
                 number_proto,
                 boolean_proto,
@@ -195,6 +204,7 @@ impl Vm {
         self.install_array()?;
         self.install_symbol()?;
         self.install_string()?;
+        self.install_iterators()?;
         self.install_number()?;
         self.install_math()?;
 

@@ -33,6 +33,8 @@ pub enum Op {
     Insert1,
     /// `a b c -> c a b c`
     Insert2,
+    /// `a b c -> b c a`
+    Rot3,
     This,
     /// The global object: the `this` of a script, as an arrow function at the top level sees it.
     GlobalThis,
@@ -95,6 +97,13 @@ pub enum Op {
     /// `obj fn -> obj`
     InitGetter(Atom),
     InitSetter(Atom),
+    /// `obj key fn -> obj`: an accessor under a computed key.
+    InitGetterElem,
+    InitSetterElem,
+    /// `key -> key`: the property key a computed name converts to (`ToPropertyKey`, once).
+    ToKey,
+    /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `).
+    SetFnName(u8),
     NewArray,
     /// `arr value -> arr`
     ArrayPush,
@@ -157,6 +166,8 @@ pub enum Op {
     JumpIfNotUndef(Label),
     /// Push an exception handler that resumes at the label with the thrown value.
     TryEnter(Label),
+    /// `TryEnter` for a handler that resumes with the stack one value shorter than now.
+    TryEnterBelow(Label),
     TryLeave,
     /// End of a `finally` block: `value kind ->`, dispatching on the kind through
     /// `Code::fin_tables[n]`.
@@ -165,6 +176,22 @@ pub enum Op {
     ForInPrep,
     /// `iterator -> iterator key`, or jump to the label when the keys are used up.
     ForInNext(Label),
+    /// `iterable -> iterator next` (`GetIterator`).
+    GetIterator,
+    /// `iterator next -> iterator next value`, or jump to the label when the iterator is done.
+    IterNext(Label),
+    /// Close (call `return` on) the iterator that sits under the top `n` values.
+    IterClose(u32),
+    /// `iterator next exception -> same`: close the iterator, dropping errors from `return`.
+    IterCloseThrow,
+    /// Remove the value `n` below the top of the stack.
+    Nip(u32),
+    /// `array iterable -> array`: append everything the iterable yields.
+    ArraySpread,
+    /// `callee this array -> result`: a call whose arguments are the array's elements.
+    CallSpread,
+    /// `callee array -> result`: `new` with the array's elements as arguments.
+    NewSpread,
 
     // ---- fused ops (spike control, `reg::fuse`). Each sits where its first
     // instruction was and skips the rest, so the code keeps its length and

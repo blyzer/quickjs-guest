@@ -91,6 +91,13 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// An array or string iterator: what it walks (`undefined` once it is done), the next
+    /// position, and `keys`/`values`/`entries`/string (`vm::iter`).
+    Iter {
+        target: Value,
+        pos: u32,
+        kind: u8,
+    },
 }
 
 pub struct Obj {
