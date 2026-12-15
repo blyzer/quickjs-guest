@@ -14,4 +14,4 @@ pass	language/pass-objects.js
 skip	language/skip-module.js
 pass	language/sloppy-mode.js
 pass	language/strict-mode.js
-unsupported	language/unsupported-class.js
+unsupported	language/unsupported-private-field.js

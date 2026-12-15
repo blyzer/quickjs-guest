@@ -1,0 +1,9 @@
+arithmetic loop	f22f9044f6421b51	735	4558
+property reads and writes	cd8a5a0bdda3d1b1	740	5092
+method on a prototype	855f04fae5addb73	737	4619
+recursion	69707d39fde9d125	736	4570
+exceptions	f3df099b986c0b06	735	4417
+allocation and collection	bf55a5c92d0d1d30	753	123759
+out of memory	101f2e3e91448e8e	753	149609
+string building	c160249f3be1207d	744	8467
+shapes change under a cached site	ff27175f58aae8d3	736	5254

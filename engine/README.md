@@ -97,13 +97,15 @@ calls back into script keeps its live values on the stack or in `temp_roots`.
 
 `src/vm/` compiles the AST to stack bytecode and runs it: locals are frame slots,
 captured variables live in heap scopes, `finally` uses completion records, and JS
-calls never recurse natively (call depth is a counter). Not built yet, and
-reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
-`arguments`, direct `eval`, classes, arrows, generators, async functions,
-destructuring, spread, template literals, and most of the standard library
+calls never recurse natively (call depth is a counter). Built: arrows, template literals, default and
+rest parameters, destructuring, spread, iterators and `for-of`, and classes (constructors, methods,
+accessors, static members, `extends` and `super`, public instance and static fields, `new.target`). Not
+built yet, and reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
+`arguments`, direct `eval`, generators, async functions, private names (`#x`), `static { }` blocks,
+`super` inside an object-literal method or an arrow's `super()`, and most of the standard library
 (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math` and the `Error`
-family exist; `Date`, `JSON`, `RegExp`, `Reflect` and the rest do not; the regexp-dependent `String`
-methods report `Unsupported`). The M0 evaluator in
+family exist; `Date`, `JSON`, `RegExp`, `Reflect`, `Map` and `Set` and the rest do not; the
+regexp-dependent `String` methods report `Unsupported`). The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only
 properties, and the early errors for strict-only reserved words.

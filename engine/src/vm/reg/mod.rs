@@ -6,15 +6,14 @@
 //!
 //! * `Stack`: the shipped interpreter, unchanged.
 //! * `Fused`: the same interpreter after a peephole pass of superinstructions
-//!   (`fuse.rs`). This is the control: the cheap stack-machine fixes.
+//!   (`vm/fuse.rs`, now also the shipped default). This was the control: the cheap
+//!   stack-machine fixes.
 //! * `Reg`: functions lowered to register code (`lower.rs`) and run by `run.rs`.
 //!   A function that cannot be lowered keeps running on the stack interpreter,
 //!   and the two kinds of frame call each other freely.
 
-pub mod fuse;
 pub mod ir;
 pub mod lower;
-mod ops;
 mod run;
 
 pub use ir::RegCode;
@@ -32,7 +31,7 @@ pub enum Mode {
 }
 
 /// Process-wide, so a harness that runs programs on worker threads sees it too.
-static MODE: AtomicU8 = AtomicU8::new(0);
+static MODE: AtomicU8 = AtomicU8::new(1);
 
 thread_local! {
     static LAST_DISPATCH: Cell<u64> = const { Cell::new(0) };

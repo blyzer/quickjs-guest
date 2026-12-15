@@ -24,9 +24,94 @@ pub enum VarKind {
     Const,
 }
 
+/// A binding or assignment pattern: a name, or a destructuring of an array or an object.
+#[derive(Debug)]
+pub enum Pattern {
+    Name(Name),
+    /// An assignment target that is not a name: `a.b` or `a[i]`. Only in assignment patterns.
+    Target(Box<Expr>),
+    /// `[a, , b = 1, ...rest]`: `None` is an elision.
+    Array(Vec<Option<PatElem>>, Option<Box<Pattern>>),
+    /// `{a, b: c = 1, [k]: d, ...rest}`
+    Object(Vec<PatProp>, Option<Box<Pattern>>),
+}
+
+/// One element of an array pattern, or the value part of an object pattern's property.
+#[derive(Debug)]
+pub struct PatElem {
+    pub target: Pattern,
+    pub default: Option<Expr>,
+}
+
+#[derive(Debug)]
+pub struct PatProp {
+    pub key: PropKey,
+    pub target: Pattern,
+    pub default: Option<Expr>,
+}
+
+impl Pattern {
+    /// The names this pattern binds (declares), in source order.
+    pub fn names(&self, out: &mut Vec<Name>) {
+        match self {
+            Pattern::Name(n) => {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            Pattern::Target(_) => {}
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    e.target.names(out);
+                }
+                if let Some(r) = rest {
+                    r.names(out);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for p in props {
+                    p.target.names(out);
+                }
+                if let Some(r) = rest {
+                    r.names(out);
+                }
+            }
+        }
+    }
+
+    /// Every binding the pattern makes, in source order, a repeated name repeated.
+    pub fn bound(&self, out: &mut Vec<Name>) {
+        match self {
+            Pattern::Name(n) => out.push(n.clone()),
+            Pattern::Target(_) => {}
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    e.target.bound(out);
+                }
+                if let Some(r) = rest {
+                    r.bound(out);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for p in props {
+                    p.target.bound(out);
+                }
+                if let Some(r) = rest {
+                    r.bound(out);
+                }
+            }
+        }
+    }
+
+    /// Just a name: no destructuring.
+    pub fn is_simple(&self) -> bool {
+        matches!(self, Pattern::Name(_))
+    }
+}
+
 #[derive(Debug)]
 pub struct Declarator {
-    pub name: Name,
+    pub target: Pattern,
     pub init: Option<Expr>,
 }
 
@@ -39,8 +124,10 @@ pub enum ForInit {
 /// The left side of `for (... in ...)`.
 #[derive(Debug)]
 pub enum ForTarget {
-    Var(VarKind, Name, Option<Box<Expr>>),
+    Var(VarKind, Pattern, Option<Box<Expr>>),
     Expr(Expr),
+    /// An assignment pattern: `for ([a, b] of xs)`.
+    Pattern(Pattern),
 }
 
 #[derive(Debug)]
@@ -52,7 +139,7 @@ pub struct Case {
 
 #[derive(Debug)]
 pub struct Catch {
-    pub param: Option<Name>,
+    pub param: Option<Pattern>,
     pub body: Vec<Stmt>,
 }
 
@@ -95,6 +182,8 @@ pub enum Stmt {
     Block(Vec<Stmt>),
     With(Expr, Box<Stmt>),
     Debugger,
+    /// `class A { ... }`: a lexical declaration of its name.
+    Class(Rc<Class>),
 }
 
 #[derive(Debug)]
@@ -104,8 +193,13 @@ pub struct Function {
     pub params: Vec<Name>,
     /// `defaults[i]` is the initializer of `params[i]`, if it has one; same length as `params`.
     pub defaults: Vec<Option<Expr>>,
-    /// `...name`, always last.
+    /// `...name`, always last. For a destructuring rest parameter this is a hidden name.
     pub rest: Option<Name>,
+    /// `patterns[i]` destructures the argument in `params[i]` (a hidden name) when that parameter
+    /// is a pattern; same length as `params`.
+    pub patterns: Vec<Option<Pattern>>,
+    /// The pattern of a destructuring rest parameter.
+    pub rest_pattern: Option<Pattern>,
     pub body: Vec<Stmt>,
     pub strict: bool,
     /// An arrow function: no `this`, `arguments` or `new.target` of its own, and not a constructor.
@@ -183,6 +277,10 @@ pub enum Prop {
     Method(PropKey, Rc<Function>),
     Get(PropKey, Rc<Function>),
     Set(PropKey, Rc<Function>),
+    /// `...e`: copy the own enumerable properties of `e`.
+    Spread(Expr),
+    /// `{a = 1}`: only meaningful once the literal becomes an assignment pattern.
+    ShorthandInit(Name, Expr),
 }
 
 #[derive(Debug)]
@@ -228,4 +326,55 @@ pub enum Expr {
     Member(Box<Expr>, Name),
     Index(Box<Expr>, Box<Expr>),
     Seq(Vec<Expr>),
+    /// `[a, b] = value` and `({a} = value)`: its value is the right side.
+    AssignPattern(Box<Pattern>, Box<Expr>),
+    Class(Rc<Class>),
+    /// `super(...args)` in a derived class constructor.
+    SuperCall(Vec<Expr>),
+    /// The constructor a default derived class constructor passes its own arguments to: the
+    /// array in the hidden rest parameter is spread without touching the iterator protocol.
+    SuperForward(Box<Expr>),
+    /// `super.name`
+    SuperMember(Name),
+    /// `super[expr]`
+    SuperIndex(Box<Expr>),
+    /// `new.target`
+    NewTarget,
+    /// Define an own data property of `this`: a class field. The key is a constant or a hidden
+    /// variable holding a computed key already converted to a property key.
+    DefineField(Box<Expr>, Option<Box<Expr>>),
+}
+
+/// A class declaration or expression.
+#[derive(Debug)]
+pub struct Class {
+    pub name: Option<Name>,
+    pub heritage: Option<Expr>,
+    /// The constructor: the explicit one, or the default made by the parser. Its source range is
+    /// the whole class, which is what `toString` of the class returns.
+    pub ctor: Rc<Function>,
+    pub members: Vec<ClassMember>,
+    /// Runs the instance fields on `this`, if there are any.
+    pub init: Option<Rc<Function>>,
+    /// Runs the static fields on the constructor, if there are any.
+    pub static_init: Option<Rc<Function>>,
+    /// The hidden variables that hold computed field keys, in order.
+    pub field_keys: Vec<Name>,
+}
+
+#[derive(Debug)]
+pub struct ClassMember {
+    pub is_static: bool,
+    pub key: PropKey,
+    pub kind: MemberKind,
+}
+
+#[derive(Debug)]
+pub enum MemberKind {
+    Method(Rc<Function>),
+    Get(Rc<Function>),
+    Set(Rc<Function>),
+    /// A field. A computed key is evaluated with the other computed keys, in order, and kept in
+    /// this hidden variable for the initializer function.
+    Field(Option<Name>),
 }

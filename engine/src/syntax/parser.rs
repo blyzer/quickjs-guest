@@ -77,6 +77,14 @@ struct Label {
 #[derive(Default)]
 struct FnCtx {
     in_function: bool,
+    /// `new.target` is allowed: inside any function but an arrow at the top level.
+    new_target: bool,
+    /// 0: `super.x` is not allowed; 1: in an object literal method (not built); 2: in a class.
+    super_prop: u8,
+    /// `super(...)` is allowed: a derived class constructor, and arrows inside it.
+    super_call: bool,
+    /// A class field's initializer, and arrows inside it: `arguments` is a SyntaxError there.
+    in_field: bool,
     labels: Vec<Label>,
     pending_labels: usize,
     iteration: u32,
@@ -84,6 +92,11 @@ struct FnCtx {
 }
 
 pub struct Parser {
+    /// Whether the body parsed last had a `"use strict"` directive of its own.
+    last_body_directive: bool,
+    /// The `super` flags (`super.x` allowed, `super()` allowed) of the class function about to be
+    /// parsed by `function_rest`.
+    class_fn: Option<(bool, bool)>,
     lex: Lexer,
     src: Rc<Vec<char>>,
     cur: Token,
@@ -95,30 +108,59 @@ pub struct Parser {
     has_regex: bool,
     last_paren_end: usize,
     last_unary_end: usize,
+    /// `{a = 1}` shorthands seen in object literals and not yet turned into a pattern.
+    cover_inits: usize,
 }
 
-/// A parameter list as parsed: `(name, position, default)` items and an optional rest name.
+/// One parameter as parsed: its name (a hidden one for a pattern), position, default and pattern.
+struct ParamItem {
+    name: Name,
+    at: usize,
+    default: Option<Expr>,
+    pattern: Option<Pattern>,
+}
+
+/// A parameter list as parsed: the items and an optional rest parameter.
 #[derive(Default)]
 struct ParamList {
-    items: Vec<(Name, usize, Option<Expr>)>,
-    rest: Option<(Name, usize)>,
+    items: Vec<ParamItem>,
+    rest: Option<(Name, usize, Option<Pattern>)>,
+}
+
+/// What a parameter list becomes in the tree.
+struct SplitParams {
+    params: Vec<Name>,
+    defaults: Vec<Option<Expr>>,
+    patterns: Vec<Option<Pattern>>,
+    rest: Option<Name>,
+    rest_pattern: Option<Pattern>,
 }
 
 impl ParamList {
-    /// No defaults and no rest: the only kind in which a `"use strict"` directive is allowed.
+    /// No defaults, no rest and no patterns: the only kind in which a `"use strict"` directive
+    /// is allowed.
     fn is_simple(&self) -> bool {
-        self.rest.is_none() && self.items.iter().all(|(_, _, d)| d.is_none())
+        self.rest.is_none() && self.items.iter().all(|i| i.default.is_none() && i.pattern.is_none())
     }
 
-    #[allow(clippy::type_complexity)]
-    fn split(self) -> (Vec<Name>, Vec<Option<Expr>>, Option<Name>) {
-        let mut names = Vec::new();
-        let mut defaults = Vec::new();
-        for (n, _, d) in self.items {
-            names.push(n);
-            defaults.push(d);
+    fn split(self) -> SplitParams {
+        let mut out = SplitParams {
+            params: Vec::new(),
+            defaults: Vec::new(),
+            patterns: Vec::new(),
+            rest: None,
+            rest_pattern: None,
+        };
+        for i in self.items {
+            out.params.push(i.name);
+            out.defaults.push(i.default);
+            out.patterns.push(i.pattern);
         }
-        (names, defaults, self.rest.map(|(n, _)| n))
+        if let Some((n, _, p)) = self.rest {
+            out.rest = Some(n);
+            out.rest_pattern = p;
+        }
+        out
     }
 }
 
@@ -223,6 +265,8 @@ impl Parser {
             lex,
             src: source,
             cur: first,
+            class_fn: None,
+            last_body_directive: false,
             prev_end: 0,
             strict,
             ctx: FnCtx::default(),
@@ -231,6 +275,7 @@ impl Parser {
             height: 0,
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
+            cover_inits: 0,
         })
     }
 
@@ -409,6 +454,7 @@ impl Parser {
         let mut out = Vec::new();
         let mut prologue = true;
         let mut octal_directive = false;
+        let mut had_directive = false;
         loop {
             if top_level {
                 if matches!(self.cur.tok, Tok::Eof) {
@@ -434,6 +480,7 @@ impl Parser {
                     octal_directive |= octal;
                     if end - start == 12 && self.text(start + 1, end - 1) == "use strict" {
                         self.strict = true;
+                        had_directive = true;
                         if octal_directive {
                             return Err(self.err("octal escape sequence before 'use strict'"));
                         }
@@ -446,6 +493,7 @@ impl Parser {
         }
         let strict = self.strict;
         self.strict = was_strict;
+        self.last_body_directive = had_directive;
         Ok((out, strict))
     }
 
@@ -463,7 +511,7 @@ impl Parser {
             return Ok(Stmt::Function(self.function(true)?));
         }
         if self.is_word("class") {
-            return Err(self.unsupported("class"));
+            return Ok(Stmt::Class(self.class(true)?));
         }
         if self.is_word("async") {
             let next = self.peek()?;
@@ -513,17 +561,9 @@ impl Parser {
     fn declarators(&mut self, kind: VarKind, allow_in: bool) -> R<Vec<Declarator>> {
         let mut out = Vec::new();
         loop {
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring"));
-            }
-            let at = self.cur.start;
-            let name = self.binding_name()?;
-            if kind != VarKind::Var && &*name == "let" {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: "'let' cannot be a lexical binding name".into(),
-                    pos: at,
-                });
+            let target = self.binding_pattern(kind != VarKind::Var)?;
+            if kind != VarKind::Var {
+                self.check_unique(&target)?;
             }
             let init = if self.eat_punct("=")? {
                 Some(self.assign(allow_in)?)
@@ -533,7 +573,10 @@ impl Parser {
             if init.is_none() && kind == VarKind::Const && allow_in {
                 return Err(self.err("a const declaration needs an initializer"));
             }
-            out.push(Declarator { name, init });
+            if init.is_none() && !target.is_simple() && allow_in {
+                return Err(self.err("a destructuring declaration needs an initializer"));
+            }
+            out.push(Declarator { target, init });
             if !self.eat_punct(",")? {
                 break;
             }
@@ -690,8 +733,247 @@ impl Parser {
             return self.labeled(pending);
         }
         let e = self.expression(true)?;
+        if self.cover_inits != 0 {
+            return Err(self.err("a shorthand property initializer is only valid in a pattern"));
+        }
         self.semicolon()?;
         Ok(Stmt::Expr(e))
+    }
+
+    // ---- destructuring patterns --------------------------------------------------
+
+    /// A binding pattern: a name, `[a, , b = 1, ...rest]` or `{a, b: c = 1, [k]: d, ...rest}`.
+    /// `lexical` is true for `let`, `const` and `class` bindings, which cannot be named `let`.
+    /// A lexical pattern (`let`, `const`, a `catch` parameter) may not bind a name twice.
+    fn check_unique(&self, p: &Pattern) -> R<()> {
+        let mut all = Vec::new();
+        p.bound(&mut all);
+        for (i, n) in all.iter().enumerate() {
+            if all[..i].contains(n) {
+                return Err(self.err(format!("Identifier '{n}' has already been declared")));
+            }
+        }
+        Ok(())
+    }
+
+    fn binding_pattern(&mut self, lexical: bool) -> R<Pattern> {
+        self.enter()?;
+        let r = self.binding_pattern_inner(lexical);
+        self.leave();
+        r
+    }
+
+    fn binding_ident(&mut self, lexical: bool) -> R<Name> {
+        let at = self.cur.start;
+        let name = self.binding_name()?;
+        if lexical && &*name == "let" {
+            return Err(ParseError {
+                kind: ErrKind::Syntax,
+                msg: "'let' cannot be a lexical binding name".into(),
+                pos: at,
+            });
+        }
+        Ok(name)
+    }
+
+    fn binding_pattern_inner(&mut self, lexical: bool) -> R<Pattern> {
+        if self.is_punct("[") {
+            self.advance()?;
+            let mut elems: Vec<Option<PatElem>> = Vec::new();
+            let mut rest = None;
+            while !self.is_punct("]") {
+                if self.is_punct(",") {
+                    self.advance()?;
+                    elems.push(None);
+                    continue;
+                }
+                if self.is_punct("...") {
+                    self.advance()?;
+                    rest = Some(Box::new(self.binding_pattern(lexical)?));
+                    if !self.is_punct("]") {
+                        return Err(self.err("a rest element must be last"));
+                    }
+                    break;
+                }
+                let target = self.binding_pattern(lexical)?;
+                let default = if self.eat_punct("=")? {
+                    Some(self.assign(true)?)
+                } else {
+                    None
+                };
+                elems.push(Some(PatElem { target, default }));
+                if !self.is_punct("]") {
+                    self.expect_punct(",")?;
+                }
+            }
+            self.expect_punct("]")?;
+            return Ok(Pattern::Array(elems, rest));
+        }
+        if self.is_punct("{") {
+            self.advance()?;
+            let mut props: Vec<PatProp> = Vec::new();
+            let mut rest = None;
+            while !self.is_punct("}") {
+                if self.is_punct("...") {
+                    self.advance()?;
+                    rest = Some(Box::new(Pattern::Name(self.binding_ident(lexical)?)));
+                    if !self.is_punct("}") {
+                        return Err(self.err("a rest property must be last"));
+                    }
+                    break;
+                }
+                let key_tok = self.cur.clone();
+                let key = self.prop_key()?;
+                if self.eat_punct(":")? {
+                    let target = self.binding_pattern(lexical)?;
+                    let default = if self.eat_punct("=")? {
+                        Some(self.assign(true)?)
+                    } else {
+                        None
+                    };
+                    props.push(PatProp { key, target, default });
+                } else if let Tok::Name { name, escaped } = &key_tok.tok {
+                    // `{ a }` and `{ a = 1 }` bind the name `a`, which must be a valid binding.
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    if self.strict && (name == "eval" || name == "arguments") {
+                        return Err(self.err(format!("'{name}' cannot be a binding name in strict code")));
+                    }
+                    if lexical && name == "let" {
+                        return Err(self.err("'let' cannot be a lexical binding name"));
+                    }
+                    let default = if self.eat_punct("=")? {
+                        Some(self.assign(true)?)
+                    } else {
+                        None
+                    };
+                    props.push(PatProp {
+                        key,
+                        target: Pattern::Name(name.as_str().into()),
+                        default,
+                    });
+                } else {
+                    return Err(self.err("expected ':' in an object pattern"));
+                }
+                if !self.is_punct("}") {
+                    self.expect_punct(",")?;
+                }
+            }
+            self.expect_punct("}")?;
+            return Ok(Pattern::Object(props, rest));
+        }
+        Ok(Pattern::Name(self.binding_ident(lexical)?))
+    }
+
+    /// The array or object literal `e`, read as the target of an assignment.
+    fn cover_pattern(&mut self, e: Expr) -> R<Pattern> {
+        match e {
+            Expr::Ident(n) => {
+                if self.strict && (&*n == "eval" || &*n == "arguments") {
+                    return Err(self.err(format!("cannot assign to '{n}' in strict code")));
+                }
+                Ok(Pattern::Name(n))
+            }
+            Expr::Member(..) | Expr::Index(..) => Ok(Pattern::Target(Box::new(e))),
+            Expr::Array(items) => {
+                let n = items.len();
+                let mut elems = Vec::new();
+                let mut rest = None;
+                for (i, it) in items.into_iter().enumerate() {
+                    match it {
+                        None => elems.push(None),
+                        Some(Expr::Spread(inner)) => {
+                            if i + 1 != n {
+                                return Err(self.err("a rest element must be last"));
+                            }
+                            rest = Some(Box::new(self.cover_pattern(*inner)?));
+                        }
+                        Some(x) => elems.push(Some(self.cover_elem(x)?)),
+                    }
+                }
+                Ok(Pattern::Array(elems, rest))
+            }
+            Expr::Object(props) => {
+                let n = props.len();
+                let mut out = Vec::new();
+                let mut rest = None;
+                for (i, p) in props.into_iter().enumerate() {
+                    match p {
+                        Prop::Init(key, v) => {
+                            let el = self.cover_elem(v)?;
+                            out.push(PatProp {
+                                key,
+                                target: el.target,
+                                default: el.default,
+                            });
+                        }
+                        Prop::ShorthandInit(name, d) => {
+                            self.cover_inits -= 1;
+                            if self.strict && (&*name == "eval" || &*name == "arguments") {
+                                return Err(self.err(format!("cannot assign to '{name}' in strict code")));
+                            }
+                            out.push(PatProp {
+                                key: PropKey::Name(name.clone()),
+                                target: Pattern::Name(name),
+                                default: Some(d),
+                            });
+                        }
+                        Prop::Spread(inner) => {
+                            if i + 1 != n {
+                                return Err(self.err("a rest property must be last"));
+                            }
+                            let t = self.cover_pattern(inner)?;
+                            if !matches!(t, Pattern::Name(_) | Pattern::Target(_)) {
+                                return Err(self.err("a rest property needs a simple target"));
+                            }
+                            rest = Some(Box::new(t));
+                        }
+                        _ => return Err(self.err("invalid destructuring assignment target")),
+                    }
+                }
+                Ok(Pattern::Object(out, rest))
+            }
+            _ => Err(self.err("invalid destructuring assignment target")),
+        }
+    }
+
+    /// One element of an assignment pattern: a target with an optional default.
+    fn cover_elem(&mut self, e: Expr) -> R<PatElem> {
+        match e {
+            Expr::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                let t = self.cover_pattern(*target)?;
+                Ok(PatElem {
+                    target: t,
+                    default: Some(*value),
+                })
+            }
+            Expr::AssignPattern(p, v) => Ok(PatElem {
+                target: *p,
+                default: Some(*v),
+            }),
+            other => Ok(PatElem {
+                target: self.cover_pattern(other)?,
+                default: None,
+            }),
+        }
+    }
+
+    /// The left side of `for (... in ...)` or `for (... of ...)` when it is an expression.
+    fn for_expr_target(&mut self, e: Expr, at: &Token) -> R<ForTarget> {
+        if matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end {
+            return Ok(ForTarget::Pattern(self.cover_pattern(e)?));
+        }
+        self.check_target(&e, at)?;
+        Ok(ForTarget::Expr(e))
     }
 
     fn is_label_start(&self) -> R<bool> {
@@ -816,7 +1098,7 @@ impl Parser {
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForOf {
-                    left: ForTarget::Var(kind, d.name, None),
+                    left: ForTarget::Var(kind, d.target, None),
                     right,
                     body: Box::new(body),
                 });
@@ -826,7 +1108,7 @@ impl Parser {
                     return Err(self.err("for-in allows one binding"));
                 }
                 let d = decls.remove(0);
-                if d.init.is_some() && (self.strict || kind != VarKind::Var) {
+                if d.init.is_some() && (self.strict || kind != VarKind::Var || !d.target.is_simple()) {
                     return Err(self.err("a for-in binding cannot have an initializer here"));
                 }
                 self.advance()?;
@@ -834,45 +1116,47 @@ impl Parser {
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForIn {
-                    left: ForTarget::Var(kind, d.name, d.init.map(Box::new)),
+                    left: ForTarget::Var(kind, d.target, d.init.map(Box::new)),
                     right,
                     body: Box::new(body),
                 });
             }
-            if kind == VarKind::Const {
-                for d in &decls {
-                    if d.init.is_none() {
-                        return Err(self.err("a const declaration needs an initializer"));
-                    }
+            for d in &decls {
+                if d.init.is_none() && (kind == VarKind::Const || !d.target.is_simple()) {
+                    return Err(self.err("a declaration here needs an initializer"));
                 }
             }
             init = Some(ForInit::Var(kind, decls));
         } else {
             let start_tok = self.cur.clone();
             let e = self.expression(false)?;
-            if self.is_word("of") {
-                self.check_target(&e, &start_tok)?;
+            if self.is_word("of") || self.is_word("in") {
+                let is_of = self.is_word("of");
+                let left = self.for_expr_target(e, &start_tok)?;
                 self.advance()?;
-                let right = self.assign(true)?;
+                let right = if is_of {
+                    self.assign(true)?
+                } else {
+                    self.expression(true)?
+                };
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
-                return Ok(Stmt::ForOf {
-                    left: ForTarget::Expr(e),
-                    right,
-                    body: Box::new(body),
+                return Ok(if is_of {
+                    Stmt::ForOf {
+                        left,
+                        right,
+                        body: Box::new(body),
+                    }
+                } else {
+                    Stmt::ForIn {
+                        left,
+                        right,
+                        body: Box::new(body),
+                    }
                 });
             }
-            if self.is_word("in") {
-                self.check_target(&e, &start_tok)?;
-                self.advance()?;
-                let right = self.expression(true)?;
-                self.expect_punct(")")?;
-                let body = self.loop_body()?;
-                return Ok(Stmt::ForIn {
-                    left: ForTarget::Expr(e),
-                    right,
-                    body: Box::new(body),
-                });
+            if self.cover_inits != 0 {
+                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
             }
             init = Some(ForInit::Expr(e));
         }
@@ -907,10 +1191,9 @@ impl Parser {
         if self.eat_word("catch")? {
             let mut param = None;
             if self.eat_punct("(")? {
-                if self.is_punct("[") || self.is_punct("{") {
-                    return Err(self.unsupported("destructuring"));
-                }
-                param = Some(self.binding_name()?);
+                let p = self.binding_pattern(false)?;
+                self.check_unique(&p)?;
+                param = Some(p);
                 self.expect_punct(")")?;
             }
             self.expect_punct("{")?;
@@ -1008,8 +1291,23 @@ impl Parser {
         method: bool,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
-        let params = self.param_list()?;
-        let strict_before = self.strict;
+        let (super_prop, super_call) = match self.class_fn.take() {
+            Some((_, call)) => (2, call),
+            None if method => (1, false),
+            None => (0, false),
+        };
+        let fn_ctx = || FnCtx {
+            in_function: true,
+            new_target: true,
+            super_prop,
+            super_call,
+            ..FnCtx::default()
+        };
+        // The parameters are parsed in the function's own context: a default may use `super.x`.
+        let outer_ctx = std::mem::replace(&mut self.ctx, fn_ctx());
+        let params = self.param_list();
+        self.ctx = outer_ctx;
+        let params = params?;
         let count = params.items.len() + params.rest.is_some() as usize;
         if count < min_params || (want_params != usize::MAX && count != want_params) {
             return Err(self.err("wrong number of parameters for an accessor"));
@@ -1021,15 +1319,10 @@ impl Parser {
             return Err(self.err("expected '{'"));
         }
         self.advance()?;
-        let saved_ctx = std::mem::replace(
-            &mut self.ctx,
-            FnCtx {
-                in_function: true,
-                ..FnCtx::default()
-            },
-        );
+        let saved_ctx = std::mem::replace(&mut self.ctx, fn_ctx());
         let saved_paren = self.last_paren_end;
         let (body, strict) = self.body(false)?;
+        let directive = self.last_body_directive;
         self.last_paren_end = saved_paren;
         self.ctx = saved_ctx;
         if !self.is_punct("}") {
@@ -1049,13 +1342,15 @@ impl Parser {
             }
         }
         // A method takes no duplicate parameters, as an arrow does.
-        self.check_params(&params, strict, strict_before, method, start)?;
-        let (params, defaults, rest) = params.split();
+        self.check_params(&params, strict, directive, method, start)?;
+        let sp = params.split();
         Ok(Rc::new(Function {
             name,
-            params,
-            defaults,
-            rest,
+            params: sp.params,
+            defaults: sp.defaults,
+            rest: sp.rest,
+            patterns: sp.patterns,
+            rest_pattern: sp.rest_pattern,
             body,
             strict,
             arrow: false,
@@ -1066,11 +1361,32 @@ impl Parser {
 
     /// The early errors on a parameter list, once the body (and so the function's own strictness)
     /// is known: reserved names, duplicates, and `"use strict"` over a non-simple list.
-    fn check_params(&self, params: &ParamList, strict: bool, strict_before: bool, arrow: bool, start: usize) -> R<()> {
+    fn check_params(&self, params: &ParamList, strict: bool, directive: bool, arrow: bool, start: usize) -> R<()> {
         let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
         let simple = params.is_simple();
-        let all: Vec<&(Name, usize, Option<Expr>)> = params.items.iter().collect();
-        for (i, (p, at, _)) in all.iter().enumerate() {
+        // Every name the list binds, a pattern's included, with the position to report.
+        let mut all: Vec<(Name, usize)> = Vec::new();
+        for it in &params.items {
+            match &it.pattern {
+                Some(p) => {
+                    let mut ns = Vec::new();
+                    p.bound(&mut ns);
+                    all.extend(ns.into_iter().map(|n| (n, it.at)));
+                }
+                None => all.push((it.name.clone(), it.at)),
+            }
+        }
+        if let Some((r, at, pat)) = &params.rest {
+            match pat {
+                Some(p) => {
+                    let mut ns = Vec::new();
+                    p.bound(&mut ns);
+                    all.extend(ns.into_iter().map(|n| (n, *at)));
+                }
+                None => all.push((r.clone(), *at)),
+            }
+        }
+        for (i, (p, at)) in all.iter().enumerate() {
             if bad(p) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1078,7 +1394,7 @@ impl Parser {
                     pos: *at,
                 });
             }
-            let dup = all[..i].iter().any(|(q, _, _)| q == p) || params.rest.as_ref().is_some_and(|(r, _)| r == p);
+            let dup = all[..i].iter().any(|(q, _)| q == p);
             if dup && (strict || arrow || !simple) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1087,16 +1403,8 @@ impl Parser {
                 });
             }
         }
-        if let Some((r, at)) = &params.rest {
-            if bad(r) {
-                return Err(ParseError {
-                    kind: ErrKind::Syntax,
-                    msg: format!("'{r}' is not a valid parameter name here"),
-                    pos: *at,
-                });
-            }
-        }
-        if !simple && strict && !strict_before {
+        // A `"use strict"` directive is an error over a non-simple list, in code that is strict already too.
+        if !simple && directive {
             return Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "a function with a non-simple parameter list cannot have a 'use strict' directive".into(),
@@ -1159,17 +1467,22 @@ impl Parser {
         Ok(Expr::Template { quasis, exprs })
     }
 
-    /// A parameter list, from just after the `(` through the `)`: names, `= default` initializers,
-    /// and a final `...rest`. Patterns stay unsupported.
+    /// A parameter list, from just after the `(` through the `)`: names or patterns, `= default`
+    /// initializers, and a final `...rest`. A pattern parameter is a hidden name (`%p0`, ...) that
+    /// receives the argument, plus the pattern that takes it apart when the function starts.
     fn param_list(&mut self) -> R<ParamList> {
         let mut list = ParamList::default();
         while !self.is_punct(")") {
             if self.is_punct("...") {
                 self.advance()?;
                 if self.is_punct("[") || self.is_punct("{") {
-                    return Err(self.unsupported("destructuring parameter"));
+                    let at = self.cur.start;
+                    let pat = self.binding_pattern(false)?;
+                    list.rest = Some((Name::from("%rest"), at, Some(pat)));
+                } else {
+                    let (n, at) = self.param_name()?;
+                    list.rest = Some((n, at, None));
                 }
-                list.rest = Some(self.param_name()?);
                 if self.is_punct("=") {
                     return Err(self.err("a rest parameter cannot have an initializer"));
                 }
@@ -1178,10 +1491,14 @@ impl Parser {
                 }
                 break;
             }
-            if self.is_punct("[") || self.is_punct("{") {
-                return Err(self.unsupported("destructuring parameter"));
-            }
-            let (name, at) = self.param_name()?;
+            let (name, at, pattern) = if self.is_punct("[") || self.is_punct("{") {
+                let at = self.cur.start;
+                let pat = self.binding_pattern(false)?;
+                (Name::from(format!("%p{}", list.items.len())), at, Some(pat))
+            } else {
+                let (n, at) = self.param_name()?;
+                (n, at, None)
+            };
             let default = if self.is_punct("=") {
                 self.advance()?;
                 self.enter()?;
@@ -1191,7 +1508,12 @@ impl Parser {
             } else {
                 None
             };
-            list.items.push((name, at, default));
+            list.items.push(ParamItem {
+                name,
+                at,
+                default,
+                pattern,
+            });
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
             }
@@ -1224,27 +1546,36 @@ impl Parser {
         } else {
             let (n, at) = self.param_name()?;
             ParamList {
-                items: vec![(n, at, None)],
+                items: vec![ParamItem {
+                    name: n,
+                    at,
+                    default: None,
+                    pattern: None,
+                }],
                 rest: None,
             }
         };
-        let strict_before = self.strict;
         if !self.is_punct("=>") || self.cur.nl_before {
             return Err(self.err("unexpected token before '=>'"));
         }
         self.advance()?;
         let (body, strict, end);
+        let mut arrow_directive = false;
         if self.is_punct("{") {
             self.advance()?;
-            let saved_ctx = std::mem::replace(
-                &mut self.ctx,
-                FnCtx {
-                    in_function: true,
-                    ..FnCtx::default()
-                },
-            );
+            // An arrow sees `new.target`, `super` and `this` of the function around it.
+            let arrow_ctx = FnCtx {
+                in_function: true,
+                new_target: self.ctx.new_target,
+                super_prop: self.ctx.super_prop,
+                super_call: self.ctx.super_call,
+                in_field: self.ctx.in_field,
+                ..FnCtx::default()
+            };
+            let saved_ctx = std::mem::replace(&mut self.ctx, arrow_ctx);
             let saved_paren = self.last_paren_end;
             let (b, s) = self.body(false)?;
+            arrow_directive = self.last_body_directive;
             self.last_paren_end = saved_paren;
             self.ctx = saved_ctx;
             if !self.is_punct("}") {
@@ -1262,13 +1593,15 @@ impl Parser {
         }
         // Parameter names are checked against the arrow's own strictness, and duplicates are
         // an error in every mode.
-        self.check_params(&params, strict, strict_before, true, start)?;
-        let (params, defaults, rest) = params.split();
+        self.check_params(&params, strict, arrow_directive, true, start)?;
+        let sp = params.split();
         Ok(Expr::Function(Rc::new(Function {
             name: None,
-            params,
-            defaults,
-            rest,
+            params: sp.params,
+            defaults: sp.defaults,
+            rest: sp.rest,
+            patterns: sp.patterns,
+            rest_pattern: sp.rest_pattern,
             body,
             strict,
             arrow: true,
@@ -1296,9 +1629,19 @@ impl Parser {
 
     fn assign(&mut self, allow_in: bool) -> R<Expr> {
         self.enter()?;
+        let before = self.cover_inits;
         let r = self.assign_inner(allow_in);
         self.leave();
-        r
+        let e = r?;
+        // A `{a = 1}` that did not become part of a pattern is a syntax error. A bare array or
+        // object literal may still be converted by whatever contains it, unless it was parenthesized.
+        if self.cover_inits > before {
+            let open = matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end;
+            if !open {
+                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
+            }
+        }
+        Ok(e)
     }
 
     fn assign_op(&self) -> Option<AssignOp> {
@@ -1359,7 +1702,10 @@ impl Parser {
             && op == AssignOp::Assign
             && self.prev_end != self.last_paren_end
         {
-            return Err(self.unsupported("destructuring assignment"));
+            let pat = self.cover_pattern(target)?;
+            self.advance()?;
+            let value = self.assign(allow_in)?;
+            return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
         self.check_target(&target, &start_tok)?;
         self.advance()?;
@@ -1383,7 +1729,7 @@ impl Parser {
                 }
                 Ok(())
             }
-            Expr::Member(..) | Expr::Index(..) => Ok(()),
+            Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => Ok(()),
             _ => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "invalid assignment target".into(),
@@ -1620,6 +1966,261 @@ impl Parser {
         Ok(e)
     }
 
+    /// `super(...)`, `super.name` or `super[expr]`.
+    fn super_expr(&mut self) -> R<Expr> {
+        self.advance()?;
+        if self.is_punct("(") {
+            if !self.ctx.super_call {
+                return Err(self.err("'super' call is only valid in a derived class constructor"));
+            }
+            let args = self.arguments()?;
+            return Ok(Expr::SuperCall(args));
+        }
+        let member = self.is_punct(".") || self.is_punct("[");
+        if !member {
+            return Err(self.err("'super' keyword unexpected here"));
+        }
+        match self.ctx.super_prop {
+            0 => return Err(self.err("'super' property access is only valid in a method")),
+            1 => return Err(self.unsupported("super in an object literal method")),
+            _ => {}
+        }
+        if self.eat_punct(".")? {
+            if self.is_punct("#") {
+                return Err(self.hash_error());
+            }
+            let n = self.property_name()?;
+            self.link()?;
+            Ok(Expr::SuperMember(n))
+        } else {
+            self.advance()?;
+            let index = self.expression(true)?;
+            self.expect_punct("]")?;
+            self.link()?;
+            Ok(Expr::SuperIndex(Box::new(index)))
+        }
+    }
+
+    /// A class declaration or expression. All of it is strict mode code.
+    fn class(&mut self, declaration: bool) -> R<Rc<Class>> {
+        let start = self.cur.start;
+        self.expect_word("class")?;
+        let saved_strict = std::mem::replace(&mut self.strict, true);
+        let r = self.class_rest(start, declaration);
+        self.strict = saved_strict;
+        r
+    }
+
+    fn class_rest(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
+        let name = if matches!(&self.cur.tok, Tok::Name { name, .. } if name != "extends") {
+            Some(self.binding_ident(true)?)
+        } else if declaration {
+            return Err(self.err("a class declaration needs a name"));
+        } else {
+            None
+        };
+        let heritage = if self.eat_word("extends")? {
+            Some(self.lhs()?)
+        } else {
+            None
+        };
+        let derived = heritage.is_some();
+        self.expect_punct("{")?;
+        let mut ctor: Option<Rc<Function>> = None;
+        let mut members: Vec<ClassMember> = Vec::new();
+        let mut init_body: Vec<Stmt> = Vec::new();
+        let mut static_body: Vec<Stmt> = Vec::new();
+        let mut field_keys: Vec<Name> = Vec::new();
+        while !self.is_punct("}") {
+            if self.eat_punct(";")? {
+                continue;
+            }
+            if self.is_punct("#") {
+                return Err(self.hash_error());
+            }
+            let member_start = self.cur.start;
+            let mut is_static = false;
+            if self.is_word("static") {
+                let next = self.peek()?;
+                if !matches!(
+                    next.tok,
+                    Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}")
+                ) {
+                    if matches!(next.tok, Tok::Punct("{")) {
+                        return Err(self.unsupported("static block"));
+                    }
+                    self.advance()?;
+                    is_static = true;
+                    if self.is_punct("#") {
+                        return Err(self.hash_error());
+                    }
+                }
+            }
+            let member_start = if is_static { self.cur.start } else { member_start };
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
+            }
+            let ends_name =
+                |t: &Tok| matches!(t, Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}"));
+            let mut accessor = None;
+            if let Tok::Name { name, escaped: false } = &self.cur.tok {
+                if name == "get" || name == "set" || name == "async" {
+                    let is_async = name == "async";
+                    let is_get = name == "get";
+                    let next = self.peek()?;
+                    if !ends_name(&next.tok) {
+                        if is_async {
+                            if !next.nl_before {
+                                return Err(self.unsupported("async method"));
+                            }
+                        } else {
+                            accessor = Some(is_get);
+                        }
+                    }
+                }
+            }
+            if accessor.is_some() {
+                self.advance()?;
+                if self.is_punct("#") {
+                    return Err(self.hash_error());
+                }
+            }
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
+            }
+            let key = self.prop_key()?;
+            let key_name = match &key {
+                PropKey::Name(n) => Some(n.to_string()),
+                PropKey::Str(c) => Some(c.to_rust_string()),
+                _ => None,
+            };
+            let is_ctor_name = !is_static && key_name.as_deref() == Some("constructor");
+            if is_static && key_name.as_deref() == Some("prototype") {
+                return Err(self.err("a static class member may not be named 'prototype'"));
+            }
+            if self.is_punct("(") || accessor.is_some() {
+                let flags_call = is_ctor_name && accessor.is_none() && derived;
+                self.class_fn = Some((true, flags_call));
+                let f = match accessor {
+                    Some(true) => self.function_rest(None, member_start, 0, 0, true)?,
+                    Some(false) => self.function_rest(None, member_start, 1, 1, true)?,
+                    None => self.function_rest(None, member_start, 0, usize::MAX, true)?,
+                };
+                if is_ctor_name {
+                    if accessor.is_some() {
+                        return Err(self.err("a class constructor may not be an accessor"));
+                    }
+                    if ctor.is_some() {
+                        return Err(self.err("a class may only have one constructor"));
+                    }
+                    ctor = Some(f);
+                    continue;
+                }
+                let kind = match accessor {
+                    Some(true) => MemberKind::Get(f),
+                    Some(false) => MemberKind::Set(f),
+                    None => MemberKind::Method(f),
+                };
+                members.push(ClassMember { is_static, key, kind });
+                continue;
+            }
+            // A field.
+            if key_name.as_deref() == Some("constructor") {
+                return Err(self.err("a class field may not be named 'constructor'"));
+            }
+            let hidden = match &key {
+                PropKey::Computed(_) => {
+                    let n: Name = format!("%fk{}", field_keys.len()).as_str().into();
+                    field_keys.push(n.clone());
+                    Some(n)
+                }
+                _ => None,
+            };
+            let value = if self.eat_punct("=")? {
+                let saved = std::mem::replace(
+                    &mut self.ctx,
+                    FnCtx {
+                        in_function: true,
+                        new_target: true,
+                        super_prop: 2,
+                        in_field: true,
+                        ..FnCtx::default()
+                    },
+                );
+                let v = self.assign(true);
+                self.ctx = saved;
+                Some(Box::new(v?))
+            } else {
+                None
+            };
+            // A field ends at a `;`, or where a line ends or the class does.
+            if !self.eat_punct(";")? && !self.is_punct("}") && !self.cur.nl_before {
+                return Err(self.err("expected ';' after a class field"));
+            }
+            let key_expr = match (&key, &hidden) {
+                (_, Some(h)) => Expr::Ident(h.clone()),
+                (PropKey::Name(n), _) => Expr::Str(Chars::from_text(n)),
+                (PropKey::Str(c), _) => Expr::Str(c.clone()),
+                (PropKey::Num(f), _) => Expr::Num(*f),
+                (PropKey::Computed(_), None) => unreachable!("a computed key has a hidden name"),
+            };
+            let def = Stmt::Expr(Expr::DefineField(Box::new(key_expr), value));
+            if is_static {
+                static_body.push(def);
+            } else {
+                init_body.push(def);
+            }
+            members.push(ClassMember {
+                is_static,
+                key,
+                kind: MemberKind::Field(hidden),
+            });
+        }
+        let end = self.cur.end;
+        self.advance()?;
+        let (start32, end32) = (start as u32, end as u32);
+        let blank = |body: Vec<Stmt>, rest: Option<Name>| {
+            Rc::new(Function {
+                name: None,
+                params: Vec::new(),
+                defaults: Vec::new(),
+                rest,
+                patterns: Vec::new(),
+                rest_pattern: None,
+                body,
+                strict: true,
+                arrow: false,
+                start: start32,
+                end: end32,
+            })
+        };
+        let ctor = match ctor {
+            Some(mut f) => {
+                if let Some(m) = Rc::get_mut(&mut f) {
+                    m.start = start32;
+                    m.end = end32;
+                }
+                f
+            }
+            None if derived => blank(
+                vec![Stmt::Expr(Expr::SuperForward(Box::new(Expr::Ident("%args".into()))))],
+                Some("%args".into()),
+            ),
+            None => blank(Vec::new(), None),
+        };
+        let init = (!init_body.is_empty()).then(|| blank(init_body, None));
+        let static_init = (!static_body.is_empty()).then(|| blank(static_body, None));
+        Ok(Rc::new(Class {
+            name,
+            heritage,
+            ctor,
+            members,
+            init,
+            static_init,
+            field_keys,
+        }))
+    }
+
     fn new_expression(&mut self) -> R<Expr> {
         self.enter()?;
         let r = self.new_inner();
@@ -1630,10 +2231,15 @@ impl Parser {
     fn new_inner(&mut self) -> R<Expr> {
         self.expect_word("new")?;
         if self.is_punct(".") {
-            if !self.ctx.in_function {
+            if !self.ctx.new_target {
                 return Err(self.err("new.target outside a function"));
             }
-            return Err(self.unsupported("new.target"));
+            self.advance()?;
+            if !matches!(&self.cur.tok, Tok::Name { name, escaped: false } if name == "target") {
+                return Err(self.err("expected 'target' after 'new.'"));
+            }
+            self.advance()?;
+            return Ok(Expr::NewTarget);
         }
         let base = self.height;
         let mut callee = if self.is_word("new") {
@@ -1710,7 +2316,12 @@ impl Parser {
                 };
                 self.advance()?;
                 self.last_paren_end = self.prev_end;
-                Ok(e)
+                // A parenthesized array or object literal is a value, never an assignment pattern:
+                // a one-element sequence says so to `cover_pattern` and evaluates the same.
+                Ok(match e {
+                    Expr::Array(_) | Expr::Object(_) => Expr::Seq(vec![e]),
+                    e => e,
+                })
             }
             Tok::Punct("[") => self.array_literal(),
             Tok::Punct("{") => self.object_literal(),
@@ -1732,10 +2343,16 @@ impl Parser {
                     Ok(Expr::Bool(false))
                 }
                 "function" if !escaped => Ok(Expr::Function(self.function(false)?)),
-                "class" if !escaped => Err(self.unsupported("class")),
-                "super" if !escaped => Err(self.unsupported("super")),
+                "super" if !escaped => self.super_expr(),
+                "class" if !escaped => Ok(Expr::Class(self.class(false)?)),
                 "import" if !escaped => Err(self.unsupported("import")),
-                _ => Ok(Expr::Ident(self.identifier()?)),
+                _ => {
+                    let n = self.identifier()?;
+                    if self.ctx.in_field && &*n == "arguments" {
+                        return Err(self.err("'arguments' is not allowed in a class field initializer"));
+                    }
+                    Ok(Expr::Ident(n))
+                }
             },
             Tok::Punct("#") => Err(self.hash_error()),
             Tok::Eof => Err(self.err("unexpected end of input")),
@@ -1758,7 +2375,8 @@ impl Parser {
                 continue;
             }
             self.link()?;
-            if self.is_punct("...") {
+            let spread = self.is_punct("...");
+            if spread {
                 self.advance()?;
                 items.push(Some(Expr::Spread(Box::new(self.assign(true)?))));
             } else {
@@ -1766,6 +2384,14 @@ impl Parser {
             }
             if !self.is_punct("]") {
                 self.expect_punct(",")?;
+                if spread && self.is_punct("]") {
+                    // `[...a,]` is a fine literal but never a pattern: a one-element sequence (the
+                    // same value) tells `cover_pattern` so.
+                    if let Some(Some(Expr::Spread(inner))) = items.last_mut() {
+                        let e = std::mem::replace(&mut **inner, Expr::Null);
+                        **inner = Expr::Seq(vec![e]);
+                    }
+                }
             }
         }
         self.advance()?;
@@ -1814,8 +2440,21 @@ impl Parser {
         let mut props: Vec<Prop> = Vec::new();
         while !self.is_punct("}") {
             self.link()?;
-            if self.is_punct("*") || self.is_punct("...") {
-                return Err(self.unsupported("generator method or spread property"));
+            if self.is_punct("...") {
+                self.advance()?;
+                let mut e = self.assign(true)?;
+                if !self.is_punct("}") {
+                    self.expect_punct(",")?;
+                    if self.is_punct("}") {
+                        // `{...a,}`: as above, never a pattern.
+                        e = Expr::Seq(vec![e]);
+                    }
+                }
+                props.push(Prop::Spread(e));
+                continue;
+            }
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
             }
             let accessor = match &self.cur.tok {
                 Tok::Name { name, escaped: false } if name == "get" || name == "set" => {
@@ -1874,8 +2513,18 @@ impl Parser {
                         }));
                     }
                     props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
-                } else if matches!(key_tok.tok, Tok::Name { .. }) && self.is_punct("=") {
-                    return Err(self.unsupported("shorthand property with an initializer"));
+                } else if let (Tok::Name { name, escaped }, true) = (&key_tok.tok, self.is_punct("=")) {
+                    if is_reserved_word(name, self.strict) {
+                        return Err(self.err(if *escaped {
+                            format!("'{name}' is reserved and cannot be written with an escape")
+                        } else {
+                            format!("'{name}' is reserved")
+                        }));
+                    }
+                    self.advance()?;
+                    let default = self.assign(true)?;
+                    self.cover_inits += 1;
+                    props.push(Prop::ShorthandInit(name.as_str().into(), default));
                 } else {
                     return Err(self.err("expected a property value"));
                 }

@@ -2,6 +2,7 @@
 //! continues in the same loop, so call depth is a counter, not native stack.
 
 use super::code::*;
+use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::{Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
 use crate::arena::Handle;
@@ -47,7 +48,7 @@ impl Vm {
         let entry = self.frames.len();
         let r = self.run_loop(entry);
         if r.is_err() {
-            self.frames.truncate(frames_before);
+            self.truncate_frames(frames_before);
             self.stack.truncate(base);
         }
         r
@@ -74,7 +75,7 @@ impl Vm {
         if self.native_depth >= MAX_NATIVE_DEPTH {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let this = self.new_this_for(f)?;
+        let this = self.new_this_for(f, Value::Undefined)?;
         let f_idx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
@@ -100,7 +101,7 @@ impl Vm {
                 let entry = self.frames.len();
                 let r = self.run_loop(entry);
                 if r.is_err() {
-                    self.frames.truncate(frames_before);
+                    self.truncate_frames(frames_before);
                 }
                 r
             }
@@ -167,8 +168,10 @@ impl Vm {
         }
     }
 
-    /// The object a constructor call starts with.
-    fn new_this_for(&mut self, f: Value) -> R<Value> {
+    /// The object a constructor call starts with. `nt` is the `new.target` whose `prototype`
+    /// the object gets (`undefined` means `f` itself). A derived class's constructor starts with
+    /// no object at all: `super(...)` makes it.
+    fn new_this_for(&mut self, f: Value, nt: Value) -> R<Value> {
         let Value::Object(h) = f else {
             let what = self.describe(f);
             return Err(self.type_error(&format!("{what} is not a constructor")));
@@ -180,18 +183,89 @@ impl Vm {
             f = Value::Object(h);
         }
         let ok = match self.heap.class(h) {
-            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Function { code, .. } => {
+                let c = &self.codes[*code as usize];
+                if c.class_kind == 2 {
+                    return Ok(Value::Empty);
+                }
+                !c.is_method
+            }
             Class::Native(i) => self.natives[*i as usize].ctor,
             _ => false,
         };
         if !ok {
             return Err(self.type_error("not a constructor"));
         }
-        let proto = match self.get_obj(h, Key::Atom(self.atoms.prototype), f)? {
+        let (src, srch) = match nt {
+            Value::Object(n) => (nt, n),
+            _ => (f, h),
+        };
+        let proto = match self.get_obj(srch, Key::Atom(self.atoms.prototype), src)? {
             Value::Object(p) => p,
             _ => self.realm.object_proto,
         };
         Ok(Value::Object(self.heap.new_object(Some(proto))?))
+    }
+
+    /// Whether `h` can be used with `new`.
+    pub(super) fn is_constructor(&self, h: Handle<Obj>) -> bool {
+        let mut h = h;
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            h = *target;
+        }
+        match self.heap.class(h) {
+            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Native(i) => self.natives[*i as usize].ctor,
+            _ => false,
+        }
+    }
+
+    /// An error raised while a constructor frame hands back its value: it is thrown in the
+    /// caller's context, so drop what the finished frame left and unwind from there.
+    #[cold]
+    #[inline(never)]
+    fn unwind_after_return(&mut self, ex: Ex, ret_sp: usize, entry: usize) -> R<()> {
+        self.stack.truncate(ret_sp);
+        if self.frames.len() < entry {
+            return Err(ex);
+        }
+        self.unwind(ex, entry)
+    }
+
+    /// The TypeError for calling a class constructor without `new`.
+    #[cold]
+    #[inline(never)]
+    fn class_call_error(&mut self, name: Option<Atom>) -> Ex {
+        let n = name
+            .map(|a| self.heap.atom_chars(a).to_rust_string())
+            .unwrap_or_default();
+        self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'"))
+    }
+
+    /// The ReferenceError for `this` read in a derived constructor before `super(...)` ran.
+    #[cold]
+    #[inline(never)]
+    fn no_super_call(&mut self) -> Ex {
+        self.reference_error(
+            "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+        )
+    }
+
+    /// The value `new` gives back from a derived class's constructor that returned `v`.
+    #[cold]
+    #[inline(never)]
+    fn derived_result(&mut self, f: &Frame, v: Value) -> R<Value> {
+        match v {
+            Value::Object(_) => Ok(v),
+            Value::Undefined => {
+                if matches!(f.this, Value::Empty) {
+                    Err(self.no_super_call())
+                } else {
+                    Ok(f.this)
+                }
+            }
+            _ => Err(self.type_error("Derived constructors may only return object or undefined")),
+        }
     }
 
     /// Push the frame for a call whose callee, `this` and arguments are on the stack.
@@ -207,19 +281,21 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let code = self.codes[code_idx as usize].clone();
+        if code.rare_entry && code.class_kind != 0 && !construct {
+            return Err(self.class_call_error(code.name));
+        }
         let base = f_idx + 2;
         let np = code.nparams as usize;
         // A rest parameter takes the arguments past the named ones, as an array.
-        let rest = match code.rest_slot {
-            Some(_) => {
-                let extra: Vec<Value> = if argc > np {
-                    self.stack[base + np..base + argc].to_vec()
-                } else {
-                    Vec::new()
-                };
-                Some(Value::Object(self.new_array(extra)?))
-            }
-            None => None,
+        let rest = if code.rare_entry && code.rest_slot.is_some() {
+            let extra: Vec<Value> = if argc > np {
+                self.stack[base + np..base + argc].to_vec()
+            } else {
+                Vec::new()
+            };
+            Some(Value::Object(self.new_array(extra)?))
+        } else {
+            None
         };
         if argc > np {
             self.stack.truncate(base + np);
@@ -231,8 +307,10 @@ impl Vm {
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
         self.stack.resize(base + nslots, Value::Undefined);
-        if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
-            self.stack[base + slot as usize] = arr;
+        if code.rare_entry {
+            if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
+                self.stack[base + slot as usize] = arr;
+            }
         }
         let mut this = self.stack[f_idx + 1];
         if !construct && !code.strict {
@@ -243,6 +321,13 @@ impl Vm {
             };
         }
         let callee = self.stack[f_idx];
+        if construct {
+            let nt = match std::mem::replace(&mut self.pending_nt, Value::Undefined) {
+                Value::Undefined => callee,
+                t => t,
+            };
+            self.nt_stack.push(nt);
+        }
         self.frames.push(Frame {
             code,
             pc: 0,
@@ -284,7 +369,30 @@ impl Vm {
                 return Err(Ex::Throw(v));
             }
             let f = self.frames.pop().expect("a frame");
+            if f.construct {
+                self.nt_stack.pop();
+            }
             self.stack.truncate(f.ret_sp);
+        }
+    }
+
+    /// Drop frames down to `n`, with the `new.target` of each constructor frame among them.
+    #[cold]
+    fn truncate_frames(&mut self, n: usize) {
+        while self.frames.len() > n {
+            let f = self.frames.pop().expect("a frame");
+            if f.construct {
+                self.nt_stack.pop();
+            }
+        }
+    }
+
+    /// The `new.target` of the running frame: the constructor `new` was applied to, or
+    /// `undefined` for a plain call.
+    fn frame_new_target(&self) -> Value {
+        match self.frames.last() {
+            Some(f) if f.construct => self.nt_stack.last().copied().unwrap_or(Value::Undefined),
+            _ => Value::Undefined,
         }
     }
 
@@ -475,6 +583,19 @@ impl Vm {
                 self.stack.pop().expect("the operand stack is not empty")
             };
         }
+        // Replace the top of the operand stack: a unary or binary op writes its result over its
+        // (left) operand instead of popping it and pushing the result.
+        macro_rules! top {
+            () => {
+                *self.stack.last().expect("the operand stack is not empty")
+            };
+        }
+        macro_rules! set_top {
+            ($v:expr) => {{
+                let v = $v;
+                *self.stack.last_mut().expect("the operand stack is not empty") = v;
+            }};
+        }
         'frames: loop {
             #[cfg(feature = "spike")]
             if self.frames.last().expect("a frame is running").reg.is_some() {
@@ -536,7 +657,7 @@ impl Vm {
                     let argc: u32 = $argc;
                     let f_idx = self.stack.len() - argc as usize - 1;
                     let callee = self.stack[f_idx];
-                    let this = tri!(self.new_this_for(callee));
+                    let this = tri!(self.new_this_for(callee, Value::Undefined));
                     self.stack.insert(f_idx + 1, this);
                     let cls = match callee {
                         Value::Object(h) => match self.heap.class(h) {
@@ -558,6 +679,34 @@ impl Vm {
                     let r = tri!(self.call_at(f_idx, argc as usize, Some(this)));
                     self.stack.truncate(f_idx);
                     self.stack.push(r);
+                }};
+            }
+            // What a constructor frame that has just been popped hands back. A derived class's
+            // constructor checks its result in the caller's context, so an error is raised from
+            // there, not from the frame that finished.
+            macro_rules! construct_ret {
+                ($f:expr, $v:expr) => {{
+                    let (f, v): (&Frame, Value) = ($f, $v);
+                    if !f.construct {
+                        v
+                    } else {
+                        self.nt_stack.pop();
+                        if f.code.class_kind != 2 {
+                            if matches!(v, Value::Object(_)) {
+                                v
+                            } else {
+                                f.this
+                            }
+                        } else {
+                            match self.derived_result(f, v) {
+                                Ok(v) => v,
+                                Err(ex) => match self.unwind_after_return(ex, f.ret_sp, entry) {
+                                    Ok(()) => continue 'frames,
+                                    Err(e) => return Err(e),
+                                },
+                            }
+                        }
+                    }
                 }};
             }
             loop {
@@ -807,25 +956,39 @@ impl Vm {
                     }
 
                     // ---- properties
-                    Op::GetProp(a) => {
-                        let base = pop!();
-                        let v = tri!(self.get_value(base, Key::Atom(a)));
-                        self.stack.push(v);
+                    Op::GetProp(a, ic) => {
+                        let base = top!();
+                        let v = tri!(self.get_prop_ic(base, a, ic));
+                        set_top!(v);
                     }
-                    Op::SetProp(a) => {
+                    Op::SetProp(a, ic) => {
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_value(base, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(base, a, v, ic, strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
                         let k = pop!();
-                        let base = pop!();
+                        let base = top!();
                         let v = match (base, k) {
                             (Value::Object(h), Value::Number(n))
                                 if (0.0..4294967295.0).contains(&n) && n.fract() == 0.0 =>
                             {
-                                tri!(self.get_obj(h, Key::Index(n as u32), base))
+                                // A present element of a dense array is an own plain data
+                                // property: read it without a key, a shape or the prototype chain.
+                                let i = n as usize;
+                                let hit = if i < self.heap.array_dense_len(h) {
+                                    self.heap.array_get(h, i)
+                                } else {
+                                    Value::Empty
+                                };
+                                if hit.is_empty() {
+                                    tri!(self.get_obj(h, Key::Index(n as u32), base))
+                                } else {
+                                    // The one object visited, as `get_obj` would charge it.
+                                    tri!(self.heap.budget.charge(1).map_err(Ex::from));
+                                    hit
+                                }
                             }
                             (Value::Undefined | Value::Null | Value::Empty, _) => {
                                 let key = tri!(self.key_lenient(k));
@@ -836,7 +999,7 @@ impl Vm {
                                 tri!(self.get_value(base, key))
                             }
                         };
-                        self.stack.push(v);
+                        set_top!(v);
                     }
                     Op::SetElem => {
                         let v = pop!();
@@ -927,9 +1090,27 @@ impl Vm {
                     | Op::Rot3
                     | Op::ArraySpread
                     | Op::ToKey
+                    | Op::ThisChecked
+                    | Op::ClassDef(..)
+                    | Op::ClassMember(..)
+                    | Op::ClassMemberElem(_)
+                    | Op::DefField
+                    | Op::ProtoOf
+                    | Op::SuperGetProp(_)
+                    | Op::SuperGetElem
+                    | Op::SuperCall(_)
+                    | Op::SuperCallSpread
+                    | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
-                    | Op::InitSetterElem => {
+                    | Op::InitSetterElem
+                    | Op::RequireCoercible
+                    | Op::DStep(..)
+                    | Op::DRest(..)
+                    | Op::DClose(..)
+                    | Op::DAbort(..)
+                    | Op::ObjRest(..)
+                    | Op::ObjSpread => {
                         // Out of line: these are rare, and a big arm here costs the hot ops
                         // registers and code layout.
                         if let Some(t) = tri!(self.rare_op(op)) {
@@ -984,11 +1165,7 @@ impl Vm {
                     Op::Return => {
                         let v = pop!();
                         let f = self.frames.pop().expect("a frame");
-                        let v = if f.construct && !matches!(v, Value::Object(_)) {
-                            f.this
-                        } else {
-                            v
-                        };
+                        let v = construct_ret!(&f, v);
                         self.stack.truncate(f.ret_sp);
                         if self.frames.len() < entry {
                             return Ok(v);
@@ -1004,13 +1181,16 @@ impl Vm {
                     // ---- operators
                     Op::Add => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.add(a, b));
-                        self.stack.push(r);
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
+                            _ => tri!(self.add(a, b)),
+                        };
+                        set_top!(r);
                     }
                     Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
                         let b = pop!();
-                        let a = pop!();
+                        let a = top!();
                         let (x, y) = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => (x, y),
                             _ => {
@@ -1026,13 +1206,19 @@ impl Vm {
                             Op::Rem => js_rem(x, y),
                             _ => js_pow(x, y),
                         };
-                        self.stack.push(Value::Number(r));
+                        set_top!(Value::Number(r));
                     }
                     Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
                         let b = pop!();
-                        let a = pop!();
-                        let x = tri!(self.to_number(a));
-                        let y = tri!(self.to_number(b));
+                        let a = top!();
+                        let x = match a {
+                            Value::Number(x) => x,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        let y = match b {
+                            Value::Number(y) => y,
+                            _ => tri!(self.to_number(b)),
+                        };
                         let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
                         let r = match op {
                             Op::Shl => (xi << yu) as f64,
@@ -1042,11 +1228,11 @@ impl Vm {
                             Op::BitOr => (xi | to_int32(y)) as f64,
                             _ => (xi ^ to_int32(y)) as f64,
                         };
-                        self.stack.push(Value::Number(r));
+                        set_top!(Value::Number(r));
                     }
                     Op::Lt | Op::Gt | Op::Le | Op::Ge => {
                         let b = pop!();
-                        let a = pop!();
+                        let a = top!();
                         let r = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => match op {
                                 Op::Lt => x < y,
@@ -1061,19 +1247,25 @@ impl Vm {
                                 _ => tri!(self.less_than(a, b, true)) == Some(false),
                             },
                         };
-                        self.stack.push(Value::Bool(r));
+                        set_top!(Value::Bool(r));
                     }
                     Op::Eq | Op::Ne => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.loose_equals(a, b));
-                        self.stack.push(Value::Bool(r == matches!(op, Op::Eq)));
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => x == y,
+                            _ => tri!(self.loose_equals(a, b)),
+                        };
+                        set_top!(Value::Bool(r == matches!(op, Op::Eq)));
                     }
                     Op::StrictEq | Op::StrictNe => {
                         let b = pop!();
-                        let a = pop!();
-                        let r = tri!(self.strict_equals(a, b));
-                        self.stack.push(Value::Bool(r == matches!(op, Op::StrictEq)));
+                        let a = top!();
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => x == y,
+                            _ => tri!(self.strict_equals(a, b)),
+                        };
+                        set_top!(Value::Bool(r == matches!(op, Op::StrictEq)));
                     }
                     Op::In => {
                         let o = pop!();
@@ -1088,24 +1280,33 @@ impl Vm {
                         self.stack.push(Value::Bool(r));
                     }
                     Op::Neg => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(-n));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(-n));
                     }
                     Op::Plus | Op::ToNumeric => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(n));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(n));
                     }
                     Op::Not => {
-                        let a = pop!();
+                        let a = top!();
                         let b = self.to_boolean(a);
-                        self.stack.push(Value::Bool(!b));
+                        set_top!(Value::Bool(!b));
                     }
                     Op::BitNot => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack.push(Value::Number(!to_int32(n) as f64));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(!to_int32(n) as f64));
                     }
                     Op::ToStr => {
                         let a = pop!();
@@ -1119,10 +1320,12 @@ impl Vm {
                         self.stack.push(s);
                     }
                     Op::Inc | Op::Dec => {
-                        let a = pop!();
-                        let n = tri!(self.to_number(a));
-                        self.stack
-                            .push(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
+                        let a = top!();
+                        let n = match a {
+                            Value::Number(n) => n,
+                            _ => tri!(self.to_number(a)),
+                        };
+                        set_top!(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
                     }
 
                     // ---- control
@@ -1215,11 +1418,7 @@ impl Vm {
                                 }
                                 if action.goto == GOTO_RETURN {
                                     let f = self.frames.pop().expect("a frame");
-                                    let v = if f.construct && !matches!(value, Value::Object(_)) {
-                                        f.this
-                                    } else {
-                                        value
-                                    };
+                                    let v = construct_ret!(&f, value);
                                     self.stack.truncate(f.ret_sp);
                                     if self.frames.len() < entry {
                                         return Ok(v);
@@ -1231,15 +1430,13 @@ impl Vm {
                             }
                         }
                     }
-                    // ---- fused ops (the spike's control; see reg/fuse.rs)
-                    #[cfg(feature = "spike")]
+                    // ---- fused ops (see fuse.rs)
                     Op::BinK(bk, c) => {
-                        let a = pop!();
+                        let a = top!();
                         let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
-                        self.stack.push(r);
+                        set_top!(r);
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
                     Op::JNotK(bk, c, t) => {
                         let a = pop!();
                         if !tri!(self.cmp_bk(bk, a, Value::Number(c))) {
@@ -1248,7 +1445,6 @@ impl Vm {
                             pc += 2;
                         }
                     }
-                    #[cfg(feature = "spike")]
                     Op::JNot(bk, t) => {
                         let b = pop!();
                         let a = pop!();
@@ -1258,34 +1454,29 @@ impl Vm {
                             pc += 1;
                         }
                     }
-                    #[cfg(feature = "spike")]
                     Op::LocalBinK(bk, s, c) => {
                         let a = self.stack[base + s as usize];
                         let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
                         self.stack.push(r);
                         pc += 2;
                     }
-                    #[cfg(feature = "spike")]
                     Op::SetGlobalPop(a, st) => {
                         let v = pop!();
                         tri!(self.global_set(a, v, st));
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
                     Op::SetLocalPop(s) => {
                         let v = pop!();
                         self.stack[base + s as usize] = v;
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::SetPropPop(a) => {
+                    Op::SetPropPop(a, ic) => {
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_value(o, Key::Atom(a), v, strict));
+                        tri!(self.put_prop_ic(o, a, v, ic, strict));
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::GetGlobalProp(g, a) => {
+                    Op::GetGlobalProp(g, a, ic) => {
                         let o = match tri!(self.global_get(g)) {
                             Some(v) => v,
                             None => {
@@ -1294,14 +1485,13 @@ impl Vm {
                                 tri!(Err::<Value, Ex>(e))
                             }
                         };
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }
-                    #[cfg(feature = "spike")]
-                    Op::GetLocalProp(s, a) => {
+                    Op::GetLocalProp(s, a, ic) => {
                         let o = self.stack[base + s as usize];
-                        let v = tri!(self.get_value(o, Key::Atom(a)));
+                        let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
                     }
@@ -1350,6 +1540,41 @@ impl Vm {
                 let n = self.stack.len();
                 let (it, exc) = (self.stack[n - 3], self.stack[n - 1]);
                 self.iterator_close_throw(it, exc)?;
+            }
+            Op::RequireCoercible => {
+                let v = *self.stack.last().expect("a value");
+                if matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+                    let what = if matches!(v, Value::Null) { "null" } else { "undefined" };
+                    return Err(self.type_error(&format!("Cannot destructure '{what}' as it is {what}.")));
+                }
+            }
+            Op::DStep(i, nx, dn) => {
+                let v = self.d_step(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DRest(i, nx, dn) => {
+                let v = self.d_rest(i, nx, dn)?;
+                self.stack.push(v);
+            }
+            Op::DClose(i, dn) => self.d_close(i, dn)?,
+            Op::DAbort(i, dn) => {
+                let exc = *self.stack.last().expect("an exception");
+                self.d_abort(i, dn, exc)?;
+            }
+            Op::ObjRest(src, n) => {
+                let at = self.stack.len() - n as usize;
+                let keys: Vec<Value> = self.stack.split_off(at);
+                let base = self.frames.last().expect("a frame").base;
+                let from = self.stack[base + src as usize];
+                let v = self.obj_rest(from, &keys)?;
+                self.stack.push(v);
+            }
+            Op::ObjSpread => {
+                let src = self.stack.pop().expect("a value");
+                let Some(Value::Object(dst)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                self.copy_data_properties(dst, src, &[])?;
             }
             Op::Nip(n) => {
                 let at = self.stack.len() - 1 - n as usize;
@@ -1403,9 +1628,207 @@ impl Vm {
                 let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
                 self.heap.define_accessor(o, a, get, set, flags).map_err(Ex::from)?;
             }
+            Op::ClassDef(ci, has_heritage) => self.class_def(ci, has_heritage != 0)?,
+            Op::ClassMember(kind, a) => {
+                let f = self.stack.pop().expect("a value");
+                let Some(Value::Object(t)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.key_of_atom(a);
+                self.class_member(t, key, kind, f)?;
+            }
+            Op::ClassMemberElem(kind) => {
+                let f = self.stack.pop().expect("a value");
+                let k = self.stack.pop().expect("a value");
+                let Some(Value::Object(t)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.to_key(k)?;
+                self.class_member(t, key, kind, f)?;
+            }
+            Op::DefField => {
+                let v = self.stack.pop().expect("a value");
+                let k = self.stack.pop().expect("a value");
+                let Some(Value::Object(o)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let key = self.to_key(k)?;
+                // CreateDataPropertyOrThrow: a frozen `this`, or a non-configurable property such as a
+                // class's own `prototype`, is a TypeError.
+                if !self.define_own_property(o, key, &Desc::data(v, PropFlags::DEFAULT))? {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot define property {k}, object is not extensible")));
+                }
+            }
+            Op::ProtoOf => {
+                let Some(Value::Object(o)) = self.stack.pop() else {
+                    unreachable!("an object")
+                };
+                let p = match self.heap.proto_of(o) {
+                    Some(p) => Value::Object(p),
+                    None => Value::Null,
+                };
+                self.stack.push(p);
+            }
+            Op::SuperGetProp(a) => {
+                let n = self.stack.len();
+                let (proto, this) = (self.stack[n - 2], self.stack[n - 1]);
+                let key = self.key_of_atom(a);
+                let r = self.super_get(proto, key, this)?;
+                self.stack.truncate(n - 2);
+                self.stack.push(r);
+            }
+            Op::SuperGetElem => {
+                let n = self.stack.len();
+                let (proto, this, k) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+                let key = self.to_key(k)?;
+                let r = self.super_get(proto, key, this)?;
+                self.stack.truncate(n - 3);
+                self.stack.push(r);
+            }
+            Op::SuperCall(argc) => self.super_call(argc as usize)?,
+            Op::SuperCallSpread => {
+                let argc = self.spread_onto_stack()?;
+                self.super_call(argc as usize)?;
+            }
+            Op::NewTarget => {
+                let t = self.frame_new_target();
+                self.stack.push(t);
+            }
+            Op::ThisChecked => {
+                let t = self.frames.last().expect("a frame").this;
+                if matches!(t, Value::Empty) {
+                    return Err(self.no_super_call());
+                }
+                self.stack.push(t);
+            }
             _ => unreachable!("not a rare op"),
         }
         Ok(None)
+    }
+
+    /// `[heritage] -> ctor proto`: the constructor and prototype object of a class.
+    fn class_def(&mut self, ci: u32, has_heritage: bool) -> R<()> {
+        let (parent_proto, ctor_parent) = if has_heritage {
+            let h = *self.stack.last().expect("a value");
+            let r = match h {
+                Value::Null => (None, self.realm.function_proto),
+                Value::Object(ho) if self.is_constructor(ho) => {
+                    match self.get_obj(ho, Key::Atom(self.atoms.prototype), h)? {
+                        Value::Object(p) => (Some(p), ho),
+                        Value::Null => (None, ho),
+                        _ => {
+                            return Err(self.type_error("Class extends value does not have valid prototype property"));
+                        }
+                    }
+                }
+                _ => {
+                    let d = self.describe(h);
+                    return Err(self.type_error(&format!("Class extends value {d} is not a constructor or null")));
+                }
+            };
+            self.stack.pop();
+            r
+        } else {
+            (Some(self.realm.object_proto), self.realm.function_proto)
+        };
+        let (base, env) = {
+            let f = self.frames.last().expect("a frame");
+            (f.code.base, f.env)
+        };
+        let proto = self.heap.new_object(parent_proto)?;
+        let Value::Object(f) = self.make_closure(base + ci, env)? else {
+            unreachable!("a closure")
+        };
+        self.heap.set_proto(f, Some(ctor_parent));
+        self.heap
+            .define(f, self.atoms.prototype, Value::Object(proto), PropFlags(0))?;
+        let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
+        self.heap
+            .define(proto, self.atoms.constructor, Value::Object(f), hidden)?;
+        self.stack.push(Value::Object(f));
+        self.stack.push(Value::Object(proto));
+        Ok(())
+    }
+
+    /// Define a method (kind 0), getter (1) or setter (2) of a class: not enumerable. A property
+    /// that cannot be redefined (`static prototype() {}` is refused earlier, `static ['prototype']()`
+    /// only now) is a TypeError.
+    fn class_member(&mut self, t: Handle<Obj>, key: Key, kind: u8, f: Value) -> R<()> {
+        let d = match kind {
+            0 => Desc::data(f, PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE)),
+            1 => Desc {
+                get: Some(f),
+                enumerable: Some(false),
+                configurable: Some(true),
+                ..Desc::default()
+            },
+            _ => Desc {
+                set: Some(f),
+                enumerable: Some(false),
+                configurable: Some(true),
+                ..Desc::default()
+            },
+        };
+        if !self.define_own_property(t, key, &d)? {
+            let k = self.key_text(key);
+            return Err(self.type_error(&format!("Cannot redefine property: {k}")));
+        }
+        Ok(())
+    }
+
+    /// `super.key` with the receiver `this`, looked up from `proto` (the home object's prototype).
+    fn super_get(&mut self, proto: Value, key: Key, this: Value) -> R<Value> {
+        match proto {
+            Value::Object(p) => self.get_obj(p, key, this),
+            _ => {
+                let k = self.key_text(key);
+                Err(self.type_error(&format!("Cannot read properties of null (reading '{k}')")))
+            }
+        }
+    }
+
+    /// `super(a1 .. an)`: the arguments are on the stack. Constructs the parent with this
+    /// frame's `new.target`, binds the result as `this`, and leaves it on the stack.
+    fn super_call(&mut self, argc: usize) -> R<()> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let nt = self.frame_new_target();
+        let callee = self.frames.last().expect("a frame").callee;
+        let parent = match callee {
+            Value::Object(c) => self.heap.proto_of(c),
+            _ => None,
+        };
+        let Some(parent) = parent.filter(|p| self.is_constructor(*p)) else {
+            return Err(self.type_error("Super constructor is not a constructor"));
+        };
+        let pv = Value::Object(parent);
+        let this = self.new_this_for(pv, nt)?;
+        let f_idx = self.stack.len() - argc;
+        self.stack.insert(f_idx, this);
+        self.stack.insert(f_idx, pv);
+        self.pending_nt = nt;
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, argc, Some(this));
+        self.native_depth -= 1;
+        self.pending_nt = Value::Undefined;
+        self.stack.truncate(f_idx);
+        let r = r?;
+        // A built-in parent makes its own object: give it the new target's prototype.
+        if let (Value::Object(o), Value::Object(n)) = (r, nt) {
+            if matches!(self.heap.class(parent), Class::Native(_)) {
+                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(p));
+                }
+            }
+        }
+        if !matches!(self.frames.last().expect("a frame").this, Value::Empty) {
+            return Err(self.reference_error("Super constructor may only be called once"));
+        }
+        self.frames.last_mut().expect("a frame").this = r;
+        self.stack.push(r);
+        Ok(())
     }
 
     /// Give the function `f` the name its computed key `key` implies.

@@ -221,10 +221,63 @@ ropes; they are not built.
 * **Not built:** snapshots (M5). The plan names them as a reason to replace QuickJS, and there is no
   measurement to show because the feature does not exist.
 
+## A second environment: an E2B sandbox
+
+The same 14 workloads, six runs of best-of-5 each, on an E2B sandbox (x86-64 Firecracker microVM,
+2 vCPU, 473 MB, Intel Xeon at 2.7 GHz, Node 20.9) and, with the same build and script, on the 2.1 GHz Xeon
+VM used above (Node 22.23). Raw sandbox runs are in `bench/second-env/e2b-*.json`; the summary below is
+produced by `node tools/bench-spread.mjs e2b=bench/second-env/e2b-1.json,...`. The raw runs from the
+first machine were not kept.
+
+| | first machine | E2B sandbox |
+|---|---|---|
+| geomean engine / QuickJS | 2.14, sd 0.029, range 2.11 to 2.19 | 2.08, sd 0.048, range 2.01 to 2.13 |
+| programs over 2x | 10 of 14 | 8 of 14 |
+| median QuickJS spread per program | 3.0% | 1.6% |
+| worst QuickJS spread per program | 24% | 28% |
+| QuickJS time, `sieve` | 92 ms | 56 ms |
+
+* **It is not a quiet machine.** The sandbox is the same class of shared microVM. Its geomean varies more
+  from run to run than the first machine's, and its worst programs (`string-sort`, `word-count`) are as noisy.
+  The six geomeans straddle 2.0, so this environment cannot say whether the engine meets the bar.
+* **The ratio holds across hardware, per program it does not.** Geomean is about 2.1 on both. Per program
+  it moves by up to 0.4: `nbody` 3.31 against 2.90, `binary-trees` 1.77 against 2.17, `closures` 1.53 against 1.74.
+* **Two confounders are not separated:** the CPU and the Node (V8) version differ. The sandbox clock also
+  advanced only while a client was connected, and a guest may not report steal time, so zero steal there is
+  not evidence of no neighbours.
+* **What would settle it:** a dedicated machine with pinned cores, same Node version, with a geomean sd of
+  about 0.02 or less over six runs and a mean clear of 2.0.
+
+## Tried and not kept: paying fuel in chunks
+
+The interpreter loop charges one unit of fuel and checks whether to collect before every
+instruction. Paying 256 instructions at a time (a `prepaid` counter in `Budget`: one decrement per
+instruction, a chunk paid only when all of it fits under the limit, a charge that would cross the
+limit first takes the unrun part back, an allocation that crosses the soft limit drops the prepay)
+changes nothing a caller can see: `tests/fuel_exact.rs` ran nine programs under about 740 fuel
+limits each and reproduced the outcome, fuel, peak memory, collections and heap fingerprint
+exactly, and two deliberate breakages of the accounting each failed it.
+
+It was removed because it did not make the engine faster where speed is judged:
+
+| | upstream | with chunked fuel |
+|---|---|---|
+| native instructions retired, 14 workloads (geomean) | 1.818x QuickJS | 1.769x (-2.9%) |
+| wasm32 engine time, 14 workloads, 5 alternating runs of best-of-5 | | +0.7%, inside the run-to-run spread |
+| wasm32 `sieve`, median of 6 alternating runs | 188 ms | 205 ms |
+
+Instructions retired fell on 13 of 14 programs (`sieve` -5.8%) and wall time on wasm32 did not
+follow; a build with only the loop reverted to per-instruction charging was also slower than
+upstream on `sieve` (199 ms), so part of the difference is code layout, not the technique. The
+spread between runs on this machine is about 10 ms on a 190 ms program, so a 6% difference on one
+program is borderline. The change is `dcf6fca` in the history if a quieter machine is available to
+settle it.
+
 ## What this does not cover
 
 * Snapshots, and JSON, regexp and Promise workloads, which need features that do not exist yet.
-* A second machine or a quiet one. Everything ran on one shared 2.1 GHz Xeon VM.
+* A quiet machine. Both environments measured are shared VMs (the 2.1 GHz Xeon VM and an E2B sandbox), and
+  neither is quiet enough to settle the 2x bar.
 * Anything that needs a builtin the engine lacks, which is most real code. A workload that parses JSON or
   matches a regexp cannot run on the engine yet, so it cannot be compared.
 

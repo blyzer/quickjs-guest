@@ -15,8 +15,29 @@ impl Vm {
         self.heap.define(fp, self.atoms.length, Value::Number(0.0), c)?;
         let empty = self.heap.new_str_from("")?;
         self.heap.define(fp, self.atoms.name, Value::String(empty), c)?;
+        // `caller` and `arguments` are accessors that throw, shared by every strict function:
+        // %ThrowTypeError%, whose own `length` and `name` cannot change and which is not extensible.
+        let thrower = self.native("", 0, throw_type_error, false)?;
+        self.heap
+            .define(thrower, self.atoms.length, Value::Number(0.0), PropFlags::FROZEN_HIDDEN)?;
+        let name = self.heap.new_str_from("")?;
+        self.heap
+            .define(thrower, self.atoms.name, Value::String(name), PropFlags::FROZEN_HIDDEN)?;
+        self.heap.set_extensible(thrower, false);
+        for key in ["caller", "arguments"] {
+            let a = self.heap.intern_permanent(key)?;
+            self.heap
+                .define_accessor(fp, a, Some(thrower), Some(thrower), PropFlags(PropFlags::CONFIGURABLE))?;
+        }
         Ok(())
     }
+}
+
+/// %ThrowTypeError%.
+fn throw_type_error(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
+    Err(vm.type_error(
+        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+    ))
 }
 
 /// `Function.prototype.bind`.

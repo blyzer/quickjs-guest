@@ -8,3 +8,5 @@
 /engine/target-prof/
 /engine/ir-*.json
 /engine/bench/.run-*.json
+/engine/bench/.ab-*.json
+/engine/target-spike-test/

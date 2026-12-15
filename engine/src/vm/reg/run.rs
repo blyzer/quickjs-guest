@@ -375,6 +375,11 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
+                        // The callee's locals start just past its arguments. Registers above the
+                        // call window are dead, and `push_frame` expects nothing above the
+                        // arguments (a stack-machine caller never leaves anything there), so a
+                        // stale value would otherwise read as an initialized local.
+                        self.stack.truncate(f_idx + 2 + argc as usize);
                         if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, false) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),
@@ -390,7 +395,7 @@ impl Vm {
                 RI::New(f, argc) => {
                     let f_idx = base + f as usize;
                     let callee = self.stack[f_idx];
-                    let this = tri!(self.new_this_for(callee));
+                    let this = tri!(self.new_this_for(callee, Value::Undefined));
                     self.stack.insert(f_idx + 1, this);
                     let cls = match callee {
                         Value::Object(h) => match self.heap.class(h) {
@@ -401,6 +406,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
+                        self.stack.truncate(f_idx + 2 + argc as usize);
                         if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, true) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),

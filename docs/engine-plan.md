@@ -319,6 +319,34 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
+**Fused ops and operator fast paths (landed).** The peephole pass (`vm/fuse.rs`) now runs on every function
+when it loads, and the fused ops (`BinK`, `JNotK`, `JNot`, `LocalBinK`, `SetGlobalPop`, `SetLocalPop`,
+`SetPropPop`, `GetGlobalProp`, `GetLocalProp`) are ordinary ops, not behind the `spike` feature (which now
+starts in `fused` mode, so it matches the shipped interpreter). Alongside them, the operators write their
+result over their left operand instead of popping and pushing, `+`, `==`, `===`, unary `-`, `++`, `--` and the
+bit operators take a number-number path with no call, and `a[i]` on a dense array reads the element directly
+(charging the one object visit that `get_obj` charges, so fuel is unchanged by that path).
+Fused ops are one instruction, so **fuel is lower than before** (the benchmark programs use 15% to 24% less);
+that is the only fuel change, and the fuel and peak-memory baselines were regenerated for it on purpose. Native
+instructions retired against QuickJS (geometric mean over the 14 workloads): 2.16x before, 1.99x now, with
+`matmul` 3.36x to 2.68x and `quicksort` 2.11x to 1.87x. The three slowest are property-heavy (`nbody` 3.07x,
+`sieve` 2.79x, `matmul` 2.68x): the time there is in `own_prop`, `get_obj` and shape lookup, so the next
+step is the inline cache. Wall-clock time on the micro programs is about 1.8x QuickJS and moves within the
+noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
+
+**Property inline caches (landed).** `vm/ic.rs`. Every `GetProp`, `SetProp` and fused form gets a cache site
+when its code loads (a table in the machine, 64 bytes per site in the memory model). A site remembers the
+receiver's *shape* and the slot, so a hit is a shape compare and a slot read. It caches an own data property, a
+data property of the receiver's direct prototype (checking the `proto` link and the prototype's shape too), and
+an own writable data property for a write. A shared shape is immutable and a shape handle carries a generation,
+so a cached entry cannot go stale; private (dictionary) shapes, accessors and `length` are never cached, and a
+site that keeps missing gives up after 8 fills. A hit charges the fuel the slow path charged, so **fuel is
+identical with and without the cache** (checked on every benchmark program); only peak memory moved, by the
+site table. `corpus/ic.js` has 31 cases that change a cached property's shape, prototype, attributes or
+kind after the site is hot. Instructions against QuickJS (geometric mean, 14 workloads): 1.99x to 1.82x, `nbody`
+3.07x to 1.80x, `objects-oop` 1.79x to 1.53x; wall clock on the micro programs 1.70x, on the larger workloads 1.91x.
+`matmul` (2.68x) and `sieve` (2.55x) are now dispatch-bound: array element access and the operand stack.
+
 ### Stage 3c: `Symbol`
 
 A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new
@@ -563,10 +591,158 @@ keeps those functions on the stack machine. Spread arguments are materialized as
 There is no fast path for arrays in `for-of` or spread yet; the plan is an inline cache keyed on
 the array iterator being unmodified, once correctness is settled.
 
-**Next:** destructuring and classes, then generators and `async`, then the regexp engine (which
-unlocks the regexp-dependent `String` methods). `Function` constructor, `Reflect`, `Error` extras
-and `arguments` are the other big test262 buckets. Each stage keeps the differential corpus and
-both ratchets green.
+### Stage 5b: destructuring
+
+**Patterns.** `Pattern` is a name, an assignment target (`a.b`, `a[i]`), an array pattern or an object
+pattern, each with defaults and an optional rest. They work in `var`/`let`/`const` declarations, function
+and arrow parameters (including a rest pattern), `catch` parameters, the heads of `for`, `for-in` and
+`for-of`, and assignment (`[a, b] = [b, a]`, `({a} = o)`). Object literals gained `{...x}`. The parser reads an
+assignment pattern as the expression it looks like first and converts it (`cover_pattern`), with the usual
+early errors: `{a = 1}` outside a pattern, a rest that is not last or is followed by a comma, a
+parenthesized literal as a pattern (`[({a})] = x`), a repeated name in a `let`/`const`/`catch`/parameter
+pattern. A parenthesized array or object literal, and a spread followed by a comma, are marked in the AST
+with a one-element sequence, which evaluates the same and is never a valid pattern.
+
+**Compiling.** `bind_pattern` consumes the value on top of the stack, in declaration mode (`init_name`) or
+assignment mode (`store_name`). A pattern's temporaries live in frame slots that are released when it ends,
+so a long function with many patterns does not grow its frame. An object pattern copies its source into a
+slot, reads each property with `GetProp` (a plain name) or `GetElem` (a string, number or computed key,
+evaluated once), and a rest element leaves out the keys it named (`ObjRest`). An array pattern keeps its
+iterator, `next` and a done flag in three slots and runs inside a handler: `DStep` and `DRest` read from it,
+`DClose` closes it after a normal end, and `DAbort` closes it while an exception passes, dropping errors from
+`return` as the specification says. The done flag is set before `next` is called, so an error from `next`
+itself does not close the iterator, while an error from a default or a store does. A member target
+(`[o.x] = v`) evaluates its object and key before the value is fetched, as the specification orders it.
+
+**Differences from QuickJS** (each has a unit test in `tests/destructuring.rs`, not a corpus case):
+- `{...'ab'}` is `{0: 'a', 1: 'b'}` here and `{}` in QuickJS, which ignores every primitive source in an object
+  spread. `Object.assign` agrees with the specification in both.
+- `function f([a]) { let a; }` and `catch ([a]) { let a; }` are SyntaxErrors here, as the specification says;
+  QuickJS accepts both.
+- A default that reads the name of its own or a later parameter, including one a pattern binds, is
+  `Unsupported`: the temporal dead zone of parameters is not modelled.
+
+**Verification.** `corpus/destructuring.js` has 111 cases, all agreeing with QuickJS (iterator closing on every
+path, getter order, defaults, nested patterns, member targets, `for` heads, closures per iteration, early
+errors). The full differential is 1,006 cases with 0 mismatches and 6 `Unsupported`. Native and wasm32 agree
+on 848 programs. Fuel and peak memory of every existing benchmark program are unchanged, and the
+instruction count against QuickJS is still 1.82x. test262: **12,965 pass** (was 11,036), 0 lost, 1,929 gained;
+the parse-only ratchet is 24,512 (was 22,410), 0 lost.
+
+**Next:** generators and `async`, then the regexp engine (which unlocks the regexp-dependent
+`String` methods). `Function` constructor, `Reflect`, `Error` extras, `JSON`, `Map`/`Set` and `arguments` are the
+other big test262 buckets. Each stage keeps the differential corpus and both ratchets green.
+
+### Stage 5c: classes
+
+**What runs.** Class declarations and expressions: a constructor (explicit, or the default one), methods,
+getters and setters, `static` members, computed keys (strings, numbers, symbols), `extends` (a constructor,
+`null`, or a built-in such as `Array`, `Number` and `String`), `super(...)`, `super.x` and `super[x]`, public
+instance fields and static fields, `new.target` in a function or constructor, and the class body being strict
+code. A class's name is also a `const` binding inside the class, and in its temporal dead zone while the
+heritage and the computed keys run.
+
+**Parsing.** A class becomes one AST node (`Class`) holding the constructor, the members, and two synthesized
+functions: `init`, whose body defines the instance fields in order, and `static_init`, which defines the static
+fields. A computed field key is evaluated when the class is defined, so it is stored in a hidden variable
+(`%fk0`, ...) that the initializer reads. The default constructors are synthesized too: an empty one for a base
+class, and one that forwards its rest array to `super` for a derived class (the specification's rule that does
+not observe `Array.prototype[Symbol.iterator]`). The early errors are the specification's: a duplicate
+constructor, a constructor that is an accessor or a field, a static `prototype`, `super()` outside a derived
+constructor, `super.x` outside a method, `arguments` in a field initializer, and a `"use strict"` directive
+over a non-simple parameter list (now an error in strict code as well, which also fixed object-literal and
+plain methods).
+
+**Compiling.** `class_inner` opens a scope that holds the inner name and the hidden variables `%proto`,
+`%ctor`, `%init` and the field keys; the functions inside reach them like any captured variable, so `super.x`
+needs no home-object slot on the function. Evaluation order follows `ClassDefinitionEvaluation`: heritage, the
+constructor's closure, then each member in order (a computed key is converted once), then `%init`, then the
+inner name is initialized, then the static fields run with the class as `this`. Ops: `ClassDef` (validates the
+heritage and makes the constructor and the prototype object), `ClassMember`/`ClassMemberElem` (define a method
+or accessor through `[[DefineOwnProperty]]`, so a non-configurable key such as `prototype` is a TypeError),
+`DefField` (`CreateDataPropertyOrThrow`, so a frozen `this` is a TypeError), `ProtoOf`, `SuperGetProp`/
+`SuperGetElem`, `SuperCall`/`SuperCallSpread` and `NewTarget`. All of them are rare ops, out of line, so the
+hot loop did not change: fuel and peak memory of every existing benchmark are identical.
+
+**Construction.** A frame now carries `new_target`. `new_this_for` makes the object from the new target's
+`prototype`, and a derived class's constructor starts with no `this` (`Value::Empty`): reading it before
+`super(...)` returns is a ReferenceError (`Op::This` checks), `super(...)` constructs the parent with the same
+new target (a built-in parent makes its own object, which then gets the new target's prototype), and a second
+`super()` is a ReferenceError. What a derived constructor returns is checked in the caller's context: an
+object is used, `undefined` gives `this`, anything else is a TypeError. Arrow functions read `this` through the
+hidden `%this` cell as before; in a derived constructor that cell is a `let`, initialized right after `super`
+returns and before the fields are defined, since a field initializer may call such an arrow. Calling a class
+without `new` is a TypeError. `super(...)` runs the parent through the native stack, so a very long chain of
+derived classes ends in a RangeError (the native-depth limit) instead of overflowing it. The register spike
+declines a derived constructor.
+
+**Also fixed, because test262's class tests found them:** `Function.prototype.caller` and `.arguments` are
+accessors that throw (%ThrowTypeError%, non-extensible, with a frozen `length` and `name`), so a class or any
+strict function has no own `caller`/`arguments` and reading either is a TypeError; identifier characters
+outside `ID_Start`/`ID_Continue` that Unicode adds through `Other_ID_Start`/`Other_ID_Continue` (for example
+U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) showed up as a panic with
+more than a few fields; `corpus/classes.js` now has a case with ten.
+
+**Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
+blocks, generator and async methods, `accessor` fields, `super` in an object-literal method, `super()` and
+`new.target` inside an arrow function, `super.x = v` and `delete super.x`.
+
+**Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
+agree today; they are covered by `tests/classes.rs`.
+
+**Known limit:** `super(...)` runs the parent constructor through a nested interpreter loop, so a chain of
+derived classes shares the 120-deep native cap (`MAX_NATIVE_DEPTH`). Constructing the 120th-or-deeper class of a chain
+throws a `RangeError`; QuickJS runs chains of several hundred (a 250-class chain is the smallest case I tried that
+differs). `corpus/classes.js` accepts either outcome for a 400-class chain, so the difference is documented rather
+than hidden. The fix is to push the parent's frame inline for script parents, as `new` does, and bind `this` when
+it returns; built-in parents would keep the nested call.
+
+**Verification.** `corpus/classes.js` has 84 cases (inheritance, fields, computed keys, symbols, accessors, new.target,
+`super` in arrows and static members, derived-constructor returns, built-in parents, a 400-class chain,
+GC pressure in keys and fields, early errors), all agreeing with QuickJS. The full differential is 1,090 cases (1,084 agree, 6 unsupported) with 0
+mismatches. `tests/classes.rs` (16 tests) covers the limits, resource accounting and error text.
+Native and wasm32 agree on 932 programs. test262: **14,809 pass** (was 12,965), 1,860 gained; the
+parse-only ratchet is 26,856 (was 24,512). The only baseline entries that moved from pass to skip are 16 (full) and
+23 (parse-only) tests with `features: [caller]`: they passed by accident while no `caller` property existed, and with
+the specified throwing accessor on `Function.prototype` a sloppy function's `f.caller` is a TypeError, which those
+tests do not expect. The runner now skips the `caller` feature on purpose (`DEFAULT_SKIP_FEATURES`), so nothing
+regressed silently. The thrower and its two accessors grow the realm: every program uses 26 more fuel and about 900
+more bytes of peak memory, so `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose
+(`tools/baseline-check.mjs` passes; instructions against QuickJS are unchanged at 1.82x). The class directories now fail on missing built-ins
+(`eval`, `Map`, `Proxy`, `Date`, ...) and on one scoping gap: a function with parameter expressions should give
+the body's `var`s their own environment (`scope-*-paramsbody-var-open`, 8 tests), which the compiler does not
+do for plain functions either.
+
+### Stage 5d: `JSON`
+
+**What runs.** `JSON.parse` (with a reviver) and `JSON.stringify` (with a replacer function or array, `space`
+as a number or string, `toJSON`, and the primitive wrappers), plus `JSON[@@toStringTag]`. The code is
+`src/vm/json.rs`, about 600 lines, no `unsafe`.
+
+**Parsing.** A strict JSON grammar over the UTF-16 text: no trailing commas, no leading zeros, no raw control
+characters, no comments, and only the four JSON whitespace characters. `__proto__` is an ordinary own key and
+a duplicate key keeps its first position with the last value. The reviver walks bottom-up, takes the keys
+before it recurses (as the specification does), and treats a refused `CreateDataProperty` (a non-configurable
+property, a non-extensible holder) as a silent no-op, which test262 checks.
+
+**Stringifying.** Output is built in one buffer and charged per code unit through `copy_fuel`, so the output
+length is bounded by fuel and by `MAX_STRING_LEN` (`StringTooLong`), not only by memory. Lone surrogates are
+written as `\udXXX` escapes (well-formed `JSON.stringify`). A cycle is a `TypeError`.
+
+**Limits.** Nesting is capped at 512 levels in both directions and gives a `RangeError`, instead of growing the
+native stack (the one place where a deep value would have recursed natively).
+
+**Not built.** `JSON.rawJSON` and `JSON.isRawJSON` (QuickJS-NG has them; test262 at this revision has 8 tests for
+them, which stay failures on purpose), and nothing that needs `Proxy` (18 tests fail with `Proxy is not defined`).
+
+**Verification.** `corpus/json.js` has 112 cases against QuickJS: grammar errors by name, escapes, numbers, the
+reviver (order, `this`, deletion, mutation, non-configurable and frozen holders), `toJSON`, replacers, every
+`space` form, cycles, sparse arrays, wrappers and surrogates. All agree. The full differential is 9,292 cases
+(9,286 agree, 6 unsupported, 0 mismatch). test262 `built-ins/JSON`: 109 pass (was 0), 29 fail (18 need `Proxy`, 8
+are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligible tests (was 37.32%), 176 gained,
+0 lost. The realm gains a `JSON` object, so every program uses about 37 more fuel and 1.4 KB more peak memory:
+`tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
+Native and wasm32 still agree on all 932 programs.
 
 ## Decision needed
 

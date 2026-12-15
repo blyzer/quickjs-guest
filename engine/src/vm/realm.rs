@@ -111,7 +111,10 @@ impl Vm {
             symbol_registry: Vec::new(),
             rng: Vm::default_rng(),
             native_depth: 0,
+            pending_nt: Value::Undefined,
+            nt_stack: Vec::new(),
             gcache: Vec::new(),
+            ics: Vec::new(),
             #[cfg(feature = "spike")]
             rcodes: Vec::new(),
             #[cfg(feature = "spike")]
@@ -207,6 +210,7 @@ impl Vm {
         self.install_iterators()?;
         self.install_number()?;
         self.install_math()?;
+        self.install_json()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
