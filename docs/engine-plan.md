@@ -786,6 +786,19 @@ collections. The full differential is 9,417 cases (9,411 agree, 6 unsupported, 0
 `Set` need `Reflect.construct`. The realm grows by about 12 KB and 600 fuel at startup, so the goldens and the
 two benchmark baselines were regenerated on purpose.
 
+### Stage 5f: `Reflect`
+
+**What runs.** All thirteen methods and `@@toStringTag`, in `src/vm/reflect.rs`. `Reflect.construct` takes a new
+target (`Vm::construct_with`, which also gives a built-in's result the new target's prototype, as `super()` does),
+and treats a bound function and a new target equal to it as the bound function's target with its bound arguments in
+front. `Reflect.set` with a receiver follows `OrdinarySet`: a setter runs with the receiver as `this`, a data
+property is written on the receiver (or created there), and a frozen, read-only, accessor or non-object receiver
+gives `false`. An argument list over 65,536 entries is a `RangeError` instead of being cut short.
+
+**Verification.** `corpus/reflect.js` has 45 cases against QuickJS, all agreeing. The full differential is 9,462
+cases (9,456 agree, 6 unsupported, 0 mismatch). test262: **39.40%** of eligible tests (was 39.08%), 128 gained,
+0 lost. Startup grows by about 300 fuel, so the goldens and benchmark baselines were regenerated on purpose.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The

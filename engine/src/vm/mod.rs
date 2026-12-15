@@ -18,6 +18,7 @@ mod ic;
 mod interp;
 mod iter;
 mod collection;
+mod reflect;
 mod json;
 mod math;
 mod number;

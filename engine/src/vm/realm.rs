@@ -220,6 +220,7 @@ impl Vm {
         self.install_math()?;
         self.install_json()?;
         self.install_collections()?;
+        self.install_reflect()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;

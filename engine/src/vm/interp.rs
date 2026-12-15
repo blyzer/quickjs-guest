@@ -87,6 +87,34 @@ impl Vm {
         r
     }
 
+    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
+    pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let this = self.new_this_for(f, nt)?;
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(this);
+        self.stack.extend_from_slice(args);
+        self.pending_nt = nt;
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, args.len(), Some(this));
+        self.native_depth -= 1;
+        self.pending_nt = Value::Undefined;
+        self.stack.truncate(f_idx);
+        let r = r?;
+        // A built-in makes its own object: it takes the new target's prototype.
+        if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
+            if matches!(self.heap.class(fo), Class::Native(_)) {
+                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(p));
+                }
+            }
+        }
+        Ok(r)
+    }
+
     /// Run the call whose callee is at `f_idx` to completion.
     fn call_at(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
         let callee = self.stack[f_idx];
