@@ -447,6 +447,39 @@ passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 2
 `String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),
 `gc-live-set` (2.17x) and `prop-access` (2.57x) are still over.
 
+### Stage 4a: arrow functions and template literals
+
+**Arrows** (`x => e`, `(a, b) => { ... }`, trailing commas, expression and block bodies). An arrow has no
+`this` of its own, and the compiler does not need a new runtime concept for that: `this` becomes a hidden
+variable `%this`. Every non-arrow function that has an arrow inside it declares `%this` (only when an
+arrow actually reads it, found by the same free-variable analysis closures use) and sets it from `this` on
+entry; an arrow reads it like any captured variable, through any number of nested arrows. At the top level
+there is no function to capture from, so an arrow reads the global object through a new `GlobalThis` op.
+An arrow's code is marked `is_method`, which already means "not a constructor and no `prototype`".
+`arguments` and `new.target` inside an arrow stay unsupported, as they are everywhere.
+
+**Template literals** (untagged). The lexer returns a template token and the parser scans it on demand, the
+way it does regular expressions: `Lexer::template_chunk` reads one piece (up to the closing backtick or
+`${`) and reports its cooked text and raw text; each substitution is a normal expression. Escapes follow
+the spec (octal escapes and bad `\x`/`\u` are errors in an untagged template), `\r\n` and `\r` become `\n`,
+and the compiler uses a new `ToStr` op (ToString with the string hint, so `${obj}` calls `toString` before
+`valueOf` and `${symbol}` throws) and ordinary string concatenation. Tagged templates are `Unsupported`:
+the lexer already keeps the raw text for them.
+
+**A bug the new code found in old code.** `arrow_follows`, the scan that decides whether a `(` starts
+arrow parameters, ran only on an error path before; arrows put it on every parenthesis. It looped forever on
+a template token (a template token does not advance the lexer by itself). It now skips whole template
+literals, nested ones included.
+
+**Deliberate differences from QuickJS**
+- An arrow's expression body in a `for (` initializer does not take the `in` operator (the grammar's
+  `ConciseBody[?In]`): `for (var f = () => 'a' in o, ...)` is a SyntaxError here and QuickJS accepts it.
+  Covered by `tests/arrows.rs`.
+
+test262: **10,465 pass** (was 10,080), 0 lost, 385 gained. `corpus/arrows.js` (65 cases) and
+`corpus/templates.js` (57) agree with QuickJS; both are also in the native-against-wasm32 check, which now
+covers 483 programs.
+
 **Next:** classes, arrows, destructuring, spread, template literals, iterators and generators, `async`,
 then the regexp engine (which unlocks the regexp-dependent `String` methods). `Function` constructor,
 `Reflect`, `Error` extras and `arguments` are the other big test262 buckets. Each stage keeps the

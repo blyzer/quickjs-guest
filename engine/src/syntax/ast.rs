@@ -98,6 +98,8 @@ pub struct Function {
     pub params: Vec<Name>,
     pub body: Vec<Stmt>,
     pub strict: bool,
+    /// An arrow function: no `this`, `arguments` or `new.target` of its own, and not a constructor.
+    pub arrow: bool,
     /// Source offsets of the whole function text, for `Function.prototype.toString`.
     pub start: u32,
     pub end: u32,
@@ -186,6 +188,11 @@ pub enum Expr {
     Array(Vec<Option<Expr>>),
     Object(Vec<Prop>),
     Function(Rc<Function>),
+    /// An untagged template literal: `quasis.len() == exprs.len() + 1`.
+    Template {
+        quasis: Vec<Chars>,
+        exprs: Vec<Expr>,
+    },
     Unary(UnaryOp, Box<Expr>),
     Update {
         increment: bool,

@@ -239,11 +239,10 @@ fn later_milestones_are_unsupported_not_misparsed() {
     must_be_unsupported(&[
         "class A {}",
         "x = class {}",
-        "x => 1",
-        "(x) => 1",
-        "() => 1",
-        "(a, b) => a",
         "(...a) => a",
+        "(a = 1) => a",
+        "([a]) => a",
+        "({a}) => a",
         "async function f() {}",
         "async () => 1",
         "async x => 1",
@@ -260,7 +259,6 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "f(...a)",
         "[...a]",
         "({...a})",
-        "`template`",
         "tag`template`",
         "for (var x of y) ;",
         "for (x of y) ;",
@@ -334,8 +332,38 @@ fn update_expressions_may_be_the_base_of_exponentiation() {
 
 #[test]
 fn arrow_parameter_covers_are_unsupported_not_errors() {
-    for src in ["(a,) => 1", "(a, ...b) => 1", "(a, b,) => 1", "(...a) => 1"] {
+    // Plain parameter lists, with a trailing comma, are arrows now; the rest of the cover
+    // grammar (rest, defaults, patterns) waits for its own stage.
+    must_parse(&[
+        "(a,) => 1",
+        "(a, b,) => 1",
+        "x => 1",
+        "(x) => 1",
+        "() => 1",
+        "(a, b) => a",
+    ]);
+    for src in ["(a, ...b) => 1", "(...a) => 1"] {
         assert_eq!(kind(src), Some(ErrKind::Unsupported), "{src}");
     }
     assert_eq!(kind("(a,)"), Some(ErrKind::Syntax));
+    must_reject(&[
+        "()",
+        "(,) => 1",
+        "(a b) => 1",
+        "(a, a) => 1",
+        "a\n=> 1",
+        "1 => 1",
+        "a.b => 1",
+        "x => {} + 1",
+    ]);
+    must_parse(&[
+        "`a`",
+        "`${a}`",
+        "`a${b}c${d}e`",
+        "`${`${a}`}`",
+        "`${{a: 1}.a}`",
+        "`a\\`b`",
+        "`${'}'}`",
+    ]);
+    must_reject(&["`", "`${", "`${}`", "`${a`", "`\\1`", "`\\xZ`", "`\\u{110000}`"]);
 }

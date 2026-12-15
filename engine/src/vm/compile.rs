@@ -111,6 +111,8 @@ struct Func {
     max_slot: u32,
     strict: bool,
     is_program: bool,
+    /// An arrow function: `this` comes from the function around it.
+    arrow: bool,
     completion: Option<u32>,
     next_kind: u32,
 }
@@ -413,6 +415,7 @@ impl Compiler<'_> {
             max_slot: nparams,
             strict,
             is_program,
+            arrow: false,
             completion: None,
             next_kind: KIND_FIRST_JUMP,
         });
@@ -521,10 +524,17 @@ impl Compiler<'_> {
         self.codes.push(None);
         let nparams = func.params.len() as u32;
         self.new_func(func.strict, false, nparams);
+        self.f().arrow = func.arrow;
 
         let captured = self.free.nested_free(&func.body);
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
+        // An arrow function inside this one reads its `this` through a hidden captured variable.
+        let this_name: Name = Name::from("%this");
+        let capture_this = !func.arrow && captured.contains(&this_name);
+        if capture_this {
+            decls.push((this_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
@@ -594,6 +604,10 @@ impl Compiler<'_> {
             self.emit(Op::GetLocal(*slot));
             self.init_name(p, VarKind::Var)?;
         }
+        if capture_this {
+            self.emit(Op::This);
+            self.init_name(&this_name, VarKind::Var)?;
+        }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
                 self.emit(Op::Callee);
@@ -613,7 +627,11 @@ impl Compiler<'_> {
             Some(n) => Some(self.atom(n)?),
             None => hint,
         };
-        let code = self.finish(name, nparams, (func.start, func.end));
+        let mut code = self.finish(name, nparams, (func.start, func.end));
+        if func.arrow {
+            // Not a constructor and no `prototype`, like a method.
+            code.is_method = true;
+        }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
         Ok(idx)
@@ -1224,6 +1242,14 @@ impl Compiler<'_> {
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
+            Expr::This if self.f().arrow => {
+                // The enclosing function's `this`, or the script's at the top level.
+                let n: Name = Name::from("%this");
+                match self.resolve(&n)? {
+                    Res::Global => self.emit(Op::GlobalThis),
+                    _ => self.load_name(&n)?,
+                }
+            }
             Expr::This => self.emit(Op::This),
             Expr::Ident(n) => self.load_name(n)?,
             Expr::Array(items) => {
@@ -1273,6 +1299,21 @@ impl Compiler<'_> {
             Expr::Function(f) => {
                 let idx = self.function(f, true, hint)?;
                 self.emit(Op::Closure(idx));
+            }
+            Expr::Template { quasis, exprs } => {
+                let s = self.str_const(&quasis[0]);
+                self.emit(Op::Str(s));
+                for (i, e) in exprs.iter().enumerate() {
+                    self.expr(e)?;
+                    self.emit(Op::ToStr);
+                    self.emit(Op::Add);
+                    let q = &quasis[i + 1];
+                    if !q.is_empty() {
+                        let s = self.str_const(q);
+                        self.emit(Op::Str(s));
+                        self.emit(Op::Add);
+                    }
+                }
             }
             Expr::Unary(op, a) => self.unary(*op, a)?,
             Expr::Update {

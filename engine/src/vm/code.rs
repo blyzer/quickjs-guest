@@ -34,6 +34,8 @@ pub enum Op {
     /// `a b c -> c a b c`
     Insert2,
     This,
+    /// The global object: the `this` of a script, as an arrow function at the top level sees it.
+    GlobalThis,
     /// The running function itself (a function expression's own name).
     Callee,
 
@@ -136,6 +138,8 @@ pub enum Op {
     Not,
     BitNot,
     Typeof,
+    /// `ToString` with the string hint: a template literal's substitution.
+    ToStr,
     Inc,
     Dec,
     ToNumeric,

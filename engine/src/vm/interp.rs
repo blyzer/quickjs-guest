@@ -549,6 +549,10 @@ impl Vm {
                         let t = self.frames.last().expect("a frame").this;
                         self.stack.push(t);
                     }
+                    Op::GlobalThis => {
+                        let g = Value::Object(self.global);
+                        self.stack.push(g);
+                    }
                     Op::Callee => {
                         let c = self.frames.last().expect("a frame").callee;
                         self.stack.push(c);
@@ -1036,6 +1040,11 @@ impl Vm {
                         let a = pop!();
                         let n = tri!(self.to_number(a));
                         self.stack.push(Value::Number(!to_int32(n) as f64));
+                    }
+                    Op::ToStr => {
+                        let a = pop!();
+                        let s = tri!(self.to_string(a));
+                        self.stack.push(Value::String(s));
                     }
                     Op::Typeof => {
                         let a = pop!();

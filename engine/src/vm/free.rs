@@ -121,6 +121,9 @@ impl FreeCache {
             top.insert(n.clone());
         }
         top.insert("arguments".into());
+        if !f.arrow {
+            top.insert("%this".into());
+        }
         w.scopes.push(top);
         w.stmts(&f.body);
         let r = Rc::new(w.out);
@@ -314,14 +317,12 @@ impl Walker<'_> {
 
     fn expr(&mut self, e: &Expr) {
         match e {
-            Expr::Num(_)
-            | Expr::Str(_)
-            | Expr::BigInt(_)
-            | Expr::Regex { .. }
-            | Expr::Bool(_)
-            | Expr::Null
-            | Expr::This => {}
+            Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex { .. } | Expr::Bool(_) | Expr::Null => {}
+            // An arrow function reads the `this` of the function around it, so `this` is a
+            // reference to a hidden variable that every non-arrow function declares.
+            Expr::This => self.reference(&Name::from("%this")),
             Expr::Ident(n) => self.reference(n),
+            Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Object(props) => {
                 for p in props {
