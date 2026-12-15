@@ -964,3 +964,32 @@ tests on memory charge, limits, transfer, GC and byte layout. On the tree merged
 cases (9,768 agree, 5 unsupported, 0 mismatch); native and wasm32 agree on all 1,242 programs. test262: **57.91%** of
 eligible, 0 lost (typed arrays alone took it from 47.22% to 51.59%, 1,736 tests, before the merge). Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
 typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.
+
+### Stage 6a: `Promise`, the job queue and `AggregateError`
+
+`Class::Promise` holds the state, the result and the reactions waiting on it. The functions a promise hands out (the
+resolving functions, the `finally` thunks, the element functions of `all`, `allSettled` and `any`) are bound
+functions over a native and a small `Env` record, so they need no class of their own and are traced like any
+object. When a caller only settles the promise itself (`then`, `Promise.resolve`, `reject`) and the constructor is the
+intrinsic `Promise`, no functions are made at all and the promise is settled directly; that halved the memory and a
+quarter of the fuel of `Promise.resolve(i).then(f)`.
+
+**The queue** is a deque of jobs. Queuing one is charged to the memory budget and returned when it runs; running one
+costs fuel, so a chain that never ends stops on the budget, not on a cap. The host drains it after a script
+(`Vm::run_jobs`, called by `run_source`); the script's value is read before the jobs run, as QuickJS does, and a job
+that throws changes nothing. `Vm::run_steps` runs several sources on one machine, each followed by its jobs.
+
+**Built:** the constructor (subclassable, `Reflect.construct`), `then`, `catch`, `finally`, `resolve`, `reject`, `all`,
+`allSettled`, `any`, `race`, `withResolvers`, `try`, `Symbol.species`, and `AggregateError` (with `errors` and `cause`).
+Not built: `Promise.allKeyed` and `allSettledKeyed` (a proposal at the pinned revision; QuickJS lacks them too).
+
+**Verification.** `corpus/promises.js` has 39 cases against QuickJS, all agreeing; a case that needs the jobs to have run
+is split at a line `//@@` into steps run one after another in one session (`tools/diff.mjs`, the probe and `jsr` all
+honour it). `tests/promises.rs` has 9 tests: a runaway chain and a runaway fan-out end in a trap, bytes for reactions
+and jobs come back, pending reactions survive collection, 20,000 chained `then`s use no native stack, and the same
+program costs the same every time. The test262 runner now judges async tests: `print` collects into a string and the
+test passes when it reported `Test262:AsyncTestComplete` after the jobs; `tools/t262-qjs.mjs` judges QuickJS the same
+way. `built-ins/Promise`: 86.32% of eligible tests on the engine (QuickJS 87.55%); what is left is the keyed family,
+tests that need `eval`, and one that needs `Proxy`. Determinism now also covers the date, typed-array, reflect,
+arguments, inline-cache and array-fastpath corpora (1,632 programs, native and wasm32 identical). Full differential:
+9,812 cases (9,807 agree, 5 unsupported, 0 mismatch); test262 **59.58%** of eligible, 661 gained, 0 lost.

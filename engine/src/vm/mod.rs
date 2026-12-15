@@ -22,6 +22,7 @@ mod ic;
 mod interp;
 mod iter;
 mod buffer;
+mod promise;
 mod json;
 mod math;
 mod number;
@@ -112,6 +113,10 @@ pub struct Atoms {
     pub ret: Atom,
     /// `throw`
     pub throw: Atom,
+    pub then: Atom,
+    pub errors: Atom,
+    pub status: Atom,
+    pub reason: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -173,6 +178,12 @@ pub struct Realm {
     pub syntax_error_proto: Handle<Obj>,
     pub eval_error_proto: Handle<Obj>,
     pub uri_error_proto: Handle<Obj>,
+    pub aggregate_error_proto: Handle<Obj>,
+    pub promise_proto: Handle<Obj>,
+    /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
+    pub promise_ctor: Value,
+    /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
+    pub promise_fns: [Value; 16],
 }
 
 pub(crate) struct Handler {
@@ -233,6 +244,8 @@ pub struct Vm {
     pub(crate) nt_stack: Vec<Value>,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
+    /// Promise jobs waiting to run, oldest first (`vm::promise`).
+    pub(crate) jobs: std::collections::VecDeque<promise::Job>,
     /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
     /// already an iterator result), not to return.
     pub(crate) gen_yielded: Option<bool>,
@@ -289,6 +302,13 @@ pub const MAX_NATIVE_DEPTH: u32 = 120;
 impl Vm {
     /// Run `source` as a script under `limits`.
     pub fn run(source: &str, limits: Limits) -> Report {
+        Vm::run_steps(&[source], limits)
+    }
+
+    /// Run each source in turn on one machine, as a host that evaluates a script and later
+    /// another does: the jobs a script queued run before the next starts. The report is that of
+    /// the last step run (the first that does not succeed ends the run).
+    pub fn run_steps(sources: &[&str], limits: Limits) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -302,7 +322,13 @@ impl Vm {
                 }
             }
         };
-        let outcome = vm.run_source(source);
+        let mut outcome = Outcome::Ok { value: String::new() };
+        for source in sources {
+            outcome = vm.run_source(source);
+            if !matches!(outcome, Outcome::Ok { .. }) {
+                break;
+            }
+        }
         #[cfg(feature = "spike")]
         reg::set_last_dispatches(vm.dispatched);
         #[cfg(feature = "spike_count")]
@@ -341,6 +367,13 @@ impl Vm {
             self.temp_roots.truncate(keep);
             r
         });
+        // The host runs the jobs the script queued once the script is done, as a host does. Its
+        // result is already captured, so a job that throws changes nothing; one that runs out
+        // of fuel or memory ends the run.
+        let result = match (self.run_jobs(), result) {
+            (Err(Ex::Trap(t)), Ok(_)) => Err(Ex::Trap(t)),
+            (_, r) => r,
+        };
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
@@ -439,6 +472,8 @@ impl Vm {
             r.syntax_error_proto,
             r.eval_error_proto,
             r.uri_error_proto,
+            r.aggregate_error_proto,
+            r.promise_proto,
         ] {
             roots.push(Value::Object(h));
         }
@@ -446,6 +481,11 @@ impl Vm {
         roots.extend(self.realm.typed_ctors);
         roots.push(self.realm.typed_array_ctor);
         roots.push(self.realm.array_buffer_ctor);
+        roots.push(self.realm.promise_ctor);
+        roots.extend(self.realm.promise_fns);
+        for j in &self.jobs {
+            roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
+        }
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
         self.heap.collect(&roots, &self.temp_atoms);

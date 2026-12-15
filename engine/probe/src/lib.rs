@@ -3,7 +3,7 @@
 //! little to hand a buffer across the boundary and is not part of the engine.
 
 use fabric_engine::lang::{Limits, Outcome};
-use fabric_engine::vm::run;
+use fabric_engine::vm::Vm;
 use fabric_engine::selftest;
 use std::cell::RefCell;
 
@@ -39,8 +39,11 @@ pub extern "C" fn probe_run(ptr: *const u8, len: usize, fuel: f64, memory: f64) 
     // SAFETY: the host passes a buffer it got from `probe_alloc` and filled.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let src = String::from_utf8_lossy(bytes).into_owned();
-    let r = run(
-        &src,
+    // A line `//@@` splits the program into steps run one after another on one machine, the
+    // jobs of each finishing before the next starts.
+    let steps: Vec<&str> = src.split("\n//@@\n").collect();
+    let r = Vm::run_steps(
+        &steps,
         Limits {
             fuel: fuel as u64,
             memory: memory as u64,

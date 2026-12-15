@@ -9,7 +9,7 @@
 // skipped; assert.js, sta.js, doneprintHandle.js (async) and `includes` are prepended; a test
 // without onlyStrict/noStrict/raw runs sloppy and strict and reports the worse result; a
 // negative test passes on the expected error type and phase; an async test passes when it
-// runs to completion (neither side judges $DONE). Differences: QuickJS has no "unsupported"
+// reports Test262:AsyncTestComplete through `print` once the jobs have run. Differences: QuickJS has no "unsupported"
 // status (a missing feature is a fail), and the per-test limit is wall time, not fuel.
 // Needs ../fabric-guest.wasm (scripts/build-wasm.sh).
 
@@ -102,10 +102,7 @@ async function worker() {
     if (!harness.has(n)) { try { harness.set(n, readFileSync(join(root, "harness", n), "utf8")); } catch { harness.set(n, ""); } }
     return harness.get(n);
   };
-  function evaluate(source) {
-    deadline = Date.now() + timeoutMs;
-    const id = w.qg_session_new(64 << 20);
-    if (!id) return { ok: false, name: "InternalError", message: "no session" };
+  function evalIn(id, source) {
     const bytes = te.encode(source);
     const slot = w.qg_alloc(bytes.length + 1);
     const u = new Uint8Array(memory.buffer);
@@ -114,16 +111,30 @@ async function worker() {
     const n = w.qg_result_len(id), p = w.qg_result_ptr(id);
     const body = td.decode(new Uint8Array(memory.buffer).subarray(p, p + n));
     w.qg_dealloc(slot, bytes.length + 1);
+    return { status, body };
+  }
+  // `readOut`: an async test reports through `print`; its output is read after the jobs ran.
+  function evaluate(source, readOut) {
+    deadline = Date.now() + timeoutMs;
+    const id = w.qg_session_new(64 << 20);
+    if (!id) return { ok: false, name: "InternalError", message: "no session" };
+    const { status, body } = evalIn(id, source);
+    const tail = status === 1 && readOut ? evalIn(id, "__out") : null;
     w.qg_session_free(id);
-    if (status === 1) return { ok: true };
+    if (status === 1) return { ok: true, out: tail ? tail.body : "" };
     const m = /^([A-Za-z0-9_$]*Error)\b: ?([^\n]*)/.exec(body);
     return { ok: false, name: m ? m[1] : "", message: m ? m[2] : body.split("\n")[0] };
   }
   function judge(src, meta, strict, hs) {
     const source = (strict ? '"use strict";\n' : "") + (hs ? hs + "\n" : "") + src;
-    const o = evaluate(source);
+    const isAsync = meta.flags.includes("async");
+    const o = evaluate(source, isAsync);
     const neg = meta.negative;
     const early = neg && ["parse", "early", "resolution"].includes(neg[0]) && neg[1] === "SyntaxError";
+    if (!neg && o.ok && isAsync) {
+      if (o.out.includes("Test262:AsyncTestFailure")) return ["fail", o.out.slice(0, 120)];
+      return o.out.includes("Test262:AsyncTestComplete") ? ["pass", ""] : ["fail", "the test never reported (no $DONE call)"];
+    }
     if (!neg) return o.ok ? ["pass", ""] : ["fail", `threw ${o.name}: ${o.message}`];
     if (o.ok) return ["fail", `expected ${neg[1]} at ${neg[0]}, but it ran to completion`];
     if (early) return o.name === "SyntaxError" ? ["pass", ""] : ["fail", `expected SyntaxError, got ${o.name}: ${o.message}`];
@@ -148,7 +159,7 @@ async function worker() {
           let hs = "";
           if (!raw) {
             hs = read("assert.js") + "\n" + read("sta.js") + "\n" + HOST_262 + "\n";
-            if (meta.flags.includes("async")) hs += read("doneprintHandle.js") + "\n";
+            if (meta.flags.includes("async")) hs += 'var __out = ""; function print(m) { __out += String(m) + "\\n"; }\n' + read("doneprintHandle.js") + "\n";
             for (const inc of meta.includes) hs += read(inc) + "\n";
           }
           const only = meta.flags.includes("onlyStrict");

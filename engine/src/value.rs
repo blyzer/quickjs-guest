@@ -127,6 +127,8 @@ pub enum Class {
     },
     /// A `Map` or a `Set` (`vm::collection`).
     Collection(Box<Coll>),
+    /// A promise (`vm::promise`).
+    Promise(Box<PState>),
     /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
     /// the first entry it has not yet produced, a position hint valid while the collection's
     /// `epoch` has not moved, and `keys`/`values`/`entries`.
@@ -142,6 +144,41 @@ pub enum Class {
 
 /// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
 pub const COLL_ENTRY_BYTES: u64 = 48;
+/// What one reaction waiting on a promise, and one queued job, cost in the model.
+pub const REACTION_BYTES: u64 = 80;
+pub const JOB_BYTES: u64 = 96;
+
+/// A callback waiting on a promise, with the capability of the promise `then` returned (all three
+/// `undefined` when nobody is to be told, as for `await`).
+#[derive(Clone, Copy)]
+pub struct Reaction {
+    pub handler: Value,
+    pub promise: Value,
+    pub resolve: Value,
+    pub reject: Value,
+}
+
+/// The internal state of a promise.
+pub struct PState {
+    /// 0 pending, 1 fulfilled, 2 rejected.
+    pub state: u8,
+    pub result: Value,
+    pub fulfill: Vec<Reaction>,
+    pub reject: Vec<Reaction>,
+    pub handled: bool,
+}
+
+impl PState {
+    pub fn new() -> PState {
+        PState {
+            state: 0,
+            result: Value::Undefined,
+            fulfill: Vec::new(),
+            reject: Vec::new(),
+            handled: false,
+        }
+    }
+}
 pub const COLL_SLOT_BYTES: u64 = 4;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
@@ -284,6 +321,7 @@ impl Class {
             }
             Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::ArrayBuffer(b) => b.data.len() as u64,
+            Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }

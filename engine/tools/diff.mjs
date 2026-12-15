@@ -48,7 +48,7 @@ async function oracleSession() {
   });
   const w = instance.exports;
   const id = w.qg_session_new(64 * 1024 * 1024);
-  return (code) => {
+  const evalOne = (code) => {
     const bytes = new TextEncoder().encode(code + "\0");
     const slot = w.qg_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, slot);
@@ -57,6 +57,16 @@ async function oracleSession() {
     const n = w.qg_result_len(id);
     const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(w.qg_result_ptr(id), w.qg_result_ptr(id) + n));
     return { ok: status === 1, text: body };
+  };
+  // A line `//@@` splits a program into steps evaluated one after another in one session; the jobs
+  // of each finish before the next starts. The result is that of the last step.
+  return (code) => {
+    let r;
+    for (const step of code.split("\n//@@\n")) {
+      r = evalOne(step);
+      if (!r.ok) break;
+    }
+    return r;
   };
 }
 

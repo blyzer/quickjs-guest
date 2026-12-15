@@ -97,7 +97,7 @@ fn del_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<()> {
 }
 
 /// `CreateDataPropertyOrThrow(o, i, v)`.
-fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.heap.budget.charge(1)?;
     let k = idx_key(vm, i)?;
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))

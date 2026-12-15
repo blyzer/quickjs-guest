@@ -942,6 +942,15 @@ impl Heap {
                                             }
                                         }
                                     }
+                                    Class::Promise(ps) => {
+                                        push(&mut work, &ps.result);
+                                        for r in ps.fulfill.iter().chain(ps.reject.iter()) {
+                                            push(&mut work, &r.handler);
+                                            push(&mut work, &r.promise);
+                                            push(&mut work, &r.resolve);
+                                            push(&mut work, &r.reject);
+                                        }
+                                    }
                                     Class::Bound { target, this, args } => {
                                         work.push(Edge::Obj(*target));
                                         push(&mut work, this);
