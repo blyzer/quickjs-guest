@@ -54,6 +54,45 @@ enum Edge {
 /// The getter and setter of an accessor property.
 pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
 
+/// Entries in each inline cache. A direct-mapped table keyed by atom id, so the memory is fixed
+/// and a program that makes millions of keys cannot grow it.
+const IC_SIZE: usize = 512;
+
+/// A remembered property read: the receiver had this shape and the property was found at
+/// `depth` hops (0: the receiver, 1: its prototype) as a data property in slot `idx`.
+/// Weak: holds handles, not references, and a handle whose slot was freed never compares equal.
+#[derive(Clone, Copy)]
+struct GetIc {
+    atom: Option<Atom>,
+    shape: Option<Handle<Shape>>,
+    idx: u32,
+    depth: u8,
+    proto: Option<Handle<Obj>>,
+    pshape: Option<Handle<Shape>>,
+}
+
+/// A remembered write to an existing writable own data property.
+#[derive(Clone, Copy)]
+struct SetIc {
+    atom: Option<Atom>,
+    shape: Option<Handle<Shape>>,
+    idx: u32,
+}
+
+const NO_GET: GetIc = GetIc {
+    atom: None,
+    shape: None,
+    idx: 0,
+    depth: 0,
+    proto: None,
+    pshape: None,
+};
+const NO_SET: SetIc = SetIc {
+    atom: None,
+    shape: None,
+    idx: 0,
+};
+
 pub struct Heap {
     pub budget: Budget,
     strs: Arena<Str>,
@@ -69,6 +108,10 @@ pub struct Heap {
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
     soft_limit: u64,
+    /// Inline caches for named property reads and writes. They never change what a lookup
+    /// returns or what it charges; a miss takes the ordinary path.
+    pic_get: Box<[GetIc]>,
+    pic_set: Box<[SetIc]>,
 }
 
 impl Heap {
@@ -91,6 +134,117 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            pic_get: vec![NO_GET; IC_SIZE].into_boxed_slice(),
+            pic_set: vec![NO_SET; IC_SIZE].into_boxed_slice(),
+        }
+    }
+
+    // ---- inline caches -------------------------------------------------------------------
+    //
+    // A cache entry is valid while the receiver's shape handle is the one it was filled with.
+    // That is enough because only a *shared* shape is cached, and a shared shape's keys and
+    // flags never change (a change gives the object a private shape, a different handle), and a
+    // handle to a freed shape never equals a live one (handles carry a generation). The
+    // receiver's own class matters only for `length` of arrays and strings, which callers never
+    // cache. A hit charges exactly the fuel the ordinary lookup would have charged.
+
+    /// `[[Get]]` of data property `a` on `h`, when a cache entry answers it. `Ok(None)` is a miss.
+    #[inline]
+    pub fn ic_get(&mut self, a: Atom, h: Handle<Obj>) -> Result<Option<Value>, Trap> {
+        let e = self.pic_get[a.id() as usize % IC_SIZE];
+        if e.atom != Some(a) {
+            return Ok(None);
+        }
+        let o = self.obj(h);
+        if e.shape != Some(o.shape) {
+            return Ok(None);
+        }
+        let v = if e.depth == 0 {
+            o.slots[e.idx as usize]
+        } else {
+            let Some(p) = e.proto else { return Ok(None) };
+            if o.proto != Some(p) {
+                return Ok(None);
+            }
+            let po = self.obj(p);
+            if Some(po.shape) != e.pshape {
+                return Ok(None);
+            }
+            po.slots[e.idx as usize]
+        };
+        self.budget.charge(1)?;
+        if e.depth != 0 {
+            self.budget.charge(1)?;
+        }
+        Ok(Some(v))
+    }
+
+    /// Remember a read that found data property `a` on `holder`, `depth` hops from `recv`.
+    pub fn ic_fill_get(&mut self, a: Atom, recv: Handle<Obj>, holder: Handle<Obj>, depth: u8) {
+        if depth > 1 {
+            return;
+        }
+        let ro = self.obj(recv);
+        let rs = ro.shape;
+        if !self.shape(rs).shared {
+            return;
+        }
+        let (idx, pshape, proto) = if depth == 0 {
+            match self.find_own(recv, a) {
+                Some((i, f)) if !f.accessor() => (i, None, None),
+                _ => return,
+            }
+        } else {
+            if ro.proto != Some(holder) {
+                return;
+            }
+            let hs = self.obj(holder).shape;
+            if !self.shape(hs).shared {
+                return;
+            }
+            match self.find_own(holder, a) {
+                Some((i, f)) if !f.accessor() => (i, Some(hs), Some(holder)),
+                _ => return,
+            }
+        };
+        self.pic_get[a.id() as usize % IC_SIZE] = GetIc {
+            atom: Some(a),
+            shape: Some(rs),
+            idx: idx as u32,
+            depth,
+            proto,
+            pshape,
+        };
+    }
+
+    /// Store `v` in an existing writable own data property `a` of `h`, when a cache entry
+    /// answers it. `Ok(false)` is a miss. Charges what `set_obj` plus `set` would.
+    #[inline]
+    pub fn ic_set(&mut self, a: Atom, h: Handle<Obj>, v: Value) -> Result<bool, Trap> {
+        let e = self.pic_set[a.id() as usize % IC_SIZE];
+        if e.atom != Some(a) || e.shape != Some(self.obj(h).shape) {
+            return Ok(false);
+        }
+        self.budget.charge(1)?;
+        self.budget.charge(1)?;
+        self.objs.get_mut(h).expect("live").slots[e.idx as usize] = v;
+        Ok(true)
+    }
+
+    /// Remember a write to writable own data property `a` of `h`.
+    pub fn ic_fill_set(&mut self, a: Atom, h: Handle<Obj>) {
+        let sid = self.obj(h).shape;
+        if !self.shape(sid).shared {
+            return;
+        }
+        if let Some((idx, f)) = self.find_own(h, a) {
+            if f.writable() && !f.accessor() {
+                self.pic_set[a.id() as usize % IC_SIZE] = SetIc {
+                    atom: Some(a),
+                    shape: Some(sid),
+                    idx: idx as u32,
+                };
+            }
         }
     }
 

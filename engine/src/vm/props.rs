@@ -204,11 +204,25 @@ impl Vm {
 
     /// `[[Get]]` on an object, with `receiver` as `this` for getters.
     pub fn get_obj(&mut self, h: Handle<Obj>, key: Key, receiver: Value) -> R<Value> {
+        // `length` is special on arrays and string wrappers, so it is never cached.
+        let cacheable = match key {
+            Key::Atom(a) if a != self.atoms.length => {
+                if let Some(v) = self.heap.ic_get(a, h)? {
+                    return Ok(v);
+                }
+                Some(a)
+            }
+            _ => None,
+        };
         let mut cur = h;
+        let mut depth = 0u8;
         loop {
             self.heap.budget.charge(1)?;
             if let Some(p) = self.own_prop(cur, key)? {
                 if !p.accessor {
+                    if let Some(a) = cacheable {
+                        self.heap.ic_fill_get(a, h, cur, depth);
+                    }
                     return Ok(p.value);
                 }
                 return match p.getter {
@@ -217,7 +231,10 @@ impl Vm {
                 };
             }
             match self.heap.proto_of(cur) {
-                Some(p) => cur = p,
+                Some(p) => {
+                    cur = p;
+                    depth = depth.saturating_add(1);
+                }
                 None => return Ok(Value::Undefined),
             }
         }
@@ -381,6 +398,15 @@ impl Vm {
 
     /// `[[Set]]` with the object itself as receiver. False when it did not take.
     pub fn set_obj(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
+        let cacheable = match key {
+            Key::Atom(a) if a != self.atoms.length => {
+                if self.heap.ic_set(a, h, v)? {
+                    return Ok(true);
+                }
+                Some(a)
+            }
+            _ => None,
+        };
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
@@ -399,7 +425,11 @@ impl Vm {
                         return Ok(false);
                     }
                     if cur == h {
-                        return self.write_own(h, key, v);
+                        let done = self.write_own(h, key, v)?;
+                        if let (true, Some(a)) = (done, cacheable) {
+                            self.heap.ic_fill_set(a, h);
+                        }
+                        return Ok(done);
                     }
                     break;
                 }
