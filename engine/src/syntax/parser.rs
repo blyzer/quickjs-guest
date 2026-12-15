@@ -1309,6 +1309,14 @@ impl Parser {
                     if name == "yield" && in_gen {
                         return Err(self.err("'yield' is reserved here"));
                     }
+                    let in_async = if is_decl {
+                        self.ctx.in_async || self.ctx.in_async_params
+                    } else {
+                        is_async
+                    };
+                    if name == "await" && in_async {
+                        return Err(self.err("'await' is reserved here"));
+                    }
                     self.advance()?;
                     Some(Name::from(name))
                 }
@@ -2037,6 +2045,9 @@ impl Parser {
             if self.ctx.in_async {
                 self.advance()?;
                 let operand = self.unary()?;
+                // `await x ** y` is an error like `-x ** y`: the base of `**` cannot be a unary
+                // expression.
+                self.last_unary_end = self.prev_end;
                 return Ok(Expr::Await(Box::new(operand)));
             }
         }

@@ -924,7 +924,8 @@ throws a `RangeError` (QuickJS runs hundreds), an error and not a crash. A call 
 settles stays in memory until the session ends.
 
 **Not built:** async generators, `for await` and top-level `await` (stage 6c), the `AsyncFunction` and
-`GeneratorFunction` constructors, `Array.fromAsync`, `Promise.allKeyed` and `allSettledKeyed`, and unhandled-rejection
+`GeneratorFunction` constructors and a working `Function` (held back: `wellKnownIntrinsicObjects.js` builds
+`async function* () {}` through it, which is unsupported until 6c, so a real `Function` would end those runs), `Array.fromAsync`, `Promise.allKeyed` and `allSettledKeyed`, and unhandled-rejection
 tracking.
 
 **Where it follows the specification and QuickJS does not.** `await` of a value whose `constructor` getter throws:
@@ -1037,6 +1038,16 @@ tests on memory charge, limits, transfer, GC and byte layout. On the tree merged
 cases (9,768 agree, 5 unsupported, 0 mismatch); native and wasm32 agree on all 1,242 programs. test262: **57.91%** of
 eligible, 0 lost (typed arrays alone took it from 47.22% to 51.59%, 1,736 tests, before the merge). Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
 typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.
+
+**Addendum (a second review of 6b).** A parallel implementation of the same stage was compared against this one and
+what it had that this did not was ported:
+- Two parser errors: `await x ** y` is a SyntaxError like `-x ** y`, and `function await() {}` inside an async function
+  is one too (a declaration's name is bound in the enclosing code).
+- `corpus/async-more.js` (31 differential cases: ordering against `then`, thenables, `finally`, parameters, `this`
+  and `arguments`, `super`, early errors; run natively and on wasm32 by the determinism check) and
+  `tests/async_limits.rs` (a loop that never settles runs out of fuel, calls that never settle run out of memory,
+  memory returns when calls finish, unreachable suspended calls are collected, a chain of 20,000 awaits, deep
+  recursion ends in an error, repeat runs cost the same).
 
 ### Stage 6a: `Promise`, the job queue and `AggregateError`
 

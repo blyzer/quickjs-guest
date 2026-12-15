@@ -27005,7 +27005,7 @@ unsupported	language/expressions/async-generator/yield-thenable-create-resolving
 pass	language/expressions/await/async-await-interleaved.js
 unsupported	language/expressions/await/async-generator-interleaved.js
 pass	language/expressions/await/await-BindingIdentifier-in-global.js
-fail	language/expressions/await/await-BindingIdentifier-nested.js
+pass	language/expressions/await/await-BindingIdentifier-nested.js
 pass	language/expressions/await/await-awaits-thenable-not-callable.js
 pass	language/expressions/await/await-awaits-thenables-that-throw.js
 pass	language/expressions/await/await-awaits-thenables.js
