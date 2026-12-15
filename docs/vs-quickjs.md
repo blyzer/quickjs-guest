@@ -152,6 +152,12 @@ The instruction baseline for x86-64 is `bench/ir-baseline.json`. The arm64 job p
 instructions, because counts differ by architecture; its artifact is the file to commit as the arm64
 baseline once someone has looked at it.
 
+The gate is deliberately tight, so an engine change that makes a program cost more instructions fails it until
+someone looks: the first run after upstream's iterator work showed `closures` +2.6%, `interpreter` +2.3% and
+`binary-trees` +1.6% in the engine's own instructions. Regenerate the baseline on purpose with
+`node tools/irbench.mjs --out bench/ir-baseline.json` when a change is meant to cost that. Local and CI own-binary
+counts agreed to 0.2% (`closures` 640.5 M and 639.1 M) on different glibc versions.
+
 First arm64 run (`workflow_dispatch`, real aarch64 hardware): tests pass; native arm64 against wasm32 agree on
 all 563 corpus programs (result, fuel, peak memory, collections); fuel and peak memory of all 21 benchmark
 programs equal the baselines written on x86-64; engine ÷ QuickJS in instructions is 2.11x geomean on arm64
