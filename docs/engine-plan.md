@@ -421,6 +421,21 @@ compares status, text, fuel, peak memory and collection count for every case of 
 for `Array.from.call(Object, [])` once `Number.prototype.constructor` existed; `array_from` now treats
 arrays and strings as iterables, constructs `C` with no arguments and reads to the live length.
 
+**wasm64.** The same check runs against a `wasm64-unknown-unknown` build of the probe
+(`node tools/determinism.mjs --wasm64`): all 361 corpus programs and the four self-test fingerprints
+agree with native, on result, fuel, peak memory and collection count. Notes:
+
+- wasm64 is a tier-3 Rust target, so the probe builds with `cargo +nightly build --release --target
+  wasm64-unknown-unknown -Zbuild-std=std,panic_abort`.
+- Node 22's V8 rejects the module (`invalid table elements limits flags`, the 64-bit table form), so the
+  harness runs it in the playwright Chromium (158), which accepts it. Pointers and lengths cross the
+  boundary as BigInt.
+- Native x86-64 already has a 64-bit `usize`, so native-against-wasm32 already covers pointer-width
+  differences; wasm64 adds the check that a 64-bit *wasm* build, with its own allocator and memory
+  model, gives the same numbers. It is **not a CI step**: it needs nightly with `rust-src` and a browser,
+  and I did not want that in the default job. Run it by hand before a release.
+- Not measured: wasm64 speed and size.
+
 test262: **10,080 pass** (25.38% of eligible; was 7,455 after Symbol), **0 regressions**, 2,625 newly
 passing, results in `baselines/test262-passing.tsv` (47,888 entries; `Boolean` 28, `Math` 162, `Number` 268,
 `String` 820, `Array` 2,326). The benchmark is 1.76x QuickJS (bar 2x); `dynamic-keys` (2.81x),

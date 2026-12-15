@@ -128,3 +128,16 @@ fn math_and_formatting_are_deterministic() {
     assert_eq!(a.fuel_used, b.fuel_used);
     assert_eq!(a.mem_peak, b.mem_peak);
 }
+
+#[test]
+fn number_prototype_has_a_constructor_and_array_from_does_not_build_a_wrapper() {
+    // `Number.prototype.constructor` makes `Number` reachable from a primitive; `Array.from` called with a
+    // non-array constructor must construct that constructor with no arguments, not with a length.
+    assert_eq!(ok("Number.prototype.constructor === Number"), "true");
+    assert_eq!(ok("(5).constructor === Number"), "true");
+    assert_eq!(
+        ok("var r = Array.from.call(Object, []); Object.prototype.toString.call(r)"),
+        "\"[object Object]\""
+    );
+    assert_eq!(ok("Array.from.call(Object, []) instanceof Number"), "false");
+}
