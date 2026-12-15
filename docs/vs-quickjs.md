@@ -138,7 +138,7 @@ runs them:
 |---|---|---|---|
 | `arm64` | `ubuntu-24.04-arm` | tests, native arm64 against wasm32 on 361 programs, and fuel and peak memory of all 21 benchmark programs against baselines written on x86-64 (`tools/baseline-check.mjs`) | fuel and accounted memory are properties of the program and the engine |
 | `wasm64` | `ubuntu-latest`, Chromium | native against wasm64 | same |
-| `instructions` | x86-64 and arm64 | instructions retired by the engine and by QuickJS under valgrind for all 14 workloads, engine compared with a committed baseline per architecture (`tools/irbench.mjs`) | a deterministic program retires the same instructions every run, to within a few instructions in hundreds of millions (two runs differed by at most 15), so the gate allows 1% |
+| `instructions` | x86-64 and arm64 | instructions retired by the engine and by QuickJS under valgrind for all 14 workloads, engine compared with a committed baseline per architecture (`tools/irbench.mjs`) | a deterministic program retires the same instructions every run, to within a few instructions in hundreds of millions. The gate counts only instructions in the engine's own binary, because libc is not ours: the first CI run, on an image with a newer glibc, retired 2% to 6% more instructions in `malloc` and `free` for the same engine, and failed a gate that counted the total. It allows 1% |
 
 Instruction counts are a regression gate and a profile, not the speed bar. The geometric mean is 2.16x in
 instructions against 2.10x in wasm time, but individual programs differ (`matmul` 3.5x in instructions and
@@ -151,6 +151,12 @@ shared VM.
 The instruction baseline for x86-64 is `bench/ir-baseline.json`. The arm64 job prints "not compared" for
 instructions, because counts differ by architecture; its artifact is the file to commit as the arm64
 baseline once someone has looked at it.
+
+First arm64 run (`workflow_dispatch`, real aarch64 hardware): tests pass; native arm64 against wasm32 agree on
+all 563 corpus programs (result, fuel, peak memory, collections); fuel and peak memory of all 21 benchmark
+programs equal the baselines written on x86-64; engine ÷ QuickJS in instructions is 2.11x geomean on arm64
+against 2.16x on x86-64, and the per-program ratios track each other (`sieve` 3.02x and 3.17x, `nbody`
+3.24x and 3.46x, `matmul` 3.33x and 3.51x).
 
 ## Startup and size (`node bench/startup.mjs`)
 
