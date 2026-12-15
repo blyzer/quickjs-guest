@@ -100,6 +100,7 @@ impl Vm {
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
             symbol_registry: Vec::new(),
+            rng: Vm::default_rng(),
             native_depth: 0,
             gcache: Vec::new(),
             #[cfg(feature = "spike")]
@@ -193,6 +194,9 @@ impl Vm {
 
         self.install_array()?;
         self.install_symbol()?;
+        self.install_string()?;
+        self.install_number()?;
+        self.install_math()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;

@@ -8,7 +8,8 @@
 //! Exit status is 0 for a value, 1 for a thrown error or syntax error, 2 for
 //! unsupported, 3 for a resource trap.
 
-use fabric_engine::lang::{run, Limits, Outcome};
+use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::vm::run;
 use std::io::Read;
 
 fn json_str(s: &str) -> String {

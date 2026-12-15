@@ -38,7 +38,8 @@ pub fn js_pow(base: f64, exp: f64) -> f64 {
     if (base == 1.0 || base == -1.0) && exp.is_infinite() {
         return f64::NAN;
     }
-    base.powf(exp)
+    // libm, not `powf`: the platform's pow differs in the last bit between targets.
+    libm::pow(base, exp)
 }
 
 impl Vm {

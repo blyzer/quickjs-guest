@@ -215,3 +215,9 @@ var a = []; var i = 0; while (i < 20000) { a[i] = (i * 7919) % 20011; i = i + 1;
 var a = []; var i = 0; while (i < 30000) { a[i] = i; i = i + 1; } [a.join().length, a.concat(a).length, a.slice(100, 29000).length, a.indexOf(29999), a.map(function(x) { return x }).length]
 //// nested callbacks depth
 function d(n) { return n === 0 ? 0 : [n].map(function(x) { return d(x - 1) })[0] + 1 } var r; try { r = d(60) } catch (e) { r = e.name } r
+//// Array.from with a non-array constructor and a source that is an array
+var r = Array.from.call(Object, []); [Array.isArray(r), typeof r, Object.prototype.toString.call(r), r.length, r instanceof Number]
+//// Array.from.call(Object, ...) copies array elements into the constructed object
+var r = Array.from.call(Object, ['a', 'b']); [Object.prototype.toString.call(r), r.length, r[0], r[1]]
+//// Array.from.call with a string source
+var r = Array.from.call(Object, 'xy'); [Object.prototype.toString.call(r), r.length, r[0], r[1]]

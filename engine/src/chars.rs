@@ -68,6 +68,53 @@ impl Chars {
         self.units().collect()
     }
 
+    /// The units `start..end`, in time proportional to their number.
+    pub fn slice(&self, start: usize, end: usize) -> Chars {
+        match self {
+            Chars::Latin1(b) => Chars::Latin1(b[start..end].into()),
+            Chars::Utf16(u) => Chars::from_units(&u[start..end]),
+        }
+    }
+
+    /// The first index `>= from` where `pat` occurs, if any.
+    pub fn find(&self, pat: &Chars, from: usize) -> Option<usize> {
+        let (n, m) = (self.len(), pat.len());
+        if from > n || m > n - from {
+            return None;
+        }
+        if m == 0 {
+            return Some(from);
+        }
+        let first = pat.unit(0);
+        let last = n - m;
+        let mut i = from;
+        while i <= last {
+            if self.unit(i) == first && (1..m).all(|j| self.unit(i + j) == pat.unit(j)) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The last index `<= from` where `pat` occurs, if any.
+    pub fn rfind(&self, pat: &Chars, from: usize) -> Option<usize> {
+        let (n, m) = (self.len(), pat.len());
+        if m > n {
+            return None;
+        }
+        let mut i = from.min(n - m);
+        loop {
+            if (0..m).all(|j| self.unit(i + j) == pat.unit(j)) {
+                return Some(i);
+            }
+            if i == 0 {
+                return None;
+            }
+            i -= 1;
+        }
+    }
+
     /// Lossy conversion: a lone surrogate becomes U+FFFD.
     pub fn to_rust_string(&self) -> String {
         match self {
