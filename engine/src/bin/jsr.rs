@@ -9,7 +9,7 @@
 //! unsupported, 3 for a resource trap.
 
 use fabric_engine::lang::{Limits, Outcome};
-use fabric_engine::vm::run;
+use fabric_engine::vm::Vm;
 use std::io::Read;
 
 fn json_str(s: &str) -> String {
@@ -67,7 +67,9 @@ fn main() {
         eprintln!("usage: jsr [--json] [--fuel N] [--memory BYTES] (-e SOURCE | FILE | -)");
         std::process::exit(64);
     };
-    let report = run(&source, limits);
+    // A line `//@@` splits the program into steps run one after another on one machine.
+    let steps: Vec<&str> = source.split("\n//@@\n").collect();
+    let report = Vm::run_steps(&steps, limits);
     let (status, code) = match &report.outcome {
         Outcome::Ok { .. } => ("ok", 0),
         Outcome::Error { .. } | Outcome::SyntaxError { .. } => ("error", 1),

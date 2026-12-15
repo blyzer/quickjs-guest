@@ -1,12 +1,13 @@
 //! `Reflect`: the object internal methods as functions.
 
+use super::buffer::TaKey;
 use super::desc::Desc;
 use super::object::KeyKind;
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Obj, Value};
+use crate::value::{Class, Obj, Value};
 
 /// The most arguments `Reflect.apply` and `Reflect.construct` take from an array-like.
 const MAX_ARGS: f64 = 65536.0;
@@ -87,6 +88,21 @@ impl Vm {
         let mut cur = target;
         loop {
             self.heap.budget.charge(1)?;
+            // A typed array takes a numeric key itself when it is the receiver, and ignores a
+            // key that names no element when it is not.
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Ordinary => {}
+                    TaKey::Index(_) if !matches!(receiver, Value::Object(r) if r == cur) => {}
+                    k => {
+                        if matches!(receiver, Value::Object(r) if r == cur) {
+                            let index = if let TaKey::Index(i) = k { Some(i) } else { None };
+                            self.ta_set_element(cur, index, v)?;
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
             match self.own_prop(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {

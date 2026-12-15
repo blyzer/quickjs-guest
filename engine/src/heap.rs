@@ -397,43 +397,6 @@ impl Heap {
         Ok(())
     }
 
-    /// The state of a promise: its state number, result and whether it is handled.
-    pub fn promise_info(&self, h: Handle<Obj>) -> Option<(u8, Value, bool)> {
-        match &self.obj(h).class {
-            Class::Promise(p) => Some((p.state, p.result, p.handled)),
-            _ => None,
-        }
-    }
-
-    pub fn promise_mark_handled(&mut self, h: Handle<Obj>) {
-        if let Class::Promise(p) = &mut self.obj_mut(h).class {
-            p.handled = true;
-        }
-    }
-
-    /// Add a reaction to a pending promise, charging for it.
-    pub fn promise_add_reaction(&mut self, h: Handle<Obj>, r: crate::value::Reaction) -> Result<(), Trap> {
-        self.alloc_charge(crate::value::REACTION_BYTES)?;
-        let Class::Promise(p) = &mut self.obj_mut(h).class else {
-            panic!("a promise")
-        };
-        p.reactions.push(r);
-        Ok(())
-    }
-
-    /// Settle a pending promise and hand back the reactions that were waiting, which no longer
-    /// cost anything.
-    pub fn promise_settle(&mut self, h: Handle<Obj>, state: u8, result: Value) -> Vec<crate::value::Reaction> {
-        let Class::Promise(p) = &mut self.obj_mut(h).class else {
-            panic!("a promise")
-        };
-        p.state = state;
-        p.result = result;
-        let rs = std::mem::take(&mut p.reactions);
-        self.budget.release(crate::value::REACTION_BYTES * rs.len() as u64);
-        rs
-    }
-
     pub fn gen_phase(&self, h: Handle<Obj>) -> Option<GenPhase> {
         match &self.obj(h).class {
             Class::Generator(b) => Some(b.phase),
@@ -945,7 +908,14 @@ impl Heap {
                                     push(&mut work, v);
                                 }
                                 match &o.class {
-                                    Class::Ordinary | Class::Native(_) | Class::Error | Class::Date(_) => {}
+                                    Class::Ordinary
+                                    | Class::Native(_)
+                                    | Class::Error
+                                    | Class::Date(_)
+                                    | Class::ArrayBuffer(_) => {}
+                                    Class::Typed { buf, .. } | Class::DataView { buf, .. } => {
+                                        work.push(Edge::Obj(*buf))
+                                    }
                                     Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
                                     Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
                                     Class::Env { parent, vars } => {
@@ -968,16 +938,6 @@ impl Heap {
                                         g.stack.iter().for_each(|v| push(&mut work, v));
                                         g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
                                     }
-                                    Class::Promise(p) => {
-                                        push(&mut work, &p.result);
-                                        for r in &p.reactions {
-                                            push(&mut work, &r.on_fulfilled);
-                                            push(&mut work, &r.on_rejected);
-                                            push(&mut work, &r.promise);
-                                            push(&mut work, &r.resolve);
-                                            push(&mut work, &r.reject);
-                                        }
-                                    }
                                     Class::Collection(c) => {
                                         if c.weak {
                                             weak_colls.push(h);
@@ -986,6 +946,15 @@ impl Heap {
                                                 push(&mut work, &e.key);
                                                 push(&mut work, &e.val);
                                             }
+                                        }
+                                    }
+                                    Class::Promise(ps) => {
+                                        push(&mut work, &ps.result);
+                                        for r in ps.fulfill.iter().chain(ps.reject.iter()) {
+                                            push(&mut work, &r.handler);
+                                            push(&mut work, &r.promise);
+                                            push(&mut work, &r.resolve);
+                                            push(&mut work, &r.reject);
                                         }
                                     }
                                     Class::Bound { target, this, args } => {

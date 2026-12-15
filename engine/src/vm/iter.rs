@@ -161,7 +161,7 @@ impl Vm {
         Ok(())
     }
 
-    fn make_iter(&mut self, proto: Handle<Obj>, target: Value, kind: u8) -> R<Value> {
+    pub(super) fn make_iter(&mut self, proto: Handle<Obj>, target: Value, kind: u8) -> R<Value> {
         let o = self
             .heap
             .new_object_of(Some(proto), Class::Iter { target, pos: 0, kind })?;
@@ -220,7 +220,15 @@ fn array_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let Value::Object(o) = target else {
         return vm.iter_result(Value::Undefined, true);
     };
-    let len = len_of(vm, o)?;
+    let len = match vm.ta_of(o) {
+        Some(t) => {
+            if t.oob {
+                return Err(vm.type_error("the typed array is detached or out of bounds"));
+            }
+            t.len as f64
+        }
+        None => len_of(vm, o)?,
+    };
     if f64::from(pos) >= len {
         set_iter(vm, h, Value::Undefined, pos);
         return vm.iter_result(Value::Undefined, true);

@@ -897,86 +897,78 @@ the rest in the time I gave it, so the baseline was re-recorded on purpose (the 
 number above is the cost to look at: a good next step is to put the rare classes behind one boxed variant so the
 common drop glue stays small. The register spike declines generators.
 
-### Stage 6b: `Promise`, the job queue, and async functions
+### Stage 6b: async functions, and `await` (on top of stage 6a's `Promise`)
 
-**What runs.** `Promise` (the constructor, `resolve`, `reject`, `all`, `allSettled`, `any`, `race`, `withResolvers`,
-`try`, `Symbol.species`, and `then`, `catch` and `finally`), `AggregateError`, `async` function declarations and
-expressions, `async` arrows, `async` methods in object literals and classes, and `await`. A script that ends in a
-promise is awaited: the job queue drains and the outcome is the promise's value, or its rejection reason as an
-error. A script that ends in a plain value is rendered first and the jobs it queued run afterwards (the shipped
-module's rule, so the two agree). A promise that never settles is `Unsupported`, not a hang.
+Two sessions built a `Promise` at the same time. This tree keeps the other session's (stage 6a, below: the job
+queue, the combinators, `AggregateError`, `Promise.try`) and adds the async functions on it; there is one `Promise`.
 
-**How a promise is stored.** `Class::Promise` holds the state, the result and the list of reactions, plain data the
-collector traces and the snapshot would carry. The jobs waiting to run are a queue on the `Vm`, each a root while
-it waits. A reaction costs `REACTION_BYTES` and a queued job `JOB_BYTES`, charged when they are made and given back
-when they run, and every job costs fuel, so a script that queues jobs forever runs out of fuel or memory like any
-other loop. The functions the specification calls "resolve functions", "executor functions" and the combinators'
-element functions are bound natives over shared natives (`realm.promise_fns`), with the values they close over as
-bound arguments and a shared cell for the "already resolved" flag, so they hold no Rust closure either.
+**What runs.** `async` function declarations and expressions, `async` arrows, `async` methods in object literals and
+classes, and `await`. A promise's job queue, its reaction order and `Symbol.species` are stage 6a's. A script is
+judged the way stage 6a judges it: the value is read before the queued jobs run, and a test that wants the settled
+value says so with `//@@` steps. A call that never settles stays pending; it is not a hang.
 
 **How an async function runs.** The call goes through the same op as a generator's start (`GenStart`, then a test of
-`code.is_async` in one out-of-line function): it makes a hidden generator object around the running frame, makes
-the result promise, and runs the body to its first `await`. `await e` is `Yield`, so the frame is saved the way a
-generator's is, and the awaited value goes through `PromiseResolve` and a reaction that resumes the body from a job.
-The order of effects is therefore the order of the job queue, by construction. A rejected `await` throws into the
-body at the `await`, so `try`/`catch` and `finally` work; a body that returns resolves the promise and one that
-throws rejects it. Parameter defaults run inside the promise, so an error there rejects it instead of throwing at
-the call.
+`code.is_async` in one out-of-line function, `gen_start`): it makes a hidden generator object around the running
+frame, makes the result promise, and runs the body to its first `await`. `await e` is `Yield`, so the frame is saved
+the way a generator's is, and the awaited value goes through `PromiseResolve` (`promise_resolve_with`) and a reaction
+(`perform_then`) whose handlers are two bound natives that resume the body from a job. The order of effects is
+therefore the order of the job queue, by construction. A rejected `await` throws into the body at the `await`, so
+`try`/`catch` and `finally` work; a body that returns resolves the promise and one that throws rejects it. Parameter
+defaults run inside the promise, so an error there rejects it instead of throwing at the call. Async functions are
+not constructors, have no `prototype`, and their `[[Prototype]]` is `%AsyncFunction.prototype%` (its
+`@@toStringTag` is "AsyncFunction"). The code is `vm/async_fn.rs`.
 
 **Resources.** Each async call and each resume runs a nested interpreter loop, so recursion through async functions
-shares the native-depth cap: `async function f(n) { if (n) await f(n - 1); }` works to about 120 levels and then throws a
-`RangeError` (where QuickJS runs hundreds), an error and not a crash. A call suspended on a promise that
-never settles stays in memory until the session ends. Unhandled rejections are not tracked (the `handled` flag is
-kept for it).
+shares the native-depth cap: `async function f(n) { if (n) await f(n - 1); }` works to about 118 levels and then
+throws a `RangeError` (QuickJS runs hundreds), an error and not a crash. A call suspended on a promise that never
+settles stays in memory until the session ends.
 
 **Not built:** async generators, `for await` and top-level `await` (stage 6c), the `AsyncFunction` and
 `GeneratorFunction` constructors, `Array.fromAsync`, `Promise.allKeyed` and `allSettledKeyed`, and unhandled-rejection
 tracking.
 
-**Where it follows the specification and QuickJS does not.** (1) `await` of a value whose `constructor` getter
-throws: the error is thrown into the body at the `await` (where a `try` can catch it), as `PromiseResolve` says;
-QuickJS lets it escape past the `try`. (2) `Promise.try(() => p)` returns `p` itself when `p` is a promise of the
-receiver's own constructor (`PromiseResolve`, the 2026 wording that test262 now tests); QuickJS 0.18 wraps it in a new
-promise. Both are pinned in `tests/async.rs`, not the differential corpus.
+**Where it follows the specification and QuickJS does not.** `await` of a value whose `constructor` getter throws:
+the error is thrown into the body at the `await` (where a `try` can catch it), as `PromiseResolve` says; QuickJS lets
+it escape past the `try`. It is pinned in `tests/async.rs`, not the differential corpus.
 
-**Verification.** `corpus/promises.js` has 52 cases and `corpus/async.js` 54 (4 need direct `eval`): reaction order across `then`, `catch`,
-`finally`, thenables, `await` of values, promises and thenables, rejection through `await` and `try`, ordering of
-interleaved async functions, long chains (2,000 `then`s), 3,000 sequential awaits, strings held across a suspension,
-the combinators with iterables, subclasses and species, `AggregateError`, and `hostCall`-style promises settled later.
-The differential against QuickJS awaits both corpora to a settled value on its side too (`tools/diff.mjs`), so the
-order of effects is compared, not only the final value. The full differential is 1,731 cases, 0 mismatches, and native
-and wasm32 agree on 1,348 programs. `tests/async.rs` covers a throwing `PromiseResolve` inside `await`, jobs after a
-plain-value script, a never-settling promise, a runaway job chain running out of fuel, charging of reactions, memory
-coming back after 20,000 async calls, determinism, and the early errors. test262: **22,411 pass** (21,246 on the
-branch before this stage), 1,165 more, with 0 lost; the parse-only ratchet is **30,213** (29,532 before), also 0 lost.
-`built-ins/Promise` passes 627 tests; what remains there is `Promise.allKeyed` and `allSettledKeyed` (not built), `Proxy`,
-and a global `eval`.
+**Verification.** `corpus/async.js` has 54 cases (4 need direct `eval`, so they are unsupported) and
+`corpus/promises-extra.js` 52 more `Promise` cases (the first session's own 39 are `corpus/promises.js`). Both are
+run through `tools/diff.mjs`'s `toSteps`, which turns each program into two `//@@` steps: the first records what its
+last expression settles with, the second reads it after the queue has drained, on QuickJS and on the engine alike, so
+the order of effects is compared, not only the final value. Reaction order across `then`, `catch`, `finally`,
+thenables, `await` of values, promises and thenables, rejection through `await` and `try`, interleaved async
+functions, 2,000-long `then` chains, 3,000 sequential awaits, strings held across a suspension, subclasses and
+species, and `hostCall`-style promises settled later are all in there. The full differential is 1,868 cases, 0
+mismatches, 9 unsupported, and native and wasm32 agree on 1,738 programs. `tests/async.rs` covers a throwing
+`PromiseResolve` inside `await`, a never-settling promise, memory coming back after 20,000 async calls, determinism
+and the early errors. test262: **24,156 pass** (23,645 on the other session's head), 511 more, with 0 lost; 60.87% of eligible. The
+parse-only ratchet is **30,213**, unchanged, 0 lost.
 
-**The test262 runner checks async tests now.** Before, a test with the `async` flag counted as a pass when its script
-ran to the end without a synchronous error; nothing checked that `$DONE` was called, and `print`, which `$DONE` uses,
-did not exist, so 321 `Promise` tests failed for that reason alone. The runner now defines the host `print`, makes the
-script's value a promise that settles after the queued jobs have run, and passes the test only if
-`Test262:AsyncTestComplete` was printed. A first run of the new engine under the old rule counted 78 more passes that
-were empty: 69 `Array.fromAsync` tests (the method does not exist, so the call threw and the test "passed"), 8
-`Promise.allKeyed`/`allSettledKeyed` tests (the same) and `Promise.try/ctx-non-ctor` (it passes `eval`, which the engine
-does not define). They are not in the baseline.
+**A bug the differential found:** `AggregateError` is made with the promises, before `Error` exists, so its
+`[[Prototype]]` was never linked to `Error`; `Object.getPrototypeOf(AggregateError) === Error` was false. It is linked
+after the error constructors now.
 
-**The instruction gate, and a codegen cliff.** This stage cost the interpreter loop up to 2.75% in instructions retired
-on `matmul`, 2.5% on `sieve`, 2.3% on `quicksort`, 2.0% on `nbody` and 1.6% on `interpreter` (seven workloads over the
-1% gate; the others within it), and moved the geometric mean against QuickJS from 1.82x to 1.85x. `bench/ir-baseline.json`
-was re-recorded for it, in the open, because the cause is not a cost of promises: nothing in the new code runs in an
-ordinary loop. The experiments, each measured on a clean worktree of the previous commit: adding only a new `Op`
-variant and an arm that traps costs `matmul` 3.6%; adding `Class::Promise`, `Code.is_async`, the new `Realm`, `Atoms`
-and `Vm` fields, or the `make_closure` branch alone costs nothing; the new arm's body costs nothing (the first cure
-was to move it out of line). `callgrind` shows the regression is one more instruction on the dispatch path of every
-op (7 became 8): `pc` was in a register and is now reloaded from the stack, so the interpreter loop, one function
-with hundreds of arms, crossed a register-allocation threshold where one more live value spills. Dropping the new variant
-(async functions share `GenStart`), moving `collect` out of line and marking the cold `class_def`, `make_arguments`,
-`for_in_prep` and iterator setup `#[inline(never)]` brought it from +4.3% to +2.7% and the number of workloads over
-the gate from 12 to 7; moving the `tri!` error path into one cold function made it worse (+7%), so it was reverted.
-The compiler's choice here is brittle: any further op will land on the same cliff or another, and fixing that
-properly is a structural change to the loop (split it into a hot loop of the common ops and a cold one for the rest,
-or dispatch with tail calls), which I did not start. That is the thing to look at next for speed.
+**The instruction gate, and a codegen cliff.** Adding the async functions cost the interpreter loop up to 2.75% in
+instructions retired (`matmul`; `sieve` 2.5%, `quicksort` 2.3%, `nbody` 2.0%, `interpreter` 1.6%) when measured alone
+on `f30bb27`, and moved the geometric mean against QuickJS from 1.82x to 1.85x. The cause is not a cost of promises:
+nothing in the new code runs in an ordinary loop. The experiments, each on a clean worktree of the previous commit:
+adding only a new `Op` variant and an arm that traps costs `matmul` 3.6%; adding `Class::Promise`, `Code.is_async`,
+the new `Realm`, `Atoms` and `Vm` fields, or the `make_closure` branch alone costs nothing; the new arm's body costs
+nothing. `callgrind` shows one more instruction on the dispatch path of every op (7 became 8): `pc` was in a register
+and is now reloaded from the stack, so the interpreter loop, one function with hundreds of arms, crossed a
+register-allocation threshold where one more live value spills. Dropping the new variant (async functions share
+`GenStart`), moving `collect` out of line and marking the cold `class_def`, `make_arguments`, `for_in_prep` and
+iterator setup `#[inline(never)]` recovered most of it; moving the `tri!` error path into one cold function made it
+worse (+7%), so it was reverted.
+
+On the merged tree the other session's `Promise` commit (`b853746`) already sat 2% to 4% over the committed
+`bench/ir-baseline.json` on eleven workloads (`sieve` 1613M against a baseline of 1551M, `objects-oop` +4.0%,
+`quicksort` +3.7%, `tokenizer` +3.3%), before any async code. The merged tree is below that head on those workloads
+(`sieve` 1573M, `objects-oop` 814M, `quicksort` 800M, `tokenizer` 560M), so the mitigations above paid for the async
+ops and then some. `bench/ir-baseline.json` was re-recorded for the merged tree: the geometric mean against QuickJS
+is 1.86x. The compiler's choice here is brittle: any further op will land on the same cliff or another, and fixing
+that properly is a structural change to the loop (split it into a hot loop of the common ops and a cold one for the
+rest, or dispatch with tail calls), which I did not start. That is the thing to look at next for speed.
 
 ## Decision needed
 
@@ -1023,3 +1015,54 @@ epoch and beyond year 9999, parse and round-trips, subclassing and `Reflect.cons
 9,602 cases (9,600 agree, 2 unsupported, 0 mismatch). test262: **47.22%** of eligible tests (was 45.34%), 747
 gained, 0 lost. The realm grows by a prototype and a constructor, so the fuel and memory goldens and the benchmark
 baselines were regenerated on purpose.
+
+### Stage 5i: `ArrayBuffer`, typed arrays and `DataView`
+
+`Class::ArrayBuffer` owns its bytes (charged to the heap budget and returned on `transfer` and on death);
+`Class::Typed` and `Class::DataView` are views holding the buffer, a byte offset and a length. The nine element
+kinds (`Int8Array` to `Float64Array`) are little-endian with a canonical NaN. Integer-indexed exotic behaviour is in
+`props.rs`, `desc.rs` and `reflect.rs`. The constructors read `new.target.prototype` lazily so validation errors
+come first.
+
+**Resizable buffers.** `new ArrayBuffer(n, { maxByteLength })`, `resize`, `transfer` (keeps the maximum),
+`transferToFixedLength`. A typed array or DataView over a resizable buffer with no length tracks the buffer
+(`LEN_AUTO`); a fixed one goes out of bounds when the buffer shrinks below its end and comes back when it grows.
+Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` and `byteOffset` read 0.
+
+**Not built:** `BigInt64Array` and `BigUint64Array` (need BigInt), `Float16Array`, immutable buffers,
+`SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
+
+**Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
+tests on memory charge, limits, transfer, GC and byte layout. On the tree merged with generators: differential 9,773
+cases (9,768 agree, 5 unsupported, 0 mismatch); native and wasm32 agree on all 1,242 programs. test262: **57.91%** of
+eligible, 0 lost (typed arrays alone took it from 47.22% to 51.59%, 1,736 tests, before the merge). Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
+typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.
+
+### Stage 6a: `Promise`, the job queue and `AggregateError`
+
+`Class::Promise` holds the state, the result and the reactions waiting on it. The functions a promise hands out (the
+resolving functions, the `finally` thunks, the element functions of `all`, `allSettled` and `any`) are bound
+functions over a native and a small `Env` record, so they need no class of their own and are traced like any
+object. When a caller only settles the promise itself (`then`, `Promise.resolve`, `reject`) and the constructor is the
+intrinsic `Promise`, no functions are made at all and the promise is settled directly; that halved the memory and a
+quarter of the fuel of `Promise.resolve(i).then(f)`.
+
+**The queue** is a deque of jobs. Queuing one is charged to the memory budget and returned when it runs; running one
+costs fuel, so a chain that never ends stops on the budget, not on a cap. The host drains it after a script
+(`Vm::run_jobs`, called by `run_source`); the script's value is read before the jobs run, as QuickJS does, and a job
+that throws changes nothing. `Vm::run_steps` runs several sources on one machine, each followed by its jobs.
+
+**Built:** the constructor (subclassable, `Reflect.construct`), `then`, `catch`, `finally`, `resolve`, `reject`, `all`,
+`allSettled`, `any`, `race`, `withResolvers`, `try`, `Symbol.species`, and `AggregateError` (with `errors` and `cause`).
+Not built: `Promise.allKeyed` and `allSettledKeyed` (a proposal at the pinned revision; QuickJS lacks them too).
+
+**Verification.** `corpus/promises.js` has 39 cases against QuickJS, all agreeing; a case that needs the jobs to have run
+is split at a line `//@@` into steps run one after another in one session (`tools/diff.mjs`, the probe and `jsr` all
+honour it). `tests/promises.rs` has 9 tests: a runaway chain and a runaway fan-out end in a trap, bytes for reactions
+and jobs come back, pending reactions survive collection, 20,000 chained `then`s use no native stack, and the same
+program costs the same every time. The test262 runner now judges async tests: `print` collects into a string and the
+test passes when it reported `Test262:AsyncTestComplete` after the jobs; `tools/t262-qjs.mjs` judges QuickJS the same
+way. `built-ins/Promise`: 86.32% of eligible tests on the engine (QuickJS 87.55%); what is left is the keyed family,
+tests that need `eval`, and one that needs `Proxy`. Determinism now also covers the date, typed-array, reflect,
+arguments, inline-cache and array-fastpath corpora (1,632 programs, native and wasm32 identical). Full differential:
+9,812 cases (9,807 agree, 5 unsupported, 0 mismatch); test262 **59.58%** of eligible, 661 gained, 0 lost.

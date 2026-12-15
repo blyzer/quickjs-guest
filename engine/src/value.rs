@@ -91,6 +91,23 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// An ArrayBuffer: its bytes, which an `ArrayBuffer.prototype.transfer` takes away.
+    ArrayBuffer(Box<Buf>),
+    /// An integer-indexed exotic object: element type (`vm::buffer::KINDS`), the buffer it views, and
+    /// where in it the elements start and how many there are. `len` is `LEN_AUTO` for an array
+    /// that follows the length of a resizable buffer.
+    Typed {
+        buf: Handle<Obj>,
+        kind: u8,
+        offset: u32,
+        len: u32,
+    },
+    /// A DataView over `len` bytes of `buf` from `offset` (`LEN_AUTO` follows a resizable buffer).
+    DataView {
+        buf: Handle<Obj>,
+        offset: u32,
+        len: u32,
+    },
     /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
     Date(f64),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
@@ -111,7 +128,7 @@ pub enum Class {
     /// A `Map` or a `Set` (`vm::collection`).
     Collection(Box<Coll>),
     /// A promise (`vm::promise`).
-    Promise(Box<PromiseState>),
+    Promise(Box<PState>),
     /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
     /// the first entry it has not yet produced, a position hint valid while the collection's
     /// `epoch` has not moved, and `keys`/`values`/`entries`.
@@ -125,56 +142,44 @@ pub enum Class {
     },
 }
 
-/// A promise that has not settled yet keeps one of these per `then` call made on it.
+/// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
+pub const COLL_ENTRY_BYTES: u64 = 48;
+/// What one reaction waiting on a promise, and one queued job, cost in the model.
+pub const REACTION_BYTES: u64 = 80;
+pub const JOB_BYTES: u64 = 96;
+
+/// A callback waiting on a promise, with the capability of the promise `then` returned (all three
+/// `undefined` when nobody is to be told, as for `await`).
+#[derive(Clone, Copy)]
 pub struct Reaction {
-    pub on_fulfilled: Value,
-    pub on_rejected: Value,
-    /// The promise the reaction settles: `undefined` for none.
+    pub handler: Value,
     pub promise: Value,
-    /// The capability's `resolve` and `reject`, or `undefined` for both when `promise` is an
-    /// ordinary promise of this realm that the machine settles itself.
     pub resolve: Value,
     pub reject: Value,
-    /// An `await`: `on_fulfilled` is the suspended async function's state object and `promise`
-    /// the promise its call returned.
-    pub is_await: bool,
 }
 
-/// `Pending`, `Fulfilled` or `Rejected`.
-pub const PROMISE_PENDING: u8 = 0;
-pub const PROMISE_FULFILLED: u8 = 1;
-pub const PROMISE_REJECTED: u8 = 2;
-
-pub struct PromiseState {
+/// The internal state of a promise.
+pub struct PState {
+    /// 0 pending, 1 fulfilled, 2 rejected.
     pub state: u8,
     pub result: Value,
-    pub reactions: Vec<Reaction>,
-    /// A `then` has been called on it, so a rejection is not unhandled.
+    pub fulfill: Vec<Reaction>,
+    pub reject: Vec<Reaction>,
     pub handled: bool,
 }
 
-impl Default for PromiseState {
-    fn default() -> PromiseState {
-        PromiseState::new()
-    }
-}
-
-impl PromiseState {
-    pub fn new() -> PromiseState {
-        PromiseState {
-            state: PROMISE_PENDING,
+impl PState {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> PState {
+        PState {
+            state: 0,
             result: Value::Undefined,
-            reactions: Vec::new(),
+            fulfill: Vec::new(),
+            reject: Vec::new(),
             handled: false,
         }
     }
 }
-
-/// Bytes one pending reaction costs in the model.
-pub const REACTION_BYTES: u64 = 56;
-
-/// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
-pub const COLL_ENTRY_BYTES: u64 = 48;
 pub const COLL_SLOT_BYTES: u64 = 4;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
@@ -190,6 +195,17 @@ pub struct CollEntry {
     /// Strictly increasing along `entries`, so an iterator can find its place again after the
     /// entries were compacted.
     pub seq: u64,
+}
+
+/// `len` of a typed array or DataView that tracks the length of its resizable buffer.
+pub const LEN_AUTO: u32 = u32::MAX;
+
+/// The bytes of an ArrayBuffer. A detached buffer has no bytes and says so.
+pub struct Buf {
+    pub data: Vec<u8>,
+    pub detached: bool,
+    /// The most bytes a resizable buffer may grow to; `None` for a fixed-length buffer.
+    pub max: Option<u32>,
 }
 
 /// The state of a `Map` or `Set`: entries in insertion order and an open-addressing index over
@@ -305,8 +321,9 @@ impl Class {
                 GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
             }
             Class::Arguments { map, .. } => 4 * map.len() as u64,
+            Class::ArrayBuffer(b) => b.data.len() as u64,
+            Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
-            Class::Promise(p) => REACTION_BYTES * p.reactions.len() as u64,
             _ => 0,
         }
     }

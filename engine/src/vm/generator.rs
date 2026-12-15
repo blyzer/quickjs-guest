@@ -52,9 +52,6 @@ impl Vm {
         Ok(())
     }
 
-    /// `GenStart`: turn the running frame into a generator object. The frame is popped and its
-    /// slice of the stack dropped, so the caller sees a call that returned the generator. On
-    /// failure nothing has changed.
     /// The `GenStart` op. A generator function gets its generator object; an async function runs
     /// its body to the first `await` and gets its promise. `Some` means the run is finished and
     /// returns the value; `None` means it was delivered to the calling frame.
@@ -80,6 +77,9 @@ impl Vm {
         Ok(None)
     }
 
+    /// Turn the running frame into a generator object. The frame is popped and its slice of the
+    /// stack dropped, so the caller sees a call that returned the generator. On failure nothing
+    /// has changed.
     pub(super) fn gen_create(&mut self) -> R<(Value, usize)> {
         let f = self.frames.last().expect("a frame is running");
         let ret_sp = f.ret_sp;

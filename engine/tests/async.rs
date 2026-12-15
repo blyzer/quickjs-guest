@@ -15,6 +15,22 @@ fn run_with(src: &str, limits: Limits) -> Report {
         .expect("join")
 }
 
+/// Run `srcs` one after another on one machine, the jobs of each finishing before the next starts:
+/// a script's own value is read before its jobs run, so what an async function did shows in a
+/// later step.
+fn steps(srcs: &[&str], limits: Limits) -> Report {
+    let owned: Vec<String> = srcs.iter().map(|s| s.to_string()).collect();
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            Vm::run_steps(&refs, limits)
+        })
+        .expect("spawn")
+        .join()
+        .expect("join")
+}
+
 fn ok(src: &str) -> String {
     let r = run_with(
         src,
@@ -33,13 +49,18 @@ fn ok(src: &str) -> String {
 fn an_await_whose_promise_resolve_throws_throws_into_the_body() {
     // The specification's `Await` runs `PromiseResolve`; if reading `constructor` throws, the
     // `await` throws it (QuickJS lets it escape past the `try`).
-    assert_eq!(
-        ok(
-            "var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { throw 'cg'; } }); \
-            async function f() { try { await p; } catch (e) { return e; } } f()"
-        ),
-        "\"cg\""
+    let r = steps(
+        &[
+            "var out; var p = Promise.resolve(1); Object.defineProperty(p, 'constructor', { get() { throw 'cg'; } }); \
+            async function f() { try { await p; } catch (e) { return e; } } f().then(function (v) { out = v; });",
+            "out",
+        ],
+        Limits {
+            fuel: u64::MAX,
+            memory: 64 << 20,
+        },
     );
+    assert_eq!(r.outcome, Outcome::Ok { value: "\"cg\"".into() });
 }
 
 #[test]
@@ -54,15 +75,16 @@ fn a_script_that_ends_in_a_plain_value_still_runs_the_jobs_it_queued() {
 }
 
 #[test]
-fn a_promise_that_never_settles_is_reported_not_hung() {
+fn an_await_that_never_settles_ends_the_script_instead_of_hanging() {
+    // The suspended function stays in memory; the script's value is read and the run finishes.
     let r = run_with(
-        "new Promise(function () {})",
+        "async function f() { await new Promise(function () {}); } f(); 1",
         Limits {
             fuel: u64::MAX,
             memory: 64 << 20,
         },
     );
-    assert!(matches!(r.outcome, Outcome::Unsupported { .. }), "{:?}", r.outcome);
+    assert_eq!(r.outcome, Outcome::Ok { value: "1".into() });
 }
 
 #[test]
@@ -93,9 +115,13 @@ fn queued_jobs_and_reactions_are_charged_to_memory() {
 #[test]
 fn memory_comes_back_when_settled_promises_and_finished_async_functions_die() {
     // Far more async calls than fit in the limit if each kept its state.
-    let r = run_with(
-        "async function f(i) { await null; return i; } \
-         async function main() { var s = 0; for (var i = 0; i < 200000; i++) s += await f(i); return s; } main()",
+    let r = steps(
+        &[
+            "async function f(i) { await null; return i; } var total; \
+             async function main() { var s = 0; for (var i = 0; i < 200000; i++) s += await f(i); return s; } \
+             main().then(function (v) { total = v; });",
+            "total",
+        ],
         Limits {
             fuel: u64::MAX,
             memory: 6 << 20,
