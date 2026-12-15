@@ -82,6 +82,9 @@ impl Vm {
     pub fn key_text(&self, key: Key) -> String {
         match key {
             Key::Index(i) => i.to_string(),
+            Key::Atom(a) if self.heap.atoms.is_symbol(a) => {
+                format!("Symbol({})", self.heap.symbol_description_text(a))
+            }
             Key::Atom(a) => self.heap.atom_chars(a).to_rust_string(),
         }
     }
@@ -97,6 +100,9 @@ impl Vm {
 
     pub fn key_value(&mut self, key: Key) -> R<Value> {
         let a = self.key_atom(key)?;
+        if self.heap.atoms.is_symbol(a) {
+            return Ok(Value::Symbol(a));
+        }
         let c = self.heap.atom_chars(a).clone();
         Ok(Value::String(self.heap.new_str(c)?))
     }
@@ -219,6 +225,7 @@ impl Vm {
             }
             Value::Number(_) => self.realm.number_proto,
             Value::Bool(_) => self.realm.boolean_proto,
+            Value::Symbol(_) => self.realm.symbol_proto,
             Value::Undefined | Value::Null | Value::Empty => {
                 let what = if matches!(base, Value::Null) {
                     "null"

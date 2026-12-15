@@ -22,7 +22,7 @@ impl Vm {
     fn render_value(&mut self, v: Value, stack: &mut Vec<Handle<Obj>>, out: &mut String, in_array: bool) -> R<bool> {
         self.heap.budget.charge(1)?;
         match v {
-            Value::Undefined | Value::Empty => {
+            Value::Undefined | Value::Empty | Value::Symbol(_) => {
                 if in_array {
                     out.push_str("null");
                     return Ok(true);

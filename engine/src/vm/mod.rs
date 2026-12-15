@@ -12,6 +12,7 @@ mod desc;
 mod free;
 mod function;
 mod interp;
+mod symbol;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;
@@ -89,7 +90,29 @@ pub struct Atoms {
     pub configurable: Atom,
 }
 
+/// The well-known symbols, created with the realm and never collected.
+#[derive(Clone, Copy)]
+pub struct WellKnown {
+    pub iterator: Atom,
+    pub async_iterator: Atom,
+    pub has_instance: Atom,
+    pub is_concat_spreadable: Atom,
+    pub match_: Atom,
+    pub match_all: Atom,
+    pub replace: Atom,
+    pub search: Atom,
+    pub species: Atom,
+    pub split: Atom,
+    pub to_primitive: Atom,
+    pub to_string_tag: Atom,
+    pub unscopables: Atom,
+}
+
 pub struct Realm {
+    pub sym: WellKnown,
+    pub symbol_proto: Handle<Obj>,
+    /// The intrinsic `Function.prototype[@@hasInstance]`, which `instanceof` skips calling.
+    pub default_has_instance: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -145,6 +168,8 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
+    pub(crate) symbol_registry: Vec<Atom>,
     pub(crate) native_depth: u32,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,

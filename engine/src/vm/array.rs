@@ -129,17 +129,42 @@ fn array_create(vm: &mut Vm, len: f64) -> R<Handle<Obj>> {
     Ok(a)
 }
 
-/// `ArraySpeciesCreate(original, len)`. Without symbols, `constructor[@@species]` is always
-/// undefined, so a plain array results; the `constructor` lookup and its checks still happen.
+/// `ArraySpeciesCreate(original, len)`: `original.constructor[@@species]` decides the class
+/// of the result. There is one realm, so the cross-realm `%Array%` rule does not arise.
 fn species_create(vm: &mut Vm, o: Handle<Obj>, len: f64) -> R<Handle<Obj>> {
     if !is_array(vm, Value::Object(o)) {
         return array_create(vm, len);
     }
-    let c = vm.get_obj(o, Key::Atom(vm.atoms.constructor), Value::Object(o))?;
-    match c {
-        Value::Object(_) | Value::Undefined | Value::Empty => array_create(vm, len),
-        _ => Err(vm.type_error("object.constructor is not a constructor")),
+    let mut c = vm.get_obj(o, Key::Atom(vm.atoms.constructor), Value::Object(o))?;
+    vm.temp_roots.push(c);
+    if let Value::Object(co) = c {
+        let species = Key::Atom(vm.realm.sym.species);
+        c = vm.get_obj(co, species, c)?;
+        if matches!(c, Value::Null) {
+            c = Value::Undefined;
+        }
+        vm.temp_roots.push(c);
     }
+    match c {
+        Value::Undefined | Value::Empty => array_create(vm, len),
+        _ if is_constructor(vm, c) => construct_with_len(vm, c, len),
+        _ => Err(vm.type_error("object.constructor[Symbol.species] is not a constructor")),
+    }
+}
+
+/// `IsConcatSpreadable(v)`.
+fn is_concat_spreadable(vm: &mut Vm, v: Value) -> R<bool> {
+    let Value::Object(h) = v else { return Ok(false) };
+    let key = Key::Atom(vm.realm.sym.is_concat_spreadable);
+    let s = vm.get_obj(h, key, v)?;
+    if !matches!(s, Value::Undefined | Value::Empty) {
+        return Ok(vm.to_boolean(s));
+    }
+    Ok(is_array(vm, v))
+}
+
+fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    Ok(this)
 }
 
 /// Run `f` and drop whatever it rooted, on success and on error alike.
@@ -490,7 +515,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut items = vec![Value::Object(o)];
         items.extend(vm.args_vec(args));
         for e in items {
-            if is_array(vm, e) {
+            if is_concat_spreadable(vm, e)? {
                 let Value::Object(eo) = e else { unreachable!() };
                 let len = len_of(vm, eo)?;
                 if n + len > MAX_SAFE {
@@ -1261,6 +1286,8 @@ impl Vm {
         ] {
             self.method(array, name, len, f)?;
         }
+        let species = Key::Atom(self.realm.sym.species);
+        self.getter(array, species, "[Symbol.species]", species_getter)?;
         for (name, len, f) in [
             ("at", 1, at as NativeFn),
             ("concat", 1, concat),

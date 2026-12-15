@@ -45,6 +45,7 @@ pub enum SetResult {
 }
 
 enum Edge {
+    Atom(Atom),
     Str(Handle<Str>),
     Obj(Handle<Obj>),
     Shape(Handle<Shape>),
@@ -294,6 +295,20 @@ impl Heap {
 
     pub fn atom_chars(&self, a: Atom) -> &Chars {
         self.atoms.chars(a)
+    }
+
+    /// A new unique symbol.
+    pub fn new_symbol(&mut self, description: Option<&Chars>, permanent: bool) -> Result<Atom, Trap> {
+        self.budget.charge(1)?;
+        self.atoms.new_symbol(description, permanent, &mut self.budget)
+    }
+
+    /// A symbol's description for messages (empty when it has none).
+    pub fn symbol_description_text(&self, a: Atom) -> String {
+        self.atoms
+            .symbol_description(a)
+            .map(|c| c.to_rust_string())
+            .unwrap_or_default()
     }
 
     // ---- objects -------------------------------------------------------
@@ -742,14 +757,25 @@ impl Heap {
         self.budget.charge(1 + Budget::copy_fuel(keys.len() as u64))?;
         let mut indices: Vec<(u32, Atom)> = Vec::new();
         let mut names: Vec<Atom> = Vec::new();
+        let mut symbols: Vec<Atom> = Vec::new();
         for a in keys {
+            if self.atoms.is_symbol(a) {
+                symbols.push(a);
+                continue;
+            }
             match num::array_index(&self.atoms.chars(a).to_units()) {
                 Some(i) => indices.push((i, a)),
                 None => names.push(a),
             }
         }
         indices.sort_by_key(|(i, _)| *i);
-        Ok(indices.into_iter().map(|(_, a)| a).chain(names).collect())
+        // The language's order: indices, then names, then symbols.
+        Ok(indices
+            .into_iter()
+            .map(|(_, a)| a)
+            .chain(names)
+            .chain(symbols)
+            .collect())
     }
 
     pub fn is_enumerable(&self, h: Handle<Obj>, a: Atom) -> bool {
@@ -779,6 +805,7 @@ impl Heap {
         fn push(work: &mut Vec<Edge>, v: &Value) {
             match v {
                 Value::String(s) => work.push(Edge::Str(*s)),
+                Value::Symbol(a) => work.push(Edge::Atom(*a)),
                 Value::Object(o) => work.push(Edge::Obj(*o)),
                 _ => {}
             }
@@ -795,6 +822,7 @@ impl Heap {
         }
         while let Some(e) = work.pop() {
             match e {
+                Edge::Atom(a) => self.atoms.mark(a),
                 Edge::Str(h) => {
                     if self.strs.mark(h) {
                         if let Some(Str {
@@ -924,6 +952,7 @@ impl Heap {
                     Value::Bool(b) => put(2 + *b as u64),
                     Value::Number(n) => put(n.to_bits()),
                     Value::String(s) => put(1 << 40 | s.index() as u64),
+                    Value::Symbol(a) => put(4 << 40 | a.id() as u64),
                     Value::Object(p) => put(2 << 40 | p.index() as u64),
                     Value::Empty => put(3 << 40),
                 }
