@@ -1,0 +1,16 @@
+{"prog":"programs-main/branchy.js","st":1,"eng":1,"result":"1250000","ms":826.96}
+{"prog":"programs-main/dynamic-keys.js","st":1,"eng":2,"result":"39999","ms":20.43}
+{"prog":"programs-main/gc-live-set.js","st":1,"eng":1,"result":"219999","ms":397.81}
+{"prog":"programs-main/loop-sum.js","st":1,"eng":1,"result":"2999997","ms":774.13}
+{"prog":"programs-main/object-alloc.js","st":1,"eng":1,"result":"299999","ms":604.59}
+{"prog":"programs-main/prop-access.js","st":1,"eng":1,"result":"10000001","ms":1993.98}
+{"prog":"programs-main/string-concat.js","st":1,"eng":1,"result":"200000","ms":118.06}
+{"prog":"programs-main-fn/branchy.js","st":1,"eng":1,"result":"1250000","ms":277.39}
+{"prog":"programs-main-fn/calls.js","st":1,"eng":1,"result":"800000","ms":251.11}
+{"prog":"programs-main-fn/dynamic-keys.js","st":1,"eng":2,"result":"39999","ms":16.48}
+{"prog":"programs-main-fn/fib.js","st":1,"eng":1,"result":"196418","ms":264.43}
+{"prog":"programs-main-fn/gc-live-set.js","st":1,"eng":1,"result":"219999","ms":269.69}
+{"prog":"programs-main-fn/loop-sum.js","st":1,"eng":1,"result":"2999997","ms":194.16}
+{"prog":"programs-main-fn/object-alloc.js","st":1,"eng":1,"result":"299999","ms":392.02}
+{"prog":"programs-main-fn/prop-access.js","st":1,"eng":1,"result":"10000001","ms":1365.18}
+{"prog":"programs-main-fn/string-concat.js","st":1,"eng":1,"result":"200000","ms":102.7}

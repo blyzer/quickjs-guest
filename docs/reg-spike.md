@@ -327,3 +327,80 @@ valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out ./target/release/exam
 ./target-count/release/examples/vmrun --mode reg --hist bench/programs-fn/loop-sum.js
 ./target/release/examples/vmrun --dump bench/programs-fn/loop-sum.js     # stack and register code side by side
 ```
+
+## Main's own VM (`src/vm/`), with and without the fused ops
+
+The spike above measured `engine/`. Main ships a different, much simpler stack VM at `src/vm/` (about 5,100
+lines) in front of QuickJS. This section applies the same control, fused ops, to that VM and measures it.
+Nothing under `src/` on this branch changed: the patch lives at `engine/bench/main-vm/fused-ops.patch` and was
+built in a scratch worktree of `origin/main` (`4f1f4c3`).
+
+**Method.** wasm32 in node, one fresh session per run, `qg_eval` timed. Best of 6 (3 rounds of 2), base and
+fused builds interleaved. Raw rows: `engine/bench/main-vm/results.jsonl`. Programs are
+`engine/bench/programs-main*`, the bench programs with one declarator per `var`.
+
+**What I got wrong first.** Main's Rust machine refuses `var a = 0, b = 0;` and several other forms, and the
+whole program then runs on QuickJS (`qg_last_engine` = 2). The bench programs as written all do that, so my
+first fused-vs-base comparison measured QuickJS twice and showed no change. A dispatch counter
+(`qg_dbg_dispatched`) is what exposed it: 0 dispatches on those runs. After splitting the declarators, all
+programs but `dynamic-keys` run on the Rust machine (`o['key' + i] = i` still falls through, so it is excluded
+below). `loop-sum` is scaled to 1M iterations because the program must fit main's 50M-step budget (3M iterations
+hit it), and `string-concat` to 20k appends.
+
+**Fused ops added** (same three as the control above): `Lt/Gt/Le/Ge` + `JumpIfFalse`, `Load` + `Const` + binary
+operator, `Store` + `Pop`; plus a presized frame stack. Each fast path applies only to plain numbers and
+initialised, non-live bindings. Anything else runs the original ops. Fuel is one step per dispatch, so fused
+programs spend fewer steps, as in the spike.
+
+| program | base ms | fused ms | fused/base | dispatches base | fused | base / QuickJS |
+|---|---|---|---|---|---|---|
+| top-level branchy | 2117 | 1525 | 0.72 | 25.8M | 17.8M | 18.1x |
+| top-level gc-live-set | 793 | 708 | 0.89 | 4.6M | 3.7M | 10.8x |
+| top-level loop-sum | 1461 | 1085 | 0.74 | 17.0M | 11.0M | 17.6x |
+| top-level object-alloc | 1228 | 1094 | 0.89 | 7.5M | 6.3M | 11.4x |
+| top-level prop-access | 4308 | 3956 | 0.92 | 26.0M | 22.0M | 29.7x |
+| top-level string-concat | 127 | 124 | 0.97 | 0.30M | 0.22M | 25.8x |
+| **top-level geomean** | | | **0.851** | ratio 0.757 | | |
+| function branchy | 1338 | 644 | 0.48 | 23.8M | 13.8M | 18.6x |
+| function gc-live-set | 698 | 535 | 0.77 | 4.6M | 3.3M | 10.3x |
+| function loop-sum | 937 | 430 | 0.46 | 17.0M | 9.0M | 18.4x |
+| function object-alloc | 1065 | 861 | 0.81 | 7.5M | 5.7M | 11.5x |
+| function prop-access | 3540 | 2917 | 0.82 | 26.0M | 20.0M | 43.3x |
+| function string-concat | 116 | 110 | 0.94 | 0.30M | 0.18M | 31.8x |
+| **function geomean** | | | **0.689** | ratio 0.652 | | |
+
+`calls` (642 to 487 ms) and `fib` (1456 to 947 ms) also run on the Rust machine and improve 24% and 35%. They are
+not in the geomeans because there is no QuickJS reference for them here.
+
+QuickJS reference: the same programs forced onto QuickJS inside the same module (comma declarators), same
+sizes. The ratio is for base only. Main's Rust machine is 10x to 43x slower than the C engine it sits in front
+of on these programs, so it is nowhere near a 2x bar.
+
+**Where the time goes.** A throwaway build (`sweep64`, fused plus `sweep_held` every 64 steps instead of every
+step) shows that the per-instruction `sweep_held` call, which allocates a vector and walks the live opaque ids on
+every dispatch, costs about as much as everything fusing removes:
+
+| geomean over the six programs | fused/base | fused+sweep64/fused | fused+sweep64/base |
+|---|---|---|---|
+| top-level | 0.851 | 0.622 | 0.529 |
+| function | 0.689 | 0.519 | 0.357 |
+
+Function `loop-sum` goes 937 ms, 430 ms, 194 ms. The sweep experiment changes when held QuickJS values are
+released, so it is an attribution result, not a proposed change. Two more costs sit in the same code: `Store`
+clones the binding name `String` on every execution, and at top level it calls `global_assign_kind` across the
+C boundary each time. The `StorePop` fast path skips both for function-scoped bindings, which is why the function
+rows gain more than their dispatch ratio.
+
+**Reading it.** The fused ops are worth landing in main's VM: 15% faster on top-level programs and 31% on
+function-scoped ones, with identical results on every program. They are not the main cost. The per-step
+`sweep_held` is the larger one, then per-store name clones and boundary calls. A register machine there would
+remove the same dispatches the fused ops do and none of those. Caveats: one machine, best of 6, no interval
+estimates; fused-op equivalence was checked only by the identical results of these 14 programs plus `calls` and
+`fib`, not by main's own smoke tests (`scripts/smoke.mjs` was not run on the fused build). The `-c` builds also
+carry one relaxed atomic add per dispatch for the counter, in base and fused alike.
+
+Reproduce: `git worktree add /tmp/main-wt origin/main`, `git -C /tmp/main-wt apply
+engine/bench/main-vm/fused-ops.patch`, then `cargo build --target wasm32-unknown-unknown --release` (base) and
+with `--features fused` (fused) or `--features fused,sweep64`. Copy the wasm files out between builds. Then
+`node engine/bench/main-vm/bench.mjs <wasm> 2 engine/bench/programs-main engine/bench/programs-main-fn`, and
+`engine/bench/main-vm/dispatch.mjs` for dispatch counts.
