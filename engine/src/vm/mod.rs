@@ -5,11 +5,13 @@
 //! instructions. Natives that call back into scripts keep their live values on
 //! the stack (arguments) or in `temp_roots`.
 
+mod arguments;
 mod array;
 mod binops;
 pub mod code;
 mod collection;
 pub mod compile;
+mod date;
 mod desc;
 mod destruct;
 mod free;
@@ -22,6 +24,7 @@ mod iter;
 mod json;
 mod math;
 mod number;
+mod reflect;
 mod string;
 mod symbol;
 #[cfg(feature = "spike")]
@@ -130,6 +133,9 @@ pub struct Realm {
     pub symbol_proto: Handle<Obj>,
     /// The intrinsic `Function.prototype[@@hasInstance]`, which `instanceof` skips calling.
     pub default_has_instance: Value,
+    /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
+    pub thrower: Value,
+    pub array_values: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -141,6 +147,7 @@ pub struct Realm {
     pub generator_function_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
     pub map_proto: Handle<Obj>,
+    pub date_proto: Handle<Obj>,
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
     pub set_iter_proto: Handle<Obj>,
@@ -200,6 +207,8 @@ pub struct Vm {
     pub(crate) symbol_registry: Vec<Atom>,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
+    /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
+    pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
@@ -399,6 +408,7 @@ impl Vm {
             r.generator_function_proto,
             r.string_iter_proto,
             r.map_proto,
+            r.date_proto,
             r.set_proto,
             r.map_iter_proto,
             r.set_iter_proto,
@@ -415,6 +425,8 @@ impl Vm {
         ] {
             roots.push(Value::Object(h));
         }
+        roots.push(self.realm.thrower);
+        roots.push(self.realm.array_values);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 

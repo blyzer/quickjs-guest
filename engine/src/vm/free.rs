@@ -127,7 +127,8 @@ impl FreeCache {
         if let (true, Some(n)) = (is_expr, &f.name) {
             top.insert(n.clone());
         }
-        top.insert("arguments".into());
+        // A function that is not an arrow takes `this` from its caller; an arrow reads the ones
+        // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
             top.insert("%this".into());
         }
@@ -221,6 +222,10 @@ impl Walker<'_> {
     fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
         let free = self.cache.free_of(f, is_expr);
         for n in free.iter() {
+            // A function that is not an arrow has its own `arguments`.
+            if !f.arrow && &**n == "arguments" {
+                continue;
+            }
             if !self.track || !self.bound(n) {
                 self.out.insert(n.clone());
             }

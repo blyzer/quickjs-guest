@@ -152,7 +152,7 @@ for (const c of cases) {
     if (verbose) console.log(`agree        ${c.name}`);
   } else {
     mismatch++;
-    console.log(`MISMATCH  ${c.name}\n  program: ${JSON.stringify(c.code).slice(0, 200)}\n  quickjs: ${a.slice(0, 160)}\n  engine : ${b.slice(0, 160)}`);
+    console.log(`MISMATCH  ${c.name}\n  program: ${JSON.stringify(c.code).slice(0, 200)}\n  quickjs: ${a.slice(0, Number(process.env.DIFF_WIDTH || 160))}\n  engine : ${b.slice(0, Number(process.env.DIFF_WIDTH || 160))}`);
   }
 }
 console.log(`\n${cases.length} cases: ${agree} agree, ${unsupported} unsupported, ${trapped} stopped by a limit, ${mismatch} mismatch`);

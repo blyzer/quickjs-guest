@@ -65,6 +65,7 @@ impl Vm {
         let generator_proto = proto(&mut heap, iterator_proto)?;
         let generator_function_proto = proto(&mut heap, function_proto)?;
         let map_proto = proto(&mut heap, object_proto)?;
+        let date_proto = proto(&mut heap, object_proto)?;
         let set_proto = proto(&mut heap, object_proto)?;
         let map_iter_proto = proto(&mut heap, iterator_proto)?;
         let set_iter_proto = proto(&mut heap, iterator_proto)?;
@@ -95,6 +96,8 @@ impl Vm {
                 sym,
                 symbol_proto,
                 default_has_instance: Value::Undefined,
+                thrower: Value::Undefined,
+                array_values: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -104,6 +107,7 @@ impl Vm {
                 generator_function_proto,
                 string_iter_proto,
                 map_proto,
+                date_proto,
                 set_proto,
                 map_iter_proto,
                 set_iter_proto,
@@ -123,6 +127,7 @@ impl Vm {
             temp_atoms: Vec::new(),
             symbol_registry: Vec::new(),
             rng: Vm::default_rng(),
+            now_ms: 0.0,
             native_depth: 0,
             pending_nt: Value::Undefined,
             nt_stack: Vec::new(),
@@ -228,6 +233,8 @@ impl Vm {
         self.install_math()?;
         self.install_json()?;
         self.install_collections()?;
+        self.install_reflect()?;
+        self.install_date()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
@@ -311,6 +318,8 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Array { .. } => "Array",
             Class::Function { .. } | Class::Native(_) | Class::Bound { .. } => "Function",
             Class::Error => "Error",
+            Class::Arguments { .. } => "Arguments",
+            Class::Date(_) => "Date",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",

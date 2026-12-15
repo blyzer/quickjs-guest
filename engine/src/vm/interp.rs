@@ -88,6 +88,34 @@ impl Vm {
         r
     }
 
+    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
+    pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
+        if self.native_depth >= MAX_NATIVE_DEPTH {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        let this = self.new_this_for(f, nt)?;
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(this);
+        self.stack.extend_from_slice(args);
+        self.pending_nt = nt;
+        self.native_depth += 1;
+        let r = self.call_at(f_idx, args.len(), Some(this));
+        self.native_depth -= 1;
+        self.pending_nt = Value::Undefined;
+        self.stack.truncate(f_idx);
+        let r = r?;
+        // A built-in makes its own object: it takes the new target's prototype.
+        if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
+            if matches!(self.heap.class(fo), Class::Native(_)) {
+                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(p));
+                }
+            }
+        }
+        Ok(r)
+    }
+
     /// Run the call whose callee is at `f_idx` to completion.
     fn call_at(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
         let callee = self.stack[f_idx];
@@ -298,6 +326,13 @@ impl Vm {
         } else {
             None
         };
+        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
+        let all_args = if code.rare_entry && code.args_slot.is_some() {
+            let list: Vec<Value> = self.stack[base..base + argc].to_vec();
+            Some(Value::Object(self.new_array(list)?))
+        } else {
+            None
+        };
         if argc > np {
             self.stack.truncate(base + np);
         }
@@ -310,6 +345,9 @@ impl Vm {
         self.stack.resize(base + nslots, Value::Undefined);
         if code.rare_entry {
             if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
+                self.stack[base + slot as usize] = arr;
+            }
+            if let (Some(slot), Some(arr)) = (code.args_slot, all_args) {
                 self.stack[base + slot as usize] = arr;
             }
         }
@@ -779,6 +817,16 @@ impl Vm {
                     Op::Callee => {
                         let c = self.frames.last().expect("a frame").callee;
                         self.stack.push(c);
+                    }
+                    Op::MakeArguments(mapped) => {
+                        let list = self.stack.pop().expect("the arguments array");
+                        // The array is dropped from the stack now: keep it alive until the object holds a copy.
+                        let keep = self.temp_roots.len();
+                        self.temp_roots.push(list);
+                        let r = self.make_arguments(list, mapped);
+                        self.temp_roots.truncate(keep);
+                        let o = r?;
+                        self.stack.push(o);
                     }
 
                     // ---- variables

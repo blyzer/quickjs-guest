@@ -137,3 +137,11 @@ function* g() { 'use strict'; yield this; } g().next().value === undefined
 function* g() { for (var i = 0; i < 2000; i++) yield { i: i, s: 'x' + i }; } var s = 0; for (var v of g()) s += v.i + v.s.length; s
 //// yield* over a string and a Set-like iterable
 function* g() { yield* 'ab'; yield* [1, 2]; } var o = []; for (var v of g()) o.push(v); o.join()
+//// arguments inside a generator
+function* g(a, b) { yield arguments.length; yield arguments[1]; } var it = g(1, 2, 3); [it.next().value, it.next().value].join()
+//// mapped arguments shared with a parameter across yields
+function* g(a) { yield arguments[0]; a = 9; yield arguments[0]; arguments[0] = 4; yield a; } var it = g(1), o = []; for (var v of it) o.push(v); o.join()
+//// arguments of a generator method
+var o = { *m() { yield arguments.length; } }; o.m(1, 2).next().value
+//// generator holding a Map and a Date across yields
+function* g() { var m = new Map([[1, 'a']]); yield m.get(1); m.set(2, 'b'); yield m.size; var d = new Date(0); yield d.getTime(); } var o = []; for (var v of g()) o.push(v); o.join()

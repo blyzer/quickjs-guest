@@ -91,6 +91,8 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
+    Date(f64),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
     /// position, and `keys`/`values`/`entries`/string (`vm::iter`).
     Iter {
@@ -100,6 +102,12 @@ pub enum Class {
     },
     /// A generator: its saved frame and operand stack while it is suspended.
     Generator(Box<GenState>),
+    /// An arguments object. A sloppy function with simple parameters has a mapped one: `map[i]`
+    /// is the slot in `env` that argument `i` shares with its parameter, or `ARG_UNMAPPED`.
+    Arguments {
+        env: Option<Handle<Obj>>,
+        map: Vec<u32>,
+    },
     /// A `Map` or a `Set` (`vm::collection`).
     Collection(Box<Coll>),
     /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
@@ -120,6 +128,8 @@ pub const COLL_ENTRY_BYTES: u64 = 48;
 pub const COLL_SLOT_BYTES: u64 = 4;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
+/// An argument that no longer shares its parameter's variable.
+pub const ARG_UNMAPPED: u32 = u32::MAX;
 
 /// One entry in insertion order. A deleted entry keeps its place (and its `seq`) with an `Empty`
 /// key until the table is next rebuilt.
@@ -244,6 +254,7 @@ impl Class {
             Class::Generator(g) => {
                 GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
             }
+            Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }

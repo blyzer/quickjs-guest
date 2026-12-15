@@ -99,8 +99,14 @@ impl Vm {
             }
             return Ok(r);
         }
-        // A Date asks for a string by default; nothing else here is a Date yet.
-        let order = if hint == Hint::String {
+        // A Date names its own conversion above, so the hint here only picks the order.
+        self.ordinary_to_primitive(h, hint == Hint::String)
+    }
+
+    /// `OrdinaryToPrimitive`: try `toString` then `valueOf` (or the other way round).
+    pub(super) fn ordinary_to_primitive(&mut self, h: Handle<Obj>, string_first: bool) -> R<Value> {
+        let v = Value::Object(h);
+        let order = if string_first {
             [self.atoms.to_string, self.atoms.value_of]
         } else {
             [self.atoms.value_of, self.atoms.to_string]

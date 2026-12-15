@@ -859,6 +859,8 @@ impl Heap {
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
         let mut work: Vec<Edge> = Vec::new();
+        // Called from every arm of the marking loop; a call per edge costs real time.
+        #[inline(always)]
         fn push(work: &mut Vec<Edge>, v: &Value) {
             match v {
                 Value::String(s) => work.push(Edge::Str(*s)),
@@ -906,7 +908,7 @@ impl Heap {
                                     push(&mut work, v);
                                 }
                                 match &o.class {
-                                    Class::Ordinary | Class::Native(_) | Class::Error => {}
+                                    Class::Ordinary | Class::Native(_) | Class::Error | Class::Date(_) => {}
                                     Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
                                     Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
                                     Class::Env { parent, vars } => {
@@ -921,6 +923,7 @@ impl Heap {
                                     Class::Iter { target, .. } | Class::CollIter { target, .. } => {
                                         push(&mut work, target)
                                     }
+                                    Class::Arguments { env, .. } => work.extend(env.map(Edge::Obj)),
                                     Class::Generator(g) => {
                                         work.extend(g.env.map(Edge::Obj));
                                         push(&mut work, &g.this);

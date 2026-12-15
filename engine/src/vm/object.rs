@@ -98,7 +98,7 @@ impl Vm {
     }
 
     /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
-    fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
+    pub(super) fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
         let all = self.own_keys(h)?;
         Ok(all
             .into_iter()
@@ -123,7 +123,7 @@ impl Vm {
     }
 
     /// Build an array of key strings, keeping the array alive as it grows.
-    fn keys_array(&mut self, keys: &[Key]) -> R<Value> {
+    pub(super) fn keys_array(&mut self, keys: &[Key]) -> R<Value> {
         let arr = self.new_array(Vec::new())?;
         self.with_root(Value::Object(arr), |vm| {
             for (i, k) in keys.iter().enumerate() {
@@ -228,7 +228,7 @@ impl Vm {
 
 /// Which own keys a built-in wants.
 #[derive(Clone, Copy)]
-enum KeyKind {
+pub(super) enum KeyKind {
     All,
     Strings,
     Symbols,

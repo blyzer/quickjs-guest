@@ -24,6 +24,7 @@ impl Vm {
         self.heap
             .define(thrower, self.atoms.name, Value::String(name), PropFlags::FROZEN_HIDDEN)?;
         self.heap.set_extensible(thrower, false);
+        self.realm.thrower = Value::Object(thrower);
         for key in ["caller", "arguments"] {
             let a = self.heap.intern_permanent(key)?;
             self.heap

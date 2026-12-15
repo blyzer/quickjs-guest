@@ -786,6 +786,45 @@ collections. The full differential is 9,417 cases (9,411 agree, 6 unsupported, 0
 `Set` need `Reflect.construct`. The realm grows by about 12 KB and 600 fuel at startup, so the goldens and the
 two benchmark baselines were regenerated on purpose.
 
+### Stage 5f: `Reflect`
+
+**What runs.** All thirteen methods and `@@toStringTag`, in `src/vm/reflect.rs`. `Reflect.construct` takes a new
+target (`Vm::construct_with`, which also gives a built-in's result the new target's prototype, as `super()` does),
+and treats a bound function and a new target equal to it as the bound function's target with its bound arguments in
+front. `Reflect.set` with a receiver follows `OrdinarySet`: a setter runs with the receiver as `this`, a data
+property is written on the receiver (or created there), and a frozen, read-only, accessor or non-object receiver
+gives `false`. An argument list over 65,536 entries is a `RangeError` instead of being cut short.
+
+**Verification.** `corpus/reflect.js` has 45 cases against QuickJS, all agreeing. The full differential is 9,462
+cases (9,456 agree, 6 unsupported, 0 mismatch). test262: **39.40%** of eligible tests (was 39.08%), 128 gained,
+0 lost. Startup grows by about 300 fuel, so the goldens and benchmark baselines were regenerated on purpose.
+
+### Stage 5g: the `arguments` object
+
+**What runs.** `arguments` in every non-arrow function, mapped or unmapped as the specification says: a sloppy
+function with simple parameters gets a mapped object (writing `arguments[i]` changes parameter `i` and the
+reverse), everything else (strict code, a default, rest or pattern parameter) gets a plain copy whose `callee` is
+the shared %ThrowTypeError%. An arrow reads the object of the function around it, and at the top level the name is
+an ordinary global lookup. A parameter, a function declaration or a `let` named `arguments` hides the object; a bare
+`var arguments` keeps it. `length`, `callee`, `@@iterator` (the intrinsic `Array.prototype.values`) and the
+`[object Arguments]` tag are as in the specification.
+
+**How.** The scope analysis no longer pretends every function declares `arguments`: a function that is not an
+arrow declares it only when its own code or an arrow inside it names it (`free.rs`). Such a function keeps all its
+arguments in an array in a hidden local slot, made in the rare-entry part of `push_frame` before the extra
+arguments are cut (an ordinary call pays one more flag test, not a branch). `MakeArguments` turns the array
+into the object after the scope is opened. For a mapped object the parameters are forced into the function's heap
+scope, and `Code::args_map` says which scope slot stands for which index; the object holds the scope and the map
+(`Class::Arguments`). Four places know about it: `own_prop` reads a mapped index from the scope, `write_own`
+writes through, `define_own_property` follows 10.4.4.2 (a value is written through, `writable: false` or an
+accessor breaks the link), and `delete_property` breaks it.
+
+**Verification.** `corpus/arguments.js` has 77 cases against QuickJS (aliasing both ways, duplicate names, the
+`defineProperty` and `freeze` transitions, arrows and nested functions, hiding by a parameter, `var`, `let` or a
+function, strict and non-simple parameters, `callee`, a long-lived object under garbage collection), all
+agreeing. The full differential is 9,539 cases (9,537 agree, 2 unsupported, 0 mismatch). test262: **45.34%** of
+eligible tests (was 39.40%), 2,354 gained, 0 lost. Fuel and memory of every benchmark program are unchanged.
+
 ### Stage 6a: generators
 
 **What runs.** `function*` declarations and expressions, generator methods in object literals and classes
@@ -819,31 +858,35 @@ gives the bytes back. A generator that resumes itself is a `TypeError`.
 
 **Not built:** async generators, and `for await` (stage 6c).
 
-**Verification.** `corpus/generators.js` has 69 cases: next, return and throw before the start, while
+**Verification.** `corpus/generators.js` has 73 cases: next, return and throw before the start, while
 suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
 three, with arrays, strings and generators and a delegate with no `throw`; closures and local state across
 yields; spread, destructuring and `Array.from` from a generator; early exit from `for-of`; the prototype
 chains and property attributes; generator methods in classes and objects; GC while many generators are
-suspended. 66 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
+suspended. 70 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
 `tests/generators.rs` covers those early errors, the memory and fuel accounting, collections while suspended,
-re-entrance and the depth limits. The full differential, with the collections stage merged in, is 1,436 cases
-(1,427 agree, 9 unsupported, 0 mismatches), and native and wasm32 agree on 1,238 programs (the generator, `JSON`
-and collection corpora are all part of the determinism check now). test262: **17,816 pass** (was 15,510 before
-this stage, with the collections stage) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains
+re-entrance and the depth limits. The full differential, with the other stages merged in, is 1,625 cases
+(1,620 agree, 5 unsupported, 0 mismatches), and native and wasm32 agree on 1,242 programs (the generator, `JSON`
+and collection corpora are all part of the determinism check now). test262: **21,246 pass** (18,739 on the branch before
+this stage, 14,985 on `main`) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains
 are mostly in `language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and
 `for-of` (101); the `class` directories (1,042) and object literals (285) gained mostly through their
 generator-method fixtures. `built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the
 realm, so the goldens and both fuel and memory baselines were re-recorded on purpose.
 
-**The instruction gate.** The collections stage (before generators were merged with it) already put
-`binary-trees` at +1.2% and `text-processing` at +1.4% of the engine's own instructions against
-`bench/ir-baseline.json`, over the 1% gate. `callgrind` on `binary-trees` showed the cause: `Class` has two more
-variants that own heap data (`Collection`, and now `Generator`), so the drop glue for `Class` is no longer small
-enough to be inlined into the sweep, which costs a call per freed object (+4.7 M instructions of 1.3 G). Moving
-the weak-collection ephemeron pass out of `collect` into two cold functions brought `text-processing` back under
-the gate; `binary-trees` stays at +1.2% and the baseline was re-recorded for it on purpose (the geometric mean
-against QuickJS is 1.82x, as before). A way to win it back is to put the rare classes behind one boxed variant so
-the common drop glue stays small. The register spike declines generators.
+**The instruction gate.** The stages merged into this branch since `main` (collections, `Reflect`, `arguments`, `Date`
+and this one) together put the allocation-heavy workloads over the 1% gate on the engine's own instructions in
+`bench/ir-baseline.json`: against the baseline recorded on `main`, `binary-trees` is +2.7%, `closures` +2.1%,
+`text-processing` +2.1%, `word-count` +1.6%, `array-pipeline` +1.5%, and `objects-oop`, `string-sort`,
+`string-scan` and `tokenizer` between +0.4% and +1.0%; `interpreter`, `matmul`, `nbody`, `quicksort` and `sieve` moved
+−0.5% to −1.9%. The geometric mean against QuickJS is 1.82x, as it was. `callgrind` on `binary-trees` points at the
+collector and the allocator, not the interpreter: `Class` now has several more variants that own heap data
+(`Collection`, `Generator`, `Arguments`), so its drop glue is no longer small enough to be inlined into the sweep (a
+call per freed object, +4.7 M of 1.3 G instructions), and the marking loop in `collect` is larger. Moving the
+weak-collection ephemeron pass into two cold functions and forcing `push` inline recovered part of it. I did not find
+the rest in the time I gave it, so the baseline was re-recorded on purpose (the policy in `docs/vs-quickjs.md`) and the
+number above is the cost to look at: a good next step is to put the rare classes behind one boxed variant so the
+common drop glue stays small. The register spike declines generators.
 
 ## Decision needed
 
@@ -862,3 +905,31 @@ proposal:
 If you would rather start from a different interpreter design (register machine,
 or a closure-compiled tree), say so before M1 begins: it is the one decision that
 is expensive to change later.
+
+### Stage 5h: `Date`
+
+**What runs.** The whole of `Date`: the constructor (no arguments, a time value, a string, another Date, or up to
+seven components, with the two-digit-year rule), `Date.now`, `Date.parse`, `Date.UTC`, every getter, setter and UTC
+variant (including the legacy `getYear` and `setYear`), `toISOString`, `toJSON` (generic), `toString`,
+`toDateString`, `toTimeString`, `toUTCString` (and `toGMTString`, the very same function), `toLocale*String`, and
+`@@toPrimitive`, which makes a Date add as a string and compare as a number. A Date is `Class::Date(f64)`: the
+time value, `NaN` when invalid, no space beyond the object.
+
+**Two decisions that keep a run reproducible.** The local zone is UTC (no offset, no daylight saving), so
+`getHours` and `getUTCHours` agree and a program gives the same answer on every host; QuickJS, built for the guest,
+behaves the same. The clock is a field of the machine (`Vm::set_now`), starting at 0: `Date.now()` and `new Date()`
+never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run.
+
+**Parsing.** `Date.parse` takes the ISO format strictly (expanded years, `T` or a space, `Z` or an offset with or
+without a colon, `24:00:00`, any number of fraction digits) and then the looser forms QuickJS reads: `Jan 15 2020
+10:00 PM`, `15 Jan 2020`, `1/15/2020`, `2020/01/15`, and what `toString` and `toUTCString` print (so every date
+round-trips, including negative and six-digit years). A word it does not know is `NaN`, not a guess. It is stricter
+than QuickJS in one place: a day the month does not have (`2020-02-30`, `Feb 30 2020`) or month 0 is `NaN`, where
+QuickJS rolls it over; `tests/date.rs` records that on purpose.
+
+**Verification.** `corpus/date.js` has 63 cases against QuickJS, all agreeing (the calendar at its limits, leap
+years, every setter with missing, `NaN` and out-of-order arguments, the coercion order, the string forms before the
+epoch and beyond year 9999, parse and round-trips, subclassing and `Reflect.construct`). The full differential is
+9,602 cases (9,600 agree, 2 unsupported, 0 mismatch). test262: **47.22%** of eligible tests (was 45.34%), 747
+gained, 0 lost. The realm grows by a prototype and a constructor, so the fuel and memory goldens and the benchmark
+baselines were regenerated on purpose.
