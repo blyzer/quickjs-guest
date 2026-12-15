@@ -713,6 +713,37 @@ more bytes of peak memory, so `bench/baseline.json` and `bench/workloads-baselin
 the body's `var`s their own environment (`scope-*-paramsbody-var-open`, 8 tests), which the compiler does not
 do for plain functions either.
 
+### Stage 5d: `JSON`
+
+**What runs.** `JSON.parse` (with a reviver) and `JSON.stringify` (with a replacer function or array, `space`
+as a number or string, `toJSON`, and the primitive wrappers), plus `JSON[@@toStringTag]`. The code is
+`src/vm/json.rs`, about 600 lines, no `unsafe`.
+
+**Parsing.** A strict JSON grammar over the UTF-16 text: no trailing commas, no leading zeros, no raw control
+characters, no comments, and only the four JSON whitespace characters. `__proto__` is an ordinary own key and
+a duplicate key keeps its first position with the last value. The reviver walks bottom-up, takes the keys
+before it recurses (as the specification does), and treats a refused `CreateDataProperty` (a non-configurable
+property, a non-extensible holder) as a silent no-op, which test262 checks.
+
+**Stringifying.** Output is built in one buffer and charged per code unit through `copy_fuel`, so the output
+length is bounded by fuel and by `MAX_STRING_LEN` (`StringTooLong`), not only by memory. Lone surrogates are
+written as `\udXXX` escapes (well-formed `JSON.stringify`). A cycle is a `TypeError`.
+
+**Limits.** Nesting is capped at 512 levels in both directions and gives a `RangeError`, instead of growing the
+native stack (the one place where a deep value would have recursed natively).
+
+**Not built.** `JSON.rawJSON` and `JSON.isRawJSON` (QuickJS-NG has them; test262 at this revision has 8 tests for
+them, which stay failures on purpose), and nothing that needs `Proxy` (18 tests fail with `Proxy is not defined`).
+
+**Verification.** `corpus/json.js` has 112 cases against QuickJS: grammar errors by name, escapes, numbers, the
+reviver (order, `this`, deletion, mutation, non-configurable and frozen holders), `toJSON`, replacers, every
+`space` form, cycles, sparse arrays, wrappers and surrogates. All agree. The full differential is 9,292 cases
+(9,286 agree, 6 unsupported, 0 mismatch). test262 `built-ins/JSON`: 109 pass (was 0), 29 fail (18 need `Proxy`, 8
+are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligible tests (was 37.32%), 176 gained,
+0 lost. The realm gains a `JSON` object, so every program uses about 37 more fuel and 1.4 KB more peak memory:
+`tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
+Native and wasm32 still agree on all 932 programs.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The

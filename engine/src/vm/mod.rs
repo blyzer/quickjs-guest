@@ -17,6 +17,7 @@ mod fuse;
 mod ic;
 mod interp;
 mod iter;
+mod json;
 mod math;
 mod number;
 mod string;
