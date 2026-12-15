@@ -744,6 +744,48 @@ are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligi
 `tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
 Native and wasm32 still agree on all 932 programs.
 
+### Stage 5e: `Map`, `Set`, `WeakMap`, `WeakSet`
+
+**What runs.** `Map` and `Set` with the constructors (any iterable, through the possibly overridden `set` /
+`add`, closing the iterator on failure), `get`/`set`/`has`/`delete`/`clear`/`size`/`forEach`, the three iterators,
+`@@species`, `@@toStringTag`, subclassing, `Map.groupBy`, and `Map.prototype.getOrInsert` /
+`getOrInsertComputed`. `WeakMap` and `WeakSet` have the same tables and no iteration. The code is
+`src/vm/collection.rs` (about 700 lines) plus the collector change below; no `unsafe`.
+
+**Layout.** A collection is `Class::Collection(Box<Coll>)`: its entries in insertion order in a `Vec`, and an
+open-addressing index of `u32` positions over them. Hashing reads only the key's contents (a string's code units,
+a number's bits with `-0` and `NaN` normalized, an object's arena index), so the layout, the order and the
+bytes charged are the same on every platform and in every run. The model charges 48 bytes per entry and 4 per
+index slot, exactly as the vectors grow and shrink; deleting leaves a tombstone, and the entries are compacted
+when the index fills.
+
+**Iterators.** An iterator holds no position into the entries. It holds the sequence number of the first entry
+it has not yet produced (each entry gets a larger number than every earlier one, tombstones keep theirs), and a
+position hint that is used while the collection's `epoch` has not moved. Deleting, adding, clearing and
+compacting while iterating all follow the specification, a deleted-and-re-added key is visited again, and
+nothing has to track which iterators a collection has.
+
+**Weak collections.** The collector does not treat their entries as edges. After the ordinary marking it runs an
+ephemeron pass: an entry keeps its value alive only while its key is marked, and marking a value can make
+another key alive, so the pass repeats until nothing is added. Entries whose key did not survive are then
+emptied (value and key both, so no stale handle remains), and compaction releases their bytes at the next insert.
+A key can be an object or a symbol outside the global registry; a symbol key is held strongly, which nothing in
+the language can observe.
+
+**Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
+purpose), `WeakRef` and `FinalizationRegistry`, and `Map`/`Set` fast paths for array arguments.
+
+**Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
+iteration while deleting, adding, clearing and compacting, constructors and overridden adders, subclasses,
+receiver checks on every method, property attributes, weak keys, and values reachable only through other
+values after collections), all agreeing. `tests/collections.rs` (12 tests) covers the resource limits, memory
+returned on `clear` and on death, a queue pattern that must not leak tombstones, determinism of two runs,
+the JSON depth and output limits, and the weak-map reclamation, including an ephemeron chain across several
+collections. The full differential is 9,417 cases (9,411 agree, 6 unsupported, 0 mismatch). test262:
+**39.08%** of eligible tests (was 37.76%), 525 gained, 0 lost. The three failures left in `built-ins/Map` and
+`Set` need `Reflect.construct`. The realm grows by about 12 KB and 600 fuel at startup, so the goldens and the
+two benchmark baselines were regenerated on purpose.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The

@@ -1,7 +1,7 @@
 //// header note
 // JSON.parse and JSON.stringify. Every case is compared with QuickJS: the value, or the name of
 // the error. Cases the engine's own bounded nesting would change (very deep input) are left to
-// tests/json.rs.
+// tests/collections.rs.
 //// parse: scalars
 [JSON.parse('null'), JSON.parse('true'), JSON.parse('false'), JSON.parse('0'), JSON.parse('-1.5e3'), JSON.parse('"x"'), JSON.parse(' \t\n\r 7 ')]
 //// parse: negative zero keeps its sign

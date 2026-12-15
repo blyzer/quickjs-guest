@@ -108,7 +108,7 @@ impl Heap {
         }
     }
 
-    fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
+    pub(crate) fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
         self.budget.charge(Budget::alloc_fuel(bytes))?;
         self.budget.reserve(bytes)
     }
@@ -834,6 +834,9 @@ impl Heap {
         for a in atom_roots {
             self.atoms.mark(*a);
         }
+        // Weak maps and sets met so far: their entries are not edges (see the pass below).
+        let mut weak_colls: Vec<Handle<Obj>> = Vec::new();
+        loop {
         while let Some(e) = work.pop() {
             match e {
                 Edge::Atom(a) => self.atoms.mark(a),
@@ -872,7 +875,14 @@ impl Heap {
                                     work.extend(set.map(Edge::Obj));
                                 }
                                 Class::Primitive(v) => push(&mut work, v),
-                                Class::Iter { target, .. } => push(&mut work, target),
+                                Class::Iter { target, .. } | Class::CollIter { target, .. } => push(&mut work, target),
+                                Class::Collection(c) if c.weak => weak_colls.push(h),
+                                Class::Collection(c) => {
+                                    for e in &c.entries {
+                                        push(&mut work, &e.key);
+                                        push(&mut work, &e.val);
+                                    }
+                                }
                                 Class::Bound { target, this, args } => {
                                     work.push(Edge::Obj(*target));
                                     push(&mut work, this);
@@ -893,6 +903,66 @@ impl Heap {
                             }
                         }
                     }
+                }
+            }
+        }
+        // Ephemerons: an entry of a weak collection keeps its value alive only while its key is
+        // alive. Marking a value can make another key alive, so repeat until nothing is added.
+        let mut added = false;
+        let mut symbols: Vec<Atom> = Vec::new();
+        for &wc in &weak_colls {
+            if let Some(Obj { class: Class::Collection(c), .. }) = self.objs.get(wc) {
+                for e in &c.entries {
+                    let alive = match e.key {
+                        Value::Object(k) => self.objs.is_marked(k),
+                        Value::Empty => false,
+                        _ => true,
+                    };
+                    if let (true, Value::Symbol(a)) = (alive, e.key) {
+                        symbols.push(a);
+                    }
+                    if !alive {
+                        continue;
+                    }
+                    match e.val {
+                        Value::Object(o) if !self.objs.is_marked(o) => {
+                            work.push(Edge::Obj(o));
+                            added = true;
+                        }
+                        Value::String(st) if !self.strs.is_marked(st) => {
+                            work.push(Edge::Str(st));
+                            added = true;
+                        }
+                        Value::Symbol(a) => symbols.push(a),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for a in symbols {
+            self.atoms.mark(a);
+        }
+        if !added {
+            break;
+        }
+        }
+        // Entries whose key died are gone with it (their values and handles must not outlive it).
+        for &wc in &weak_colls {
+            let dead: Vec<usize> = match self.objs.get(wc) {
+                Some(Obj { class: Class::Collection(c), .. }) => c
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e.key, Value::Object(k) if !self.objs.is_marked(k)))
+                    .map(|(i, _)| i)
+                    .collect(),
+                _ => continue,
+            };
+            if let Some(Obj { class: Class::Collection(c), .. }) = self.objs.get_mut(wc) {
+                for i in dead {
+                    c.entries[i].key = Value::Empty;
+                    c.entries[i].val = Value::Empty;
+                    c.live -= 1;
                 }
             }
         }

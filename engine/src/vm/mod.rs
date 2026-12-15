@@ -17,6 +17,7 @@ mod fuse;
 mod ic;
 mod interp;
 mod iter;
+mod collection;
 mod json;
 mod math;
 mod number;
@@ -132,6 +133,10 @@ pub struct Realm {
     pub iterator_proto: Handle<Obj>,
     pub array_iter_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
+    pub map_proto: Handle<Obj>,
+    pub set_proto: Handle<Obj>,
+    pub map_iter_proto: Handle<Obj>,
+    pub set_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
@@ -378,6 +383,10 @@ impl Vm {
             r.iterator_proto,
             r.array_iter_proto,
             r.string_iter_proto,
+            r.map_proto,
+            r.set_proto,
+            r.map_iter_proto,
+            r.set_iter_proto,
             r.string_proto,
             r.number_proto,
             r.boolean_proto,
