@@ -1,103 +1,117 @@
 {
   "arch": "x64",
-  "geometricMean": 2.162,
+  "geometricMean": 2.163,
   "programs": [
     {
       "name": "array-pipeline",
-      "engineIr": 427813259,
-      "quickjsIr": 271944699,
-      "ratio": 1.573,
+      "engineIr": 429558924,
+      "engineOwnIr": 423385658,
+      "quickjsIr": 271665180,
+      "ratio": 1.581,
       "resultsAgree": true
     },
     {
       "name": "binary-trees",
-      "engineIr": 1557184270,
-      "quickjsIr": 986580021,
-      "ratio": 1.578,
+      "engineIr": 1561189999,
+      "engineOwnIr": 1451569386,
+      "quickjsIr": 986581038,
+      "ratio": 1.582,
       "resultsAgree": true
     },
     {
       "name": "closures",
-      "engineIr": 671923869,
-      "quickjsIr": 425760301,
-      "ratio": 1.578,
+      "engineIr": 675268912,
+      "engineOwnIr": 623067088,
+      "quickjsIr": 425760287,
+      "ratio": 1.586,
       "resultsAgree": true
     },
     {
       "name": "interpreter",
-      "engineIr": 1561223694,
-      "quickjsIr": 700890895,
-      "ratio": 2.227,
+      "engineIr": 1557986754,
+      "engineOwnIr": 1556475473,
+      "quickjsIr": 700411669,
+      "ratio": 2.224,
       "resultsAgree": true
     },
     {
       "name": "matmul",
-      "engineIr": 497246676,
-      "quickjsIr": 141761516,
-      "ratio": 3.508,
+      "engineIr": 495029132,
+      "engineOwnIr": 493052120,
+      "quickjsIr": 141760632,
+      "ratio": 3.492,
       "resultsAgree": true
     },
     {
       "name": "nbody",
-      "engineIr": 3857012869,
-      "quickjsIr": 1146152715,
-      "ratio": 3.365,
+      "engineIr": 3846541060,
+      "engineOwnIr": 3844796365,
+      "quickjsIr": 1144752423,
+      "ratio": 3.36,
       "resultsAgree": true
     },
     {
       "name": "objects-oop",
-      "engineIr": 989066093,
-      "quickjsIr": 520801287,
-      "ratio": 1.899,
+      "engineIr": 990387231,
+      "engineOwnIr": 981189018,
+      "quickjsIr": 520814523,
+      "ratio": 1.902,
       "resultsAgree": true
     },
     {
       "name": "quicksort",
-      "engineIr": 988079670,
-      "quickjsIr": 436781663,
-      "ratio": 2.262,
+      "engineIr": 985100793,
+      "engineOwnIr": 983453188,
+      "quickjsIr": 436783394,
+      "ratio": 2.255,
       "resultsAgree": true
     },
     {
       "name": "sieve",
-      "engineIr": 1946392075,
-      "quickjsIr": 619768480,
-      "ratio": 3.141,
+      "engineIr": 1937839947,
+      "engineOwnIr": 1936154443,
+      "quickjsIr": 619768529,
+      "ratio": 3.127,
       "resultsAgree": true
     },
     {
       "name": "string-scan",
-      "engineIr": 329282225,
-      "quickjsIr": 178621930,
+      "engineIr": 329139145,
+      "engineOwnIr": 232432412,
+      "quickjsIr": 178621610,
       "ratio": 1.843,
       "resultsAgree": true
     },
     {
       "name": "string-sort",
-      "engineIr": 203679604,
-      "quickjsIr": 89930271,
-      "ratio": 2.265,
+      "engineIr": 203860479,
+      "engineOwnIr": 169581003,
+      "quickjsIr": 89762689,
+      "ratio": 2.271,
       "resultsAgree": true
     },
     {
       "name": "text-processing",
-      "engineIr": 468366560,
-      "quickjsIr": 205606683,
-      "ratio": 2.278,
+      "engineIr": 468587684,
+      "engineOwnIr": 378438463,
+      "quickjsIr": 205607373,
+      "ratio": 2.279,
       "resultsAgree": true
     },
     {
       "name": "tokenizer",
-      "engineIr": 658601145,
-      "quickjsIr": 369186866,
-      "ratio": 1.784,
+      "engineIr": 658387739,
+      "engineOwnIr": 591218936,
+      "quickjsIr": 369187813,
+      "ratio": 1.783,
       "resultsAgree": true
     },
     {
       "name": "word-count",
-      "engineIr": 591791368,
-      "quickjsIr": 285902671,
-      "ratio": 2.07,
+      "engineIr": 595139914,
+      "engineOwnIr": 473130485,
+      "quickjsIr": 285875102,
+      "ratio": 2.082,
       "resultsAgree": true
     }
   ]
