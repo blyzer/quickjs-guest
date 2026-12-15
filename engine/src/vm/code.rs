@@ -128,6 +128,29 @@ pub enum Op {
     ArrayHole,
     Closure(u32),
 
+    // ---- classes
+    /// `[heritage] -> ctor proto`: make the class's constructor from the code and its prototype
+    /// object. The flag is 1 when a heritage value is on the stack (a `null` heritage included).
+    ClassDef(u32, u8),
+    /// `target fn -> target`: a method (0), getter (1) or setter (2) under a name; not enumerable.
+    ClassMember(u8, Atom),
+    /// `target key fn -> target`: the same under a computed key.
+    ClassMemberElem(u8),
+    /// `obj key value -> obj`: define a class field (an own, enumerable, writable data property).
+    DefField,
+    /// `obj -> proto`: the prototype of `obj` (`null` for none), the base of a `super.x` lookup.
+    ProtoOf,
+    /// `proto this -> value`: `super.name`.
+    SuperGetProp(Atom),
+    /// `proto this key -> value`: `super[key]`.
+    SuperGetElem,
+    /// `a1 .. an -> this`: call the parent constructor and bind `this`.
+    SuperCall(u32),
+    /// `array -> this`: the same with the arguments in an array.
+    SuperCallSpread,
+    /// `-> new.target`
+    NewTarget,
+
     // ---- calls
     /// `fn this a1 .. an -> result`
     Call(u32),
@@ -288,6 +311,8 @@ pub struct Code {
     pub is_program: bool,
     /// Not a constructor and has no `prototype`: methods, getters and setters.
     pub is_method: bool,
+    /// 0 for a function; 1 for a base class's constructor, 2 for a derived class's.
+    pub class_kind: u8,
     /// Index of this module's first code in the machine's code table.
     pub base: u32,
     /// Which source text (an index into the machine's sources) `src` points into.

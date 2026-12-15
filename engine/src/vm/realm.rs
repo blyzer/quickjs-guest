@@ -111,6 +111,7 @@ impl Vm {
             symbol_registry: Vec::new(),
             rng: Vm::default_rng(),
             native_depth: 0,
+            pending_nt: Value::Undefined,
             gcache: Vec::new(),
             ics: Vec::new(),
             #[cfg(feature = "spike")]

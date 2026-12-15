@@ -390,7 +390,7 @@ impl Vm {
                 RI::New(f, argc) => {
                     let f_idx = base + f as usize;
                     let callee = self.stack[f_idx];
-                    let this = tri!(self.new_this_for(callee));
+                    let this = tri!(self.new_this_for(callee, Value::Undefined));
                     self.stack.insert(f_idx + 1, this);
                     let cls = match callee {
                         Value::Object(h) => match self.heap.class(h) {

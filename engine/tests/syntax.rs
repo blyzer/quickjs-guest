@@ -243,8 +243,6 @@ fn syntax_errors() {
 #[test]
 fn later_milestones_are_unsupported_not_misparsed() {
     must_be_unsupported(&[
-        "class A {}",
-        "x = class {}",
         "async function f() {}",
         "async () => 1",
         "async x => 1",
@@ -255,7 +253,6 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "a?.b",
         "({*g() {}})",
         "({async m() {}})",
-        "super.x",
         "import('x')",
         "import x from 'y'",
         "export var a = 1",
@@ -497,5 +494,108 @@ fn destructuring_syntax() {
         "'use strict'; ({a: arguments} = x)",
         "'use strict'; var [eval] = x",
         "'use strict'; function f([eval]) {}",
+    ]);
+}
+
+#[test]
+fn class_syntax() {
+    must_parse(&[
+        "class A {}",
+        "x = class {}",
+        "x = class N extends B {}",
+        "class A extends B { constructor() { super(); } }",
+        "class A extends (B, C) { }",
+        "class A extends f() { }",
+        "class A { m() {} get g() {} set s(v) {} static m() {} static get g() {} static set s(v) {} }",
+        "class A { 'm'() {} 1() {} [k]() {} static [k]() {} get [k]() {} }",
+        "class A { get() {} set() {} static() {} static static() {} async() {} }",
+        "class A { x; y = 1; static z; static w = 2; ['c'] = 3; 'q' = 4; 5 = 6; }",
+        "class A { a = 1\n b = 2\n m() {} }",
+        "class A { ; ; m() {} ; }",
+        "class A { m() { return super.x + super[y]; } }",
+        "class A extends B { constructor() { return super.x; } }",
+        "class A extends B { x = super.y; static z = super.w; }",
+        "class A { m() { return new.target; } }",
+        "class A { x = new.target; }",
+        "class A { constructor() { var f = () => new.target; } }",
+        "class A extends B { constructor() { var f = () => super(); } }",
+        "class A extends B { constructor() { (() => super.x)(); } }",
+        "class A { m() { class B extends A { constructor() { super(); } } } }",
+        "class A { static async() {} }",
+        "class A { static }",
+        "class A { static = 1 }",
+        "var C = class { static m() {} }; C.m()",
+    ]);
+    must_reject(&[
+        "class A { constructor() {} constructor() {} }",
+        "class A { get constructor() {} }",
+        "class A { set constructor(v) {} }",
+        "class A { constructor = 1 }",
+        "class A { 'constructor' = 1 }",
+        "class A { static prototype() {} }",
+        "class A { static prototype = 1 }",
+        "class A { static 'prototype'() {} }",
+        "class A { constructor() { super(); } }",
+        "class A extends B { m() { super(); } }",
+        "class A extends B { static constructor() { super(); } }",
+        "class A { x = super(); }",
+        "class A extends B { x = super(); }",
+        "function f() { super.x; }",
+        "function f() { super(); }",
+        "x = { m() { super(); } }",
+        "class { }",
+        "class A { m() }",
+        "class A { m() {} x y }",
+        "class A { x = 1 y = 2 }",
+        "class A extends { }",
+        "class let {}",
+        "class yield {}",
+        "class A { m() { 010; } }",
+        "class A { m() { with (a) b; } }",
+        "class A { m(a, a) {} }",
+        "class A { m() { var public; } }",
+        "class A { set s() {} }",
+        "class A { get g(x) {} }",
+        "class A { x = arguments; }",
+        "class A { constructor() { new.target = 1; } }",
+        "new.target",
+    ]);
+    must_be_unsupported(&[
+        "class A { #p = 1 }",
+        "class A { #m() {} }",
+        "class A { static #s = 1 }",
+        "class A { m() { return this.#p; } }",
+        "class A { static { } }",
+        "class A { *g() {} }",
+        "class A { *constructor() {} }",
+        "class A { async m() {} }",
+        "class A { static async m() {} }",
+        "class A { async *g() {} }",
+        "x = { m() { return super.x; } }",
+    ]);
+}
+
+#[test]
+fn use_strict_over_a_non_simple_parameter_list_is_an_error_even_in_strict_code() {
+    must_reject(&[
+        "function f(a = 1) { 'use strict'; }",
+        "function f(...r) { 'use strict'; }",
+        "function f([a]) { 'use strict'; }",
+        "function f({a}) { 'use strict'; }",
+        "'use strict'; function f(a = 1) { 'use strict'; }",
+        "(a = 1) => { 'use strict'; }",
+        "'use strict'; (...r) => { 'use strict'; }",
+        "class A { m(a, ...r) { 'use strict'; } }",
+        "class A { m([a]) { 'use strict'; } }",
+        "class A { static m({a}) { 'use strict'; } }",
+        "x = { m(a = 1) { 'use strict'; } }",
+    ]);
+    must_parse(&[
+        "function f(a, b) { 'use strict'; }",
+        "'use strict'; function f(a, b) { 'use strict'; }",
+        "function f(a = 1) { 'a string'; }",
+        "class A { m(a = 1) { } }",
+        "class A { m(a, b) { 'use strict'; } }",
+        "(a) => { 'use strict'; }",
     ]);
 }

@@ -43,6 +43,10 @@ enum Ve {
 const SCRATCH: u32 = 4;
 
 pub fn lower(code: &Code) -> Result<RegCode, Unsupported> {
+    // A derived constructor starts with no `this` and checks its result; the stack machine owns that.
+    if code.class_kind == 2 {
+        return Err(Unsupported("a derived class constructor"));
+    }
     let n = code.ops.len();
     let nl = code.nlocals;
     let (depth_at, is_target, maxd) = analyze(code)?;

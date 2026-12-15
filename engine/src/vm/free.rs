@@ -61,12 +61,17 @@ fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
 pub fn lexical_names(stmts: &[Stmt]) -> Vec<(Name, VarKind)> {
     let mut out = Vec::new();
     for s in stmts {
-        if let Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) = s {
-            for d in ds {
-                let mut ns = Vec::new();
-                d.target.names(&mut ns);
-                out.extend(ns.into_iter().map(|n| (n, *kind)));
+        match s {
+            Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) => {
+                for d in ds {
+                    let mut ns = Vec::new();
+                    d.target.names(&mut ns);
+                    out.extend(ns.into_iter().map(|n| (n, *kind)));
+                }
             }
+            // A class declaration binds its name like `let`.
+            Stmt::Class(c) => out.extend(c.name.iter().map(|n| (n.clone(), VarKind::Let))),
+            _ => {}
         }
     }
     out
@@ -178,6 +183,18 @@ impl FreeCache {
         w.out
     }
 
+    /// The free names of the functions inside a class: what its scope must keep in the heap.
+    pub fn nested_free_class(&mut self, c: &Rc<Class>) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: false,
+            out: DetSet::default(),
+        };
+        w.class(c);
+        w.out
+    }
+
     pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
         let mut w = Walker {
             cache: self,
@@ -207,6 +224,45 @@ impl Walker<'_> {
             if !self.track || !self.bound(n) {
                 self.out.insert(n.clone());
             }
+        }
+    }
+
+    /// A class: its heritage and computed keys, and its functions, inside a scope of the hidden
+    /// variables the compiler declares for it.
+    fn class(&mut self, c: &Rc<Class>) {
+        if self.track {
+            let mut s: DetSet<Name> = DetSet::default();
+            s.extend(c.name.iter().cloned());
+            for h in ["%proto", "%ctor", "%init", "%sinit"] {
+                s.insert(h.into());
+            }
+            s.extend(c.field_keys.iter().cloned());
+            self.scopes.push(s);
+        }
+        if let Some(h) = &c.heritage {
+            self.expr(h);
+        }
+        self.function(&c.ctor, false);
+        for m in &c.members {
+            if let PropKey::Computed(e) = &m.key {
+                self.expr(e);
+            }
+            if let MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f) = &m.kind {
+                self.function(f, false);
+            }
+        }
+        for f in c.init.iter().chain(c.static_init.iter()) {
+            self.function(f, false);
+        }
+        if self.track {
+            self.scopes.pop();
+        }
+    }
+
+    /// `this`, and the two hidden variables a `super.x` reads its home object from.
+    fn super_refs(&mut self) {
+        for n in ["%this", "%proto", "%ctor"] {
+            self.reference(&Name::from(n));
         }
     }
 
@@ -409,6 +465,7 @@ impl Walker<'_> {
                 self.expr(e);
                 self.stmt(b);
             }
+            Stmt::Class(c) => self.class(c),
         }
     }
 
@@ -462,6 +519,27 @@ impl Walker<'_> {
             }
             Expr::Member(o, _) => self.expr(o),
             Expr::Seq(es) => es.iter().for_each(|e| self.expr(e)),
+            Expr::Class(c) => self.class(c),
+            Expr::SuperCall(args) => {
+                self.reference(&Name::from("%this"));
+                args.iter().for_each(|a| self.expr(a));
+            }
+            Expr::SuperForward(e) => {
+                self.reference(&Name::from("%this"));
+                self.expr(e);
+            }
+            Expr::SuperMember(_) => self.super_refs(),
+            Expr::SuperIndex(e) => {
+                self.super_refs();
+                self.expr(e);
+            }
+            Expr::NewTarget => {}
+            Expr::DefineField(k, v) => {
+                self.expr(k);
+                if let Some(v) = v {
+                    self.expr(v);
+                }
+            }
         }
     }
 }

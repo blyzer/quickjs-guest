@@ -77,6 +77,14 @@ struct Label {
 #[derive(Default)]
 struct FnCtx {
     in_function: bool,
+    /// `new.target` is allowed: inside any function but an arrow at the top level.
+    new_target: bool,
+    /// 0: `super.x` is not allowed; 1: in an object literal method (not built); 2: in a class.
+    super_prop: u8,
+    /// `super(...)` is allowed: a derived class constructor, and arrows inside it.
+    super_call: bool,
+    /// A class field's initializer, and arrows inside it: `arguments` is a SyntaxError there.
+    in_field: bool,
     labels: Vec<Label>,
     pending_labels: usize,
     iteration: u32,
@@ -84,6 +92,11 @@ struct FnCtx {
 }
 
 pub struct Parser {
+    /// Whether the body parsed last had a `"use strict"` directive of its own.
+    last_body_directive: bool,
+    /// The `super` flags (`super.x` allowed, `super()` allowed) of the class function about to be
+    /// parsed by `function_rest`.
+    class_fn: Option<(bool, bool)>,
     lex: Lexer,
     src: Rc<Vec<char>>,
     cur: Token,
@@ -252,6 +265,8 @@ impl Parser {
             lex,
             src: source,
             cur: first,
+            class_fn: None,
+            last_body_directive: false,
             prev_end: 0,
             strict,
             ctx: FnCtx::default(),
@@ -439,6 +454,7 @@ impl Parser {
         let mut out = Vec::new();
         let mut prologue = true;
         let mut octal_directive = false;
+        let mut had_directive = false;
         loop {
             if top_level {
                 if matches!(self.cur.tok, Tok::Eof) {
@@ -464,6 +480,7 @@ impl Parser {
                     octal_directive |= octal;
                     if end - start == 12 && self.text(start + 1, end - 1) == "use strict" {
                         self.strict = true;
+                        had_directive = true;
                         if octal_directive {
                             return Err(self.err("octal escape sequence before 'use strict'"));
                         }
@@ -476,6 +493,7 @@ impl Parser {
         }
         let strict = self.strict;
         self.strict = was_strict;
+        self.last_body_directive = had_directive;
         Ok((out, strict))
     }
 
@@ -493,7 +511,7 @@ impl Parser {
             return Ok(Stmt::Function(self.function(true)?));
         }
         if self.is_word("class") {
-            return Err(self.unsupported("class"));
+            return Ok(Stmt::Class(self.class(true)?));
         }
         if self.is_word("async") {
             let next = self.peek()?;
@@ -1273,8 +1291,23 @@ impl Parser {
         method: bool,
     ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
-        let params = self.param_list()?;
-        let strict_before = self.strict;
+        let (super_prop, super_call) = match self.class_fn.take() {
+            Some((_, call)) => (2, call),
+            None if method => (1, false),
+            None => (0, false),
+        };
+        let fn_ctx = || FnCtx {
+            in_function: true,
+            new_target: true,
+            super_prop,
+            super_call,
+            ..FnCtx::default()
+        };
+        // The parameters are parsed in the function's own context: a default may use `super.x`.
+        let outer_ctx = std::mem::replace(&mut self.ctx, fn_ctx());
+        let params = self.param_list();
+        self.ctx = outer_ctx;
+        let params = params?;
         let count = params.items.len() + params.rest.is_some() as usize;
         if count < min_params || (want_params != usize::MAX && count != want_params) {
             return Err(self.err("wrong number of parameters for an accessor"));
@@ -1286,15 +1319,10 @@ impl Parser {
             return Err(self.err("expected '{'"));
         }
         self.advance()?;
-        let saved_ctx = std::mem::replace(
-            &mut self.ctx,
-            FnCtx {
-                in_function: true,
-                ..FnCtx::default()
-            },
-        );
+        let saved_ctx = std::mem::replace(&mut self.ctx, fn_ctx());
         let saved_paren = self.last_paren_end;
         let (body, strict) = self.body(false)?;
+        let directive = self.last_body_directive;
         self.last_paren_end = saved_paren;
         self.ctx = saved_ctx;
         if !self.is_punct("}") {
@@ -1314,7 +1342,7 @@ impl Parser {
             }
         }
         // A method takes no duplicate parameters, as an arrow does.
-        self.check_params(&params, strict, strict_before, method, start)?;
+        self.check_params(&params, strict, directive, method, start)?;
         let sp = params.split();
         Ok(Rc::new(Function {
             name,
@@ -1333,7 +1361,7 @@ impl Parser {
 
     /// The early errors on a parameter list, once the body (and so the function's own strictness)
     /// is known: reserved names, duplicates, and `"use strict"` over a non-simple list.
-    fn check_params(&self, params: &ParamList, strict: bool, strict_before: bool, arrow: bool, start: usize) -> R<()> {
+    fn check_params(&self, params: &ParamList, strict: bool, directive: bool, arrow: bool, start: usize) -> R<()> {
         let bad = |n: &str| is_reserved_word(n, strict) || (strict && (n == "eval" || n == "arguments"));
         let simple = params.is_simple();
         // Every name the list binds, a pattern's included, with the position to report.
@@ -1375,7 +1403,8 @@ impl Parser {
                 });
             }
         }
-        if !simple && strict && !strict_before {
+        // A `"use strict"` directive is an error over a non-simple list, in code that is strict already too.
+        if !simple && directive {
             return Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "a function with a non-simple parameter list cannot have a 'use strict' directive".into(),
@@ -1526,23 +1555,27 @@ impl Parser {
                 rest: None,
             }
         };
-        let strict_before = self.strict;
         if !self.is_punct("=>") || self.cur.nl_before {
             return Err(self.err("unexpected token before '=>'"));
         }
         self.advance()?;
         let (body, strict, end);
+        let mut arrow_directive = false;
         if self.is_punct("{") {
             self.advance()?;
-            let saved_ctx = std::mem::replace(
-                &mut self.ctx,
-                FnCtx {
-                    in_function: true,
-                    ..FnCtx::default()
-                },
-            );
+            // An arrow sees `new.target`, `super` and `this` of the function around it.
+            let arrow_ctx = FnCtx {
+                in_function: true,
+                new_target: self.ctx.new_target,
+                super_prop: self.ctx.super_prop,
+                super_call: self.ctx.super_call,
+                in_field: self.ctx.in_field,
+                ..FnCtx::default()
+            };
+            let saved_ctx = std::mem::replace(&mut self.ctx, arrow_ctx);
             let saved_paren = self.last_paren_end;
             let (b, s) = self.body(false)?;
+            arrow_directive = self.last_body_directive;
             self.last_paren_end = saved_paren;
             self.ctx = saved_ctx;
             if !self.is_punct("}") {
@@ -1560,7 +1593,7 @@ impl Parser {
         }
         // Parameter names are checked against the arrow's own strictness, and duplicates are
         // an error in every mode.
-        self.check_params(&params, strict, strict_before, true, start)?;
+        self.check_params(&params, strict, arrow_directive, true, start)?;
         let sp = params.split();
         Ok(Expr::Function(Rc::new(Function {
             name: None,
@@ -1696,7 +1729,7 @@ impl Parser {
                 }
                 Ok(())
             }
-            Expr::Member(..) | Expr::Index(..) => Ok(()),
+            Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => Ok(()),
             _ => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "invalid assignment target".into(),
@@ -1933,6 +1966,261 @@ impl Parser {
         Ok(e)
     }
 
+    /// `super(...)`, `super.name` or `super[expr]`.
+    fn super_expr(&mut self) -> R<Expr> {
+        self.advance()?;
+        if self.is_punct("(") {
+            if !self.ctx.super_call {
+                return Err(self.err("'super' call is only valid in a derived class constructor"));
+            }
+            let args = self.arguments()?;
+            return Ok(Expr::SuperCall(args));
+        }
+        let member = self.is_punct(".") || self.is_punct("[");
+        if !member {
+            return Err(self.err("'super' keyword unexpected here"));
+        }
+        match self.ctx.super_prop {
+            0 => return Err(self.err("'super' property access is only valid in a method")),
+            1 => return Err(self.unsupported("super in an object literal method")),
+            _ => {}
+        }
+        if self.eat_punct(".")? {
+            if self.is_punct("#") {
+                return Err(self.hash_error());
+            }
+            let n = self.property_name()?;
+            self.link()?;
+            Ok(Expr::SuperMember(n))
+        } else {
+            self.advance()?;
+            let index = self.expression(true)?;
+            self.expect_punct("]")?;
+            self.link()?;
+            Ok(Expr::SuperIndex(Box::new(index)))
+        }
+    }
+
+    /// A class declaration or expression. All of it is strict mode code.
+    fn class(&mut self, declaration: bool) -> R<Rc<Class>> {
+        let start = self.cur.start;
+        self.expect_word("class")?;
+        let saved_strict = std::mem::replace(&mut self.strict, true);
+        let r = self.class_rest(start, declaration);
+        self.strict = saved_strict;
+        r
+    }
+
+    fn class_rest(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
+        let name = if matches!(&self.cur.tok, Tok::Name { name, .. } if name != "extends") {
+            Some(self.binding_ident(true)?)
+        } else if declaration {
+            return Err(self.err("a class declaration needs a name"));
+        } else {
+            None
+        };
+        let heritage = if self.eat_word("extends")? {
+            Some(self.lhs()?)
+        } else {
+            None
+        };
+        let derived = heritage.is_some();
+        self.expect_punct("{")?;
+        let mut ctor: Option<Rc<Function>> = None;
+        let mut members: Vec<ClassMember> = Vec::new();
+        let mut init_body: Vec<Stmt> = Vec::new();
+        let mut static_body: Vec<Stmt> = Vec::new();
+        let mut field_keys: Vec<Name> = Vec::new();
+        while !self.is_punct("}") {
+            if self.eat_punct(";")? {
+                continue;
+            }
+            if self.is_punct("#") {
+                return Err(self.hash_error());
+            }
+            let member_start = self.cur.start;
+            let mut is_static = false;
+            if self.is_word("static") {
+                let next = self.peek()?;
+                if !matches!(
+                    next.tok,
+                    Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}")
+                ) {
+                    if matches!(next.tok, Tok::Punct("{")) {
+                        return Err(self.unsupported("static block"));
+                    }
+                    self.advance()?;
+                    is_static = true;
+                    if self.is_punct("#") {
+                        return Err(self.hash_error());
+                    }
+                }
+            }
+            let member_start = if is_static { self.cur.start } else { member_start };
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
+            }
+            let ends_name =
+                |t: &Tok| matches!(t, Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}"));
+            let mut accessor = None;
+            if let Tok::Name { name, escaped: false } = &self.cur.tok {
+                if name == "get" || name == "set" || name == "async" {
+                    let is_async = name == "async";
+                    let is_get = name == "get";
+                    let next = self.peek()?;
+                    if !ends_name(&next.tok) {
+                        if is_async {
+                            if !next.nl_before {
+                                return Err(self.unsupported("async method"));
+                            }
+                        } else {
+                            accessor = Some(is_get);
+                        }
+                    }
+                }
+            }
+            if accessor.is_some() {
+                self.advance()?;
+                if self.is_punct("#") {
+                    return Err(self.hash_error());
+                }
+            }
+            if self.is_punct("*") {
+                return Err(self.unsupported("generator method"));
+            }
+            let key = self.prop_key()?;
+            let key_name = match &key {
+                PropKey::Name(n) => Some(n.to_string()),
+                PropKey::Str(c) => Some(c.to_rust_string()),
+                _ => None,
+            };
+            let is_ctor_name = !is_static && key_name.as_deref() == Some("constructor");
+            if is_static && key_name.as_deref() == Some("prototype") {
+                return Err(self.err("a static class member may not be named 'prototype'"));
+            }
+            if self.is_punct("(") || accessor.is_some() {
+                let flags_call = is_ctor_name && accessor.is_none() && derived;
+                self.class_fn = Some((true, flags_call));
+                let f = match accessor {
+                    Some(true) => self.function_rest(None, member_start, 0, 0, true)?,
+                    Some(false) => self.function_rest(None, member_start, 1, 1, true)?,
+                    None => self.function_rest(None, member_start, 0, usize::MAX, true)?,
+                };
+                if is_ctor_name {
+                    if accessor.is_some() {
+                        return Err(self.err("a class constructor may not be an accessor"));
+                    }
+                    if ctor.is_some() {
+                        return Err(self.err("a class may only have one constructor"));
+                    }
+                    ctor = Some(f);
+                    continue;
+                }
+                let kind = match accessor {
+                    Some(true) => MemberKind::Get(f),
+                    Some(false) => MemberKind::Set(f),
+                    None => MemberKind::Method(f),
+                };
+                members.push(ClassMember { is_static, key, kind });
+                continue;
+            }
+            // A field.
+            if key_name.as_deref() == Some("constructor") {
+                return Err(self.err("a class field may not be named 'constructor'"));
+            }
+            let hidden = match &key {
+                PropKey::Computed(_) => {
+                    let n: Name = format!("%fk{}", field_keys.len()).as_str().into();
+                    field_keys.push(n.clone());
+                    Some(n)
+                }
+                _ => None,
+            };
+            let value = if self.eat_punct("=")? {
+                let saved = std::mem::replace(
+                    &mut self.ctx,
+                    FnCtx {
+                        in_function: true,
+                        new_target: true,
+                        super_prop: 2,
+                        in_field: true,
+                        ..FnCtx::default()
+                    },
+                );
+                let v = self.assign(true);
+                self.ctx = saved;
+                Some(Box::new(v?))
+            } else {
+                None
+            };
+            // A field ends at a `;`, or where a line ends or the class does.
+            if !self.eat_punct(";")? && !self.is_punct("}") && !self.cur.nl_before {
+                return Err(self.err("expected ';' after a class field"));
+            }
+            let key_expr = match (&key, &hidden) {
+                (_, Some(h)) => Expr::Ident(h.clone()),
+                (PropKey::Name(n), _) => Expr::Str(Chars::from_text(n)),
+                (PropKey::Str(c), _) => Expr::Str(c.clone()),
+                (PropKey::Num(f), _) => Expr::Num(*f),
+                (PropKey::Computed(_), None) => unreachable!("a computed key has a hidden name"),
+            };
+            let def = Stmt::Expr(Expr::DefineField(Box::new(key_expr), value));
+            if is_static {
+                static_body.push(def);
+            } else {
+                init_body.push(def);
+            }
+            members.push(ClassMember {
+                is_static,
+                key,
+                kind: MemberKind::Field(hidden),
+            });
+        }
+        let end = self.cur.end;
+        self.advance()?;
+        let (start32, end32) = (start as u32, end as u32);
+        let blank = |body: Vec<Stmt>, rest: Option<Name>| {
+            Rc::new(Function {
+                name: None,
+                params: Vec::new(),
+                defaults: Vec::new(),
+                rest,
+                patterns: Vec::new(),
+                rest_pattern: None,
+                body,
+                strict: true,
+                arrow: false,
+                start: start32,
+                end: end32,
+            })
+        };
+        let ctor = match ctor {
+            Some(mut f) => {
+                if let Some(m) = Rc::get_mut(&mut f) {
+                    m.start = start32;
+                    m.end = end32;
+                }
+                f
+            }
+            None if derived => blank(
+                vec![Stmt::Expr(Expr::SuperForward(Box::new(Expr::Ident("%args".into()))))],
+                Some("%args".into()),
+            ),
+            None => blank(Vec::new(), None),
+        };
+        let init = (!init_body.is_empty()).then(|| blank(init_body, None));
+        let static_init = (!static_body.is_empty()).then(|| blank(static_body, None));
+        Ok(Rc::new(Class {
+            name,
+            heritage,
+            ctor,
+            members,
+            init,
+            static_init,
+            field_keys,
+        }))
+    }
+
     fn new_expression(&mut self) -> R<Expr> {
         self.enter()?;
         let r = self.new_inner();
@@ -1943,10 +2231,15 @@ impl Parser {
     fn new_inner(&mut self) -> R<Expr> {
         self.expect_word("new")?;
         if self.is_punct(".") {
-            if !self.ctx.in_function {
+            if !self.ctx.new_target {
                 return Err(self.err("new.target outside a function"));
             }
-            return Err(self.unsupported("new.target"));
+            self.advance()?;
+            if !matches!(&self.cur.tok, Tok::Name { name, escaped: false } if name == "target") {
+                return Err(self.err("expected 'target' after 'new.'"));
+            }
+            self.advance()?;
+            return Ok(Expr::NewTarget);
         }
         let base = self.height;
         let mut callee = if self.is_word("new") {
@@ -2050,10 +2343,16 @@ impl Parser {
                     Ok(Expr::Bool(false))
                 }
                 "function" if !escaped => Ok(Expr::Function(self.function(false)?)),
-                "class" if !escaped => Err(self.unsupported("class")),
-                "super" if !escaped => Err(self.unsupported("super")),
+                "super" if !escaped => self.super_expr(),
+                "class" if !escaped => Ok(Expr::Class(self.class(false)?)),
                 "import" if !escaped => Err(self.unsupported("import")),
-                _ => Ok(Expr::Ident(self.identifier()?)),
+                _ => {
+                    let n = self.identifier()?;
+                    if self.ctx.in_field && &*n == "arguments" {
+                        return Err(self.err("'arguments' is not allowed in a class field initializer"));
+                    }
+                    Ok(Expr::Ident(n))
+                }
             },
             Tok::Punct("#") => Err(self.hash_error()),
             Tok::Eof => Err(self.err("unexpected end of input")),

@@ -162,6 +162,8 @@ pub(crate) struct Frame {
     pub handlers: Vec<Handler>,
     /// Called with `new`: a non-object result is replaced by `this`.
     pub construct: bool,
+    /// `new.target`: the constructor `new` was applied to (`undefined` for a plain call).
+    pub new_target: Value,
     /// The register code this frame runs, when the spike lowered its function.
     #[cfg(feature = "spike")]
     pub reg: Option<Rc<reg::RegCode>>,
@@ -188,6 +190,9 @@ pub struct Vm {
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
     pub(crate) native_depth: u32,
+    /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
+    /// the callee itself.
+    pub(crate) pending_nt: Value,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
     /// One inline cache per property site of every loaded function (`ic.rs`).

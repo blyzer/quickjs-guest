@@ -594,7 +594,7 @@ impl Vm {
         let name = self.heap.new_str(name)?;
         self.heap
             .define(f, self.atoms.name, Value::String(name), configurable)?;
-        if !code.is_method {
+        if !code.is_method && code.class_kind == 0 {
             let proto = self.heap.new_object(Some(self.realm.object_proto))?;
             let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
             self.heap

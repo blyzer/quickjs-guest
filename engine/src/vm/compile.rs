@@ -118,6 +118,23 @@ struct Func {
     arrow: bool,
     completion: Option<u32>,
     next_kind: u32,
+    /// What the function is to a class (see [`FnRole`]).
+    role: FnRole,
+    /// An arrow function inside reads `this` through the hidden variable `%this`.
+    this_cell: bool,
+}
+
+/// What a function is to the class it belongs to, set by the class compiler just before it
+/// compiles the function.
+#[derive(Clone, Copy, Default)]
+struct FnRole {
+    /// Where `super.x` starts: 0 nowhere, 1 the class's prototype (instance members, the
+    /// constructor), 2 the constructor itself (static members).
+    home: u8,
+    /// 0 for a plain function, 1 a base class's constructor, 2 a derived class's.
+    class_kind: u8,
+    /// The class has instance fields: the constructor runs `%init`.
+    has_init: bool,
 }
 
 /// Where a name lives, from the current position.
@@ -134,6 +151,8 @@ struct Compiler<'h> {
     free: FreeCache,
     atoms: DetMap<String, Atom>,
     depth: u32,
+    /// The role of the next function compiled.
+    role: FnRole,
 }
 
 pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
@@ -144,6 +163,7 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
         free: FreeCache::default(),
         atoms: DetMap::default(),
         depth: 0,
+        role: FnRole::default(),
     };
     c.program(prog)?;
     Ok(Module {
@@ -433,6 +453,194 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    // ---- classes ----------------------------------------------------------------
+
+    /// `this` of the running function, or of the one around an arrow (`%this`).
+    fn emit_this(&mut self) -> CR<()> {
+        if self.f().arrow {
+            // The enclosing function's `this`, or the script's at the top level.
+            let n: Name = Name::from("%this");
+            match self.resolve(&n)? {
+                Res::Global => self.emit(Op::GlobalThis),
+                _ => self.load_name(&n)?,
+            }
+        } else {
+            self.emit(Op::This);
+        }
+        Ok(())
+    }
+
+    /// The prototype of the home object, the start of a `super.x` lookup.
+    fn super_base(&mut self) -> CR<()> {
+        let home = match self.f().role.home {
+            1 => "%proto",
+            2 => "%ctor",
+            _ => return unsupported("super outside a class member"),
+        };
+        self.load_name(&Name::from(home))?;
+        self.emit(Op::ProtoOf);
+        Ok(())
+    }
+
+    fn check_super_call(&mut self) -> CR<()> {
+        if self.f().arrow {
+            return unsupported("super() in an arrow function");
+        }
+        if self.f().role.class_kind != 2 {
+            return unsupported("super() outside a derived class constructor");
+        }
+        Ok(())
+    }
+
+    /// After `super(...)` returned: define the instance fields, and give arrows their `this`.
+    fn after_super_call(&mut self) -> CR<()> {
+        // `this` is bound for arrows first: a field initializer may call one.
+        if self.f().this_cell {
+            self.emit(Op::This);
+            self.init_name(&Name::from("%this"), VarKind::Var)?;
+        }
+        if self.f().role.has_init {
+            self.load_name(&Name::from("%init"))?;
+            self.emit(Op::This);
+            self.emit(Op::Call(0));
+            self.emit(Op::Pop);
+        }
+        Ok(())
+    }
+
+    fn class(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+        self.enter()?;
+        let r = self.class_inner(c, hint);
+        self.depth -= 1;
+        r
+    }
+
+    /// Compile a class member's function with its role, marking it as a method.
+    fn class_fn(&mut self, f: &Rc<Function>, is_static: bool, name: Option<Atom>) -> CR<u32> {
+        self.role = FnRole {
+            home: if is_static { 2 } else { 1 },
+            ..FnRole::default()
+        };
+        let idx = self.function(f, false, name)?;
+        if let Some(c) = self.codes[idx as usize].as_mut() {
+            c.is_method = true;
+        }
+        Ok(idx)
+    }
+
+    /// A class definition leaves the constructor on the stack.
+    fn class_inner(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+        let has_init = c.init.is_some();
+        let (proto_n, ctor_n, init_n): (Name, Name, Name) = ("%proto".into(), "%ctor".into(), "%init".into());
+        let mut decls: Vec<(Name, BKind)> = Vec::new();
+        if let Some(n) = &c.name {
+            decls.push((n.clone(), BKind::Const));
+        }
+        decls.push((proto_n.clone(), BKind::Var));
+        decls.push((ctor_n.clone(), BKind::Var));
+        if has_init {
+            decls.push((init_n.clone(), BKind::Var));
+        }
+        for k in &c.field_keys {
+            decls.push((k.clone(), BKind::Var));
+        }
+        let mut captured = self.free.nested_free_class(c);
+        if has_init {
+            captured.insert(init_n.clone());
+        }
+        self.open_scope(&decls, &captured)?;
+        if let Some(h) = &c.heritage {
+            self.expr(h)?;
+        }
+        let name_atom = match &c.name {
+            Some(n) => Some(self.atom(n)?),
+            None => hint,
+        };
+        self.role = FnRole {
+            home: 1,
+            class_kind: if c.heritage.is_some() { 2 } else { 1 },
+            has_init,
+        };
+        let ci = self.function(&c.ctor, false, name_atom)?;
+        self.emit(Op::ClassDef(ci, c.heritage.is_some() as u8));
+        // [ctor proto]: remember both for `super.x` and the members.
+        self.emit(Op::Dup);
+        self.init_name(&proto_n, VarKind::Var)?;
+        self.emit(Op::Swap);
+        self.emit(Op::Dup);
+        self.init_name(&ctor_n, VarKind::Var)?;
+        self.emit(Op::Swap);
+        for m in &c.members {
+            match (&m.kind, &m.key) {
+                (MemberKind::Field(hidden), key) => {
+                    if let (Some(h), PropKey::Computed(ke)) = (hidden, key) {
+                        self.expr(ke)?;
+                        self.emit(Op::ToKey);
+                        self.init_name(h, VarKind::Var)?;
+                    }
+                }
+                (MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f), key) => {
+                    let kind: u8 = match &m.kind {
+                        MemberKind::Get(_) => 1,
+                        MemberKind::Set(_) => 2,
+                        _ => 0,
+                    };
+                    if m.is_static {
+                        self.emit(Op::Swap);
+                    }
+                    match key {
+                        PropKey::Computed(ke) => {
+                            self.expr(ke)?;
+                            self.emit(Op::ToKey);
+                            let idx = self.class_fn(f, m.is_static, None)?;
+                            self.emit(Op::Closure(idx));
+                            self.emit(Op::SetFnName(kind));
+                            self.emit(Op::ClassMemberElem(kind));
+                        }
+                        _ => {
+                            let a = self.key_atom(key)?;
+                            let name = match kind {
+                                0 => a,
+                                _ => {
+                                    let text = self.heap.atom_chars(a).to_rust_string();
+                                    let p = if kind == 1 { "get" } else { "set" };
+                                    self.atom(&format!("{p} {text}"))?
+                                }
+                            };
+                            let idx = self.class_fn(f, m.is_static, Some(name))?;
+                            self.emit(Op::Closure(idx));
+                            self.emit(Op::ClassMember(kind, a));
+                        }
+                    }
+                    if m.is_static {
+                        self.emit(Op::Swap);
+                    }
+                }
+            }
+        }
+        if let Some(init) = &c.init {
+            let idx = self.class_fn(init, false, None)?;
+            self.emit(Op::Closure(idx));
+            self.init_name(&init_n, VarKind::Var)?;
+        }
+        if let Some(n) = &c.name {
+            self.emit(Op::Swap);
+            self.emit(Op::Dup);
+            self.init_name(n, VarKind::Const)?;
+            self.emit(Op::Swap);
+        }
+        if let Some(sinit) = &c.static_init {
+            let idx = self.class_fn(sinit, true, None)?;
+            self.emit(Op::Closure(idx));
+            self.load_name(&ctor_n)?;
+            self.emit(Op::Call(0));
+            self.emit(Op::Pop);
+        }
+        self.emit(Op::Pop);
+        self.close_scope();
+        Ok(())
+    }
+
     // ---- destructuring --------------------------------------------------------
 
     /// Bind (or assign) the value on top of the stack to a pattern, consuming it.
@@ -665,6 +873,8 @@ impl Compiler<'_> {
             arrow: false,
             completion: None,
             next_kind: KIND_FIRST_JUMP,
+            role: FnRole::default(),
+            this_cell: false,
         });
     }
 
@@ -710,6 +920,7 @@ impl Compiler<'_> {
             strict: f.strict,
             is_program: f.is_program,
             is_method: false,
+            class_kind: f.role.class_kind,
             base: 0,
             source: 0,
             ops,
@@ -776,10 +987,17 @@ impl Compiler<'_> {
         self.codes.push(None);
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
+        let mut role = std::mem::take(&mut self.role);
         // The rest parameter's array arrives in the slot right after the named parameters.
         self.new_func(func.strict, false, nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
-
+        if func.arrow {
+            // An arrow's `super` is the one of the function around it.
+            let outer = self.stack.len() - 2;
+            role.home = self.stack[outer].role.home;
+        }
+        self.f().role = role;
+        let derived = role.class_kind == 2;
         // A default initializer may only read the parameters before it: reading itself or a later one
         // is a ReferenceError in the specification, which this compiler does not model.
         for (i, d) in func.defaults.iter().enumerate() {
@@ -815,8 +1033,10 @@ impl Compiler<'_> {
         let this_name: Name = Name::from("%this");
         let capture_this = !func.arrow && captured.contains(&this_name);
         if capture_this {
-            decls.push((this_name.clone(), BKind::Var));
+            // In a derived constructor `this` does not exist until `super(...)` returns.
+            decls.push((this_name.clone(), if derived { BKind::Let } else { BKind::Var }));
         }
+        self.f().this_cell = capture_this;
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
@@ -888,6 +1108,13 @@ impl Compiler<'_> {
                 }
             }
         }
+        // A base class's constructor defines the instance fields before anything else.
+        if role.class_kind == 1 && role.has_init {
+            self.load_name(&Name::from("%init"))?;
+            self.emit(Op::This);
+            self.emit(Op::Call(0));
+            self.emit(Op::Pop);
+        }
         // The scope was just opened, so its own env (if any) is the current one.
         // Parameters in order: a default is evaluated into the argument's own slot, and a captured
         // parameter is then copied to its heap slot, so a later default sees the earlier ones.
@@ -925,7 +1152,7 @@ impl Compiler<'_> {
                 self.init_name(r, VarKind::Var)?;
             }
         }
-        if capture_this {
+        if capture_this && !derived {
             self.emit(Op::This);
             self.init_name(&this_name, VarKind::Var)?;
         }
@@ -1035,6 +1262,11 @@ impl Compiler<'_> {
             }
             Stmt::Var(kind, decls) => self.declarators(*kind, decls),
             Stmt::Function(_) => Ok(()),
+            Stmt::Class(c) => {
+                self.class(c, None)?;
+                let n = c.name.clone().expect("a class declaration is named");
+                self.init_name(&n, VarKind::Let)
+            }
             Stmt::Return(e) => {
                 match e {
                     Some(e) => self.expr(e)?,
@@ -1509,6 +1741,7 @@ impl Compiler<'_> {
                 self.emit(Op::SetElem);
                 self.emit(Op::Pop);
             }
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
@@ -1700,15 +1933,72 @@ impl Compiler<'_> {
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
-            Expr::This if self.f().arrow => {
-                // The enclosing function's `this`, or the script's at the top level.
-                let n: Name = Name::from("%this");
-                match self.resolve(&n)? {
-                    Res::Global => self.emit(Op::GlobalThis),
-                    _ => self.load_name(&n)?,
+            Expr::This => self.emit_this()?,
+            Expr::Class(c) => self.class(c, hint)?,
+            Expr::NewTarget => {
+                if self.f().arrow {
+                    return unsupported("new.target in an arrow function");
                 }
+                self.emit(Op::NewTarget);
             }
-            Expr::This => self.emit(Op::This),
+            Expr::SuperCall(args) => {
+                self.check_super_call()?;
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.spread_args(args)?;
+                    self.emit(Op::SuperCallSpread);
+                } else {
+                    for a in args {
+                        self.expr(a)?;
+                    }
+                    self.emit(Op::SuperCall(args.len() as u32));
+                }
+                self.after_super_call()?;
+            }
+            Expr::SuperForward(rest) => {
+                self.check_super_call()?;
+                self.expr(rest)?;
+                self.emit(Op::SuperCallSpread);
+                self.after_super_call()?;
+            }
+            Expr::SuperMember(n) => {
+                self.super_base()?;
+                let a = self.atom(n)?;
+                self.emit_this()?;
+                self.emit(Op::SuperGetProp(a));
+            }
+            Expr::SuperIndex(k) => {
+                // `this` is read before the key is evaluated, so `super[super()]` fails on it.
+                self.super_base()?;
+                self.emit_this()?;
+                self.expr(k)?;
+                self.emit(Op::SuperGetElem);
+            }
+            Expr::DefineField(k, v) => {
+                self.emit(Op::This);
+                self.expr(k)?;
+                self.emit(Op::ToKey);
+                match v {
+                    None => self.emit(Op::Undef),
+                    Some(v) => {
+                        // A constant key names an anonymous function or class through the hint;
+                        // a computed one names a function when the field is defined.
+                        let hint = match &**k {
+                            Expr::Str(c) => Some(self.heap.intern_chars_permanent(c)?),
+                            Expr::Num(n) => {
+                                let s = number_to_string(*n);
+                                Some(self.atom(&s)?)
+                            }
+                            _ => None,
+                        };
+                        self.expr_hint(v, hint)?;
+                        if hint.is_none() && matches!(&**v, Expr::Function(f) if f.name.is_none()) {
+                            self.emit(Op::SetFnName(0));
+                        }
+                    }
+                }
+                // The object stays as the expression's value; the statement around it pops it.
+                self.emit(Op::DefField);
+            }
             Expr::Ident(n) => self.load_name(n)?,
             Expr::Array(items) => {
                 self.emit(Op::NewArray);
@@ -1876,6 +2166,11 @@ impl Compiler<'_> {
                         self.emit(Op::GetElem);
                         self.emit(Op::Swap);
                     }
+                    // `super.m()` calls with the current `this`.
+                    other @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
+                        self.expr(other)?;
+                        self.emit_this()?;
+                    }
                     other => {
                         self.expr(other)?;
                         self.emit(Op::Undef);
@@ -1979,6 +2274,7 @@ impl Compiler<'_> {
                     }
                     _ => self.emit(Op::False),
                 },
+                Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("delete of a super property"),
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Pop);
@@ -2053,6 +2349,7 @@ impl Compiler<'_> {
                     self.emit(Op::Pop);
                 }
             }
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
             _ => return syntax("Invalid left-hand side expression in postfix operation".into()),
         }
         Ok(())
@@ -2144,6 +2441,7 @@ impl Compiler<'_> {
                     }
                 }
             }
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())

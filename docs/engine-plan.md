@@ -629,9 +629,82 @@ on 848 programs. Fuel and peak memory of every existing benchmark program are un
 instruction count against QuickJS is still 1.82x. test262: **12,965 pass** (was 11,036), 0 lost, 1,929 gained;
 the parse-only ratchet is 24,512 (was 22,410), 0 lost.
 
-**Next:** classes, then generators and `async`, then the regexp engine (which unlocks the regexp-dependent
+**Next:** generators and `async`, then the regexp engine (which unlocks the regexp-dependent
 `String` methods). `Function` constructor, `Reflect`, `Error` extras, `JSON`, `Map`/`Set` and `arguments` are the
 other big test262 buckets. Each stage keeps the differential corpus and both ratchets green.
+
+### Stage 5c: classes
+
+**What runs.** Class declarations and expressions: a constructor (explicit, or the default one), methods,
+getters and setters, `static` members, computed keys (strings, numbers, symbols), `extends` (a constructor,
+`null`, or a built-in such as `Array`, `Number` and `String`), `super(...)`, `super.x` and `super[x]`, public
+instance fields and static fields, `new.target` in a function or constructor, and the class body being strict
+code. A class's name is also a `const` binding inside the class, and in its temporal dead zone while the
+heritage and the computed keys run.
+
+**Parsing.** A class becomes one AST node (`Class`) holding the constructor, the members, and two synthesized
+functions: `init`, whose body defines the instance fields in order, and `static_init`, which defines the static
+fields. A computed field key is evaluated when the class is defined, so it is stored in a hidden variable
+(`%fk0`, ...) that the initializer reads. The default constructors are synthesized too: an empty one for a base
+class, and one that forwards its rest array to `super` for a derived class (the specification's rule that does
+not observe `Array.prototype[Symbol.iterator]`). The early errors are the specification's: a duplicate
+constructor, a constructor that is an accessor or a field, a static `prototype`, `super()` outside a derived
+constructor, `super.x` outside a method, `arguments` in a field initializer, and a `"use strict"` directive
+over a non-simple parameter list (now an error in strict code as well, which also fixed object-literal and
+plain methods).
+
+**Compiling.** `class_inner` opens a scope that holds the inner name and the hidden variables `%proto`,
+`%ctor`, `%init` and the field keys; the functions inside reach them like any captured variable, so `super.x`
+needs no home-object slot on the function. Evaluation order follows `ClassDefinitionEvaluation`: heritage, the
+constructor's closure, then each member in order (a computed key is converted once), then `%init`, then the
+inner name is initialized, then the static fields run with the class as `this`. Ops: `ClassDef` (validates the
+heritage and makes the constructor and the prototype object), `ClassMember`/`ClassMemberElem` (define a method
+or accessor through `[[DefineOwnProperty]]`, so a non-configurable key such as `prototype` is a TypeError),
+`DefField` (`CreateDataPropertyOrThrow`, so a frozen `this` is a TypeError), `ProtoOf`, `SuperGetProp`/
+`SuperGetElem`, `SuperCall`/`SuperCallSpread` and `NewTarget`. All of them are rare ops, out of line, so the
+hot loop did not change: fuel and peak memory of every existing benchmark are identical.
+
+**Construction.** A frame now carries `new_target`. `new_this_for` makes the object from the new target's
+`prototype`, and a derived class's constructor starts with no `this` (`Value::Empty`): reading it before
+`super(...)` returns is a ReferenceError (`Op::This` checks), `super(...)` constructs the parent with the same
+new target (a built-in parent makes its own object, which then gets the new target's prototype), and a second
+`super()` is a ReferenceError. What a derived constructor returns is checked in the caller's context: an
+object is used, `undefined` gives `this`, anything else is a TypeError. Arrow functions read `this` through the
+hidden `%this` cell as before; in a derived constructor that cell is a `let`, initialized right after `super`
+returns and before the fields are defined, since a field initializer may call such an arrow. Calling a class
+without `new` is a TypeError. `super(...)` runs the parent through the native stack, so a very long chain of
+derived classes ends in a RangeError (the native-depth limit) instead of overflowing it. The register spike
+declines a derived constructor.
+
+**Also fixed, because test262's class tests found them:** `Function.prototype.caller` and `.arguments` are
+accessors that throw (%ThrowTypeError%, non-extensible, with a frozen `length` and `name`), so a class or any
+strict function has no own `caller`/`arguments` and reading either is a TypeError; identifier characters
+outside `ID_Start`/`ID_Continue` that Unicode adds through `Other_ID_Start`/`Other_ID_Continue` (for example
+U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) showed up as a panic with
+more than a few fields; `corpus/classes.js` now has a case with ten.
+
+**Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
+blocks, generator and async methods, `accessor` fields, `super` in an object-literal method, `super()` and
+`new.target` inside an arrow function, `super.x = v` and `delete super.x`.
+
+**Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
+agree today; they are covered by `tests/classes.rs`.
+
+**Verification.** `corpus/classes.js` has 84 cases (inheritance, fields, computed keys, symbols, accessors, new.target,
+`super` in arrows and static members, derived-constructor returns, built-in parents, a 400-class chain,
+GC pressure in keys and fields, early errors), all agreeing with QuickJS. The full differential is 1,090 cases (1,084 agree, 6 unsupported) with 0
+mismatches. `tests/classes.rs` (16 tests) covers the limits, resource accounting and error text.
+Native and wasm32 agree on 932 programs. test262: **14,809 pass** (was 12,965), 1,860 gained; the
+parse-only ratchet is 26,856 (was 24,512). The only baseline entries that moved from pass to skip are 16 (full) and
+23 (parse-only) tests with `features: [caller]`: they passed by accident while no `caller` property existed, and with
+the specified throwing accessor on `Function.prototype` a sloppy function's `f.caller` is a TypeError, which those
+tests do not expect. The runner now skips the `caller` feature on purpose (`DEFAULT_SKIP_FEATURES`), so nothing
+regressed silently. The thrower and its two accessors grow the realm: every program uses 26 more fuel and about 900
+more bytes of peak memory, so `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose
+(`tools/baseline-check.mjs` passes; instructions against QuickJS are unchanged at 1.82x). The class directories now fail on missing built-ins
+(`eval`, `Map`, `Proxy`, `Date`, ...) and on one scoping gap: a function with parameter expressions should give
+the body's `var`s their own environment (`scope-*-paramsbody-var-open`, 8 tests), which the compiler does not
+do for plain functions either.
 
 ## Decision needed
 
