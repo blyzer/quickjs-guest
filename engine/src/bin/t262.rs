@@ -23,7 +23,7 @@
 
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::{parse_script, ErrKind};
-use fabric_engine::vm::run;
+use fabric_engine::vm::{run, Vm};
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -243,6 +243,10 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
     }
 }
 
+/// The part of `$262` this runner offers, in script.
+const HOST_262: &str =
+    "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
+
 fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
     // Raw tests are run byte for byte: a hashbang must be the first characters.
     let mut source = String::new();
@@ -261,7 +265,14 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
         fuel: cfg.fuel,
         memory: 64 * 1024 * 1024,
     };
-    let outcome = match catch_unwind(AssertUnwindSafe(|| run(&source, limits))) {
+    let is_async = meta.flags.iter().any(|f| f == "async");
+    let outcome = match catch_unwind(AssertUnwindSafe(|| {
+        if is_async {
+            Vm::run_steps(&[&source, "__out"], limits)
+        } else {
+            run(&source, limits)
+        }
+    })) {
         Ok(r) => r.outcome,
         Err(_) => {
             return Verdict {
@@ -306,6 +317,24 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
             status: Status::Fail,
             reason: format!("expected {ty} at {phase}, but it ran to completion"),
         },
+        (None, Outcome::Ok { value }) if is_async => {
+            if value.contains("Test262:AsyncTestFailure") {
+                Verdict {
+                    status: Status::Fail,
+                    reason: value.trim_matches('"').to_string(),
+                }
+            } else if value.contains("Test262:AsyncTestComplete") {
+                Verdict {
+                    status: Status::Pass,
+                    reason: String::new(),
+                }
+            } else {
+                Verdict {
+                    status: Status::Fail,
+                    reason: "the test never reported (no $DONE call)".into(),
+                }
+            }
+        }
         (None, Outcome::Ok { .. }) => Verdict {
             status: Status::Pass,
             reason: String::new(),
@@ -355,7 +384,14 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
             harness.push_str(&read_harness(&cfg.root, name));
             harness.push('\n');
         }
+        // The host object the harness asks for. Detaching a buffer is what `transfer` does to the
+        // one it takes from, so no host hook is needed.
+        harness.push_str(HOST_262);
+        harness.push('\n');
         if meta.flags.iter().any(|f| f == "async") {
+            // An async test reports through `print`; collect what it prints and read it after
+            // the jobs have run.
+            harness.push_str("var __out = \"\"; function print(m) { __out += String(m) + \"\\n\"; }\n");
             harness.push_str(&read_harness(&cfg.root, "doneprintHandle.js"));
             harness.push('\n');
         }

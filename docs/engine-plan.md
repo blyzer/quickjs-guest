@@ -684,7 +684,7 @@ U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) 
 more than a few fields; `corpus/classes.js` now has a case with ten.
 
 **Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
-blocks, generator and async methods, `accessor` fields, `super` in an object-literal method, `super()` and
+blocks, async methods (generator methods came with stage 6a), `accessor` fields, `super` in an object-literal method, `super()` and
 `new.target` inside an arrow function, `super.x = v` and `delete super.x`.
 
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
@@ -744,6 +744,251 @@ are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligi
 `tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
 Native and wasm32 still agree on all 932 programs.
 
+### Stage 5e: `Map`, `Set`, `WeakMap`, `WeakSet`
+
+**What runs.** `Map` and `Set` with the constructors (any iterable, through the possibly overridden `set` /
+`add`, closing the iterator on failure), `get`/`set`/`has`/`delete`/`clear`/`size`/`forEach`, the three iterators,
+`@@species`, `@@toStringTag`, subclassing, `Map.groupBy`, and `Map.prototype.getOrInsert` /
+`getOrInsertComputed`. `WeakMap` and `WeakSet` have the same tables and no iteration. The code is
+`src/vm/collection.rs` (about 700 lines) plus the collector change below; no `unsafe`.
+
+**Layout.** A collection is `Class::Collection(Box<Coll>)`: its entries in insertion order in a `Vec`, and an
+open-addressing index of `u32` positions over them. Hashing reads only the key's contents (a string's code units,
+a number's bits with `-0` and `NaN` normalized, an object's arena index), so the layout, the order and the
+bytes charged are the same on every platform and in every run. The model charges 48 bytes per entry and 4 per
+index slot, exactly as the vectors grow and shrink; deleting leaves a tombstone, and the entries are compacted
+when the index fills.
+
+**Iterators.** An iterator holds no position into the entries. It holds the sequence number of the first entry
+it has not yet produced (each entry gets a larger number than every earlier one, tombstones keep theirs), and a
+position hint that is used while the collection's `epoch` has not moved. Deleting, adding, clearing and
+compacting while iterating all follow the specification, a deleted-and-re-added key is visited again, and
+nothing has to track which iterators a collection has.
+
+**Weak collections.** The collector does not treat their entries as edges. After the ordinary marking it runs an
+ephemeron pass: an entry keeps its value alive only while its key is marked, and marking a value can make
+another key alive, so the pass repeats until nothing is added. Entries whose key did not survive are then
+emptied (value and key both, so no stale handle remains), and compaction releases their bytes at the next insert.
+A key can be an object or a symbol outside the global registry; a symbol key is held strongly, which nothing in
+the language can observe.
+
+**Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
+purpose), `WeakRef` and `FinalizationRegistry`, and `Map`/`Set` fast paths for array arguments.
+
+**Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
+iteration while deleting, adding, clearing and compacting, constructors and overridden adders, subclasses,
+receiver checks on every method, property attributes, weak keys, and values reachable only through other
+values after collections), all agreeing. `tests/collections.rs` (12 tests) covers the resource limits, memory
+returned on `clear` and on death, a queue pattern that must not leak tombstones, determinism of two runs,
+the JSON depth and output limits, and the weak-map reclamation, including an ephemeron chain across several
+collections. The full differential is 9,417 cases (9,411 agree, 6 unsupported, 0 mismatch). test262:
+**39.08%** of eligible tests (was 37.76%), 525 gained, 0 lost. The three failures left in `built-ins/Map` and
+`Set` need `Reflect.construct`. The realm grows by about 12 KB and 600 fuel at startup, so the goldens and the
+two benchmark baselines were regenerated on purpose.
+
+### Stage 5f: `Reflect`
+
+**What runs.** All thirteen methods and `@@toStringTag`, in `src/vm/reflect.rs`. `Reflect.construct` takes a new
+target (`Vm::construct_with`, which also gives a built-in's result the new target's prototype, as `super()` does),
+and treats a bound function and a new target equal to it as the bound function's target with its bound arguments in
+front. `Reflect.set` with a receiver follows `OrdinarySet`: a setter runs with the receiver as `this`, a data
+property is written on the receiver (or created there), and a frozen, read-only, accessor or non-object receiver
+gives `false`. An argument list over 65,536 entries is a `RangeError` instead of being cut short.
+
+**Verification.** `corpus/reflect.js` has 45 cases against QuickJS, all agreeing. The full differential is 9,462
+cases (9,456 agree, 6 unsupported, 0 mismatch). test262: **39.40%** of eligible tests (was 39.08%), 128 gained,
+0 lost. Startup grows by about 300 fuel, so the goldens and benchmark baselines were regenerated on purpose.
+
+### Stage 5g: the `arguments` object
+
+**What runs.** `arguments` in every non-arrow function, mapped or unmapped as the specification says: a sloppy
+function with simple parameters gets a mapped object (writing `arguments[i]` changes parameter `i` and the
+reverse), everything else (strict code, a default, rest or pattern parameter) gets a plain copy whose `callee` is
+the shared %ThrowTypeError%. An arrow reads the object of the function around it, and at the top level the name is
+an ordinary global lookup. A parameter, a function declaration or a `let` named `arguments` hides the object; a bare
+`var arguments` keeps it. `length`, `callee`, `@@iterator` (the intrinsic `Array.prototype.values`) and the
+`[object Arguments]` tag are as in the specification.
+
+**How.** The scope analysis no longer pretends every function declares `arguments`: a function that is not an
+arrow declares it only when its own code or an arrow inside it names it (`free.rs`). Such a function keeps all its
+arguments in an array in a hidden local slot, made in the rare-entry part of `push_frame` before the extra
+arguments are cut (an ordinary call pays one more flag test, not a branch). `MakeArguments` turns the array
+into the object after the scope is opened. For a mapped object the parameters are forced into the function's heap
+scope, and `Code::args_map` says which scope slot stands for which index; the object holds the scope and the map
+(`Class::Arguments`). Four places know about it: `own_prop` reads a mapped index from the scope, `write_own`
+writes through, `define_own_property` follows 10.4.4.2 (a value is written through, `writable: false` or an
+accessor breaks the link), and `delete_property` breaks it.
+
+**Verification.** `corpus/arguments.js` has 77 cases against QuickJS (aliasing both ways, duplicate names, the
+`defineProperty` and `freeze` transitions, arrows and nested functions, hiding by a parameter, `var`, `let` or a
+function, strict and non-simple parameters, `callee`, a long-lived object under garbage collection), all
+agreeing. The full differential is 9,539 cases (9,537 agree, 2 unsupported, 0 mismatch). test262: **45.34%** of
+eligible tests (was 39.40%), 2,354 gained, 0 lost. Fuel and memory of every benchmark program are unchanged.
+
+### Stage 6a: generators
+
+**What runs.** `function*` declarations and expressions, generator methods in object literals and classes
+(plain, computed and `static`), `yield`, `yield*` over any iterable, and the generator object's `next`,
+`return` and `throw`. `yield` is a reserved word inside a generator, in its parameters and in arrows nested in
+it, and an ordinary identifier elsewhere in sloppy code. Generator functions are not constructors; each has
+its own `prototype` (writable, not configurable, no `constructor`) that inherits from `%GeneratorPrototype%`,
+and they inherit from `%GeneratorFunction.prototype%`. There is no `GeneratorFunction` constructor global.
+
+**How a generator is stored.** A generator is a heap object (`Class::Generator`) holding plain data: the code
+index, the saved pc, the scope, `this`, the callee, the open `try` handlers (their stack heights relative to
+the saved slice) and the slice of the operand stack the frame owned. Nothing in it is a Rust pointer or a
+native stack, so a snapshot of the heap is a snapshot of the suspended generators, the collector traces the
+values in it, and it is charged in the cost model like an array of the same size (a fixed part plus 16 bytes
+a slot).
+
+**How it runs.** `GenStart`, the first op of a generator's body (after the parameters and their defaults, so
+a parameter error throws at the call), copies the frame into a generator object, pops the frame and returns
+the object as if the call had returned. `yield` copies the frame back into the generator it belongs to and
+hands the value out. `next`, `return` and `throw` copy the slice back onto the stack, push the frame and run a
+nested interpreter loop until the body yields or ends. The resumed `yield` finds `received mode` on the
+stack: `ResumeNext` continues with the value, `ResumeThrow` throws it, and anything else is a `return`, which
+leaves through the enclosing `finally` blocks like any other. `yield*` is one op that stays on itself: it
+forwards the received value, `throw` or `return` to the delegate and, while the delegate is not done, hands
+the delegate's own result object out unwrapped, as the specification requires.
+
+**Resources.** Resuming runs one nested loop, so it shares the native-depth limit (120) with `super(...)` and
+callbacks; deep recursion through generators ends in a `RangeError`, never a crash. Saving and restoring a
+frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
+gives the bytes back. A generator that resumes itself is a `TypeError`.
+
+**Not built:** async generators, and `for await` (stage 6c), and the `GeneratorFunction` constructor (so
+`Object.getPrototypeOf(function*(){}).constructor` is `Function` here and `GeneratorFunction` in QuickJS).
+
+**Known limit: recursion through generators is about 59 levels deep.** Resuming a generator runs a nested
+interpreter loop, and a `yield*` to another generator or a `for-of` over one costs two levels of the native-depth
+cap (120), so `function* d(n) { if (n) yield* d(n - 1); }` throws a `RangeError` at about `d(60)` where QuickJS runs
+hundreds of levels. It ends in an error, not a crash (`tests/generators.rs` pins that). The fix is the one `new`
+already uses: when the callee is the intrinsic `next` and the receiver is a suspended generator, push its frame
+on the interpreter's own frame stack and let `yield` and `return` deliver the iterator result to the caller's
+frame, in `do_call`, `IterNext` and `YieldStar`. That is a stage of its own.
+
+**Verification.** `corpus/generators.js` has 73 cases: next, return and throw before the start, while
+suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
+three, with arrays, strings and generators and a delegate with no `throw`; closures and local state across
+yields; spread, destructuring and `Array.from` from a generator; early exit from `for-of`; the prototype
+chains and property attributes; generator methods in classes and objects; GC while many generators are
+suspended. 70 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
+`tests/generators.rs` covers those early errors, the memory and fuel accounting, collections while suspended,
+re-entrance and the depth limits. The full differential, with the other stages merged in, is 1,625 cases
+(1,620 agree, 5 unsupported, 0 mismatches), and native and wasm32 agree on 1,242 programs (the generator, `JSON`
+and collection corpora are all part of the determinism check now). test262: **21,246 pass** (18,739 on the branch before
+this stage, 14,985 on `main`) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains
+are mostly in `language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and
+`for-of` (101); the `class` directories (1,042) and object literals (285) gained mostly through their
+generator-method fixtures. `built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the
+realm, so the goldens and both fuel and memory baselines were re-recorded on purpose.
+
+**The instruction gate.** The stages merged into this branch since `main` (collections, `Reflect`, `arguments`, `Date`
+and this one) together put the allocation-heavy workloads over the 1% gate on the engine's own instructions in
+`bench/ir-baseline.json`: against the baseline recorded on `main`, `binary-trees` is +2.7%, `closures` +2.1%,
+`text-processing` +2.1%, `word-count` +1.6%, `array-pipeline` +1.5%, and `objects-oop`, `string-sort`,
+`string-scan` and `tokenizer` between +0.4% and +1.0%; `interpreter`, `matmul`, `nbody`, `quicksort` and `sieve` moved
+−0.5% to −1.9%. The geometric mean against QuickJS is 1.82x, as it was. `callgrind` on `binary-trees` points at the
+collector and the allocator, not the interpreter: `Class` now has several more variants that own heap data
+(`Collection`, `Generator`, `Arguments`), so its drop glue is no longer small enough to be inlined into the sweep (a
+call per freed object, +4.7 M of 1.3 G instructions), and the marking loop in `collect` is larger. Moving the
+weak-collection ephemeron pass into two cold functions and forcing `push` inline recovered part of it. I did not find
+the rest in the time I gave it, so the baseline was re-recorded on purpose (the policy in `docs/vs-quickjs.md`) and the
+number above is the cost to look at: a good next step is to put the rare classes behind one boxed variant so the
+common drop glue stays small. The register spike declines generators.
+
+### Stage 6b: async functions, and `await` (on top of stage 6a's `Promise`)
+
+Two sessions built a `Promise` at the same time. This tree keeps the other session's (stage 6a, below: the job
+queue, the combinators, `AggregateError`, `Promise.try`) and adds the async functions on it; there is one `Promise`.
+
+**What runs.** `async` function declarations and expressions, `async` arrows, `async` methods in object literals and
+classes, and `await`. A promise's job queue, its reaction order and `Symbol.species` are stage 6a's. A script is
+judged the way stage 6a judges it: the value is read before the queued jobs run, and a test that wants the settled
+value says so with `//@@` steps. A call that never settles stays pending; it is not a hang.
+
+**How an async function runs.** The call goes through the same op as a generator's start (`GenStart`, then a test of
+`code.is_async` in one out-of-line function, `gen_start`): it makes a hidden generator object around the running
+frame, makes the result promise, and runs the body to its first `await`. `await e` is `Yield`, so the frame is saved
+the way a generator's is, and the awaited value goes through `PromiseResolve` (`promise_resolve_with`) and a reaction
+(`perform_then`) whose handlers are two bound natives that resume the body from a job. The order of effects is
+therefore the order of the job queue, by construction. A rejected `await` throws into the body at the `await`, so
+`try`/`catch` and `finally` work; a body that returns resolves the promise and one that throws rejects it. Parameter
+defaults run inside the promise, so an error there rejects it instead of throwing at the call. Async functions are
+not constructors, have no `prototype`, and their `[[Prototype]]` is `%AsyncFunction.prototype%` (its
+`@@toStringTag` is "AsyncFunction"). The code is `vm/async_fn.rs`.
+
+**Resources.** Each async call and each resume runs a nested interpreter loop, so recursion through async functions
+shares the native-depth cap: `async function f(n) { if (n) await f(n - 1); }` works to about 118 levels and then
+throws a `RangeError` (QuickJS runs hundreds), an error and not a crash. A call suspended on a promise that never
+settles stays in memory until the session ends.
+
+**Not built:** async generators, `for await` and top-level `await` (stage 6c), the `AsyncFunction` and
+`GeneratorFunction` constructors and a working `Function` (held back: `wellKnownIntrinsicObjects.js` builds
+`async function* () {}` through it, which is unsupported until 6c, so a real `Function` would end those runs), `Array.fromAsync`, `Promise.allKeyed` and `allSettledKeyed`, and unhandled-rejection
+tracking.
+
+**Where it follows the specification and QuickJS does not.** `await` of a value whose `constructor` getter throws:
+the error is thrown into the body at the `await` (where a `try` can catch it), as `PromiseResolve` says; QuickJS lets
+it escape past the `try`. It is pinned in `tests/async.rs`, not the differential corpus.
+
+**Verification.** `corpus/async.js` has 54 cases (4 need direct `eval`, so they are unsupported) and
+`corpus/promises-extra.js` 52 more `Promise` cases (the first session's own 39 are `corpus/promises.js`). Both are
+run through `tools/diff.mjs`'s `toSteps`, which turns each program into two `//@@` steps: the first records what its
+last expression settles with, the second reads it after the queue has drained, on QuickJS and on the engine alike, so
+the order of effects is compared, not only the final value. Reaction order across `then`, `catch`, `finally`,
+thenables, `await` of values, promises and thenables, rejection through `await` and `try`, interleaved async
+functions, 2,000-long `then` chains, 3,000 sequential awaits, strings held across a suspension, subclasses and
+species, and `hostCall`-style promises settled later are all in there. The full differential is 1,868 cases, 0
+mismatches, 9 unsupported, and native and wasm32 agree on 1,738 programs. `tests/async.rs` covers a throwing
+`PromiseResolve` inside `await`, a never-settling promise, memory coming back after 20,000 async calls, determinism
+and the early errors. test262: **24,156 pass** (23,645 on the other session's head), 511 more, with 0 lost; 60.87% of eligible. The
+parse-only ratchet is **30,213**, unchanged, 0 lost.
+
+**An early error the review found:** `await` was accepted as a plain parameter name in async code
+(`async (a, await) => 1`, `async function f(await) {}`, `async (await = 1) => 1`); `param_name` now rejects it, and
+`corpus/await-names.js` (25 cases, all agreeing with QuickJS) pins it, with seven more test262 passes.
+
+**A bug the differential found:** `AggregateError` is made with the promises, before `Error` exists, so its
+`[[Prototype]]` was never linked to `Error`; `Object.getPrototypeOf(AggregateError) === Error` was false. It is linked
+after the error constructors now.
+
+**The instruction gate, and a codegen cliff.** Adding the async functions cost the interpreter loop up to 2.75% in
+instructions retired (`matmul`; `sieve` 2.5%, `quicksort` 2.3%, `nbody` 2.0%, `interpreter` 1.6%) when measured alone
+on `f30bb27`, and moved the geometric mean against QuickJS from 1.82x to 1.85x. The cause is not a cost of promises:
+nothing in the new code runs in an ordinary loop. The experiments, each on a clean worktree of the previous commit:
+adding only a new `Op` variant and an arm that traps costs `matmul` 3.6%; adding `Class::Promise`, `Code.is_async`,
+the new `Realm`, `Atoms` and `Vm` fields, or the `make_closure` branch alone costs nothing; the new arm's body costs
+nothing. `callgrind` shows one more instruction on the dispatch path of every op (7 became 8): `pc` was in a register
+and is now reloaded from the stack, so the interpreter loop, one function with hundreds of arms, crossed a
+register-allocation threshold where one more live value spills. Dropping the new variant (async functions share
+`GenStart`), moving `collect` out of line and marking the cold `class_def`, `make_arguments`, `for_in_prep` and
+iterator setup `#[inline(never)]` recovered most of it; moving the `tri!` error path into one cold function made it
+worse (+7%), so it was reverted.
+
+On the merged tree the other session's `Promise` commit (`b853746`) already sat 2% to 4% over the committed
+`bench/ir-baseline.json` on eleven workloads (`sieve` 1613M against a baseline of 1551M, `objects-oop` +4.0%,
+`quicksort` +3.7%, `tokenizer` +3.3%), before any async code, so the merged tree was at 1.86x.
+
+**The `run_loop` split, and what actually fixed it.** Two changes recovered all of it and a little more (engine's
+own instructions, native x86-64, before and after: `matmul` 379.1M to 364.2M, `sieve` 1,573M to 1,504M, `quicksort`
+800.0M to 771.8M, `nbody` 2,063M to 1,989M, `interpreter` 1,238M to 1,203M, `objects-oop` 813.8M to 802.5M; the
+geometric mean against QuickJS is back to 1.82x and every workload is under the baseline from before the async stage):
+
+1. **The op slice is a local.** `let ops: &[Op] = &code.ops;` once per frame, and the loop reads `ops[pc]`. The loop
+   had been going through `code` (an `Rc<Code>` held on the stack) for the slice's pointer and length on every op, three
+   dependent loads before the bounds check. By itself this is worth 1.0% to 1.6% on every workload.
+2. **Thirteen cold arms moved out of the hot `match`** into the existing out-of-line `rare_op`: `MakeArguments`,
+   `TypeofGlobal`, `DeleteGlobal`, `DeclGlobalVar`/`Fn`/`Lex`, `InitGlobalLex`, `DeleteProp`, `DeleteElem`,
+   `ArrayHole`, `InitProto`, `ForInPrep` and `ConstAssign`. Alone this was no better (+0.5%: the function is not
+   slow because of its size); together with (1) it is worth another 2% to 3%.
+
+It is still a lottery, not a design: a second batch of eight more arms (`ForInNext`, `InitGetter`/`Setter`,
+`InitElem`, `In`, `Instanceof`, `ToStr`, `Callee`, `GlobalThis`) made `matmul` 1.7% worse and was dropped. Whatever
+the next op costs is found by measuring, not predicted, and `tools/irbench.mjs --check` is what catches it. The
+structural alternatives (a hot loop of the common ops and a cold one for the rest, or tail-call dispatch) were not
+needed to get here and were not tried.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The
@@ -761,3 +1006,92 @@ proposal:
 If you would rather start from a different interpreter design (register machine,
 or a closure-compiled tree), say so before M1 begins: it is the one decision that
 is expensive to change later.
+
+### Stage 5h: `Date`
+
+**What runs.** The whole of `Date`: the constructor (no arguments, a time value, a string, another Date, or up to
+seven components, with the two-digit-year rule), `Date.now`, `Date.parse`, `Date.UTC`, every getter, setter and UTC
+variant (including the legacy `getYear` and `setYear`), `toISOString`, `toJSON` (generic), `toString`,
+`toDateString`, `toTimeString`, `toUTCString` (and `toGMTString`, the very same function), `toLocale*String`, and
+`@@toPrimitive`, which makes a Date add as a string and compare as a number. A Date is `Class::Date(f64)`: the
+time value, `NaN` when invalid, no space beyond the object.
+
+**Two decisions that keep a run reproducible.** The local zone is UTC (no offset, no daylight saving), so
+`getHours` and `getUTCHours` agree and a program gives the same answer on every host; QuickJS, built for the guest,
+behaves the same. The clock is a field of the machine (`Vm::set_now`), starting at 0: `Date.now()` and `new Date()`
+never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run.
+
+**Parsing.** `Date.parse` takes the ISO format strictly (expanded years, `T` or a space, `Z` or an offset with or
+without a colon, `24:00:00`, any number of fraction digits) and then the looser forms QuickJS reads: `Jan 15 2020
+10:00 PM`, `15 Jan 2020`, `1/15/2020`, `2020/01/15`, and what `toString` and `toUTCString` print (so every date
+round-trips, including negative and six-digit years). A word it does not know is `NaN`, not a guess. It is stricter
+than QuickJS in one place: a day the month does not have (`2020-02-30`, `Feb 30 2020`) or month 0 is `NaN`, where
+QuickJS rolls it over; `tests/date.rs` records that on purpose.
+
+**Verification.** `corpus/date.js` has 63 cases against QuickJS, all agreeing (the calendar at its limits, leap
+years, every setter with missing, `NaN` and out-of-order arguments, the coercion order, the string forms before the
+epoch and beyond year 9999, parse and round-trips, subclassing and `Reflect.construct`). The full differential is
+9,602 cases (9,600 agree, 2 unsupported, 0 mismatch). test262: **47.22%** of eligible tests (was 45.34%), 747
+gained, 0 lost. The realm grows by a prototype and a constructor, so the fuel and memory goldens and the benchmark
+baselines were regenerated on purpose.
+
+### Stage 5i: `ArrayBuffer`, typed arrays and `DataView`
+
+`Class::ArrayBuffer` owns its bytes (charged to the heap budget and returned on `transfer` and on death);
+`Class::Typed` and `Class::DataView` are views holding the buffer, a byte offset and a length. The nine element
+kinds (`Int8Array` to `Float64Array`) are little-endian with a canonical NaN. Integer-indexed exotic behaviour is in
+`props.rs`, `desc.rs` and `reflect.rs`. The constructors read `new.target.prototype` lazily so validation errors
+come first.
+
+**Resizable buffers.** `new ArrayBuffer(n, { maxByteLength })`, `resize`, `transfer` (keeps the maximum),
+`transferToFixedLength`. A typed array or DataView over a resizable buffer with no length tracks the buffer
+(`LEN_AUTO`); a fixed one goes out of bounds when the buffer shrinks below its end and comes back when it grows.
+Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` and `byteOffset` read 0.
+
+**Not built:** `BigInt64Array` and `BigUint64Array` (need BigInt), `Float16Array`, immutable buffers,
+`SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
+
+**Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
+tests on memory charge, limits, transfer, GC and byte layout. On the tree merged with generators: differential 9,773
+cases (9,768 agree, 5 unsupported, 0 mismatch); native and wasm32 agree on all 1,242 programs. test262: **57.91%** of
+eligible, 0 lost (typed arrays alone took it from 47.22% to 51.59%, 1,736 tests, before the merge). Known quirks of the oracle, kept out of the corpus: QuickJS treats `'NaN'` as an ordinary key on a
+typed array, and its `DataView.byteLength` throws on a detached buffer where test262 expects 0.
+
+**Addendum (a second review of 6b).** A parallel implementation of the same stage was compared against this one and
+what it had that this did not was ported:
+- Two parser errors: `await x ** y` is a SyntaxError like `-x ** y`, and `function await() {}` inside an async function
+  is one too (a declaration's name is bound in the enclosing code).
+- `corpus/async-more.js` (31 differential cases: ordering against `then`, thenables, `finally`, parameters, `this`
+  and `arguments`, `super`, early errors; run natively and on wasm32 by the determinism check) and
+  `tests/async_limits.rs` (a loop that never settles runs out of fuel, calls that never settle run out of memory,
+  memory returns when calls finish, unreachable suspended calls are collected, a chain of 20,000 awaits, deep
+  recursion ends in an error, repeat runs cost the same).
+
+### Stage 6a: `Promise`, the job queue and `AggregateError`
+
+`Class::Promise` holds the state, the result and the reactions waiting on it. The functions a promise hands out (the
+resolving functions, the `finally` thunks, the element functions of `all`, `allSettled` and `any`) are bound
+functions over a native and a small `Env` record, so they need no class of their own and are traced like any
+object. When a caller only settles the promise itself (`then`, `Promise.resolve`, `reject`) and the constructor is the
+intrinsic `Promise`, no functions are made at all and the promise is settled directly; that halved the memory and a
+quarter of the fuel of `Promise.resolve(i).then(f)`.
+
+**The queue** is a deque of jobs. Queuing one is charged to the memory budget and returned when it runs; running one
+costs fuel, so a chain that never ends stops on the budget, not on a cap. The host drains it after a script
+(`Vm::run_jobs`, called by `run_source`); the script's value is read before the jobs run, as QuickJS does, and a job
+that throws changes nothing. `Vm::run_steps` runs several sources on one machine, each followed by its jobs.
+
+**Built:** the constructor (subclassable, `Reflect.construct`), `then`, `catch`, `finally`, `resolve`, `reject`, `all`,
+`allSettled`, `any`, `race`, `withResolvers`, `try`, `Symbol.species`, and `AggregateError` (with `errors` and `cause`).
+Not built: `Promise.allKeyed` and `allSettledKeyed` (a proposal at the pinned revision; QuickJS lacks them too).
+
+**Verification.** `corpus/promises.js` has 39 cases against QuickJS, all agreeing; a case that needs the jobs to have run
+is split at a line `//@@` into steps run one after another in one session (`tools/diff.mjs`, the probe and `jsr` all
+honour it). `tests/promises.rs` has 9 tests: a runaway chain and a runaway fan-out end in a trap, bytes for reactions
+and jobs come back, pending reactions survive collection, 20,000 chained `then`s use no native stack, and the same
+program costs the same every time. The test262 runner now judges async tests: `print` collects into a string and the
+test passes when it reported `Test262:AsyncTestComplete` after the jobs; `tools/t262-qjs.mjs` judges QuickJS the same
+way. `built-ins/Promise`: 86.32% of eligible tests on the engine (QuickJS 87.55%); what is left is the keyed family,
+tests that need `eval`, and one that needs `Proxy`. Determinism now also covers the date, typed-array, reflect,
+arguments, inline-cache and array-fastpath corpora (1,632 programs, native and wasm32 identical). Full differential:
+9,812 cases (9,807 agree, 5 unsupported, 0 mismatch); test262 **59.58%** of eligible, 661 gained, 0 lost.

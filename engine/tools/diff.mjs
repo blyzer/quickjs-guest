@@ -48,7 +48,7 @@ async function oracleSession() {
   });
   const w = instance.exports;
   const id = w.qg_session_new(64 * 1024 * 1024);
-  return (code) => {
+  const evalOne = (code) => {
     const bytes = new TextEncoder().encode(code + "\0");
     const slot = w.qg_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, slot);
@@ -58,6 +58,53 @@ async function oracleSession() {
     const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(w.qg_result_ptr(id), w.qg_result_ptr(id) + n));
     return { ok: status === 1, text: body };
   };
+  // A line `//@@` splits a program into steps evaluated one after another in one session; the jobs
+  // of each finish before the next starts. The result is that of the last step.
+  return (code) => {
+    let r;
+    for (const step of code.split("\n//@@\n")) {
+      r = evalOne(step);
+      if (!r.ok) break;
+    }
+    return r;
+  };
+}
+
+// Programs in the async corpora end in a promise (or an ordinary value) and are judged by what that
+// settles with once the job queue has drained. Each becomes two steps (`//@@`, run on both sides): the
+// first runs the program and records what its last expression settles with, the second reads it.
+const DECLARATION = /^(var|let|const|function|class|for|while|if|try|throw|do|switch|return|async\s+function)\b/;
+function lastStatementStart(code) {
+  let depth = 0, boundary = 0, quote = null, i = 0;
+  const n = code.length;
+  const rest = (k) => code.slice(k).replace(/^(\s|\/\/[^\n]*|\/\*[\s\S]*?\*\/)*/, "");
+  while (i < n) {
+    const ch = code[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"' || ch === "`") quote = ch;
+    else if (ch === "/" && code[i + 1] === "/") { while (i < n && code[i] !== "\n") i++; continue; }
+    else if (ch === "/" && code[i + 1] === "*") { i = code.indexOf("*/", i + 2); if (i < 0) break; i++; }
+    else if ("([{".includes(ch)) depth++;
+    else if (")]}".includes(ch)) {
+      depth--;
+      if (ch === "}" && depth === 0 && !/^(else|catch|finally|while|[),.;:?])/.test(rest(i + 1))) boundary = i + 1;
+    } else if (ch === ";" && depth === 0) boundary = i + 1;
+    i++;
+  }
+  return boundary;
+}
+function toSteps(code) {
+  if (/\n\/\/@@\n/.test(code)) return code;
+  const b = lastStatementStart(code);
+  const pre = code.slice(0, b), last = code.slice(b).trim().replace(/;$/, "");
+  if (last === "" || DECLARATION.test(last)) return code;
+  const first =
+    "var __ok, __v;\n" + pre + "\n" +
+    "Promise.resolve(" + last + ").then(function (v) { __ok = true; __v = v; }, function (e) { __ok = false; __v = e; });";
+  const second = "if (__ok === undefined) { throw new Error('pending'); }\nif (!__ok) { throw __v; }\n__v";
+  return first + "\n//@@\n" + second;
 }
 
 // --- engine under test --------------------------------------------------------------------
@@ -96,12 +143,14 @@ function readCases(path) {
     return readdirSync(path).filter((f) => f.endsWith(".js")).sort().flatMap((f) => readCases(join(path, f)));
   }
   const text = readFileSync(path, "utf8");
-  if (!/^\/\/\/\/ /m.test(text)) return [{ name: path, code: text, stateful: true }];
+  // See `toSteps`: the async corpora are judged by what their last expression settles with.
+  const awaits = /(^|\/)(async|promises-extra)[^/]*\.js$/.test(path);
+  if (!/^\/\/\/\/ /m.test(text)) return [{ name: path, code: awaits ? toSteps(text) : text, stateful: true }];
   const out = [];
   let name = null;
   let lines = [];
   const flush = () => {
-    if (name !== null) out.push({ name, code: lines.join("\n").replace(/\n+$/, ""), stateful: true });
+    if (name !== null) out.push({ name, code: ((c) => (awaits ? toSteps(c) : c))(lines.join("\n").replace(/\n+$/, "")), stateful: true });
   };
   for (const line of text.split("\n")) {
     const m = /^\/\/\/\/ (.*)$/.exec(line);
@@ -132,7 +181,8 @@ let agree = 0, unsupported = 0, mismatch = 0, trapped = 0;
 const reasons = new Map();
 let shared = await oracleSession();
 for (const c of cases) {
-  const oracle = (c.stateful ? await oracleSession() : shared)(c.code);
+  const session = c.stateful ? await oracleSession() : shared;
+  const oracle = session(c.code);
   const mine = engine(c.code);
   if (mine.status === 2) {
     unsupported++;
@@ -152,7 +202,7 @@ for (const c of cases) {
     if (verbose) console.log(`agree        ${c.name}`);
   } else {
     mismatch++;
-    console.log(`MISMATCH  ${c.name}\n  program: ${JSON.stringify(c.code).slice(0, 200)}\n  quickjs: ${a.slice(0, 160)}\n  engine : ${b.slice(0, 160)}`);
+    console.log(`MISMATCH  ${c.name}\n  program: ${JSON.stringify(c.code).slice(0, 200)}\n  quickjs: ${a.slice(0, Number(process.env.DIFF_WIDTH || 160))}\n  engine : ${b.slice(0, Number(process.env.DIFF_WIDTH || 160))}`);
   }
 }
 console.log(`\n${cases.length} cases: ${agree} agree, ${unsupported} unsupported, ${trapped} stopped by a limit, ${mismatch} mismatch`);

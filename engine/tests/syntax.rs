@@ -241,18 +241,45 @@ fn syntax_errors() {
 }
 
 #[test]
+fn generators_parse() {
+    must_parse(&[
+        "function* g() {}",
+        "x = function* () { yield 1; }",
+        "function* g() { yield; yield 1; yield* y; var a = yield; a = yield b; }",
+        "function* g() { yield\n1 }",
+        "({*g() { yield 1; }})",
+        "({*[k]() {}, *1() {}, *'s'() {}})",
+        "class A { *g() {} static *s() {} *[k]() {} }",
+        "var yield = 1; yield + 1;",
+        "function f() { var yield; }",
+        "function* g() { function f() { var yield = 1; } }",
+        "function* g() { var f = function () { yield: 1; }; }",
+    ]);
+    must_reject(&[
+        "function* g(a = yield) {}",
+        "function* g() { var yield; }",
+        "function* g() { function yield() {} }",
+        "function* yield() { }; (function* yield() {})",
+        "function* g() { yield\n* 1 }",
+        "function* g() { yield* }",
+        "({ get *x() {} })",
+        "({ *x })",
+        "class A { *constructor() {} }",
+        "class A { get *x() {} }",
+        "function* g() { (yield) => 1 }",
+        "function* g() { yield => 1 }",
+        "function* g() { ({ yield }) }",
+    ]);
+}
+
+#[test]
 fn later_milestones_are_unsupported_not_misparsed() {
     must_be_unsupported(&[
-        "async function f() {}",
-        "async () => 1",
-        "async x => 1",
-        "function* g() {}",
-        "x = function* () {}",
+        "async function* f() {}",
         "tag`template`",
         "for await (x of y) ;",
         "a?.b",
-        "({*g() {}})",
-        "({async m() {}})",
+        "({async *m() {}})",
         "import('x')",
         "import x from 'y'",
         "export var a = 1",
@@ -566,11 +593,8 @@ fn class_syntax() {
         "class A { static #s = 1 }",
         "class A { m() { return this.#p; } }",
         "class A { static { } }",
-        "class A { *g() {} }",
-        "class A { *constructor() {} }",
-        "class A { async m() {} }",
-        "class A { static async m() {} }",
         "class A { async *g() {} }",
+        "class A { static async *g() {} }",
         "x = { m() { return super.x; } }",
     ]);
 }

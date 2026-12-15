@@ -98,14 +98,17 @@ calls back into script keeps its live values on the stack or in `temp_roots`.
 `src/vm/` compiles the AST to stack bytecode and runs it: locals are frame slots,
 captured variables live in heap scopes, `finally` uses completion records, and JS
 calls never recurse natively (call depth is a counter). Built: arrows, template literals, default and
-rest parameters, destructuring, spread, iterators and `for-of`, and classes (constructors, methods,
-accessors, static members, `extends` and `super`, public instance and static fields, `new.target`). Not
-built yet, and reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
-`arguments`, direct `eval`, generators, async functions, private names (`#x`), `static { }` blocks,
-`super` inside an object-literal method or an arrow's `super()`, and most of the standard library
-(`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math` and the `Error`
-family exist; `Date`, `JSON`, `RegExp`, `Reflect`, `Map` and `Set` and the rest do not; the
-regexp-dependent `String` methods report `Unsupported`). The M0 evaluator in
+rest parameters, destructuring, spread, iterators and `for-of`, generators (`function*`, `yield`, `yield*`,
+generator methods), `Promise` with a job queue, `async` functions and `await`, and classes (constructors,
+methods, accessors, static members, `extends` and `super`, public instance and static fields, `new.target`).
+Not built yet, and reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
+direct `eval`, async generators, `for await` and top-level `await`, private names (`#x`),
+`static { }` blocks, `super` inside an object-literal method or an arrow's `super()`, and part of the
+standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
+`JSON`, `Reflect`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, the `arguments` object and the `Error`
+family exist; `RegExp`, `Proxy`, typed arrays and the rest do not; the regexp-dependent `String` methods
+report `Unsupported`). A script that ends in a promise is awaited: the job queue drains and the outcome is
+the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only
 properties, and the early errors for strict-only reserved words.

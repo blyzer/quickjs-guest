@@ -11,6 +11,7 @@ use crate::chars::{DetMap, DetSet};
 use crate::heap::Heap;
 use crate::num::number_to_string;
 use crate::syntax::ast::*;
+use crate::value::ARG_UNMAPPED;
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -396,9 +397,6 @@ impl Compiler<'_> {
                 }
             }
             Res::Global => {
-                if &**name == "arguments" && !self.f().is_program {
-                    return unsupported("arguments object");
-                }
                 if &**name == "undefined" {
                     self.emit(Op::Undef);
                 } else {
@@ -898,6 +896,9 @@ impl Compiler<'_> {
                 Op::TryEnterBelow(l) => Op::TryEnterBelow(pc(l)),
                 Op::ForInNext(l) => Op::ForInNext(pc(l)),
                 Op::IterNext(l) => Op::IterNext(pc(l)),
+                Op::ResumeNext(l) => Op::ResumeNext(pc(l)),
+                Op::ResumeThrow(l) => Op::ResumeThrow(pc(l)),
+                Op::YieldStar(l) => Op::YieldStar(pc(l)),
                 other => other,
             })
             .collect();
@@ -918,11 +919,15 @@ impl Compiler<'_> {
             nparams,
             length: nparams,
             rest_slot: None,
+            args_slot: None,
+            args_map: Vec::new(),
             nlocals: f.max_slot,
             strict: f.strict,
             is_program: f.is_program,
             is_method: false,
             class_kind: f.role.class_kind,
+            is_generator: false,
+            is_async: false,
             rare_entry: f.role.class_kind != 0,
             base: 0,
             source: 0,
@@ -991,8 +996,34 @@ impl Compiler<'_> {
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
         let mut role = std::mem::take(&mut self.role);
-        // The rest parameter's array arrives in the slot right after the named parameters.
-        self.new_func(func.strict, false, nparams + rest_slot.is_some() as u32);
+        // Does the function need an arguments object? Not an arrow (it sees the one around it), and
+        // not when a parameter, a function declaration or a `let` of the same name hides it.
+        let uses_args = !func.arrow && {
+            let own = self.free.free_of(func, is_expr);
+            let mut declared: Vec<Name> = func.params.iter().cloned().chain(func.rest.iter().cloned()).collect();
+            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+                pat.names(&mut declared);
+            }
+            declared.extend(function_decls(&func.body).iter().filter_map(|g| g.name.clone()));
+            declared.extend(lexical_names(&func.body).into_iter().map(|(n, _)| n));
+            let mut vn = Vec::new();
+            var_names(&func.body, &mut vn);
+            !declared.iter().any(|n| &**n == "arguments")
+                && (own.contains("arguments") || vn.iter().any(|n| &**n == "arguments"))
+        };
+        let simple_params = func.defaults.iter().all(Option::is_none)
+            && func.patterns.iter().all(Option::is_none)
+            && func.rest.is_none()
+            && func.rest_pattern.is_none();
+        let mapped_args = uses_args && !func.strict && simple_params;
+        // The rest parameter's array, and then the array of all the arguments, arrive in the slots
+        // right after the named parameters.
+        self.new_func(
+            func.strict,
+            false,
+            nparams + rest_slot.is_some() as u32 + uses_args as u32,
+        );
+        let args_slot = uses_args.then(|| nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
         if func.arrow {
             // An arrow's `super` is the one of the function around it.
@@ -1030,8 +1061,16 @@ impl Compiler<'_> {
         for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
             captured.extend(self.free.nested_free_pattern(pat));
         }
+        if mapped_args {
+            // A mapped arguments object shares the parameters' variables, so they live in the heap.
+            captured.extend(func.params.iter().cloned());
+        }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
+        let arguments_name: Name = Name::from("arguments");
+        if uses_args {
+            decls.push((arguments_name.clone(), BKind::Var));
+        }
         // An arrow function inside this one reads its `this` through a hidden captured variable.
         let this_name: Name = Name::from("%this");
         let capture_this = !func.arrow && captured.contains(&this_name);
@@ -1067,7 +1106,7 @@ impl Compiler<'_> {
             }
         }
         for v in &vars {
-            if !param_slot.contains_key(v) {
+            if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
                 decls.push((v.clone(), BKind::Var));
             }
         }
@@ -1117,6 +1156,29 @@ impl Compiler<'_> {
             self.emit(Op::This);
             self.emit(Op::Call(0));
             self.emit(Op::Pop);
+        }
+        // An async function's parameters are initialized inside its promise: an error there
+        // rejects it instead of throwing at the call.
+        if func.is_async {
+            self.emit(Op::GenStart);
+        }
+        // The arguments object comes before the parameters are initialized: a default may read it.
+        let mut args_map: Vec<u32> = Vec::new();
+        if let Some(slot) = args_slot {
+            if mapped_args {
+                // Argument `i` shares the variable of parameter `i`, unless a later parameter has the
+                // same name (the last one wins).
+                for (i, p) in func.params.iter().enumerate() {
+                    let last = func.params.iter().rposition(|q| q == p) == Some(i);
+                    args_map.push(match (last, self.resolve(p)?) {
+                        (true, Res::Env(0, slot, _)) => u32::from(slot),
+                        _ => ARG_UNMAPPED,
+                    });
+                }
+            }
+            self.emit(Op::GetLocal(slot));
+            self.emit(Op::MakeArguments(mapped_args));
+            self.init_name(&arguments_name, VarKind::Var)?;
         }
         // The scope was just opened, so its own env (if any) is the current one.
         // Parameters in order: a default is evaluated into the argument's own slot, and a captured
@@ -1171,6 +1233,9 @@ impl Compiler<'_> {
             self.emit(Op::Closure(gi));
             self.init_name(&n, VarKind::Var)?;
         }
+        if func.generator {
+            self.emit(Op::GenStart);
+        }
         self.stmts(&func.body)?;
         self.emit(Op::Undef);
         self.emit(Op::Return);
@@ -1180,7 +1245,9 @@ impl Compiler<'_> {
         };
         let mut code = self.finish(name, nparams, (func.start, func.end));
         code.rest_slot = rest_slot;
-        code.rare_entry = rest_slot.is_some() || code.class_kind != 0;
+        code.args_slot = args_slot;
+        code.args_map = args_map;
+        code.rare_entry = rest_slot.is_some() || args_slot.is_some() || code.class_kind != 0;
         code.length = func
             .defaults
             .iter()
@@ -1189,6 +1256,16 @@ impl Compiler<'_> {
         if func.arrow {
             // Not a constructor and no `prototype`, like a method.
             code.is_method = true;
+        }
+        if func.generator {
+            // Not a constructor either; its `prototype` is made by `make_closure`.
+            code.is_method = true;
+            code.is_generator = true;
+        }
+        if func.is_async {
+            // An async function is not a constructor and has no `prototype`.
+            code.is_method = true;
+            code.is_async = true;
         }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
@@ -2211,6 +2288,49 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.expr(k)?;
                 self.emit(Op::GetElem);
+            }
+            Expr::Yield(arg, false) => {
+                match arg {
+                    Some(e) => self.expr(e)?,
+                    None => self.emit(Op::Undef),
+                }
+                self.emit(Op::Yield);
+                // Resumed with `received mode`: `next` continues with the value, `throw` throws it,
+                // and `return` returns it through any `finally` blocks around the `yield`.
+                let (next, ret) = (self.label(), self.label());
+                self.emit(Op::ResumeNext(next));
+                self.emit(Op::ResumeThrow(ret));
+                self.emit(Op::Throw);
+                self.bind(ret);
+                self.jump_out(None, 0, true)?;
+                self.bind(next);
+            }
+            Expr::Await(e) => {
+                self.expr(e)?;
+                // The same suspension a `yield` makes; the driver of an async function treats it as
+                // an `await`. Resumed with `received mode`: a fulfillment continues with the value
+                // and a rejection throws it.
+                self.emit(Op::Yield);
+                let next = self.label();
+                self.emit(Op::ResumeNext(next));
+                self.emit(Op::ResumeThrow(next));
+                self.emit(Op::Throw);
+                self.bind(next);
+            }
+            Expr::Yield(arg, true) => {
+                let Some(e) = arg else {
+                    unreachable!("yield* has an operand")
+                };
+                self.expr(e)?;
+                self.emit(Op::GetIterator);
+                self.emit(Op::Undef);
+                self.emit(Op::Num(0.0));
+                let (ret, end) = (self.label(), self.label());
+                self.emit(Op::YieldStar(ret));
+                self.emit(Op::Jump(end));
+                self.bind(ret);
+                self.jump_out(None, 0, true)?;
+                self.bind(end);
             }
             Expr::Seq(es) => {
                 for (i, e) in es.iter().enumerate() {

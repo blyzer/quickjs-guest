@@ -67,7 +67,6 @@ fn unfinished_features_are_reported() {
         ("with (a) b", "with"),
         ("/x/", "regular expression"),
         ("1n", "BigInt"),
-        ("function f() { return arguments; }", "arguments"),
         ("eval('1')", "eval"),
     ] {
         match compile(src) {
@@ -75,6 +74,29 @@ fn unfinished_features_are_reported() {
             other => panic!("{src:?} should be unsupported ({what}), got {other:?}"),
         }
     }
+}
+
+#[test]
+fn a_function_that_names_arguments_compiles_and_gets_the_array_of_arguments() {
+    let m = compile("function f(a) { return arguments; }").unwrap();
+    let f = &m.codes[1];
+    assert!(f.args_slot.is_some(), "the frame must keep every argument");
+    assert!(
+        f.ops.iter().any(|o| matches!(o, Op::MakeArguments(true))),
+        "{:?}",
+        f.ops
+    );
+    // A strict function, or one with a default, gets the unmapped object.
+    let m = compile("function f(a) { 'use strict'; return arguments; }").unwrap();
+    assert!(m.codes[1].ops.iter().any(|o| matches!(o, Op::MakeArguments(false))));
+    let m = compile("function f(a = 1) { return arguments; }").unwrap();
+    assert!(m.codes[1].ops.iter().any(|o| matches!(o, Op::MakeArguments(false))));
+    // A function that does not name it pays nothing.
+    let m = compile("function f(a) { return a; }").unwrap();
+    assert!(m.codes[1].args_slot.is_none());
+    // An arrow shares the one of the function around it.
+    let m = compile("function f() { return () => arguments; }").unwrap();
+    assert!(m.codes[1].args_slot.is_some() && m.codes[2].args_slot.is_none());
 }
 
 #[test]

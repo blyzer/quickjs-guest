@@ -13,7 +13,8 @@ use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
-    Class, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    Class, GenPhase, GenState, Obj, Str, StrRepr, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN,
+    OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -108,7 +109,7 @@ impl Heap {
         }
     }
 
-    fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
+    pub(crate) fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
         self.budget.charge(Budget::alloc_fuel(bytes))?;
         self.budget.reserve(bytes)
     }
@@ -359,6 +360,48 @@ impl Heap {
             "set_class must not change the object's size"
         );
         o.class = class;
+    }
+
+    /// Take a generator's saved state to run it, leaving a `Running` placeholder and giving the
+    /// payload's bytes back to the budget.
+    pub fn gen_take(&mut self, h: Handle<Obj>) -> GenState {
+        let o = self.obj_mut(h);
+        let Class::Generator(b) = &mut o.class else {
+            panic!("a generator")
+        };
+        let old = Class::extra_size_of_gen(b);
+        let st = std::mem::replace(&mut **b, GenState::running());
+        let new = Class::extra_size_of_gen(b);
+        self.budget.release(old - new);
+        st
+    }
+
+    /// Store a generator's state, charging for the payload it now holds.
+    pub fn gen_put(&mut self, h: Handle<Obj>, st: GenState) -> Result<(), Trap> {
+        let old = match &self.obj(h).class {
+            Class::Generator(b) => Class::extra_size_of_gen(b),
+            _ => panic!("a generator"),
+        };
+        let new = Class::extra_size_of_gen(&st);
+        if new > old {
+            self.budget.charge(Budget::copy_fuel(st.stack.len() as u64))?;
+            self.alloc_charge(new - old)?;
+        }
+        let Class::Generator(b) = &mut self.obj_mut(h).class else {
+            panic!("a generator")
+        };
+        **b = st;
+        if new < old {
+            self.budget.release(old - new);
+        }
+        Ok(())
+    }
+
+    pub fn gen_phase(&self, h: Handle<Obj>) -> Option<GenPhase> {
+        match &self.obj(h).class {
+            Class::Generator(b) => Some(b.phase),
+            _ => None,
+        }
     }
 
     pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
@@ -816,6 +859,8 @@ impl Heap {
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
         let mut work: Vec<Edge> = Vec::new();
+        // Called from every arm of the marking loop; a call per edge costs real time.
+        #[inline(always)]
         fn push(work: &mut Vec<Edge>, v: &Value) {
             match v {
                 Value::String(s) => work.push(Edge::Str(*s)),
@@ -834,67 +879,113 @@ impl Heap {
         for a in atom_roots {
             self.atoms.mark(*a);
         }
-        while let Some(e) = work.pop() {
-            match e {
-                Edge::Atom(a) => self.atoms.mark(a),
-                Edge::Str(h) => {
-                    if self.strs.mark(h) {
-                        if let Some(Str {
-                            repr: StrRepr::Rope { left, right },
-                            ..
-                        }) = self.strs.get(h)
-                        {
-                            work.push(Edge::Str(*left));
-                            work.push(Edge::Str(*right));
-                        }
-                    }
-                }
-                Edge::Obj(h) => {
-                    if self.objs.mark(h) {
-                        if let Some(o) = self.objs.get(h) {
-                            work.push(Edge::Shape(o.shape));
-                            if let Some(p) = o.proto {
-                                work.push(Edge::Obj(p));
-                            }
-                            for v in &o.slots {
-                                push(&mut work, v);
-                            }
-                            match &o.class {
-                                Class::Ordinary | Class::Native(_) | Class::Error => {}
-                                Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
-                                Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
-                                Class::Env { parent, vars } => {
-                                    work.extend(parent.map(Edge::Obj));
-                                    vars.iter().for_each(|v| push(&mut work, v));
-                                }
-                                Class::Accessor { get, set } => {
-                                    work.extend(get.map(Edge::Obj));
-                                    work.extend(set.map(Edge::Obj));
-                                }
-                                Class::Primitive(v) => push(&mut work, v),
-                                Class::Iter { target, .. } => push(&mut work, target),
-                                Class::Bound { target, this, args } => {
-                                    work.push(Edge::Obj(*target));
-                                    push(&mut work, this);
-                                    args.iter().for_each(|v| push(&mut work, v));
-                                }
+        // Weak maps and sets met so far: their entries are not edges (see the pass below).
+        let mut weak_colls: Vec<Handle<Obj>> = Vec::new();
+        loop {
+            while let Some(e) = work.pop() {
+                match e {
+                    Edge::Atom(a) => self.atoms.mark(a),
+                    Edge::Str(h) => {
+                        if self.strs.mark(h) {
+                            if let Some(Str {
+                                repr: StrRepr::Rope { left, right },
+                                ..
+                            }) = self.strs.get(h)
+                            {
+                                work.push(Edge::Str(*left));
+                                work.push(Edge::Str(*right));
                             }
                         }
                     }
-                }
-                Edge::Shape(h) => {
-                    if self.shapes.mark(h) {
-                        if let Some(sh) = self.shapes.get(h) {
-                            for (a, _) in &sh.keys {
-                                self.atoms.mark(*a);
+                    Edge::Obj(h) => {
+                        if self.objs.mark(h) {
+                            if let Some(o) = self.objs.get(h) {
+                                work.push(Edge::Shape(o.shape));
+                                if let Some(p) = o.proto {
+                                    work.push(Edge::Obj(p));
+                                }
+                                for v in &o.slots {
+                                    push(&mut work, v);
+                                }
+                                match &o.class {
+                                    Class::Ordinary
+                                    | Class::Native(_)
+                                    | Class::Error
+                                    | Class::Date(_)
+                                    | Class::ArrayBuffer(_) => {}
+                                    Class::Typed { buf, .. } | Class::DataView { buf, .. } => {
+                                        work.push(Edge::Obj(*buf))
+                                    }
+                                    Class::Array { elems, .. } => elems.iter().for_each(|v| push(&mut work, v)),
+                                    Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
+                                    Class::Env { parent, vars } => {
+                                        work.extend(parent.map(Edge::Obj));
+                                        vars.iter().for_each(|v| push(&mut work, v));
+                                    }
+                                    Class::Accessor { get, set } => {
+                                        work.extend(get.map(Edge::Obj));
+                                        work.extend(set.map(Edge::Obj));
+                                    }
+                                    Class::Primitive(v) => push(&mut work, v),
+                                    Class::Iter { target, .. } | Class::CollIter { target, .. } => {
+                                        push(&mut work, target)
+                                    }
+                                    Class::Arguments { env, .. } => work.extend(env.map(Edge::Obj)),
+                                    Class::Generator(g) => {
+                                        work.extend(g.env.map(Edge::Obj));
+                                        push(&mut work, &g.this);
+                                        push(&mut work, &g.callee);
+                                        g.stack.iter().for_each(|v| push(&mut work, v));
+                                        g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
+                                    }
+                                    Class::Collection(c) => {
+                                        if c.weak {
+                                            weak_colls.push(h);
+                                        } else {
+                                            for e in &c.entries {
+                                                push(&mut work, &e.key);
+                                                push(&mut work, &e.val);
+                                            }
+                                        }
+                                    }
+                                    Class::Promise(ps) => {
+                                        push(&mut work, &ps.result);
+                                        for r in ps.fulfill.iter().chain(ps.reject.iter()) {
+                                            push(&mut work, &r.handler);
+                                            push(&mut work, &r.promise);
+                                            push(&mut work, &r.resolve);
+                                            push(&mut work, &r.reject);
+                                        }
+                                    }
+                                    Class::Bound { target, this, args } => {
+                                        work.push(Edge::Obj(*target));
+                                        push(&mut work, this);
+                                        args.iter().for_each(|v| push(&mut work, v));
+                                    }
+                                }
                             }
-                            if let Some(p) = sh.parent {
-                                work.push(Edge::Shape(p));
+                        }
+                    }
+                    Edge::Shape(h) => {
+                        if self.shapes.mark(h) {
+                            if let Some(sh) = self.shapes.get(h) {
+                                for (a, _) in &sh.keys {
+                                    self.atoms.mark(*a);
+                                }
+                                if let Some(p) = sh.parent {
+                                    work.push(Edge::Shape(p));
+                                }
                             }
                         }
                     }
                 }
             }
+            if weak_colls.is_empty() || !self.ephemeron_round(&weak_colls, &mut work) {
+                break;
+            }
+        }
+        if !weak_colls.is_empty() {
+            self.clear_dead_weak_entries(&weak_colls);
         }
         // Transitions are weak: forget the ones whose child did not survive.
         let mut pruned = 0u64;
@@ -932,6 +1023,112 @@ impl Heap {
         // Room for the heap is what the limit leaves after the bytes held outside it.
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
         self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
+    }
+
+    /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only
+    /// while its key is alive. Marking a value can make another key alive, so the collector
+    /// repeats this until it adds nothing. Weak collections are rare, so this stays out of the
+    /// marking loop.
+    #[cold]
+    #[inline(never)]
+    fn ephemeron_round(&mut self, weak_colls: &[Handle<Obj>], work: &mut Vec<Edge>) -> bool {
+        let mut added = false;
+        let mut symbols: Vec<Atom> = Vec::new();
+        for &wc in weak_colls {
+            if let Some(Obj {
+                class: Class::Collection(c),
+                ..
+            }) = self.objs.get(wc)
+            {
+                for e in &c.entries {
+                    let alive = match e.key {
+                        Value::Object(k) => self.objs.is_marked(k),
+                        Value::Empty => false,
+                        _ => true,
+                    };
+                    if let (true, Value::Symbol(a)) = (alive, e.key) {
+                        symbols.push(a);
+                    }
+                    if !alive {
+                        continue;
+                    }
+                    match e.val {
+                        Value::Object(o) if !self.objs.is_marked(o) => {
+                            work.push(Edge::Obj(o));
+                            added = true;
+                        }
+                        Value::String(st) if !self.strs.is_marked(st) => {
+                            work.push(Edge::Str(st));
+                            added = true;
+                        }
+                        Value::Symbol(a) => symbols.push(a),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for a in symbols {
+            self.atoms.mark(a);
+        }
+        added
+    }
+
+    /// Entries whose key died are gone with it (their values and handles must not outlive it).
+    #[cold]
+    #[inline(never)]
+    fn clear_dead_weak_entries(&mut self, weak_colls: &[Handle<Obj>]) {
+        let mut freed = 0u64;
+        for &wc in weak_colls {
+            let dead: Vec<usize> = match self.objs.get(wc) {
+                Some(Obj {
+                    class: Class::Collection(c),
+                    ..
+                }) => c
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e.key, Value::Object(k) if !self.objs.is_marked(k)))
+                    .map(|(i, _)| i)
+                    .collect(),
+                _ => continue,
+            };
+            if let Some(Obj {
+                class: Class::Collection(c),
+                ..
+            }) = self.objs.get_mut(wc)
+            {
+                for i in dead {
+                    c.entries[i].key = Value::Empty;
+                    c.entries[i].val = Value::Empty;
+                    c.live -= 1;
+                }
+                // The entries stay in place as tombstones until the index next fills, and they
+                // count against the memory limit and (through the live size) set when the next
+                // collection runs. A weak collection that loses most of its keys in one
+                // collection is compacted at once, so its footprint follows what is alive.
+                if c.entries.len() >= 16 && (c.live as usize) * 2 <= c.entries.len() {
+                    let before = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
+                    c.entries.retain(|e| !e.key.is_empty());
+                    c.entries.shrink_to_fit();
+                    c.epoch = c.epoch.wrapping_add(1);
+                    let tlen = (4 * (c.live as usize + 1)).max(8).next_power_of_two();
+                    c.table.clear();
+                    c.table.resize(tlen, COLL_EMPTY);
+                    c.table.shrink_to_fit();
+                    let mask = tlen - 1;
+                    for (i, e) in c.entries.iter().enumerate() {
+                        let mut at = e.hash as usize & mask;
+                        while c.table[at] != COLL_EMPTY {
+                            at = (at + 1) & mask;
+                        }
+                        c.table[at] = i as u32;
+                    }
+                    let after = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
+                    freed += before.saturating_sub(after);
+                }
+            }
+        }
+        self.budget.release(freed);
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

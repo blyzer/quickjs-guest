@@ -97,7 +97,7 @@ fn del_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<()> {
 }
 
 /// `CreateDataPropertyOrThrow(o, i, v)`.
-fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.heap.budget.charge(1)?;
     let k = idx_key(vm, i)?;
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))
@@ -206,7 +206,7 @@ fn call3(vm: &mut Vm, f: Value, this_arg: Value, a: Value, i: f64, o: Handle<Obj
     vm.call_value(f, this_arg, &[a, Value::Number(i), Value::Object(o)])
 }
 
-fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
+pub(super) fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
     if let (Value::Number(x), Value::Number(y)) = (a, b) {
         if x.is_nan() && y.is_nan() {
             return Ok(true);

@@ -26,6 +26,7 @@ impl Vm {
     }
 
     /// `GetIterator(v, sync)`: the iterator and its `next` method.
+    #[inline(never)]
     pub(crate) fn get_iterator(&mut self, v: Value) -> R<(Value, Value)> {
         let key = Key::Atom(self.realm.sym.iterator);
         let method = match v {
@@ -153,13 +154,14 @@ impl Vm {
         self.method(ap, "entries", 0, array_entries)?;
         let values = self.method(ap, "values", 0, array_values)?;
         self.heap.define(ap, w.iterator, Value::Object(values), HIDDEN)?;
+        self.realm.array_values = Value::Object(values);
         let sp = self.realm.string_proto;
         let si = self.native("[Symbol.iterator]", 0, string_iterator, false)?;
         self.heap.define(sp, w.iterator, Value::Object(si), HIDDEN)?;
         Ok(())
     }
 
-    fn make_iter(&mut self, proto: Handle<Obj>, target: Value, kind: u8) -> R<Value> {
+    pub(super) fn make_iter(&mut self, proto: Handle<Obj>, target: Value, kind: u8) -> R<Value> {
         let o = self
             .heap
             .new_object_of(Some(proto), Class::Iter { target, pos: 0, kind })?;
@@ -218,7 +220,15 @@ fn array_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let Value::Object(o) = target else {
         return vm.iter_result(Value::Undefined, true);
     };
-    let len = len_of(vm, o)?;
+    let len = match vm.ta_of(o) {
+        Some(t) => {
+            if t.oob {
+                return Err(vm.type_error("the typed array is detached or out of bounds"));
+            }
+            t.len as f64
+        }
+        None => len_of(vm, o)?,
+    };
     if f64::from(pos) >= len {
         set_iter(vm, h, Value::Undefined, pos);
         return vm.iter_result(Value::Undefined, true);

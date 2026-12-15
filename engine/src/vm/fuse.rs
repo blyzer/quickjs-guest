@@ -41,6 +41,9 @@ pub fn fuse(code: &mut Code) {
             | Op::JumpIfTrueKeep(t)
             | Op::JumpIfNotNullishKeep(t)
             | Op::TryEnter(t)
+            | Op::ResumeNext(t)
+            | Op::ResumeThrow(t)
+            | Op::YieldStar(t)
             | Op::ForInNext(t) => target[t as usize] = true,
             _ => {}
         }

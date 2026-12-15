@@ -91,6 +91,25 @@ pub enum Class {
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
+    /// An ArrayBuffer: its bytes, which an `ArrayBuffer.prototype.transfer` takes away.
+    ArrayBuffer(Box<Buf>),
+    /// An integer-indexed exotic object: element type (`vm::buffer::KINDS`), the buffer it views, and
+    /// where in it the elements start and how many there are. `len` is `LEN_AUTO` for an array
+    /// that follows the length of a resizable buffer.
+    Typed {
+        buf: Handle<Obj>,
+        kind: u8,
+        offset: u32,
+        len: u32,
+    },
+    /// A DataView over `len` bytes of `buf` from `offset` (`LEN_AUTO` follows a resizable buffer).
+    DataView {
+        buf: Handle<Obj>,
+        offset: u32,
+        len: u32,
+    },
+    /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
+    Date(f64),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
     /// position, and `keys`/`values`/`entries`/string (`vm::iter`).
     Iter {
@@ -98,7 +117,176 @@ pub enum Class {
         pos: u32,
         kind: u8,
     },
+    /// A generator: its saved frame and operand stack while it is suspended.
+    Generator(Box<GenState>),
+    /// An arguments object. A sloppy function with simple parameters has a mapped one: `map[i]`
+    /// is the slot in `env` that argument `i` shares with its parameter, or `ARG_UNMAPPED`.
+    Arguments {
+        env: Option<Handle<Obj>>,
+        map: Vec<u32>,
+    },
+    /// A `Map` or a `Set` (`vm::collection`).
+    Collection(Box<Coll>),
+    /// A promise (`vm::promise`).
+    Promise(Box<PState>),
+    /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
+    /// the first entry it has not yet produced, a position hint valid while the collection's
+    /// `epoch` has not moved, and `keys`/`values`/`entries`.
+    CollIter {
+        target: Value,
+        next_seq: u64,
+        hint: u32,
+        epoch: u32,
+        kind: u8,
+        map: bool,
+    },
 }
+
+/// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
+pub const COLL_ENTRY_BYTES: u64 = 48;
+/// What one reaction waiting on a promise, and one queued job, cost in the model.
+pub const REACTION_BYTES: u64 = 80;
+pub const JOB_BYTES: u64 = 96;
+
+/// A callback waiting on a promise, with the capability of the promise `then` returned (all three
+/// `undefined` when nobody is to be told, as for `await`).
+#[derive(Clone, Copy)]
+pub struct Reaction {
+    pub handler: Value,
+    pub promise: Value,
+    pub resolve: Value,
+    pub reject: Value,
+}
+
+/// The internal state of a promise.
+pub struct PState {
+    /// 0 pending, 1 fulfilled, 2 rejected.
+    pub state: u8,
+    pub result: Value,
+    pub fulfill: Vec<Reaction>,
+    pub reject: Vec<Reaction>,
+    pub handled: bool,
+}
+
+impl PState {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> PState {
+        PState {
+            state: 0,
+            result: Value::Undefined,
+            fulfill: Vec::new(),
+            reject: Vec::new(),
+            handled: false,
+        }
+    }
+}
+pub const COLL_SLOT_BYTES: u64 = 4;
+/// An empty slot in a collection's index.
+pub const COLL_EMPTY: u32 = u32::MAX;
+/// An argument that no longer shares its parameter's variable.
+pub const ARG_UNMAPPED: u32 = u32::MAX;
+
+/// One entry in insertion order. A deleted entry keeps its place (and its `seq`) with an `Empty`
+/// key until the table is next rebuilt.
+pub struct CollEntry {
+    pub key: Value,
+    pub val: Value,
+    pub hash: u32,
+    /// Strictly increasing along `entries`, so an iterator can find its place again after the
+    /// entries were compacted.
+    pub seq: u64,
+}
+
+/// `len` of a typed array or DataView that tracks the length of its resizable buffer.
+pub const LEN_AUTO: u32 = u32::MAX;
+
+/// The bytes of an ArrayBuffer. A detached buffer has no bytes and says so.
+pub struct Buf {
+    pub data: Vec<u8>,
+    pub detached: bool,
+    /// The most bytes a resizable buffer may grow to; `None` for a fixed-length buffer.
+    pub max: Option<u32>,
+}
+
+/// The state of a `Map` or `Set`: entries in insertion order and an open-addressing index over
+/// them (indices into `entries`). Nothing here depends on addresses or on a random seed.
+pub struct Coll {
+    pub map: bool,
+    /// A `WeakMap` or `WeakSet`: the collector drops an entry once its key is unreachable.
+    pub weak: bool,
+    pub entries: Vec<CollEntry>,
+    pub table: Vec<u32>,
+    pub live: u32,
+    pub next_seq: u64,
+    /// Bumped whenever entries move to other positions (compaction, `clear`).
+    pub epoch: u32,
+}
+
+impl Coll {
+    pub fn new(map: bool) -> Coll {
+        Coll::with(map, false)
+    }
+
+    pub fn with(map: bool, weak: bool) -> Coll {
+        Coll {
+            map,
+            weak,
+            entries: Vec::new(),
+            table: Vec::new(),
+            live: 0,
+            next_seq: 0,
+            epoch: 0,
+        }
+    }
+}
+
+/// Where a generator is in its life.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GenPhase {
+    /// Created; the body has not run.
+    Start,
+    /// Stopped at a `yield`.
+    Suspended,
+    /// Its body is running (a re-entrant `next` is a TypeError).
+    Running,
+    Done,
+}
+
+/// A suspended generator: the frame, as plain data, and the slice of the operand stack it
+/// owned (callee, `this`, locals and temporaries). The code is an index into the code table,
+/// so a snapshot of the heap holds all of it.
+pub struct GenState {
+    pub phase: GenPhase,
+    pub code: u32,
+    pub pc: u32,
+    pub env: Option<Handle<Obj>>,
+    pub this: Value,
+    pub callee: Value,
+    /// Open `try` handlers: handler pc, stack height relative to the saved slice, scope.
+    pub handlers: Vec<(u32, u32, Option<Handle<Obj>>)>,
+    pub stack: Vec<Value>,
+}
+
+impl GenState {
+    /// The state of a generator whose body is running: its frame is on the interpreter's stacks.
+    pub fn running() -> GenState {
+        GenState {
+            phase: GenPhase::Running,
+            code: 0,
+            pc: 0,
+            env: None,
+            this: Value::Undefined,
+            callee: Value::Undefined,
+            handlers: Vec::new(),
+            stack: Vec::new(),
+        }
+    }
+}
+
+/// Bytes of a generator's fixed part in the cost model.
+pub const GEN_BYTES: u64 = 96;
+/// Bytes of one saved `try` handler.
+pub const HANDLER_BYTES: u64 = 16;
 
 pub struct Obj {
     pub shape: Handle<Shape>,
@@ -120,11 +308,22 @@ impl Class {
     }
 
     /// Heap bytes of the payload, in the cost model.
+    pub fn extra_size_of_gen(g: &GenState) -> u64 {
+        GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
+    }
+
     pub fn extra_size(&self) -> u64 {
         match self {
             Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
+            Class::Generator(g) => {
+                GEN_BYTES + SLOT_BYTES * g.stack.len() as u64 + HANDLER_BYTES * g.handlers.len() as u64
+            }
+            Class::Arguments { map, .. } => 4 * map.len() as u64,
+            Class::ArrayBuffer(b) => b.data.len() as u64,
+            Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
+            Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }
     }

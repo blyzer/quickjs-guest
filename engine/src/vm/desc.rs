@@ -5,6 +5,7 @@
 //! given anything else, and a read-only `length`, end the run as unsupported
 //! instead of being guessed.
 
+use super::buffer::TaKey;
 use super::props::OwnProp;
 use super::{Key, Vm, R};
 use crate::arena::Handle;
@@ -144,6 +145,33 @@ impl Vm {
 
     /// `[[DefineOwnProperty]]`: false when the rules refuse the change.
     pub fn define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
+        if matches!(self.heap.class(h), Class::Arguments { .. }) {
+            return self.arguments_define(h, key, d);
+        }
+        if matches!(self.heap.class(h), Class::Typed { .. }) {
+            match self.ta_key(h, key) {
+                TaKey::Ordinary => {}
+                TaKey::Invalid => return Ok(false),
+                TaKey::Index(i) => {
+                    if d.configurable == Some(false)
+                        || d.enumerable == Some(false)
+                        || d.is_accessor()
+                        || d.writable == Some(false)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(v) = d.value {
+                        self.ta_set_element(h, Some(i), v)?;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        self.define_own_property_core(h, key, d)
+    }
+
+    /// The ordinary `ValidateAndApplyPropertyDescriptor`, with the exotic arrays and strings.
+    pub(super) fn define_own_property_core(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         let is_array = matches!(self.heap.class(h), Class::Array { .. });
         if is_array && key == Key::Atom(self.atoms.length) {
             return self.array_define_length(h, d);

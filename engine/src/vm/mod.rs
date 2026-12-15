@@ -5,23 +5,32 @@
 //! instructions. Natives that call back into scripts keep their live values on
 //! the stack (arguments) or in `temp_roots`.
 
+mod arguments;
 mod array;
+mod async_fn;
 mod binops;
+mod buffer;
 pub mod code;
+mod collection;
 pub mod compile;
+mod date;
 mod desc;
 mod destruct;
 mod free;
 mod function;
 mod fuse;
+mod generator;
 mod ic;
 mod interp;
 mod iter;
 mod json;
 mod math;
 mod number;
+mod promise;
+mod reflect;
 mod string;
 mod symbol;
+mod typed;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;
@@ -79,6 +88,8 @@ pub(crate) struct NativeEntry {
     pub f: NativeFn,
     /// May be called with `new`.
     pub ctor: bool,
+    /// Reads `new.target.prototype` itself, after it has checked its arguments (`Vm::take_new_target`).
+    pub lazy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +112,12 @@ pub struct Atoms {
     pub next: Atom,
     /// `return`
     pub ret: Atom,
+    /// `throw`
+    pub throw: Atom,
+    pub then: Atom,
+    pub errors: Atom,
+    pub status: Atom,
+    pub reason: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -126,12 +143,32 @@ pub struct Realm {
     pub symbol_proto: Handle<Obj>,
     /// The intrinsic `Function.prototype[@@hasInstance]`, which `instanceof` skips calling.
     pub default_has_instance: Value,
+    /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
+    pub thrower: Value,
+    pub array_values: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
     pub iterator_proto: Handle<Obj>,
     pub array_iter_proto: Handle<Obj>,
+    /// `%GeneratorFunction.prototype.prototype%`, the prototype of generator objects.
+    pub generator_proto: Handle<Obj>,
+    /// `%GeneratorFunction.prototype%`, the prototype of generator functions.
+    pub generator_function_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
+    pub map_proto: Handle<Obj>,
+    pub date_proto: Handle<Obj>,
+    pub array_buffer_proto: Handle<Obj>,
+    pub data_view_proto: Handle<Obj>,
+    /// `%TypedArray%.prototype`, and the prototype and constructor of each element type.
+    pub typed_array_proto: Handle<Obj>,
+    pub typed_protos: [Handle<Obj>; 9],
+    pub typed_ctors: [Value; 9],
+    pub typed_array_ctor: Value,
+    pub array_buffer_ctor: Value,
+    pub set_proto: Handle<Obj>,
+    pub map_iter_proto: Handle<Obj>,
+    pub set_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
@@ -142,6 +179,14 @@ pub struct Realm {
     pub syntax_error_proto: Handle<Obj>,
     pub eval_error_proto: Handle<Obj>,
     pub uri_error_proto: Handle<Obj>,
+    pub aggregate_error_proto: Handle<Obj>,
+    /// `%AsyncFunction.prototype%`, the prototype of async functions.
+    pub async_function_proto: Handle<Obj>,
+    pub promise_proto: Handle<Obj>,
+    /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
+    pub promise_ctor: Value,
+    /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
+    pub promise_fns: [Value; 16],
 }
 
 pub(crate) struct Handler {
@@ -188,14 +233,25 @@ pub struct Vm {
     pub(crate) symbol_registry: Vec<Atom>,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
+    /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
+    pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
     pub(crate) pending_nt: Value,
+    /// The `new.target` of the lazy native constructor just entered; it takes it at once.
+    pub(crate) lazy_nt: Value,
     /// `new.target` of each frame that was called with `new`, innermost last. It is kept off
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
     pub(crate) nt_stack: Vec<Value>,
+    /// The generators whose bodies are running, innermost last.
+    pub(crate) gen_stack: Vec<Handle<Obj>>,
+    /// Promise jobs waiting to run, oldest first (`vm::promise`).
+    pub(crate) jobs: std::collections::VecDeque<promise::Job>,
+    /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
+    /// already an iterator result), not to return.
+    pub(crate) gen_yielded: Option<bool>,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
     /// One inline cache per property site of every loaded function (`ic.rs`).
@@ -249,6 +305,13 @@ pub const MAX_NATIVE_DEPTH: u32 = 120;
 impl Vm {
     /// Run `source` as a script under `limits`.
     pub fn run(source: &str, limits: Limits) -> Report {
+        Vm::run_steps(&[source], limits)
+    }
+
+    /// Run each source in turn on one machine, as a host that evaluates a script and later
+    /// another does: the jobs a script queued run before the next starts. The report is that of
+    /// the last step run (the first that does not succeed ends the run).
+    pub fn run_steps(sources: &[&str], limits: Limits) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -262,7 +325,13 @@ impl Vm {
                 }
             }
         };
-        let outcome = vm.run_source(source);
+        let mut outcome = Outcome::Ok { value: String::new() };
+        for source in sources {
+            outcome = vm.run_source(source);
+            if !matches!(outcome, Outcome::Ok { .. }) {
+                break;
+            }
+        }
         #[cfg(feature = "spike")]
         reg::set_last_dispatches(vm.dispatched);
         #[cfg(feature = "spike_count")]
@@ -301,6 +370,13 @@ impl Vm {
             self.temp_roots.truncate(keep);
             r
         });
+        // The host runs the jobs the script queued once the script is done, as a host does. Its
+        // result is already captured, so a job that throws changes nothing; one that runs out
+        // of fuel or memory ends the run.
+        let result = match (self.run_jobs(), result) {
+            (Err(Ex::Trap(t)), Ok(_)) => Err(Ex::Trap(t)),
+            (_, r) => r,
+        };
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
@@ -361,6 +437,7 @@ impl Vm {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
+        roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
         for f in &self.frames {
             roots.push(f.this);
@@ -377,7 +454,17 @@ impl Vm {
             r.array_proto,
             r.iterator_proto,
             r.array_iter_proto,
+            r.generator_proto,
+            r.generator_function_proto,
             r.string_iter_proto,
+            r.map_proto,
+            r.date_proto,
+            r.array_buffer_proto,
+            r.data_view_proto,
+            r.typed_array_proto,
+            r.set_proto,
+            r.map_iter_proto,
+            r.set_iter_proto,
             r.string_proto,
             r.number_proto,
             r.boolean_proto,
@@ -388,9 +475,23 @@ impl Vm {
             r.syntax_error_proto,
             r.eval_error_proto,
             r.uri_error_proto,
+            r.aggregate_error_proto,
+            r.async_function_proto,
+            r.promise_proto,
         ] {
             roots.push(Value::Object(h));
         }
+        roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
+        roots.extend(self.realm.typed_ctors);
+        roots.push(self.realm.typed_array_ctor);
+        roots.push(self.realm.array_buffer_ctor);
+        roots.push(self.realm.promise_ctor);
+        roots.extend(self.realm.promise_fns);
+        for j in &self.jobs {
+            roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
+        }
+        roots.push(self.realm.thrower);
+        roots.push(self.realm.array_values);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 

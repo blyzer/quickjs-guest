@@ -47,6 +47,10 @@ pub fn lower(code: &Code) -> Result<RegCode, Unsupported> {
     if code.class_kind == 2 {
         return Err(Unsupported("a derived class constructor"));
     }
+    // A generator saves and restores its stack slice; the stack machine owns that.
+    if code.is_generator || code.is_async {
+        return Err(Unsupported("a generator"));
+    }
     let n = code.ops.len();
     let nl = code.nlocals;
     let (depth_at, is_target, maxd) = analyze(code)?;

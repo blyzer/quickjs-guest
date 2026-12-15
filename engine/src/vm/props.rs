@@ -1,6 +1,7 @@
 //! Objects: property lookup along the prototype chain with accessors, array and
 //! string exotics, key conversion, and the errors the engine itself throws.
 
+use super::buffer::TaKey;
 use super::desc::Desc;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
@@ -135,6 +136,14 @@ impl Vm {
                 }
                 _ => {}
             },
+            Class::Typed { .. } => match self.ta_key(h, key) {
+                TaKey::Index(i) => {
+                    let v = self.ta_element(h, i);
+                    return Ok(Some(OwnProp::data(v, PropFlags::DEFAULT)));
+                }
+                TaKey::Invalid => return Ok(None),
+                TaKey::Ordinary => {}
+            },
             Class::Primitive(Value::String(s)) => {
                 let s = *s;
                 match key {
@@ -166,6 +175,11 @@ impl Vm {
             return Ok(None);
         };
         if !flags.accessor() {
+            // A mapped argument reads its parameter.
+            let v = match self.heap.class(h) {
+                Class::Arguments { .. } => self.arg_mapped_value(h, key).unwrap_or(v),
+                _ => v,
+            };
             return Ok(Some(OwnProp::data(v, flags)));
         }
         let (getter, setter) = match v {
@@ -207,6 +221,14 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            // A typed array answers every numeric key itself, and never asks its prototypes.
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Index(i) => return Ok(self.ta_element(cur, i)),
+                    TaKey::Invalid => return Ok(Value::Undefined),
+                    TaKey::Ordinary => {}
+                }
+            }
             if let Some(p) = self.own_prop(cur, key)? {
                 if !p.accessor {
                     return Ok(p.value);
@@ -271,7 +293,11 @@ impl Vm {
             }
         }
         let a = self.key_atom(key)?;
-        match self.heap.set(h, a, v)? {
+        let r = self.heap.set(h, a, v)?;
+        if matches!(self.heap.class(h), Class::Arguments { .. }) {
+            self.arg_write(h, key, v);
+        }
+        match r {
             SetResult::Done | SetResult::ReadOnly | SetResult::NotExtensible => Ok(true),
         }
     }
@@ -384,6 +410,19 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Ordinary => {}
+                    // Found on a prototype: an ordinary set, which makes a property on `h`.
+                    TaKey::Index(_) if cur != h => {}
+                    k if cur == h => {
+                        let index = if let TaKey::Index(i) = k { Some(i) } else { None };
+                        self.ta_set_element(h, index, v)?;
+                        return Ok(true);
+                    }
+                    _ => return Ok(true),
+                }
+            }
             match self.own_prop(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {
@@ -492,6 +531,13 @@ impl Vm {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
+            if let Class::Typed { .. } = self.heap.class(cur) {
+                match self.ta_key(cur, key) {
+                    TaKey::Index(_) => return Ok(true),
+                    TaKey::Invalid => return Ok(false),
+                    TaKey::Ordinary => {}
+                }
+            }
             if self.own_prop(cur, key)?.is_some() {
                 return Ok(true);
             }
@@ -503,6 +549,13 @@ impl Vm {
     }
 
     pub fn delete_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        if let Class::Typed { .. } = self.heap.class(h) {
+            match self.ta_key(h, key) {
+                TaKey::Index(_) => return Ok(false),
+                TaKey::Invalid => return Ok(true),
+                TaKey::Ordinary => {}
+            }
+        }
         match (self.heap.class(h), key) {
             (Class::Array { elems, sparse, .. }, Key::Index(i)) => {
                 if (i as usize) < elems.len() {
@@ -524,7 +577,11 @@ impl Vm {
             _ => {}
         }
         let a = self.key_atom(key)?;
-        Ok(self.heap.delete(h, a)?)
+        let done = self.heap.delete(h, a)?;
+        if done && matches!(self.heap.class(h), Class::Arguments { .. }) {
+            self.arg_unmap(h, key);
+        }
+        Ok(done)
     }
 
     /// Own keys in spec order (indices ascending, then names in creation order),
@@ -542,6 +599,11 @@ impl Vm {
             Class::Primitive(Value::String(s)) => {
                 for i in 0..self.heap.str_len(*s) {
                     out.push((Key::Index(i), true));
+                }
+            }
+            Class::Typed { .. } => {
+                for i in 0..self.ta_of(h).map_or(0, |t| t.len) {
+                    out.push((Key::Index(i as u32), true));
                 }
             }
             _ => {}
@@ -581,9 +643,16 @@ impl Vm {
     /// A closure over `env` for the code at `idx` (a code-table index).
     pub(super) fn make_closure(&mut self, idx: u32, env: Option<Handle<Obj>>) -> R<Value> {
         let code = self.codes[idx as usize].clone();
+        let fproto = if code.is_generator {
+            self.realm.generator_function_proto
+        } else if code.is_async {
+            self.realm.async_function_proto
+        } else {
+            self.realm.function_proto
+        };
         let f = self
             .heap
-            .new_object_of(Some(self.realm.function_proto), Class::Function { code: idx, env })?;
+            .new_object_of(Some(fproto), Class::Function { code: idx, env })?;
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
         self.heap
             .define(f, self.atoms.length, Value::Number(code.length as f64), configurable)?;
@@ -594,7 +663,17 @@ impl Vm {
         let name = self.heap.new_str(name)?;
         self.heap
             .define(f, self.atoms.name, Value::String(name), configurable)?;
-        if !code.is_method && code.class_kind == 0 {
+        if code.is_generator {
+            // Each generator function has its own prototype for its generator objects. It has
+            // no `constructor`.
+            let proto = self.heap.new_object(Some(self.realm.generator_proto))?;
+            self.heap.define(
+                f,
+                self.atoms.prototype,
+                Value::Object(proto),
+                PropFlags(PropFlags::WRITABLE),
+            )?;
+        } else if !code.is_method && code.class_kind == 0 {
             let proto = self.heap.new_object(Some(self.realm.object_proto))?;
             let hidden = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
             self.heap

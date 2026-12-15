@@ -33,6 +33,11 @@ impl Vm {
             done: heap.intern_permanent("done")?,
             next: heap.intern_permanent("next")?,
             ret: heap.intern_permanent("return")?,
+            throw: heap.intern_permanent("throw")?,
+            then: heap.intern_permanent("then")?,
+            errors: heap.intern_permanent("errors")?,
+            status: heap.intern_permanent("status")?,
+            reason: heap.intern_permanent("reason")?,
         };
         let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
             let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
@@ -61,6 +66,20 @@ impl Vm {
         let iterator_proto = proto(&mut heap, object_proto)?;
         let array_iter_proto = proto(&mut heap, iterator_proto)?;
         let string_iter_proto = proto(&mut heap, iterator_proto)?;
+        let generator_proto = proto(&mut heap, iterator_proto)?;
+        let generator_function_proto = proto(&mut heap, function_proto)?;
+        let map_proto = proto(&mut heap, object_proto)?;
+        let date_proto = proto(&mut heap, object_proto)?;
+        let array_buffer_proto = proto(&mut heap, object_proto)?;
+        let data_view_proto = proto(&mut heap, object_proto)?;
+        let typed_array_proto = proto(&mut heap, object_proto)?;
+        let mut typed_protos = [typed_array_proto; 9];
+        for p in typed_protos.iter_mut() {
+            *p = proto(&mut heap, typed_array_proto)?;
+        }
+        let set_proto = proto(&mut heap, object_proto)?;
+        let map_iter_proto = proto(&mut heap, iterator_proto)?;
+        let set_iter_proto = proto(&mut heap, iterator_proto)?;
         let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
@@ -71,6 +90,9 @@ impl Vm {
         let syntax_error_proto = proto(&mut heap, error_proto)?;
         let eval_error_proto = proto(&mut heap, error_proto)?;
         let uri_error_proto = proto(&mut heap, error_proto)?;
+        let aggregate_error_proto = proto(&mut heap, error_proto)?;
+        let async_function_proto = proto(&mut heap, function_proto)?;
+        let promise_proto = proto(&mut heap, object_proto)?;
         let global = heap.new_object(Some(object_proto))?;
         let global_lex = heap.new_object(None)?;
         let mut vm = Vm {
@@ -79,6 +101,7 @@ impl Vm {
             stack: Vec::new(),
             frames: Vec::new(),
             natives: vec![NativeEntry {
+                lazy: false,
                 f: native_noop,
                 ctor: false,
             }],
@@ -88,12 +111,28 @@ impl Vm {
                 sym,
                 symbol_proto,
                 default_has_instance: Value::Undefined,
+                thrower: Value::Undefined,
+                array_values: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
                 iterator_proto,
                 array_iter_proto,
+                generator_proto,
+                generator_function_proto,
                 string_iter_proto,
+                map_proto,
+                date_proto,
+                array_buffer_proto,
+                data_view_proto,
+                typed_array_proto,
+                typed_protos,
+                typed_ctors: [Value::Undefined; 9],
+                typed_array_ctor: Value::Undefined,
+                array_buffer_ctor: Value::Undefined,
+                set_proto,
+                map_iter_proto,
+                set_iter_proto,
                 string_proto,
                 number_proto,
                 boolean_proto,
@@ -104,15 +143,25 @@ impl Vm {
                 syntax_error_proto,
                 eval_error_proto,
                 uri_error_proto,
+                aggregate_error_proto,
+                async_function_proto,
+                promise_proto,
+                promise_ctor: Value::Undefined,
+                promise_fns: [Value::Undefined; 16],
             },
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
             symbol_registry: Vec::new(),
             rng: Vm::default_rng(),
+            now_ms: 0.0,
             native_depth: 0,
             pending_nt: Value::Undefined,
+            lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
+            gen_stack: Vec::new(),
+            jobs: std::collections::VecDeque::new(),
+            gen_yielded: None,
             gcache: Vec::new(),
             ics: Vec::new(),
             #[cfg(feature = "spike")]
@@ -137,7 +186,7 @@ impl Vm {
 
     /// A native function object, defined on `target` under `name` unless `target` is None.
     pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
-        self.natives.push(NativeEntry { f, ctor });
+        self.natives.push(NativeEntry { f, ctor, lazy: false });
         let idx = (self.natives.len() - 1) as u32;
         let o = self
             .heap
@@ -208,9 +257,17 @@ impl Vm {
         self.install_symbol()?;
         self.install_string()?;
         self.install_iterators()?;
+        self.install_generators()?;
         self.install_number()?;
         self.install_math()?;
         self.install_json()?;
+        self.install_collections()?;
+        self.install_reflect()?;
+        self.install_date()?;
+        self.install_promises()?;
+        self.install_async()?;
+        self.install_buffers()?;
+        self.install_typed_arrays()?;
 
         // Function.prototype
         let fp = self.realm.function_proto;
@@ -252,6 +309,11 @@ impl Vm {
                 .define(proto, self.atoms.message, Value::String(empty), HIDDEN)?;
         }
         self.method(ep, "toString", 0, error_to_string)?;
+        // `AggregateError` is made with the promises, before `Error` exists; link it now.
+        let agg = self.heap.intern_permanent("AggregateError")?;
+        if let Value::Object(c) = self.get_obj(g, Key::Atom(agg), Value::Undefined)? {
+            self.heap.set_proto(c, Some(error));
+        }
         Ok(())
     }
 }
@@ -294,6 +356,10 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Array { .. } => "Array",
             Class::Function { .. } | Class::Native(_) | Class::Bound { .. } => "Function",
             Class::Error => "Error",
+            Class::Arguments { .. } => "Arguments",
+            Class::Date(_) => "Date",
+            Class::ArrayBuffer(_) => "ArrayBuffer",
+            Class::DataView { .. } => "DataView",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",
