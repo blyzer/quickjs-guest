@@ -1,6 +1,7 @@
 name: engine
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["engine/**", ".github/workflows/engine.yml"]
@@ -83,3 +84,87 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Determinism, native against wasm64
         run: node tools/determinism.mjs --wasm64
+
+  # The engine on arm64: the same checks as above, and the committed fuel and peak-memory baselines
+  # (written on x86-64) must still match, which is the cross-architecture determinism claim.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown
+          rustup default stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Tests
+        run: cargo test --release
+      - name: Determinism, native arm64 against wasm32
+        run: |
+          cargo build --release
+          (cd probe && cargo build --release --target wasm32-unknown-unknown)
+          node tools/determinism.mjs
+      - name: Fuel and peak memory against the x86-64 baselines
+        run: node tools/baseline-check.mjs
+
+  # Instructions retired, engine against QuickJS, under valgrind. A hosted runner is a shared VM, so
+  # wall time is noisy, but instruction counts are exact: this is the speed regression gate that
+  # CI can run. It is not the speed bar (see docs/vs-quickjs.md): that needs a quiet machine.
+  # Each architecture compares with its own committed baseline (bench/ir-baseline.json for x86-64);
+  # the arm64 job uploads its numbers so a baseline can be committed deliberately.
+  instructions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain and valgrind
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          sudo apt-get update && sudo apt-get install -y valgrind gcc
+      - run: cargo build --release --example runfile
+      - name: Instructions retired
+        run: |
+          ARCH=$(uname -m)
+          BASE=bench/ir-baseline.json
+          node tools/irbench.mjs --out "ir-$ARCH.json" --check "$BASE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ir-${{ matrix.os }}
+          path: engine/ir-*.json
+
+  # Wall-clock speed on a quiet machine. Runs only when dispatched by hand, on a self-hosted runner
+  # labelled `bench` (a machine with nothing else running, turbo and power saving off). It builds
+  # the QuickJS module, then runs the set six times and prints the spread, as docs/vs-quickjs.md does.
+  bench:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, bench]
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/build-wasm.sh
+        working-directory: .
+      - run: |
+          cargo build --release
+          (cd probe && cargo build --release --target wasm32-unknown-unknown)
+      - name: Realistic workloads, six independent runs
+        run: |
+          for i in 1 2 3 4 5 6; do node bench/bench.mjs --reps 5 --programs workloads --out ".run-$i.json"; done
+      - run: node bench/memory.mjs
+      - run: node bench/startup.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-runs
+          path: engine/.run-*.json

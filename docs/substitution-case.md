@@ -63,7 +63,9 @@ Each is a command in `docs/vs-quickjs.md` and a number, so the decision does not
 3. Total linear memory on that set at or below 1.5x QuickJS (today 2.11x).
 4. Determinism, exact fuel and `forbid(unsafe_code)` checks stay green (they are).
 5. A snapshot round trip works on a booted realm, if the owner counts snapshots as a reason to switch.
-6. All of the above on a second, quieter machine.
+6. The wall-time bar measured on a quiet machine (the `bench` job, on a self-hosted runner), and the
+   arm64 and wasm64 determinism jobs green in CI. Instruction counts per architecture are tracked in CI
+   as a regression gate, but they do not replace item 2.
 
 ## Decision for the owner
 

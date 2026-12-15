@@ -128,6 +128,30 @@ cost per dispatch, not the number of dispatches, is the larger target: about 50 
 inline caches either. So parity does not need new machinery, it needs the five-layer path (class match,
 atom, `get_own`, shape probe, `get_value`) flattened. A shape-keyed inline cache would go beyond parity.
 
+## What CI can and cannot cover
+
+Hosted runners are shared VMs, so wall time on them is noise: on this VM QuickJS's own time varied by up
+to 12% between runs. Three things do not depend on a quiet machine, and `.github/workflows/engine.yml`
+runs them:
+
+| Job | Runs on | Checks | Why it is exact |
+|---|---|---|---|
+| `arm64` | `ubuntu-24.04-arm` | tests, native arm64 against wasm32 on 361 programs, and fuel and peak memory of all 21 benchmark programs against baselines written on x86-64 (`tools/baseline-check.mjs`) | fuel and accounted memory are properties of the program and the engine |
+| `wasm64` | `ubuntu-latest`, Chromium | native against wasm64 | same |
+| `instructions` | x86-64 and arm64 | instructions retired by the engine and by QuickJS under valgrind for all 14 workloads, engine compared with a committed baseline per architecture (`tools/irbench.mjs`) | a deterministic program retires the same instructions every run, to within a few instructions in hundreds of millions (two runs differed by at most 15), so the gate allows 1% |
+
+Instruction counts are a regression gate and a profile, not the speed bar. The geometric mean is 2.16x in
+instructions against 2.10x in wasm time, but individual programs differ (`matmul` 3.5x in instructions and
+2.2x in time, `array-pipeline` 1.6x and 1.8x), because the wasm JIT and the host CPU change what an
+instruction costs. The bar needs wall time on a quiet machine. The workflow has a `bench` job for that: it
+runs only when dispatched by hand and needs a self-hosted runner labelled `bench`, a machine with nothing
+else running and turbo and power saving off. Until one exists, the wall-time numbers here are from one
+shared VM.
+
+The instruction baseline for x86-64 is `bench/ir-baseline.json`. The arm64 job prints "not compared" for
+instructions, because counts differ by architecture; its artifact is the file to commit as the arm64
+baseline once someone has looked at it.
+
 ## Startup and size (`node bench/startup.mjs`)
 
 | | QuickJS module | engine | ratio |
@@ -203,6 +227,8 @@ node engine/bench/startup.mjs
 node engine/tools/t262-qjs.mjs <test262-root> --save /tmp/qjs.tsv
 node engine/tools/t262-compare.mjs /tmp/engine.tsv /tmp/qjs.tsv
 node engine/bench/memory.mjs
+node engine/tools/baseline-check.mjs                    # fuel and peak memory against the baselines
+node engine/tools/irbench.mjs --check engine/bench/ir-baseline.json   # instructions, needs valgrind
 node engine/tools/determinism.mjs                       # native vs wasm32, also run by check.sh
 
 # profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source

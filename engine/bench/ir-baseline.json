@@ -1,0 +1,104 @@
+{
+  "arch": "x64",
+  "geometricMean": 2.162,
+  "programs": [
+    {
+      "name": "array-pipeline",
+      "engineIr": 427813259,
+      "quickjsIr": 271944699,
+      "ratio": 1.573,
+      "resultsAgree": true
+    },
+    {
+      "name": "binary-trees",
+      "engineIr": 1557184270,
+      "quickjsIr": 986580021,
+      "ratio": 1.578,
+      "resultsAgree": true
+    },
+    {
+      "name": "closures",
+      "engineIr": 671923869,
+      "quickjsIr": 425760301,
+      "ratio": 1.578,
+      "resultsAgree": true
+    },
+    {
+      "name": "interpreter",
+      "engineIr": 1561223694,
+      "quickjsIr": 700890895,
+      "ratio": 2.227,
+      "resultsAgree": true
+    },
+    {
+      "name": "matmul",
+      "engineIr": 497246676,
+      "quickjsIr": 141761516,
+      "ratio": 3.508,
+      "resultsAgree": true
+    },
+    {
+      "name": "nbody",
+      "engineIr": 3857012869,
+      "quickjsIr": 1146152715,
+      "ratio": 3.365,
+      "resultsAgree": true
+    },
+    {
+      "name": "objects-oop",
+      "engineIr": 989066093,
+      "quickjsIr": 520801287,
+      "ratio": 1.899,
+      "resultsAgree": true
+    },
+    {
+      "name": "quicksort",
+      "engineIr": 988079670,
+      "quickjsIr": 436781663,
+      "ratio": 2.262,
+      "resultsAgree": true
+    },
+    {
+      "name": "sieve",
+      "engineIr": 1946392075,
+      "quickjsIr": 619768480,
+      "ratio": 3.141,
+      "resultsAgree": true
+    },
+    {
+      "name": "string-scan",
+      "engineIr": 329282225,
+      "quickjsIr": 178621930,
+      "ratio": 1.843,
+      "resultsAgree": true
+    },
+    {
+      "name": "string-sort",
+      "engineIr": 203679604,
+      "quickjsIr": 89930271,
+      "ratio": 2.265,
+      "resultsAgree": true
+    },
+    {
+      "name": "text-processing",
+      "engineIr": 468366560,
+      "quickjsIr": 205606683,
+      "ratio": 2.278,
+      "resultsAgree": true
+    },
+    {
+      "name": "tokenizer",
+      "engineIr": 658601145,
+      "quickjsIr": 369186866,
+      "ratio": 1.784,
+      "resultsAgree": true
+    },
+    {
+      "name": "word-count",
+      "engineIr": 591791368,
+      "quickjsIr": 285902671,
+      "ratio": 2.07,
+      "resultsAgree": true
+    }
+  ]
+}
