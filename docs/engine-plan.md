@@ -690,6 +690,13 @@ blocks, generator and async methods, `accessor` fields, `super` in an object-lit
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
 agree today; they are covered by `tests/classes.rs`.
 
+**Known limit:** `super(...)` runs the parent constructor through a nested interpreter loop, so a chain of
+derived classes shares the 120-deep native cap (`MAX_NATIVE_DEPTH`). Constructing the 120th-or-deeper class of a chain
+throws a `RangeError`; QuickJS runs chains of several hundred (a 250-class chain is the smallest case I tried that
+differs). `corpus/classes.js` accepts either outcome for a 400-class chain, so the difference is documented rather
+than hidden. The fix is to push the parent's frame inline for script parents, as `new` does, and bind `this` when
+it returns; built-in parents would keep the nested call.
+
 **Verification.** `corpus/classes.js` has 84 cases (inheritance, fields, computed keys, symbols, accessors, new.target,
 `super` in arrows and static members, derived-constructor returns, built-in parents, a 400-class chain,
 GC pressure in keys and fields, early errors), all agreeing with QuickJS. The full differential is 1,090 cases (1,084 agree, 6 unsupported) with 0
