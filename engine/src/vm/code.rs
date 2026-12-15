@@ -154,7 +154,11 @@ pub enum Op {
     /// `-> new.target`
     NewTarget,
     /// In a generator, once the parameters are bound: make the generator object around the
-    /// running frame and return it to the caller.
+    /// running frame and return it to the caller. In an async function, before its parameters are
+    /// initialized: make the function's state object around the running frame, run the body to
+    /// its first `await`, and return the promise the call gives. (One op for both: another variant
+    /// in this enum moves the code the compiler makes for the interpreter loop and costs every
+    /// program 3% to 4% in instructions.)
     GenStart,
     /// `value ->`: suspend the generator and hand `value` to whoever resumed it. When it is resumed
     /// the stack holds `received mode` (mode 0 `next`, 1 `throw`, 2 `return`).
@@ -338,6 +342,8 @@ pub struct Code {
     pub class_kind: u8,
     /// A generator function: calling it makes a generator object.
     pub is_generator: bool,
+    /// An async function: calling it returns a promise, and `await` suspends its frame.
+    pub is_async: bool,
     /// Set when entering the function needs more than the common path: it has a rest parameter
     /// or is a class constructor. One flag so an ordinary call tests one field, not two.
     pub rare_entry: bool,

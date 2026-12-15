@@ -439,7 +439,7 @@ impl Vm {
     /// on its operand stack, or, for a register frame, written to the register
     /// the callee occupied (`ret_sp`).
     #[inline]
-    fn deliver(&mut self, ret_sp: usize, v: Value) {
+    pub(super) fn deliver(&mut self, ret_sp: usize, v: Value) {
         #[cfg(feature = "spike")]
         if let Some(f) = self.frames.last() {
             if let Some(rc) = &f.reg {
@@ -567,6 +567,7 @@ impl Vm {
 
     // ---- for-in -----------------------------------------------------------------------
 
+    #[inline(never)]
     fn for_in_prep(&mut self, v: Value) -> R<Value> {
         let mut elems: Vec<Value> = vec![Value::Number(0.0), Value::Undefined];
         if !matches!(v, Value::Undefined | Value::Null | Value::Empty) {
@@ -1230,11 +1231,11 @@ impl Vm {
                     // ---- generators (`generator.rs`)
                     Op::GenStart => {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        let (g, ret_sp) = tri!(self.gen_create());
-                        if self.frames.len() < entry {
+                        // Out of line: this loop is one function, and code added to an arm
+                        // moves its register allocation.
+                        if let Some(g) = tri!(self.gen_start(entry)) {
                             return Ok(g);
                         }
-                        self.deliver(ret_sp, g);
                         continue 'frames;
                     }
                     Op::Yield => {
@@ -1802,6 +1803,7 @@ impl Vm {
     }
 
     /// `[heritage] -> ctor proto`: the constructor and prototype object of a class.
+    #[inline(never)]
     fn class_def(&mut self, ci: u32, has_heritage: bool) -> R<()> {
         let (parent_proto, ctor_parent) = if has_heritage {
             let h = *self.stack.last().expect("a value");

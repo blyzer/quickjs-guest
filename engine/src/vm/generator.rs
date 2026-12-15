@@ -55,6 +55,31 @@ impl Vm {
     /// `GenStart`: turn the running frame into a generator object. The frame is popped and its
     /// slice of the stack dropped, so the caller sees a call that returned the generator. On
     /// failure nothing has changed.
+    /// The `GenStart` op. A generator function gets its generator object; an async function runs
+    /// its body to the first `await` and gets its promise. `Some` means the run is finished and
+    /// returns the value; `None` means it was delivered to the calling frame.
+    #[inline(never)]
+    pub(super) fn gen_start(&mut self, entry: usize) -> R<Option<Value>> {
+        let f = self.frames.last().expect("a frame is running");
+        let is_async = match f.callee {
+            Value::Object(fo) => match self.heap.class(fo) {
+                Class::Function { code, .. } => self.codes[*code as usize].is_async,
+                _ => false,
+            },
+            _ => false,
+        };
+        let (v, ret_sp) = if is_async {
+            self.async_create()?
+        } else {
+            self.gen_create()?
+        };
+        if self.frames.len() < entry {
+            return Ok(Some(v));
+        }
+        self.deliver(ret_sp, v);
+        Ok(None)
+    }
+
     pub(super) fn gen_create(&mut self) -> R<(Value, usize)> {
         let f = self.frames.last().expect("a frame is running");
         let ret_sp = f.ret_sp;
@@ -164,6 +189,22 @@ impl Vm {
             }
             _ => {}
         }
+        match self.gen_run(g, mode, v)? {
+            (val, Some(raw)) => {
+                if raw {
+                    Ok(val)
+                } else {
+                    self.with_root(val, |vm| vm.iter_result(val, false))
+                }
+            }
+            (val, None) => self.with_root(val, |vm| vm.iter_result(val, true)),
+        }
+    }
+
+    /// Run a suspended or not yet started generator (or async function) body until it yields, an
+    /// `await` suspends it, or it finishes. `Some(raw)` says it yielded; `None` that it returned
+    /// the value. A body that throws, and one that returns, is marked finished.
+    pub(super) fn gen_run(&mut self, g: Handle<Obj>, mode: u8, v: Value) -> R<(Value, Option<bool>)> {
         if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
@@ -210,19 +251,12 @@ impl Vm {
         self.gen_stack.pop();
         let yielded = self.gen_yielded.take();
         match r {
-            Ok(val) => match yielded {
-                Some(raw) => {
-                    if raw {
-                        Ok(val)
-                    } else {
-                        self.with_root(val, |vm| vm.iter_result(val, false))
-                    }
-                }
-                None => {
+            Ok(val) => {
+                if yielded.is_none() {
                     self.gen_finish(g);
-                    self.with_root(val, |vm| vm.iter_result(val, true))
                 }
-            },
+                Ok((val, yielded))
+            }
             Err(e) => {
                 self.truncate_frames(frames_before);
                 self.stack.truncate(f_idx);

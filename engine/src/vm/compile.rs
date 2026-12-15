@@ -927,6 +927,7 @@ impl Compiler<'_> {
             is_method: false,
             class_kind: f.role.class_kind,
             is_generator: false,
+            is_async: false,
             rare_entry: f.role.class_kind != 0,
             base: 0,
             source: 0,
@@ -1156,6 +1157,11 @@ impl Compiler<'_> {
             self.emit(Op::Call(0));
             self.emit(Op::Pop);
         }
+        // An async function's parameters are initialized inside its promise: an error there
+        // rejects it instead of throwing at the call.
+        if func.is_async {
+            self.emit(Op::GenStart);
+        }
         // The arguments object comes before the parameters are initialized: a default may read it.
         let mut args_map: Vec<u32> = Vec::new();
         if let Some(slot) = args_slot {
@@ -1255,6 +1261,11 @@ impl Compiler<'_> {
             // Not a constructor either; its `prototype` is made by `make_closure`.
             code.is_method = true;
             code.is_generator = true;
+        }
+        if func.is_async {
+            // An async function is not a constructor and has no `prototype`.
+            code.is_method = true;
+            code.is_async = true;
         }
         self.codes[idx as usize] = Some(code);
         let _ = scope_names;
@@ -2292,6 +2303,18 @@ impl Compiler<'_> {
                 self.emit(Op::Throw);
                 self.bind(ret);
                 self.jump_out(None, 0, true)?;
+                self.bind(next);
+            }
+            Expr::Await(e) => {
+                self.expr(e)?;
+                // The same suspension a `yield` makes; the driver of an async function treats it as
+                // an `await`. Resumed with `received mode`: a fulfillment continues with the value
+                // and a rejection throws it.
+                self.emit(Op::Yield);
+                let next = self.label();
+                self.emit(Op::ResumeNext(next));
+                self.emit(Op::ResumeThrow(next));
+                self.emit(Op::Throw);
                 self.bind(next);
             }
             Expr::Yield(arg, true) => {

@@ -34,6 +34,8 @@ impl Vm {
             next: heap.intern_permanent("next")?,
             ret: heap.intern_permanent("return")?,
             throw: heap.intern_permanent("throw")?,
+            then: heap.intern_permanent("then")?,
+            resolve: heap.intern_permanent("resolve")?,
         };
         let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
             let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
@@ -69,6 +71,8 @@ impl Vm {
         let set_proto = proto(&mut heap, object_proto)?;
         let map_iter_proto = proto(&mut heap, iterator_proto)?;
         let set_iter_proto = proto(&mut heap, iterator_proto)?;
+        let promise_proto = proto(&mut heap, object_proto)?;
+        let async_function_proto = proto(&mut heap, function_proto)?;
         let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
@@ -79,6 +83,7 @@ impl Vm {
         let syntax_error_proto = proto(&mut heap, error_proto)?;
         let eval_error_proto = proto(&mut heap, error_proto)?;
         let uri_error_proto = proto(&mut heap, error_proto)?;
+        let aggregate_error_proto = proto(&mut heap, error_proto)?;
         let global = heap.new_object(Some(object_proto))?;
         let global_lex = heap.new_object(None)?;
         let mut vm = Vm {
@@ -111,6 +116,11 @@ impl Vm {
                 set_proto,
                 map_iter_proto,
                 set_iter_proto,
+                promise_proto,
+                async_function_proto,
+                aggregate_error_proto,
+                promise_ctor: Value::Undefined,
+                promise_fns: Vec::new(),
                 string_proto,
                 number_proto,
                 boolean_proto,
@@ -131,6 +141,7 @@ impl Vm {
             native_depth: 0,
             pending_nt: Value::Undefined,
             nt_stack: Vec::new(),
+            jobs: std::collections::VecDeque::new(),
             gen_stack: Vec::new(),
             gen_yielded: None,
             gcache: Vec::new(),
@@ -276,6 +287,8 @@ impl Vm {
                 .define(proto, self.atoms.message, Value::String(empty), HIDDEN)?;
         }
         self.method(ep, "toString", 0, error_to_string)?;
+        // After the error constructors, which `AggregateError` inherits from.
+        self.install_promise()?;
         Ok(())
     }
 }

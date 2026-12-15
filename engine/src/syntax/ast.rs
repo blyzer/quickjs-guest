@@ -206,6 +206,9 @@ pub struct Function {
     pub arrow: bool,
     /// A generator (`function*`, `*m() {}`): calling it makes a generator object.
     pub generator: bool,
+    /// An async function (`async function`, `async () => ...`, `async m() {}`): calling it returns
+    /// a promise, and `await` is an operator in its body.
+    pub is_async: bool,
     /// Source offsets of the whole function text, for `Function.prototype.toString`.
     pub start: u32,
     pub end: u32,
@@ -330,6 +333,8 @@ pub enum Expr {
     Seq(Vec<Expr>),
     /// `yield`, `yield e`, and (with the flag) `yield* e`, in a generator.
     Yield(Option<Box<Expr>>, bool),
+    /// `await e`, in an async function.
+    Await(Box<Expr>),
     /// `[a, b] = value` and `({a} = value)`: its value is the right side.
     AssignPattern(Box<Pattern>, Box<Expr>),
     Class(Rc<Class>),

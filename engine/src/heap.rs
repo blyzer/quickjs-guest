@@ -13,8 +13,8 @@ use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
-    Class, GenPhase, GenState, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD,
-    SLOT_BYTES, STR_BASE,
+    Class, GenPhase, GenState, Obj, Str, StrRepr, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN,
+    OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -395,6 +395,43 @@ impl Heap {
             self.budget.release(old - new);
         }
         Ok(())
+    }
+
+    /// The state of a promise: its state number, result and whether it is handled.
+    pub fn promise_info(&self, h: Handle<Obj>) -> Option<(u8, Value, bool)> {
+        match &self.obj(h).class {
+            Class::Promise(p) => Some((p.state, p.result, p.handled)),
+            _ => None,
+        }
+    }
+
+    pub fn promise_mark_handled(&mut self, h: Handle<Obj>) {
+        if let Class::Promise(p) = &mut self.obj_mut(h).class {
+            p.handled = true;
+        }
+    }
+
+    /// Add a reaction to a pending promise, charging for it.
+    pub fn promise_add_reaction(&mut self, h: Handle<Obj>, r: crate::value::Reaction) -> Result<(), Trap> {
+        self.alloc_charge(crate::value::REACTION_BYTES)?;
+        let Class::Promise(p) = &mut self.obj_mut(h).class else {
+            panic!("a promise")
+        };
+        p.reactions.push(r);
+        Ok(())
+    }
+
+    /// Settle a pending promise and hand back the reactions that were waiting, which no longer
+    /// cost anything.
+    pub fn promise_settle(&mut self, h: Handle<Obj>, state: u8, result: Value) -> Vec<crate::value::Reaction> {
+        let Class::Promise(p) = &mut self.obj_mut(h).class else {
+            panic!("a promise")
+        };
+        p.state = state;
+        p.result = result;
+        let rs = std::mem::take(&mut p.reactions);
+        self.budget.release(crate::value::REACTION_BYTES * rs.len() as u64);
+        rs
     }
 
     pub fn gen_phase(&self, h: Handle<Obj>) -> Option<GenPhase> {
@@ -931,6 +968,16 @@ impl Heap {
                                         g.stack.iter().for_each(|v| push(&mut work, v));
                                         g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
                                     }
+                                    Class::Promise(p) => {
+                                        push(&mut work, &p.result);
+                                        for r in &p.reactions {
+                                            push(&mut work, &r.on_fulfilled);
+                                            push(&mut work, &r.on_rejected);
+                                            push(&mut work, &r.promise);
+                                            push(&mut work, &r.resolve);
+                                            push(&mut work, &r.reject);
+                                        }
+                                    }
                                     Class::Collection(c) => {
                                         if c.weak {
                                             weak_colls.push(h);
@@ -1061,6 +1108,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn clear_dead_weak_entries(&mut self, weak_colls: &[Handle<Obj>]) {
+        let mut freed = 0u64;
         for &wc in weak_colls {
             let dead: Vec<usize> = match self.objs.get(wc) {
                 Some(Obj {
@@ -1085,8 +1133,33 @@ impl Heap {
                     c.entries[i].val = Value::Empty;
                     c.live -= 1;
                 }
+                // The entries stay in place as tombstones until the index next fills, and they
+                // count against the memory limit and (through the live size) set when the next
+                // collection runs. A weak collection that loses most of its keys in one
+                // collection is compacted at once, so its footprint follows what is alive.
+                if c.entries.len() >= 16 && (c.live as usize) * 2 <= c.entries.len() {
+                    let before = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
+                    c.entries.retain(|e| !e.key.is_empty());
+                    c.entries.shrink_to_fit();
+                    c.epoch = c.epoch.wrapping_add(1);
+                    let tlen = (4 * (c.live as usize + 1)).max(8).next_power_of_two();
+                    c.table.clear();
+                    c.table.resize(tlen, COLL_EMPTY);
+                    c.table.shrink_to_fit();
+                    let mask = tlen - 1;
+                    for (i, e) in c.entries.iter().enumerate() {
+                        let mut at = e.hash as usize & mask;
+                        while c.table[at] != COLL_EMPTY {
+                            at = (at + 1) & mask;
+                        }
+                        c.table[at] = i as u32;
+                    }
+                    let after = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
+                    freed += before.saturating_sub(after);
+                }
             }
         }
+        self.budget.release(freed);
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

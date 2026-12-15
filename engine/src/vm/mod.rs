@@ -31,6 +31,7 @@ mod symbol;
 pub use interp::reg;
 mod object;
 mod ops;
+mod promise;
 mod props;
 mod realm;
 mod render;
@@ -108,6 +109,8 @@ pub struct Atoms {
     pub ret: Atom,
     /// `throw`
     pub throw: Atom,
+    pub then: Atom,
+    pub resolve: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -151,6 +154,14 @@ pub struct Realm {
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
     pub set_iter_proto: Handle<Obj>,
+    pub promise_proto: Handle<Obj>,
+    /// `%AsyncFunction.prototype%`, the prototype of async functions.
+    pub async_function_proto: Handle<Obj>,
+    pub aggregate_error_proto: Handle<Obj>,
+    /// `%Promise%`, once installed.
+    pub promise_ctor: Value,
+    /// The natives the promise machinery builds its closures from (`vm::promise::F_*`).
+    pub promise_fns: Vec<Value>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
@@ -217,6 +228,8 @@ pub struct Vm {
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
     pub(crate) nt_stack: Vec<Value>,
+    /// Promise jobs waiting to run, oldest first (`vm::promise`).
+    pub(crate) jobs: std::collections::VecDeque<promise::Job>,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
     /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
@@ -320,10 +333,13 @@ impl Vm {
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
         drop(program);
+        // A script that ends in a plain value is rendered at once, and the jobs it queued run
+        // afterwards. One that ends in a promise is awaited: the queue drains and the outcome is
+        // the promise's.
         let result = self.exec_module(module, source).and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
-            let r = self.render(v);
+            let r = self.finish_script(v);
             self.temp_roots.truncate(keep);
             r
         });
@@ -382,13 +398,20 @@ impl Vm {
         self.run_code(code)
     }
 
-    /// Everything the collector must keep.
+    /// Everything the collector must keep. Out of line: the interpreter loop is one big function,
+    /// and this one, inlined there, grows with every stage that adds a root.
+    #[inline(never)]
     pub(crate) fn collect(&mut self) {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
         roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
+        for j in &self.jobs {
+            roots.extend_from_slice(&j.values());
+        }
+        roots.extend_from_slice(&self.realm.promise_fns);
+        roots.push(self.realm.promise_ctor);
         for f in &self.frames {
             roots.push(f.this);
             roots.push(f.callee);
@@ -412,6 +435,9 @@ impl Vm {
             r.set_proto,
             r.map_iter_proto,
             r.set_iter_proto,
+            r.promise_proto,
+            r.async_function_proto,
+            r.aggregate_error_proto,
             r.string_proto,
             r.number_proto,
             r.boolean_proto,
@@ -450,6 +476,24 @@ impl Vm {
             }
         };
         Outcome::Error { name, message }
+    }
+
+    /// The outcome of a script that produced `v`, and the jobs it left queued.
+    fn finish_script(&mut self, v: Value) -> R<String> {
+        let Some(p) = self.as_promise(v) else {
+            let r = self.render(v);
+            self.run_jobs()?;
+            return r;
+        };
+        self.run_jobs()?;
+        match self.heap.promise_info(p) {
+            Some((crate::value::PROMISE_FULFILLED, x, _)) => {
+                self.temp_roots.push(x);
+                self.render(x)
+            }
+            Some((crate::value::PROMISE_REJECTED, x, _)) => Err(Ex::Throw(x)),
+            _ => Err(Ex::Unsupported("a promise that never settles")),
+        }
     }
 
     fn get_text(&mut self, v: Value, key: Atom) -> R<String> {

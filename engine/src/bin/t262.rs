@@ -254,6 +254,15 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
         source.push('\n');
     }
     source.push_str(src);
+    let is_async = meta.flags.iter().any(|f| f == "async");
+    if is_async {
+        // The script's value is a promise that settles after the jobs the test queued have run
+        // (the machine drains the queue and awaits a script that ends in a promise), holding what
+        // the test printed.
+        source.push_str(
+            "\n;(async function () { for (var i = 0; i < 200; i++) await 0; return __t262out.join('\\n'); })()\n",
+        );
+    }
     if cfg.parse_only {
         return judge_parse(&source, meta, strict);
     }
@@ -306,6 +315,22 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
             status: Status::Fail,
             reason: format!("expected {ty} at {phase}, but it ran to completion"),
         },
+        (None, Outcome::Ok { value }) if is_async => {
+            if value.contains("Test262:AsyncTestComplete") && !value.contains("AsyncTestFailure") {
+                Verdict {
+                    status: Status::Pass,
+                    reason: String::new(),
+                }
+            } else {
+                Verdict {
+                    status: Status::Fail,
+                    reason: format!(
+                        "async test did not complete: {}",
+                        value.chars().take(90).collect::<String>()
+                    ),
+                }
+            }
+        }
         (None, Outcome::Ok { .. }) => Verdict {
             status: Status::Pass,
             reason: String::new(),
@@ -358,6 +383,9 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
         if meta.flags.iter().any(|f| f == "async") {
             harness.push_str(&read_harness(&cfg.root, "doneprintHandle.js"));
             harness.push('\n');
+            // The host's `print`: async tests report through it (`$DONE` calls it). Messages are
+            // collected here and read back by the promise `judge` appends.
+            harness.push_str("var __t262out = []; function print(m) { __t262out.push(String(m)); }\n");
         }
         for inc in &meta.includes {
             harness.push_str(&read_harness(&cfg.root, inc));

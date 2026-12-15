@@ -110,6 +110,8 @@ pub enum Class {
     },
     /// A `Map` or a `Set` (`vm::collection`).
     Collection(Box<Coll>),
+    /// A promise (`vm::promise`).
+    Promise(Box<PromiseState>),
     /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
     /// the first entry it has not yet produced, a position hint valid while the collection's
     /// `epoch` has not moved, and `keys`/`values`/`entries`.
@@ -122,6 +124,54 @@ pub enum Class {
         map: bool,
     },
 }
+
+/// A promise that has not settled yet keeps one of these per `then` call made on it.
+pub struct Reaction {
+    pub on_fulfilled: Value,
+    pub on_rejected: Value,
+    /// The promise the reaction settles: `undefined` for none.
+    pub promise: Value,
+    /// The capability's `resolve` and `reject`, or `undefined` for both when `promise` is an
+    /// ordinary promise of this realm that the machine settles itself.
+    pub resolve: Value,
+    pub reject: Value,
+    /// An `await`: `on_fulfilled` is the suspended async function's state object and `promise`
+    /// the promise its call returned.
+    pub is_await: bool,
+}
+
+/// `Pending`, `Fulfilled` or `Rejected`.
+pub const PROMISE_PENDING: u8 = 0;
+pub const PROMISE_FULFILLED: u8 = 1;
+pub const PROMISE_REJECTED: u8 = 2;
+
+pub struct PromiseState {
+    pub state: u8,
+    pub result: Value,
+    pub reactions: Vec<Reaction>,
+    /// A `then` has been called on it, so a rejection is not unhandled.
+    pub handled: bool,
+}
+
+impl Default for PromiseState {
+    fn default() -> PromiseState {
+        PromiseState::new()
+    }
+}
+
+impl PromiseState {
+    pub fn new() -> PromiseState {
+        PromiseState {
+            state: PROMISE_PENDING,
+            result: Value::Undefined,
+            reactions: Vec::new(),
+            handled: false,
+        }
+    }
+}
+
+/// Bytes one pending reaction costs in the model.
+pub const REACTION_BYTES: u64 = 56;
 
 /// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
 pub const COLL_ENTRY_BYTES: u64 = 48;
@@ -256,6 +306,7 @@ impl Class {
             }
             Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
+            Class::Promise(p) => REACTION_BYTES * p.reactions.len() as u64,
             _ => 0,
         }
     }

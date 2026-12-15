@@ -66,6 +66,7 @@ impl Vm {
     }
 
     /// Close the iterator after a normal end of the pattern, unless it ran out.
+    #[inline(never)]
     pub(super) fn d_close(&mut self, it: u32, dn: u32) -> R<()> {
         if self.is_done(dn) {
             return Ok(());
@@ -76,6 +77,7 @@ impl Vm {
     }
 
     /// An exception is passing through the pattern: close the iterator unless it ran out.
+    #[inline(never)]
     pub(super) fn d_abort(&mut self, it: u32, dn: u32, exc: Value) -> R<()> {
         if self.is_done(dn) {
             return Ok(());

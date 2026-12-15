@@ -26,6 +26,7 @@ impl Vm {
     }
 
     /// `GetIterator(v, sync)`: the iterator and its `next` method.
+    #[inline(never)]
     pub(crate) fn get_iterator(&mut self, v: Value) -> R<(Value, Value)> {
         let key = Key::Atom(self.realm.sym.iterator);
         let method = match v {

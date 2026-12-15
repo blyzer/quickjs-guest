@@ -48,7 +48,7 @@ pub fn lower(code: &Code) -> Result<RegCode, Unsupported> {
         return Err(Unsupported("a derived class constructor"));
     }
     // A generator saves and restores its stack slice; the stack machine owns that.
-    if code.is_generator {
+    if code.is_generator || code.is_async {
         return Err(Unsupported("a generator"));
     }
     let n = code.ops.len();

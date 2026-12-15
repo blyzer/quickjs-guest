@@ -60,6 +60,20 @@ async function oracleSession() {
   };
 }
 
+// Run `code` on the oracle, let its promise jobs drain, then read what its result settled with.
+function awaitedOracle(session, code) {
+  const first = session(
+    "var __ok, __v, __done = 0; (function () { var r; try { r = (0, eval)(" +
+      JSON.stringify(code) +
+      "); } catch (e) { __done = 1; __ok = false; __v = e; return; }" +
+      " Promise.resolve(r).then(function (v) { __done = 1; __ok = true; __v = v; }, function (e) { __done = 1; __ok = false; __v = e; }); })();",
+  );
+  if (!first.ok) return first;
+  return session(
+    "__done ? (__ok ? __v : (function () { throw __v; })()) : (function () { throw new Error('pending'); })()",
+  );
+}
+
 // --- engine under test --------------------------------------------------------------------
 const probeModule = await WebAssembly.compile(readFileSync(probePath));
 const probeInstance = await WebAssembly.instantiate(probeModule, {});
@@ -96,12 +110,15 @@ function readCases(path) {
     return readdirSync(path).filter((f) => f.endsWith(".js")).sort().flatMap((f) => readCases(join(path, f)));
   }
   const text = readFileSync(path, "utf8");
-  if (!/^\/\/\/\/ /m.test(text)) return [{ name: path, code: text, stateful: true }];
+  // A program in these files ends in a promise (or an ordinary value) and is judged by what the
+  // promise settles with once the job queue has drained, as the engine under test does.
+  const awaits = /(^|\/)(promises|async)[^/]*\.js$/.test(path);
+  if (!/^\/\/\/\/ /m.test(text)) return [{ name: path, code: text, stateful: true, awaits }];
   const out = [];
   let name = null;
   let lines = [];
   const flush = () => {
-    if (name !== null) out.push({ name, code: lines.join("\n").replace(/\n+$/, ""), stateful: true });
+    if (name !== null) out.push({ name, code: lines.join("\n").replace(/\n+$/, ""), stateful: true, awaits });
   };
   for (const line of text.split("\n")) {
     const m = /^\/\/\/\/ (.*)$/.exec(line);
@@ -132,7 +149,8 @@ let agree = 0, unsupported = 0, mismatch = 0, trapped = 0;
 const reasons = new Map();
 let shared = await oracleSession();
 for (const c of cases) {
-  const oracle = (c.stateful ? await oracleSession() : shared)(c.code);
+  const session = c.stateful ? await oracleSession() : shared;
+  const oracle = c.awaits ? awaitedOracle(session, c.code) : session(c.code);
   const mine = engine(c.code);
   if (mine.status === 2) {
     unsupported++;

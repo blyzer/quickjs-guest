@@ -19,6 +19,7 @@ use crate::value::{Class, Obj, Value, ARG_UNMAPPED};
 
 impl Vm {
     /// `CreateMappedArgumentsObject` / `CreateUnmappedArgumentsObject` for the running frame.
+    #[inline(never)]
     pub(super) fn make_arguments(&mut self, list: Value, mapped: bool) -> R<Value> {
         let Value::Object(lh) = list else {
             unreachable!("the arguments array is made by the frame");

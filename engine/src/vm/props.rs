@@ -596,6 +596,8 @@ impl Vm {
         let code = self.codes[idx as usize].clone();
         let fproto = if code.is_generator {
             self.realm.generator_function_proto
+        } else if code.is_async {
+            self.realm.async_function_proto
         } else {
             self.realm.function_proto
         };

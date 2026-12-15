@@ -219,3 +219,17 @@ fn a_weak_map_whose_only_reference_to_a_key_is_its_own_value_lets_both_go() {
     );
     assert_eq!(r.outcome, Outcome::Ok { value: "1".into() });
 }
+
+#[test]
+fn a_weak_map_that_loses_its_keys_is_compacted_by_the_collection() {
+    // Dead keys leave tombstones in the entries; the collector compacts a weak map that lost
+    // most of them, so the footprint follows what is alive and a tight limit is enough.
+    let r = run_with(
+        "var w = new WeakMap(); for (var i = 0; i < 300000; i++) w.set({i: i}, [i, i]); w.has({})",
+        Limits {
+            fuel: u64::MAX,
+            memory: 3 << 20,
+        },
+    );
+    assert_eq!(r.outcome, Outcome::Ok { value: "false".into() });
+}
