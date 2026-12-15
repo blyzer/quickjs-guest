@@ -248,6 +248,31 @@ first machine were not kept.
 * **What would settle it:** a dedicated machine with pinned cores, same Node version, with a geomean sd of
   about 0.02 or less over six runs and a mean clear of 2.0.
 
+## Tried and not kept: paying fuel in chunks
+
+The interpreter loop charges one unit of fuel and checks whether to collect before every
+instruction. Paying 256 instructions at a time (a `prepaid` counter in `Budget`: one decrement per
+instruction, a chunk paid only when all of it fits under the limit, a charge that would cross the
+limit first takes the unrun part back, an allocation that crosses the soft limit drops the prepay)
+changes nothing a caller can see: `tests/fuel_exact.rs` ran nine programs under about 740 fuel
+limits each and reproduced the outcome, fuel, peak memory, collections and heap fingerprint
+exactly, and two deliberate breakages of the accounting each failed it.
+
+It was removed because it did not make the engine faster where speed is judged:
+
+| | upstream | with chunked fuel |
+|---|---|---|
+| native instructions retired, 14 workloads (geomean) | 1.818x QuickJS | 1.769x (-2.9%) |
+| wasm32 engine time, 14 workloads, 5 alternating runs of best-of-5 | | +0.7%, inside the run-to-run spread |
+| wasm32 `sieve`, median of 6 alternating runs | 188 ms | 205 ms |
+
+Instructions retired fell on 13 of 14 programs (`sieve` -5.8%) and wall time on wasm32 did not
+follow; a build with only the loop reverted to per-instruction charging was also slower than
+upstream on `sieve` (199 ms), so part of the difference is code layout, not the technique. The
+spread between runs on this machine is about 10 ms on a 190 ms program, so a 6% difference on one
+program is borderline. The change is `dcf6fca` in the history if a quieter machine is available to
+settle it.
+
 ## What this does not cover
 
 * Snapshots, and JSON, regexp and Promise workloads, which need features that do not exist yet.

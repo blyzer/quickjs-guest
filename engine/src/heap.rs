@@ -68,6 +68,7 @@ pub struct Heap {
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
+    soft_limit: u64,
 }
 
 impl Heap {
@@ -77,7 +78,6 @@ impl Heap {
         budget.force_reserve(base.size());
         let empty_shape = shapes.alloc(base);
         let soft_limit = GC_MIN_SOFT.min(budget.mem_limit());
-        budget.set_gc_soft(soft_limit);
         Heap {
             budget,
             strs: Arena::new(),
@@ -90,6 +90,7 @@ impl Heap {
             free_roots: Vec::new(),
             empty_shape,
             stats: GcStats::default(),
+            soft_limit,
         }
     }
 
@@ -808,7 +809,7 @@ impl Heap {
     // ---- collection ----------------------------------------------------
 
     pub fn should_collect(&self) -> bool {
-        self.budget.mem_used() >= self.budget.gc_soft()
+        self.budget.mem_used() >= self.soft_limit
     }
 
     /// Free everything not reachable from `roots`, `atom_roots`, the persistent
@@ -930,8 +931,7 @@ impl Heap {
         let live = self.budget.mem_used();
         // Room for the heap is what the limit leaves after the bytes held outside it.
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
-        let soft = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
-        self.budget.set_gc_soft(soft);
+        self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

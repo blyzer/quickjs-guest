@@ -1,9 +1,15 @@
-//! The interpreter pays for instructions a chunk at a time and the property caches skip lookups.
-//! Neither may change what a caller can observe. This runs programs under many fuel limits, every
-//! limit near the exact cost and a spread of the rest, and compares a digest of the outcome, the
-//! fuel spent, the peak memory, the number of collections and the heap fingerprint at the end of
-//! each run with digests recorded from the engine that charged one instruction at a time and had
-//! no caches (`tests/golden/fuel-exact.txt`).
+//! What a caller can observe of the cost model must not move when the interpreter gets faster:
+//! the outcome, the fuel spent, the peak memory, the number of collections and the heap
+//! fingerprint, under any fuel or memory limit. This runs programs under many fuel limits (every
+//! limit near the exact cost and a spread of the rest, with collections and out-of-memory among
+//! them) and compares a digest of those at the end of each run with digests recorded from the
+//! engine as it was (`tests/golden/fuel-exact.txt`). An optimization that charges fuel in
+//! advance, skips a lookup, or moves the collector's check changes a digest if it changes where a
+//! trap lands or when a collection runs.
+//!
+//! Paying fuel in chunks of 256 instructions was tried against this test and passed it: the
+//! digests did not move. It cut native instructions retired by 2.9% but gave no wall-time gain on
+//! wasm32 (and `sieve` ran about 6% slower), so it was not kept; see docs/vs-quickjs.md.
 //!
 //! To record the digests again (only when the cost model is changed on purpose):
 //!   UPDATE_GOLDEN=1 cargo test --release --test fuel_exact
