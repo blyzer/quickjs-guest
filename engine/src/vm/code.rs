@@ -193,40 +193,30 @@ pub enum Op {
     /// `callee array -> result`: `new` with the array's elements as arguments.
     NewSpread,
 
-    // ---- fused ops (spike control, `reg::fuse`). Each sits where its first
+    // ---- fused ops (`fuse.rs`). Each sits where its first
     // instruction was and skips the rest, so the code keeps its length and
     // every jump target stays valid. Charged as one instruction.
     /// `Num(c); Add` and friends: `a -> a op c`.
-    #[cfg(feature = "spike")]
     BinK(Bk, f64),
     /// `Num(c); Lt; JumpIfFalse(t)` and friends: pop `a`, jump if `!(a op c)`.
-    #[cfg(feature = "spike")]
     JNotK(Bk, f64, Label),
     /// `Lt; JumpIfFalse(t)` and friends: pop `a b`, jump if `!(a op b)`.
-    #[cfg(feature = "spike")]
     JNot(Bk, Label),
     /// `GetLocal(s); Num(c); op`.
-    #[cfg(feature = "spike")]
     LocalBinK(Bk, u32, f64),
     /// `SetGlobal(a); Pop`.
-    #[cfg(feature = "spike")]
     SetGlobalPop(Atom, bool),
     /// `SetLocal(s); Pop`.
-    #[cfg(feature = "spike")]
     SetLocalPop(u32),
     /// `SetProp(a); Pop`.
-    #[cfg(feature = "spike")]
     SetPropPop(Atom),
     /// `GetGlobal(g); GetProp(a)`.
-    #[cfg(feature = "spike")]
     GetGlobalProp(Atom, Atom),
     /// `GetLocal(s); GetProp(a)`.
-    #[cfg(feature = "spike")]
     GetLocalProp(u32, Atom),
 }
 
-/// The binary operators the fused stack ops and the register ops specialize.
-#[cfg(feature = "spike")]
+/// The binary operators the fused stack ops (and the spike's register ops) specialize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bk {
     Add,

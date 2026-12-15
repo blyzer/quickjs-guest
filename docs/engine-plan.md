@@ -319,6 +319,21 @@ over the bar; the time there is in global and property lookup and allocation. Wi
 15% faster. Decision: keep the stack machine, land the fused ops, then inline caches. The spike lives behind
 the `spike` cargo feature and can be deleted.
 
+**Fused ops and operator fast paths (landed).** The peephole pass (`vm/fuse.rs`) now runs on every function
+when it loads, and the fused ops (`BinK`, `JNotK`, `JNot`, `LocalBinK`, `SetGlobalPop`, `SetLocalPop`,
+`SetPropPop`, `GetGlobalProp`, `GetLocalProp`) are ordinary ops, not behind the `spike` feature (which now
+starts in `fused` mode, so it matches the shipped interpreter). Alongside them, the operators write their
+result over their left operand instead of popping and pushing, `+`, `==`, `===`, unary `-`, `++`, `--` and the
+bit operators take a number-number path with no call, and `a[i]` on a dense array reads the element directly
+(charging the one object visit that `get_obj` charges, so fuel is unchanged by that path).
+Fused ops are one instruction, so **fuel is lower than before** (the benchmark programs use 15% to 24% less);
+that is the only fuel change, and the fuel and peak-memory baselines were regenerated for it on purpose. Native
+instructions retired against QuickJS (geometric mean over the 14 workloads): 2.16x before, 1.99x now, with
+`matmul` 3.36x to 2.68x and `quicksort` 2.11x to 1.87x. The three slowest are property-heavy (`nbody` 3.07x,
+`sieve` 2.79x, `matmul` 2.68x): the time there is in `own_prop`, `get_obj` and shape lookup, so the next
+step is the inline cache. Wall-clock time on the micro programs is about 1.8x QuickJS and moves within the
+noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
+
 ### Stage 3c: `Symbol`
 
 A symbol is a **unique atom**: `Value::Symbol(Atom)`. That makes it a property key with no new

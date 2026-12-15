@@ -16,6 +16,7 @@
 
 use super::ir::*;
 use crate::vm::code::{Bk, Code, Op};
+use crate::vm::fuse::bk_of;
 
 #[derive(Debug)]
 pub struct Unsupported(pub &'static str);
@@ -220,23 +221,6 @@ struct Lw<'a> {
     last_def: Option<usize>,
     map: Vec<u32>,
     fix: Vec<(usize, u32)>,
-}
-
-pub(super) fn bk_of(op: Op) -> Option<Bk> {
-    Some(match op {
-        Op::Add => Bk::Add,
-        Op::Sub => Bk::Sub,
-        Op::Mul => Bk::Mul,
-        Op::Div => Bk::Div,
-        Op::Rem => Bk::Rem,
-        Op::Lt => Bk::Lt,
-        Op::Gt => Bk::Gt,
-        Op::Le => Bk::Le,
-        Op::Ge => Bk::Ge,
-        Op::StrictEq => Bk::StrictEq,
-        Op::StrictNe => Bk::StrictNe,
-        _ => return None,
-    })
 }
 
 fn is_cmp(bk: Bk) -> bool {

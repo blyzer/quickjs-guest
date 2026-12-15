@@ -6,11 +6,13 @@
 //! the stack (arguments) or in `temp_roots`.
 
 mod array;
+mod binops;
 pub mod code;
 pub mod compile;
 mod desc;
 mod free;
 mod function;
+mod fuse;
 mod interp;
 mod iter;
 mod math;
@@ -315,10 +317,12 @@ impl Vm {
         self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {
             c.base = base;
+            #[cfg(not(feature = "spike"))]
+            fuse::fuse(&mut c);
             #[cfg(feature = "spike")]
             {
                 match self.mode {
-                    reg::Mode::Fused => reg::fuse::fuse(&mut c),
+                    reg::Mode::Fused => fuse::fuse(&mut c),
                     reg::Mode::Reg => {
                         let r = reg::lower_code(&c);
                         self.rcodes.push(r);
