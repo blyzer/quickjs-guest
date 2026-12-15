@@ -107,3 +107,52 @@ async function f() { return [await undefined, await null].join('|'); } f()
 async function f() { var o = { a: await 1, [await 'k']: await 2 }; return JSON.stringify(o); } f()
 //// await in template and spread
 async function f() { var a = [1, 2]; return `${await 'x'}-${[...a, await 3].join('')}`; } f()
+//// this and arguments in async methods and arrows
+var o = { v: 3, async m(a, b) { await 0; return [this.v, arguments.length, a + b]; }, n() { return (async () => { await 0; return [this.v, arguments.length]; })(); } };
+Promise.all([o.m(1, 2), o.n(7, 8, 9)]).then(function (r) { return JSON.stringify(r); })
+//// await inside finally and return override
+async function f() { try { return 'a'; } finally { await 0; } } async function g() { try { throw 1; } finally { return await 'b'; } } Promise.all([f(), g()]).then(function (r) { return r.join(); })
+//// await in loop with break, continue and labels
+async function f() { var s = ''; outer: for (var i = 0; i < 4; i++) { for (var j = 0; j < 4; j++) { if (j == 2) continue outer; if (i == 3) break outer; s += i + '' + j + ','; await 0; } } return s; } f()
+//// for-of over array with await in body and destructuring
+async function f() { var out = []; for (var [k, v] of [[1, 'a'], [2, 'b']]) { out.push(await v + k); } return out.join(); } f()
+//// async class methods static and super
+class A { async m() { return 'A'; } static async s() { return 'sA'; } } class B extends A { async m() { return 'B' + await super.m(); } } Promise.all([new B().m(), B.s()]).then(function (r) { return r.join(); })
+//// new on async function and async arrow
+var r = []; async function f() {} try { new f(); } catch (e) { r.push(e.name); } var a = async () => 1; try { new a(); } catch (e) { r.push(e.name); } r.push(typeof f.prototype, typeof a.prototype, Object.getPrototypeOf(f) === Object.getPrototypeOf(a)); r.join()
+//// async toString, name, length and toStringTag
+async function foo(a, b = 1, ...c) { await a; } [foo.toString(), foo.name, foo.length, Object.prototype.toString.call(foo), Object.getPrototypeOf(foo)[Symbol.toStringTag]].join('|')
+//// default parameter errors reject instead of throwing
+async function f(a = (function () { throw new Error('d'); })()) {} var r = f(); r.then(function () { return 'no'; }, function (e) { return 'rejected ' + e.message; })
+//// await thenable with getter then called once
+var n = 0; var t = { get then() { n++; return function (res) { res('ok' + n); }; } }; (async function () { return await t; })()
+//// await of a throwing then getter is caught in the body
+var t = { get then() { throw new RangeError('x'); } }; (async function () { try { await t; } catch (e) { return e.name; } })()
+//// return of a promise adds ticks versus a plain value
+var log = []; async function a() { return Promise.resolve(1); } async function b() { return 2; } a().then(function () { log.push('a'); }); b().then(function () { log.push('b'); }); Promise.resolve().then(function () { log.push(1); }).then(function () { log.push(2); }).then(function () { log.push(3); }).then(function () { log.push(4); log.push('end'); }); new Promise(function (r) { setTimeoutLike(r); function setTimeoutLike(f) { var k = 0; (function s() { Promise.resolve().then(function () { if (++k < 8) s(); else f(); }); })(); } }).then(function () { return log.join(); })
+//// interleaved ordering of three async functions
+var log = []; async function f(n) { log.push('s' + n); await 0; log.push('m' + n); await 0; log.push('e' + n); } f(1); f(2); f(3); log.push('sync'); Promise.resolve().then(function () {}).then(function () {}).then(function () {}).then(function () { return log.join(); })
+//// await in conditional, template, call args, spread and object literal
+async function f() { var o = { a: await 1, ['k' + await 2]: await 3 }; return `${await 4}-${(await 0) ? 'y' : 'n'}-${[...(await [5, 6])].join('')}-${Math.max(await 7, await 8)}-${JSON.stringify(o)}`; } f()
+//// await with destructuring parameters and defaults referring to earlier ones
+async function f({ a, b = a + 1 }, [c, d = b + 1] = [a]) { await 0; return [a, b, c, d].join(); } Promise.all([f({ a: 1 }), f({ a: 1, b: 5 }, [9])]).then(function (r) { return r.join('|'); })
+//// recursion depth in async
+async function r(n) { if (n === 0) return 0; return 1 + await r(n - 1); } r(60)
+//// recursion deeper than the cap gives an error not a crash
+async function r(n) { if (n === 0) return 0; return 1 + await r(n - 1); } r(5000).then(function (v) { return 'ok ' + v; }, function (e) { return 'err'; })
+//// many suspended async calls then resolve
+var ps = []; for (var i = 0; i < 2000; i++) ps.push((async function (k) { await 0; await 0; return k; })(i)); Promise.all(ps).then(function (a) { return a.reduce(function (x, y) { return x + y; }, 0); })
+//// generator inside async and async inside generator
+function* g() { yield 1; yield 2; } async function f() { var s = 0; for (var x of g()) s += await x; return s; } f()
+//// async arrow in a class field-like closure keeps this
+class C { constructor() { this.x = 5; this.f = async () => { await 0; return this.x; }; } } new C().f()
+//// await as an identifier in sloppy non-async code
+var await = 4; function f() { return await + 1; } f()
+//// rejected promise passes through await to catch with finally order
+var log = []; async function f() { try { await Promise.reject(new Error('r')); } catch (e) { log.push('c' + e.message); } finally { log.push('f'); } return log.join(); } f()
+//// await in a closure inside a loop captures per-iteration binding
+async function f() { var fs = []; for (let i = 0; i < 3; i++) { await 0; fs.push(function () { return i; }); } return fs.map(function (g) { return g(); }).join(); } f()
+//// async function expressions named and recursive
+var f = async function fact(n) { return n <= 1 ? 1 : n * await fact(n - 1); }; f(10)
+//// string and array held across a gc-heavy suspension
+async function f() { var s = 'x'.repeat(1000); var a = [1, 2, 3]; var i = 0; while (i < 3000) { var junk = { k: [i, i + 1], s: 'j' + i }; await 0; i++; } return s.length + a.length; } f()
