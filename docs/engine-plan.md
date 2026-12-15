@@ -799,6 +799,32 @@ gives `false`. An argument list over 65,536 entries is a `RangeError` instead of
 cases (9,456 agree, 6 unsupported, 0 mismatch). test262: **39.40%** of eligible tests (was 39.08%), 128 gained,
 0 lost. Startup grows by about 300 fuel, so the goldens and benchmark baselines were regenerated on purpose.
 
+### Stage 5g: the `arguments` object
+
+**What runs.** `arguments` in every non-arrow function, mapped or unmapped as the specification says: a sloppy
+function with simple parameters gets a mapped object (writing `arguments[i]` changes parameter `i` and the
+reverse), everything else (strict code, a default, rest or pattern parameter) gets a plain copy whose `callee` is
+the shared %ThrowTypeError%. An arrow reads the object of the function around it, and at the top level the name is
+an ordinary global lookup. A parameter, a function declaration or a `let` named `arguments` hides the object; a bare
+`var arguments` keeps it. `length`, `callee`, `@@iterator` (the intrinsic `Array.prototype.values`) and the
+`[object Arguments]` tag are as in the specification.
+
+**How.** The scope analysis no longer pretends every function declares `arguments`: a function that is not an
+arrow declares it only when its own code or an arrow inside it names it (`free.rs`). Such a function keeps all its
+arguments in an array in a hidden local slot, made in the rare-entry part of `push_frame` before the extra
+arguments are cut (an ordinary call pays one more flag test, not a branch). `MakeArguments` turns the array
+into the object after the scope is opened. For a mapped object the parameters are forced into the function's heap
+scope, and `Code::args_map` says which scope slot stands for which index; the object holds the scope and the map
+(`Class::Arguments`). Four places know about it: `own_prop` reads a mapped index from the scope, `write_own`
+writes through, `define_own_property` follows 10.4.4.2 (a value is written through, `writable: false` or an
+accessor breaks the link), and `delete_property` breaks it.
+
+**Verification.** `corpus/arguments.js` has 77 cases against QuickJS (aliasing both ways, duplicate names, the
+`defineProperty` and `freeze` transitions, arrows and nested functions, hiding by a parameter, `var`, `let` or a
+function, strict and non-simple parameters, `callee`, a long-lived object under garbage collection), all
+agreeing. The full differential is 9,539 cases (9,537 agree, 2 unsupported, 0 mismatch). test262: **45.34%** of
+eligible tests (was 39.40%), 2,354 gained, 0 lost. Fuel and memory of every benchmark program are unchanged.
+
 ## Decision needed
 
 Approve **M1** and its first decision. M1 is the real parser and interpreter. The

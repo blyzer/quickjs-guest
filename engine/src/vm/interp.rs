@@ -325,6 +325,13 @@ impl Vm {
         } else {
             None
         };
+        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
+        let all_args = if code.rare_entry && code.args_slot.is_some() {
+            let list: Vec<Value> = self.stack[base..base + argc].to_vec();
+            Some(Value::Object(self.new_array(list)?))
+        } else {
+            None
+        };
         if argc > np {
             self.stack.truncate(base + np);
         }
@@ -337,6 +344,9 @@ impl Vm {
         self.stack.resize(base + nslots, Value::Undefined);
         if code.rare_entry {
             if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
+                self.stack[base + slot as usize] = arr;
+            }
+            if let (Some(slot), Some(arr)) = (code.args_slot, all_args) {
                 self.stack[base + slot as usize] = arr;
             }
         }
@@ -806,6 +816,16 @@ impl Vm {
                     Op::Callee => {
                         let c = self.frames.last().expect("a frame").callee;
                         self.stack.push(c);
+                    }
+                    Op::MakeArguments(mapped) => {
+                        let list = self.stack.pop().expect("the arguments array");
+                        // The array is dropped from the stack now: keep it alive until the object holds a copy.
+                        let keep = self.temp_roots.len();
+                        self.temp_roots.push(list);
+                        let r = self.make_arguments(list, mapped);
+                        self.temp_roots.truncate(keep);
+                        let o = r?;
+                        self.stack.push(o);
                     }
 
                     // ---- variables

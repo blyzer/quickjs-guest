@@ -166,6 +166,11 @@ impl Vm {
             return Ok(None);
         };
         if !flags.accessor() {
+            // A mapped argument reads its parameter.
+            let v = match self.heap.class(h) {
+                Class::Arguments { .. } => self.arg_mapped_value(h, key).unwrap_or(v),
+                _ => v,
+            };
             return Ok(Some(OwnProp::data(v, flags)));
         }
         let (getter, setter) = match v {
@@ -271,7 +276,11 @@ impl Vm {
             }
         }
         let a = self.key_atom(key)?;
-        match self.heap.set(h, a, v)? {
+        let r = self.heap.set(h, a, v)?;
+        if matches!(self.heap.class(h), Class::Arguments { .. }) {
+            self.arg_write(h, key, v);
+        }
+        match r {
             SetResult::Done | SetResult::ReadOnly | SetResult::NotExtensible => Ok(true),
         }
     }
@@ -524,7 +533,11 @@ impl Vm {
             _ => {}
         }
         let a = self.key_atom(key)?;
-        Ok(self.heap.delete(h, a)?)
+        let done = self.heap.delete(h, a)?;
+        if done && matches!(self.heap.class(h), Class::Arguments { .. }) {
+            self.arg_unmap(h, key);
+        }
+        Ok(done)
     }
 
     /// Own keys in spec order (indices ascending, then names in creation order),

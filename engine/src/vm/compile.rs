@@ -2,6 +2,7 @@
 //! inner function references lives in a heap scope instead (see `free`). The
 //! compiler also does the early errors that need scopes, such as redeclaration.
 
+use crate::value::ARG_UNMAPPED;
 use super::code::*;
 use super::free::*;
 use crate::atom::Atom;
@@ -396,9 +397,6 @@ impl Compiler<'_> {
                 }
             }
             Res::Global => {
-                if &**name == "arguments" && !self.f().is_program {
-                    return unsupported("arguments object");
-                }
                 if &**name == "undefined" {
                     self.emit(Op::Undef);
                 } else {
@@ -918,6 +916,8 @@ impl Compiler<'_> {
             nparams,
             length: nparams,
             rest_slot: None,
+            args_slot: None,
+            args_map: Vec::new(),
             nlocals: f.max_slot,
             strict: f.strict,
             is_program: f.is_program,
@@ -991,8 +991,33 @@ impl Compiler<'_> {
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
         let mut role = std::mem::take(&mut self.role);
-        // The rest parameter's array arrives in the slot right after the named parameters.
-        self.new_func(func.strict, false, nparams + rest_slot.is_some() as u32);
+        // Does the function need an arguments object? Not an arrow (it sees the one around it), and
+        // not when a parameter, a function declaration or a `let` of the same name hides it.
+        let uses_args = !func.arrow && {
+            let own = self.free.free_of(func, is_expr);
+            let mut declared: Vec<Name> = func.params.iter().cloned().chain(func.rest.iter().cloned()).collect();
+            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+                pat.names(&mut declared);
+            }
+            declared.extend(function_decls(&func.body).iter().filter_map(|g| g.name.clone()));
+            declared.extend(lexical_names(&func.body).into_iter().map(|(n, _)| n));
+            let mut vn = Vec::new();
+            var_names(&func.body, &mut vn);
+            !declared.iter().any(|n| &**n == "arguments") && (own.contains("arguments") || vn.iter().any(|n| &**n == "arguments"))
+        };
+        let simple_params = func.defaults.iter().all(Option::is_none)
+            && func.patterns.iter().all(Option::is_none)
+            && func.rest.is_none()
+            && func.rest_pattern.is_none();
+        let mapped_args = uses_args && !func.strict && simple_params;
+        // The rest parameter's array, and then the array of all the arguments, arrive in the slots
+        // right after the named parameters.
+        self.new_func(
+            func.strict,
+            false,
+            nparams + rest_slot.is_some() as u32 + uses_args as u32,
+        );
+        let args_slot = uses_args.then(|| nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
         if func.arrow {
             // An arrow's `super` is the one of the function around it.
@@ -1030,8 +1055,16 @@ impl Compiler<'_> {
         for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
             captured.extend(self.free.nested_free_pattern(pat));
         }
+        if mapped_args {
+            // A mapped arguments object shares the parameters' variables, so they live in the heap.
+            captured.extend(func.params.iter().cloned());
+        }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
+        let arguments_name: Name = Name::from("arguments");
+        if uses_args {
+            decls.push((arguments_name.clone(), BKind::Var));
+        }
         // An arrow function inside this one reads its `this` through a hidden captured variable.
         let this_name: Name = Name::from("%this");
         let capture_this = !func.arrow && captured.contains(&this_name);
@@ -1067,7 +1100,7 @@ impl Compiler<'_> {
             }
         }
         for v in &vars {
-            if !param_slot.contains_key(v) {
+            if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
                 decls.push((v.clone(), BKind::Var));
             }
         }
@@ -1117,6 +1150,24 @@ impl Compiler<'_> {
             self.emit(Op::This);
             self.emit(Op::Call(0));
             self.emit(Op::Pop);
+        }
+        // The arguments object comes before the parameters are initialized: a default may read it.
+        let mut args_map: Vec<u32> = Vec::new();
+        if let Some(slot) = args_slot {
+            if mapped_args {
+                // Argument `i` shares the variable of parameter `i`, unless a later parameter has the
+                // same name (the last one wins).
+                for (i, p) in func.params.iter().enumerate() {
+                    let last = func.params.iter().rposition(|q| q == p) == Some(i);
+                    args_map.push(match (last, self.resolve(p)?) {
+                        (true, Res::Env(0, slot, _)) => u32::from(slot),
+                        _ => ARG_UNMAPPED,
+                    });
+                }
+            }
+            self.emit(Op::GetLocal(slot));
+            self.emit(Op::MakeArguments(mapped_args));
+            self.init_name(&arguments_name, VarKind::Var)?;
         }
         // The scope was just opened, so its own env (if any) is the current one.
         // Parameters in order: a default is evaluated into the argument's own slot, and a captured
@@ -1180,7 +1231,9 @@ impl Compiler<'_> {
         };
         let mut code = self.finish(name, nparams, (func.start, func.end));
         code.rest_slot = rest_slot;
-        code.rare_entry = rest_slot.is_some() || code.class_kind != 0;
+        code.args_slot = args_slot;
+        code.args_map = args_map;
+        code.rare_entry = rest_slot.is_some() || args_slot.is_some() || code.class_kind != 0;
         code.length = func
             .defaults
             .iter()

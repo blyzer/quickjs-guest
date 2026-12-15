@@ -144,6 +144,14 @@ impl Vm {
 
     /// `[[DefineOwnProperty]]`: false when the rules refuse the change.
     pub fn define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
+        if matches!(self.heap.class(h), Class::Arguments { .. }) {
+            return self.arguments_define(h, key, d);
+        }
+        self.define_own_property_core(h, key, d)
+    }
+
+    /// The ordinary `ValidateAndApplyPropertyDescriptor`, with the exotic arrays and strings.
+    pub(super) fn define_own_property_core(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         let is_array = matches!(self.heap.class(h), Class::Array { .. });
         if is_array && key == Key::Atom(self.atoms.length) {
             return self.array_define_length(h, d);

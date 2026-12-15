@@ -17,6 +17,7 @@ mod fuse;
 mod ic;
 mod interp;
 mod iter;
+mod arguments;
 mod collection;
 mod reflect;
 mod json;
@@ -128,6 +129,9 @@ pub struct Realm {
     pub symbol_proto: Handle<Obj>,
     /// The intrinsic `Function.prototype[@@hasInstance]`, which `instanceof` skips calling.
     pub default_has_instance: Value,
+    /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
+    pub thrower: Value,
+    pub array_values: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -401,6 +405,8 @@ impl Vm {
         ] {
             roots.push(Value::Object(h));
         }
+        roots.push(self.realm.thrower);
+        roots.push(self.realm.array_values);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 

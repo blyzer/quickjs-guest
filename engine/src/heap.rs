@@ -876,6 +876,7 @@ impl Heap {
                                 }
                                 Class::Primitive(v) => push(&mut work, v),
                                 Class::Iter { target, .. } | Class::CollIter { target, .. } => push(&mut work, target),
+                                Class::Arguments { env, .. } => work.extend(env.map(Edge::Obj)),
                                 Class::Collection(c) if c.weak => weak_colls.push(h),
                                 Class::Collection(c) => {
                                     for e in &c.entries {

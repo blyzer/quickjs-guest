@@ -98,6 +98,12 @@ pub enum Class {
         pos: u32,
         kind: u8,
     },
+    /// An arguments object. A sloppy function with simple parameters has a mapped one: `map[i]`
+    /// is the slot in `env` that argument `i` shares with its parameter, or `ARG_UNMAPPED`.
+    Arguments {
+        env: Option<Handle<Obj>>,
+        map: Vec<u32>,
+    },
     /// A `Map` or a `Set` (`vm::collection`).
     Collection(Box<Coll>),
     /// A `Map` or `Set` iterator: the collection (`undefined` once done), the sequence number of
@@ -118,6 +124,8 @@ pub const COLL_ENTRY_BYTES: u64 = 48;
 pub const COLL_SLOT_BYTES: u64 = 4;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
+/// An argument that no longer shares its parameter's variable.
+pub const ARG_UNMAPPED: u32 = u32::MAX;
 
 /// One entry in insertion order. A deleted entry keeps its place (and its `seq`) with an `Empty`
 /// key until the table is next rebuilt.
@@ -187,6 +195,7 @@ impl Class {
             Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
             Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
             Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
+            Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,
         }

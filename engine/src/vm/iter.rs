@@ -153,6 +153,7 @@ impl Vm {
         self.method(ap, "entries", 0, array_entries)?;
         let values = self.method(ap, "values", 0, array_values)?;
         self.heap.define(ap, w.iterator, Value::Object(values), HIDDEN)?;
+        self.realm.array_values = Value::Object(values);
         let sp = self.realm.string_proto;
         let si = self.native("[Symbol.iterator]", 0, string_iterator, false)?;
         self.heap.define(sp, w.iterator, Value::Object(si), HIDDEN)?;

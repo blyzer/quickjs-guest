@@ -40,6 +40,9 @@ pub enum Op {
     GlobalThis,
     /// The running function itself (a function expression's own name).
     Callee,
+    /// `array -> arguments`: the arguments object for the arguments in the array; `true` makes it
+    /// mapped to the parameters (a sloppy function with simple parameters).
+    MakeArguments(bool),
 
     // ---- variables
     GetLocal(u32),
@@ -307,6 +310,10 @@ pub struct Code {
     pub length: u32,
     /// The local slot that receives the array of the arguments past `nparams`.
     pub rest_slot: Option<u32>,
+    /// The local slot that receives the array of every argument, when the function uses `arguments`.
+    pub args_slot: Option<u32>,
+    /// For a mapped arguments object: the slot of each parameter in the function's scope.
+    pub args_map: Vec<u32>,
     pub nlocals: u32,
     pub strict: bool,
     /// The program itself, as opposed to a function.
