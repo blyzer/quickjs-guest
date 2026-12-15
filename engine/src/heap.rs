@@ -421,6 +421,14 @@ impl Heap {
         }
     }
 
+    /// Like `array_len`, but 0 for an object that is not an array.
+    pub fn array_dense_len(&self, h: Handle<Obj>) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.len(),
+            _ => 0,
+        }
+    }
+
     /// The array's `length`.
     pub fn array_length(&self, h: Handle<Obj>) -> u32 {
         match &self.obj(h).class {
