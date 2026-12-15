@@ -508,6 +508,8 @@ setter takes one plain parameter.
 returns 99, as the specification says (the body has no `var a`, so the assignment is to the parameter that the
 closure also reads); QuickJS returns 1. `({ set s(...v) {} })` is a SyntaxError here; QuickJS accepts it.
 
+test262: **10,519 pass** (was 10,465), 0 lost, 54 gained.
+
 `corpus/params.js` has 80 cases: 76 agree with QuickJS, 4 are `Unsupported` (two reads of a later parameter,
 two object-literal method shorthands, which belong to the class stage).
 
