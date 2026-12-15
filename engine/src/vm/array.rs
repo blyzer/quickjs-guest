@@ -753,7 +753,30 @@ fn reduce_right(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 // ---- Array.prototype: mutating ------------------------------------------------------------
 
+/// `push` on a plain dense array whose prototypes cannot intercept an index write: append the
+/// elements directly. Anything else (holes, sparse, read-only length, frozen, exotic
+/// prototypes) takes the generic algorithm below.
+fn plain_dense_array(vm: &Vm, o: Handle<Obj>) -> bool {
+    match vm.heap.class(o) {
+        Class::Array { elems, len, sparse: false, len_ro: false } => {
+            elems.len() == *len as usize && vm.heap.is_extensible(o) && vm.protos_inert_for_index(o)
+        }
+        _ => false,
+    }
+}
+
 fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    if let Value::Object(o) = this {
+        if plain_dense_array(vm, o) && vm.heap.array_len(o) + args.len < (1 << 28) {
+            for k in 0..args.len {
+                let v = vm.stack[args.base + k];
+                vm.heap.budget.charge(1)?;
+                let i = vm.heap.array_len(o);
+                vm.array_store(o, i as u32, v)?;
+            }
+            return Ok(Value::Number(vm.heap.array_len(o) as f64));
+        }
+    }
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         let items = vm.args_vec(args);
@@ -771,6 +794,17 @@ fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn pop(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    if let Value::Object(o) = this {
+        if plain_dense_array(vm, o) {
+            let n = vm.heap.array_len(o);
+            if n > 0 && !vm.heap.array_get(o, n - 1).is_empty() {
+                vm.heap.budget.charge(1)?;
+                let v = vm.heap.array_get(o, n - 1);
+                vm.array_truncate(o, (n - 1) as u32)?;
+                return Ok(v);
+            }
+        }
+    }
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         if len == 0.0 {

@@ -46,32 +46,87 @@ choices make the two rates comparable with each other. They are not a statement 
 
 ## Speed on realistic programs
 
-`bench/workloads/` has ten programs written in the part of JavaScript the engine runs today: no `String`
-methods beyond `length` and indexing, `Math`, `JSON`, `RegExp`, classes, arrows or `arguments`. Each result is checked against QuickJS.
-wasm32 in the same Node, best of 7 (`node bench/bench.mjs --programs workloads --out workloads-baseline.json`).
+`bench/workloads/` has fourteen programs in the part of JavaScript the engine runs today (no `JSON`,
+`RegExp`, classes, arrows, destructuring or `arguments`). Each result is checked against QuickJS.
+wasm32 in the same Node, six independent runs of best-of-5
+(`node bench/bench.mjs --programs workloads --out workloads-baseline.json`), after the array fast
+paths described below:
 
-| program | what it does | QuickJS ms | engine32 ms | ratio |
+| program | what it does | engine ÷ QuickJS, mean of 6 | sd |
+|---|---|---|---|
+| nbody | objects with float fields, `Math.sqrt`, nested loops | 3.13x | 0.05 |
+| objects-oop | constructors, prototype calls | 2.33x | 0.06 |
+| string-sort | default `sort()` on strings | 2.26x | 0.05 |
+| sieve | array reads and writes, nested loops | 2.25x | 0.08 |
+| matmul | arrays of arrays, float arithmetic | 2.23x | 0.09 |
+| interpreter | switch dispatch over a bytecode array, array stack | 2.17x | 0.03 |
+| tokenizer | `charCodeAt` scan, `slice` | 2.10x | 0.04 |
+| word-count | object as hash map, dynamic keys | 2.01x | 0.06 |
+| text-processing | `split`, `map`, `join`, `indexOf`, `replace` | 2.52x | 0.27 |
+| quicksort | recursion, indexing, swaps | 1.93x | 0.07 |
+| binary-trees | allocation, recursion, garbage | 1.96x | 0.05 |
+| closures | closure creation and calls | 1.77x | 0.08 |
+| array-pipeline | `map`, `filter`, `reduce`, `sort` with callbacks | 1.76x | 0.05 |
+| string-scan | concatenation, indexing | 1.47x | 0.05 |
+| **geometric mean** | | **2.10x** | **0.02** |
+
+Run to run the geomean moved by 0.02 (range 2.07 to 2.13). Individual programs move by 0.03 to 0.09,
+except `text-processing` (0.27, range 1.98 to 2.68). Wall time of QuickJS varied by up to 12% between
+runs and the engine's by up to 5%, which is why every number here is a ratio of interleaved runs.
+Before the array fast paths the same set gave 2.25x (sieve 3.58x, interpreter 3.15x).
+
+The seven micro programs in `bench/programs` give 1.77x, so the "within 2x" bar holds on loops and
+fails on realistic programs: 9 of 14 are over 2x and the geomean is 2.10x, above the bar.
+
+The `hybrid` column of `bench.mjs` is the shipped module with the Rust VM from `src/vm/` in front of
+QuickJS. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
+98 ms, about 44x slower. The other thirteen fall through to QuickJS and match it.
+
+## Where the time goes: profiles of sieve, interpreter and nbody
+
+`callgrind` on the native build with debug info (`examples/runfile.rs`, no spike feature, so it is the
+code that ships), against QuickJS-NG compiled natively from the same vendored source with `-O2`
+(commands under Reproduce). Instructions retired, whole process:
+
+| program | QuickJS | engine before | engine after the fast paths | after ÷ QuickJS |
 |---|---|---|---|---|
-| sieve | array reads and writes, nested loops | 87.6 | 313.6 | 3.58x |
-| interpreter | switch dispatch, array stack | 83.0 | 261.5 | 3.15x |
-| objects-oop | constructors, prototype calls | 52.6 | 126.7 | 2.41x |
-| matmul | arrays of arrays, float arithmetic | 22.3 | 51.5 | 2.31x |
-| quicksort | recursion, indexing, swaps | 54.2 | 117.8 | 2.17x |
-| array-pipeline | map, filter, reduce, sort with callbacks | 30.7 | 66.1 | 2.16x |
-| binary-trees | allocation, recursion, garbage | 97.6 | 207.0 | 2.12x |
-| word-count | object as hash map, dynamic keys | 38.5 | 75.4 | 1.96x |
-| closures | closure creation and calls | 44.8 | 83.4 | 1.86x |
-| string-scan | concatenation, indexing | 24.7 | 36.1 | 1.46x |
-| **geometric mean** | | | | **2.25x** |
+| sieve | 0.62 G | 2.93 G | 1.99 G | 3.2x |
+| interpreter | 0.70 G | 2.26 G | 1.58 G | 2.3x |
+| nbody | 1.14 G | 3.98 G | 3.98 G | 3.5x |
 
-The seven micro programs in `bench/programs` give 1.77x on the same build, so the "within 2x" bar holds on
-loops and fails on realistic programs: 7 of 10 are over 2x, and the two worst are array indexing (sieve) and
-a dispatch loop (interpreter). I have not profiled those two. The micro result that dynamic keys and property
-access were over 2x points at the same place, but that is a guess until someone profiles it.
+**Finding 1, array element paths (fixed).** In `sieve`, 33% of all instructions went into
+`flags.push(true)` (400,001 calls, about 2,400 instructions each; QuickJS's whole call costs about 165).
+`push` ran the generic algorithm: read `length` through a property lookup, copy the arguments into a
+`Vec`, then for each element walk the prototype chain, where every step turned the index into a decimal
+string, interned it and probed the atom table (`Chars::from_text`, `to_string`, malloc and free) only to
+learn that no such property exists. A store `a[i] = v` did the same, while a load already had a fast path.
+Changes, each guarded so the specification's answer is kept whenever something could observe the
+difference:
+* `own_prop` answers "absent" for an index key without building a string when no live atom spells an
+  index (a counter kept by the atom table);
+* `a[i] = v` on an existing element of a dense array stores directly;
+* `push` and `pop` on a plain dense array (not sparse, writable `length`, extensible, prototypes inert for
+  indices) append or truncate directly; anything else takes the generic path.
+Result: sieve −32% and interpreter −30% instructions, wasm32 time 3.58x to 2.25x and 3.15x to 2.17x.
+Fuel for these programs fell by about 6% (the fast path charges one unit per element where the generic
+path charged one per prototype hop). 28 new differential cases (`corpus/array-fastpaths.js`) agree with
+QuickJS, one case where QuickJS deviates from the specification is asserted in `tests/fastpaths.rs`
+instead, and all gates stayed green (8,569 differential cases, test262 ratchets, native vs wasm32).
 
-The `hybrid` column in the same run is the shipped module with the Rust VM from `src/vm/` in front of
-QuickJS. `binary-trees` is the one workload it runs itself, and it takes 4,222 ms against QuickJS's 96 ms, about
-44x slower. The other nine fall through to QuickJS and match it.
+**Finding 2, the interpreter loop itself.** After Finding 1, 74% of `sieve`'s instructions are inside
+`run_loop`, and only about a quarter of those are the `match` and the operations. The rest is `Vec`
+push and pop with capacity and bounds checks (15%), slice indexing (7%), pointer moves (8%), and the
+per-instruction fuel check and overflow arithmetic (8%). That is about 40% of the program. It is the
+price of `#![forbid(unsafe_code)]` plus per-instruction metering, and QuickJS pays neither. The register
+spike (`docs/reg-spike.md`) measured what removing dispatches buys (4.6% to 13%); this profile says the
+cost per dispatch, not the number of dispatches, is the larger target: about 50 instructions inside
+`run_loop` per fuel unit. I cannot give QuickJS's figure, because it has no dispatch counter.
+
+**Finding 3, named property access (not fixed).** `nbody` spends about 45% of its instructions (inclusive) in
+`get_value`, `put_value` and what they call (`own_prop`, `Heap::get_own`, `Shape::find`) for reads and writes like
+`a.vx -= dx * b.mass * mag`, and the interpreter workload spends about 20% finding `push`, `pop`, `length` and globals. QuickJS spends 16% in `find_own_property` for the same job and has no
+inline caches either. So parity does not need new machinery, it needs the five-layer path (class match,
+atom, `get_own`, shape probe, `get_value`) flattened. A shape-keyed inline cache would go beyond parity.
 
 ## Startup and size (`node bench/startup.mjs`)
 
@@ -85,13 +140,57 @@ Not a like-for-like win. The engine still has no `Number`, `Math`, `Date`, `JSON
 arrays or `Promise`, so its realm is smaller to build and its module smaller to ship. Both numbers rose when `String` landed upstream while I was measuring (startup 0.11 to 0.29 ms, size 0.60x to 0.71x raw), and will keep rising. The plan's bar is "within 1.5x of QuickJS's wasm size", and the right time to judge it is
 once the builtins exist. The QuickJS module also includes the Rust front end.
 
+## Memory (`node bench/memory.mjs`)
+
+Total wasm linear memory after a fresh instance runs one program, both modules started at the smallest
+memory they accept (18 and 17 pages), so what the host must provide:
+
+| program | QuickJS KiB | engine KiB | ratio | engine exact `memPeak` KiB |
+|---|---|---|---|---|
+| string-scan | 1,408 | 18,176 | 12.9x | 4,076 |
+| binary-trees | 6,016 | 24,256 | 4.0x | 4,240 |
+| text-processing | 6,272 | 18,944 | 3.0x | 10,745 |
+| tokenizer | 2,048 | 5,824 | 2.8x | 1,966 |
+| objects-oop | 3,072 | 7,232 | 2.4x | 1,711 |
+| string-sort | 2,688 | 6,272 | 2.3x | 828 |
+| sieve | 8,256 | 18,112 | 2.2x | 6,392 |
+| array-pipeline | 3,392 | 6,400 | 1.9x | 1,945 |
+| word-count | 1,600 | 2,752 | 1.7x | 555 |
+| closures | 1,344 | 2,112 | 1.6x | 294 |
+| others (5) | | | 1.05x to 1.1x | |
+| **geometric mean** | | | **2.11x** | |
+
+The engine's exact accounting (`memPeak`, counted on every allocation) is not what the host pays: on
+`sieve` the host must provide 18 MB for a 6.4 MB accounted peak, and on `string-scan` 18 MB for 4 MB,
+because Rust's `Vec` growth and dead strings leave memory the allocator cannot return to wasm. The worst
+case, string concatenation, is a design gap rather than tuning: each `s = s + x` builds a new flat
+string, while QuickJS keeps a rope (216 KiB in use against the engine's 4 MiB accounted). The plan lists
+ropes; they are not built.
+
+## What the engine does that QuickJS cannot, measured
+
+* **Same heap on any platform.** For the same program QuickJS's live heap differs between x86-64 and
+  wasm32 (pointer and value width): `array-pipeline` 2.05 MB native against 1.02 MB wasm, `quicksort`
+  661 KB against 331 KB, `objects-oop` 2.84 MB against 1.67 MB, 1.4x to 2.0x on every program with a
+  live set above 100 KB (end-of-run live bytes). The engine reports the same fuel, peak memory and
+  collection count on both targets for all 361 corpus programs (`tools/determinism.mjs`, run by
+  `check.sh`) and for 13,585 programs in the spike's three-mode check.
+* **Fuel is exact and deterministic.** One unit per instruction and per allocation, so a limit stops a
+  program at the same instruction everywhere (`tests/fastpaths.rs` stops a `push` loop at a given fuel
+  and memory limit). QuickJS offers a host polling hook.
+* **No `unsafe` in the engine.** 0 uses in 19,674 lines of Rust under `engine/src`, `forbid(unsafe_code)`
+  at the crate root. The QuickJS core is 72,613 lines of C (`quickjs.c`, `libregexp.c`, `libunicode.c`,
+  `dtoa.c`). I did not count vulnerabilities in either; the claim is about the language, not a bug
+  count.
+* **Not built:** snapshots (M5). The plan names them as a reason to replace QuickJS, and there is no
+  measurement to show because the feature does not exist.
+
 ## What this does not cover
 
-* Memory per program. The engine reports exact peak bytes (`memPeak` in the baselines). QuickJS's number
-  would have to come from its allocator hook, which this harness does not read.
+* Snapshots, and JSON, regexp and Promise workloads, which need features that do not exist yet.
+* A second machine or a quiet one. Everything ran on one shared 2.1 GHz Xeon VM.
 * Anything that needs a builtin the engine lacks, which is most real code. A workload that parses JSON or
   matches a regexp cannot run on the engine yet, so it cannot be compared.
-* Variance. One machine, best of 7, no intervals.
 
 ## Reproduce
 
@@ -103,4 +202,16 @@ node engine/bench/startup.mjs
 ./engine/target/release/t262 --save /tmp/engine.tsv <test262-root>
 node engine/tools/t262-qjs.mjs <test262-root> --save /tmp/qjs.tsv
 node engine/tools/t262-compare.mjs /tmp/engine.tsv /tmp/qjs.tsv
+node engine/bench/memory.mjs
+node engine/tools/determinism.mjs                       # native vs wasm32, also run by check.sh
+
+# profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source
+(cd engine && CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example runfile --target-dir target-prof)
+valgrind --tool=callgrind --callgrind-out-file=eng.out engine/target-prof/release/examples/runfile engine/bench/workloads/sieve.js
+gcc -O2 -D_GNU_SOURCE -Ivendor/quickjs main.c vendor/quickjs/{quickjs,libregexp,libunicode,dtoa}.c -lm -lpthread -o qjs-native
+valgrind --tool=callgrind --callgrind-out-file=qjs.out ./qjs-native engine/bench/workloads/sieve.js
+callgrind_annotate --inclusive=yes eng.out
 ```
+
+`main.c` for the native QuickJS is twelve lines: `JS_NewRuntime`, `JS_NewContext`, read the file,
+`JS_Eval(..., JS_EVAL_TYPE_GLOBAL)`, print the result.

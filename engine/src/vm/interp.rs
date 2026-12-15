@@ -769,7 +769,23 @@ impl Vm {
                         let v = pop!();
                         let k = pop!();
                         let base = pop!();
-                        if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
+                        // An existing element of a dense array is a plain writable data property:
+                        // store it without building a key or walking the prototype chain.
+                        let hit = match (base, k) {
+                            (Value::Object(h), Value::Number(n))
+                                if (0.0..4294967295.0).contains(&n)
+                                    && n.fract() == 0.0
+                                    && (n as usize) < self.heap.array_dense_len(h)
+                                    && !self.heap.array_get(h, n as usize).is_empty() =>
+                            {
+                                Some((h, n as usize))
+                            }
+                            _ => None,
+                        };
+                        if let Some((h, i)) = hit {
+                            tri!(self.heap.budget.charge(1).map_err(Ex::from));
+                            tri!(self.heap.array_set(h, i, v).map_err(Ex::from));
+                        } else if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
                             let key = tri!(self.key_lenient(k));
                             tri!(self.put_value(base, key, v, strict));
                         } else {

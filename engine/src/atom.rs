@@ -36,6 +36,30 @@ pub struct AtomTable {
     free: Vec<u32>,
     map: DetMap<Rc<Chars>, u32>,
     symbols: usize,
+    /// Live atoms whose text is a canonical array index ("0", "17", never "07" or "1.5").
+    /// While there are none, no ordinary object has an index-keyed property.
+    index_atoms: usize,
+}
+
+/// The text is a canonical array index: decimal digits without a leading zero, below 2^32 - 1.
+fn is_index_text(c: &Chars) -> bool {
+    let n = c.len();
+    if n == 0 || n > 10 {
+        return false;
+    }
+    let first = c.unit(0);
+    if !(b'0' as u16..=b'9' as u16).contains(&first) || (first == b'0' as u16 && n > 1) {
+        return false;
+    }
+    let mut v: u64 = 0;
+    for i in 0..n {
+        let u = c.unit(i);
+        if !(b'0' as u16..=b'9' as u16).contains(&u) {
+            return false;
+        }
+        v = v * 10 + (u - b'0' as u16) as u64;
+    }
+    v < 4294967295
 }
 
 impl AtomTable {
@@ -45,7 +69,13 @@ impl AtomTable {
             free: Vec::new(),
             map: DetMap::default(),
             symbols: 0,
+            index_atoms: 0,
         }
+    }
+
+    /// True when some live atom is a canonical array index.
+    pub fn has_index_atoms(&self) -> bool {
+        self.index_atoms != 0
     }
 
     pub fn len(&self) -> usize {
@@ -80,6 +110,9 @@ impl AtomTable {
             symbol: false,
             has_description: false,
         };
+        if is_index_text(chars) {
+            self.index_atoms += 1;
+        }
         let index = self.place(entry);
         self.map.insert(rc, index);
         Ok(Atom(index))
@@ -164,6 +197,9 @@ impl AtomTable {
                     if e.symbol {
                         self.symbols -= 1;
                     } else {
+                        if is_index_text(&e.chars) {
+                            self.index_atoms -= 1;
+                        }
                         self.map.remove(&e.chars);
                     }
                 }
