@@ -14,6 +14,7 @@ mod destruct;
 mod free;
 mod function;
 mod fuse;
+mod generator;
 mod ic;
 mod interp;
 mod iter;
@@ -101,6 +102,8 @@ pub struct Atoms {
     pub next: Atom,
     /// `return`
     pub ret: Atom,
+    /// `throw`
+    pub throw: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -131,6 +134,10 @@ pub struct Realm {
     pub array_proto: Handle<Obj>,
     pub iterator_proto: Handle<Obj>,
     pub array_iter_proto: Handle<Obj>,
+    /// `%GeneratorFunction.prototype.prototype%`, the prototype of generator objects.
+    pub generator_proto: Handle<Obj>,
+    /// `%GeneratorFunction.prototype%`, the prototype of generator functions.
+    pub generator_function_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
@@ -196,6 +203,11 @@ pub struct Vm {
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
     pub(crate) nt_stack: Vec<Value>,
+    /// The generators whose bodies are running, innermost last.
+    pub(crate) gen_stack: Vec<Handle<Obj>>,
+    /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
+    /// already an iterator result), not to return.
+    pub(crate) gen_yielded: Option<bool>,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
     /// One inline cache per property site of every loaded function (`ic.rs`).
@@ -361,6 +373,7 @@ impl Vm {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
+        roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
         for f in &self.frames {
             roots.push(f.this);
@@ -377,6 +390,8 @@ impl Vm {
             r.array_proto,
             r.iterator_proto,
             r.array_iter_proto,
+            r.generator_proto,
+            r.generator_function_proto,
             r.string_iter_proto,
             r.string_proto,
             r.number_proto,

@@ -684,7 +684,7 @@ U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) 
 more than a few fields; `corpus/classes.js` now has a case with ten.
 
 **Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
-blocks, generator and async methods, `accessor` fields, `super` in an object-literal method, `super()` and
+blocks, async methods (generator methods came with stage 6a), `accessor` fields, `super` in an object-literal method, `super()` and
 `new.target` inside an arrow function, `super.x = v` and `delete super.x`.
 
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
@@ -743,6 +743,56 @@ are `rawJSON`, 3 are language gaps), 26 unsupported. Overall **37.76%** of eligi
 0 lost. The realm gains a `JSON` object, so every program uses about 37 more fuel and 1.4 KB more peak memory:
 `tests/golden/fuel-exact.txt`, `bench/baseline.json` and `bench/workloads-baseline.json` were regenerated on purpose.
 Native and wasm32 still agree on all 932 programs.
+
+### Stage 6a: generators
+
+**What runs.** `function*` declarations and expressions, generator methods in object literals and classes
+(plain, computed and `static`), `yield`, `yield*` over any iterable, and the generator object's `next`,
+`return` and `throw`. `yield` is a reserved word inside a generator, in its parameters and in arrows nested in
+it, and an ordinary identifier elsewhere in sloppy code. Generator functions are not constructors; each has
+its own `prototype` (writable, not configurable, no `constructor`) that inherits from `%GeneratorPrototype%`,
+and they inherit from `%GeneratorFunction.prototype%`. There is no `GeneratorFunction` constructor global.
+
+**How a generator is stored.** A generator is a heap object (`Class::Generator`) holding plain data: the code
+index, the saved pc, the scope, `this`, the callee, the open `try` handlers (their stack heights relative to
+the saved slice) and the slice of the operand stack the frame owned. Nothing in it is a Rust pointer or a
+native stack, so a snapshot of the heap is a snapshot of the suspended generators, the collector traces the
+values in it, and it is charged in the cost model like an array of the same size (a fixed part plus 16 bytes
+a slot).
+
+**How it runs.** `GenStart`, the first op of a generator's body (after the parameters and their defaults, so
+a parameter error throws at the call), copies the frame into a generator object, pops the frame and returns
+the object as if the call had returned. `yield` copies the frame back into the generator it belongs to and
+hands the value out. `next`, `return` and `throw` copy the slice back onto the stack, push the frame and run a
+nested interpreter loop until the body yields or ends. The resumed `yield` finds `received mode` on the
+stack: `ResumeNext` continues with the value, `ResumeThrow` throws it, and anything else is a `return`, which
+leaves through the enclosing `finally` blocks like any other. `yield*` is one op that stays on itself: it
+forwards the received value, `throw` or `return` to the delegate and, while the delegate is not done, hands
+the delegate's own result object out unwrapped, as the specification requires.
+
+**Resources.** Resuming runs one nested loop, so it shares the native-depth limit (120) with `super(...)` and
+callbacks; deep recursion through generators ends in a `RangeError`, never a crash. Saving and restoring a
+frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
+gives the bytes back. A generator that resumes itself is a `TypeError`.
+
+**Not built:** async generators, and `for await` (stage 6c).
+
+**Verification.** `corpus/generators.js` has 69 cases: next, return and throw before the start, while
+suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
+three, with arrays, strings and generators and a delegate with no `throw`; closures and local state across
+yields; spread, destructuring and `Array.from` from a generator; early exit from `for-of`; the prototype
+chains and property attributes; generator methods in classes and objects; GC while many generators are
+suspended. 66 agree with QuickJS and 3 are `Unsupported` (they need direct `eval` to check early errors).
+`tests/generators.rs` covers those early errors, the memory and fuel accounting, collections while suspended,
+re-entrance and the depth limits. The full differential is 1,311 cases with 0 mismatches, and native and wasm32
+agree on 996 programs (the generator corpus is part of the determinism check now). test262: **17,291 pass**
+(was 14,985) with 0 lost; the parse-only ratchet is 29,532 (was 26,856). The gains are mostly in
+`language/statements/generators` and `language/expressions/generators` (508), `yield` (54) and `for-of` (101); the
+`class` directories (1,042) and object literals (285) gained mostly through their generator-method fixtures.
+`built-ins/GeneratorPrototype` passes 50 of 61. The new protos and natives grow the realm, so every program
+uses 40 more fuel and about 1.1 KB more peak memory: `bench/baseline.json`, `bench/workloads-baseline.json`
+and the exact-fuel golden were re-recorded on purpose. Instructions against QuickJS are unchanged at 1.81x
+(`tools/irbench.mjs --check` passes). The register spike declines generators.
 
 ## Decision needed
 

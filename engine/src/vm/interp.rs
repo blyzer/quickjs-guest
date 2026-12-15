@@ -3,6 +3,7 @@
 
 use super::code::*;
 use super::desc::Desc;
+use super::generator::YStar;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::{Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
 use crate::arena::Handle;
@@ -378,7 +379,7 @@ impl Vm {
 
     /// Drop frames down to `n`, with the `new.target` of each constructor frame among them.
     #[cold]
-    fn truncate_frames(&mut self, n: usize) {
+    pub(super) fn truncate_frames(&mut self, n: usize) {
         while self.frames.len() > n {
             let f = self.frames.pop().expect("a frame");
             if f.construct {
@@ -577,7 +578,7 @@ impl Vm {
 
     // ---- the loop ----------------------------------------------------------------------
 
-    fn run_loop(&mut self, entry: usize) -> R<Value> {
+    pub(super) fn run_loop(&mut self, entry: usize) -> R<Value> {
         macro_rules! pop {
             () => {
                 self.stack.pop().expect("the operand stack is not empty")
@@ -1176,6 +1177,51 @@ impl Vm {
                     Op::Throw => {
                         let v = pop!();
                         tri!(Err::<(), Ex>(Ex::Throw(v)));
+                    }
+
+                    // ---- generators (`generator.rs`)
+                    Op::GenStart => {
+                        self.frames.last_mut().expect("a frame").pc = pc;
+                        let (g, ret_sp) = tri!(self.gen_create());
+                        if self.frames.len() < entry {
+                            return Ok(g);
+                        }
+                        self.deliver(ret_sp, g);
+                        continue 'frames;
+                    }
+                    Op::Yield => {
+                        let v = pop!();
+                        self.frames.last_mut().expect("a frame").pc = pc;
+                        tri!(self.gen_suspend(false));
+                        return Ok(v);
+                    }
+                    Op::YieldStar(t) => {
+                        self.frames.last_mut().expect("a frame").pc = pc;
+                        match tri!(self.yield_star()) {
+                            YStar::Continue => {}
+                            YStar::Jump => pc = t as usize,
+                            YStar::Yield(r) => {
+                                // Resume at this op again, with the next received value.
+                                self.frames.last_mut().expect("a frame").pc = pc - 1;
+                                tri!(self.gen_suspend(true));
+                                return Ok(r);
+                            }
+                        }
+                    }
+                    Op::ResumeNext(t) => {
+                        if matches!(top!(), Value::Number(m) if m == 0.0) {
+                            self.stack.pop();
+                            pc = t as usize;
+                        }
+                    }
+                    Op::ResumeThrow(t) => {
+                        // Mode 1 is a throw: fall through to the op that throws the value.
+                        // Anything else is a return.
+                        let is_throw = matches!(top!(), Value::Number(m) if m == 1.0);
+                        self.stack.pop();
+                        if !is_throw {
+                            pc = t as usize;
+                        }
                     }
 
                     // ---- operators

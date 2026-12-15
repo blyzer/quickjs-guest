@@ -1,9 +1,9 @@
-arithmetic loop	f22f9044f6421b51	735	4558
-property reads and writes	cd8a5a0bdda3d1b1	740	5092
-method on a prototype	855f04fae5addb73	737	4619
-recursion	69707d39fde9d125	736	4570
-exceptions	f3df099b986c0b06	735	4417
-allocation and collection	bf55a5c92d0d1d30	753	123759
-out of memory	101f2e3e91448e8e	753	149609
-string building	c160249f3be1207d	744	8467
-shapes change under a cached site	ff27175f58aae8d3	736	5254
+arithmetic loop	d27d3db5cd839c8a	737	4598
+property reads and writes	fe0e91b89068d52c	737	5132
+method on a prototype	6a0391419747d8a1	734	4659
+recursion	1a68ac7dff8060eb	737	4610
+exceptions	8df203f527a21056	736	4457
+allocation and collection	a546354f47997a39	753	123799
+out of memory	1bd9f5b5f5707281	753	149343
+string building	7eff3b0abd981bff	745	8507
+shapes change under a cached site	9ed1d5c469316204	738	5294

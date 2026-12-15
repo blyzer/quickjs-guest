@@ -13,7 +13,8 @@ use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
-    Class, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    Class, GenPhase, GenState, Obj, Str, StrRepr, Value, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD,
+    SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -359,6 +360,48 @@ impl Heap {
             "set_class must not change the object's size"
         );
         o.class = class;
+    }
+
+    /// Take a generator's saved state to run it, leaving a `Running` placeholder and giving the
+    /// payload's bytes back to the budget.
+    pub fn gen_take(&mut self, h: Handle<Obj>) -> GenState {
+        let o = self.obj_mut(h);
+        let Class::Generator(b) = &mut o.class else {
+            panic!("a generator")
+        };
+        let old = Class::extra_size_of_gen(b);
+        let st = std::mem::replace(&mut **b, GenState::running());
+        let new = Class::extra_size_of_gen(b);
+        self.budget.release(old - new);
+        st
+    }
+
+    /// Store a generator's state, charging for the payload it now holds.
+    pub fn gen_put(&mut self, h: Handle<Obj>, st: GenState) -> Result<(), Trap> {
+        let old = match &self.obj(h).class {
+            Class::Generator(b) => Class::extra_size_of_gen(b),
+            _ => panic!("a generator"),
+        };
+        let new = Class::extra_size_of_gen(&st);
+        if new > old {
+            self.budget.charge(Budget::copy_fuel(st.stack.len() as u64))?;
+            self.alloc_charge(new - old)?;
+        }
+        let Class::Generator(b) = &mut self.obj_mut(h).class else {
+            panic!("a generator")
+        };
+        **b = st;
+        if new < old {
+            self.budget.release(old - new);
+        }
+        Ok(())
+    }
+
+    pub fn gen_phase(&self, h: Handle<Obj>) -> Option<GenPhase> {
+        match &self.obj(h).class {
+            Class::Generator(b) => Some(b.phase),
+            _ => None,
+        }
     }
 
     pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
@@ -873,6 +916,13 @@ impl Heap {
                                 }
                                 Class::Primitive(v) => push(&mut work, v),
                                 Class::Iter { target, .. } => push(&mut work, target),
+                                Class::Generator(g) => {
+                                    work.extend(g.env.map(Edge::Obj));
+                                    push(&mut work, &g.this);
+                                    push(&mut work, &g.callee);
+                                    g.stack.iter().for_each(|v| push(&mut work, v));
+                                    g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
+                                }
                                 Class::Bound { target, this, args } => {
                                     work.push(Edge::Obj(*target));
                                     push(&mut work, this);
