@@ -26215,10 +26215,10 @@ pass	language/expressions/async-arrow-function/await-as-identifier-reference-esc
 pass	language/expressions/async-arrow-function/await-as-identifier-reference.js
 pass	language/expressions/async-arrow-function/await-as-label-identifier-escaped.js
 pass	language/expressions/async-arrow-function/await-as-label-identifier.js
-fail	language/expressions/async-arrow-function/await-as-param-ident-nested-arrow-parameter-position.js
+pass	language/expressions/async-arrow-function/await-as-param-ident-nested-arrow-parameter-position.js
 pass	language/expressions/async-arrow-function/await-as-param-nested-arrow-body-position.js
-fail	language/expressions/async-arrow-function/await-as-param-nested-arrow-parameter-position.js
-fail	language/expressions/async-arrow-function/await-as-param-rest-nested-arrow-parameter-position.js
+pass	language/expressions/async-arrow-function/await-as-param-nested-arrow-parameter-position.js
+pass	language/expressions/async-arrow-function/await-as-param-rest-nested-arrow-parameter-position.js
 pass	language/expressions/async-arrow-function/dflt-params-abrupt.js
 pass	language/expressions/async-arrow-function/dflt-params-arg-val-not-undefined.js
 pass	language/expressions/async-arrow-function/dflt-params-arg-val-undefined.js
@@ -26232,7 +26232,7 @@ pass	language/expressions/async-arrow-function/dflt-params-trailing-comma.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-NSPL-with-USD.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-arguments-in-formal-parameters.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-await-in-formals-default.js
-fail	language/expressions/async-arrow-function/early-errors-arrow-await-in-formals.js
+pass	language/expressions/async-arrow-function/early-errors-arrow-await-in-formals.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-body-contains-super-call.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-body-contains-super-property.js
 pass	language/expressions/async-arrow-function/early-errors-arrow-duplicate-parameters.js
@@ -35275,7 +35275,7 @@ pass	language/expressions/object/method-definition/early-errors-object-method-NS
 pass	language/expressions/object/method-definition/early-errors-object-method-arguments-in-formal-parameters.js
 pass	language/expressions/object/method-definition/early-errors-object-method-async-lineterminator.js
 pass	language/expressions/object/method-definition/early-errors-object-method-await-in-formals-default.js
-fail	language/expressions/object/method-definition/early-errors-object-method-await-in-formals.js
+pass	language/expressions/object/method-definition/early-errors-object-method-await-in-formals.js
 pass	language/expressions/object/method-definition/early-errors-object-method-body-contains-super-call.js
 pass	language/expressions/object/method-definition/early-errors-object-method-duplicate-parameters.js
 pass	language/expressions/object/method-definition/early-errors-object-method-eval-in-formal-parameters.js
@@ -38277,7 +38277,7 @@ pass	language/statements/async-function/dflt-params-trailing-comma.js
 pass	language/statements/async-function/early-errors-declaration-NSPL-with-USD.js
 pass	language/statements/async-function/early-errors-declaration-arguments-in-formal-parameters.js
 pass	language/statements/async-function/early-errors-declaration-await-in-formals-default.js
-fail	language/statements/async-function/early-errors-declaration-await-in-formals.js
+pass	language/statements/async-function/early-errors-declaration-await-in-formals.js
 pass	language/statements/async-function/early-errors-declaration-binding-identifier-arguments.js
 pass	language/statements/async-function/early-errors-declaration-binding-identifier-eval.js
 pass	language/statements/async-function/early-errors-declaration-body-contains-super-call.js
@@ -39262,7 +39262,7 @@ pass	language/statements/class/definition/early-errors-class-async-method-duplic
 pass	language/statements/class/definition/early-errors-class-method-NSPL-with-USD.js
 pass	language/statements/class/definition/early-errors-class-method-arguments-in-formal-parameters.js
 pass	language/statements/class/definition/early-errors-class-method-await-in-formals-default.js
-fail	language/statements/class/definition/early-errors-class-method-await-in-formals.js
+pass	language/statements/class/definition/early-errors-class-method-await-in-formals.js
 pass	language/statements/class/definition/early-errors-class-method-body-contains-super-call.js
 pass	language/statements/class/definition/early-errors-class-method-duplicate-parameters.js
 pass	language/statements/class/definition/early-errors-class-method-eval-in-formal-parameters.js

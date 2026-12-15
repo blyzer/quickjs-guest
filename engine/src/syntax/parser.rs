@@ -1635,6 +1635,9 @@ impl Parser {
                 if name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params) {
                     return Err(self.err("'yield' is reserved here"));
                 }
+                if name == "await" && (self.ctx.in_async || self.ctx.in_async_params) {
+                    return Err(self.err("'await' is reserved here"));
+                }
                 self.advance()?;
                 Ok((Name::from(name), at))
             }
