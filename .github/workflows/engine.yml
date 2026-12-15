@@ -2,6 +2,11 @@ name: engine
 
 on:
   workflow_dispatch:
+    inputs:
+      bench:
+        description: Also run the wall-clock job (needs a self-hosted runner labelled bench)
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: ["engine/**", ".github/workflows/engine.yml"]
@@ -143,11 +148,11 @@ jobs:
           name: ir-${{ matrix.os }}
           path: engine/ir-*.json
 
-  # Wall-clock speed on a quiet machine. Runs only when dispatched by hand, on a self-hosted runner
+  # Wall-clock speed on a quiet machine. Runs only when dispatched by hand with bench=true, on a self-hosted runner
   # labelled `bench` (a machine with nothing else running, turbo and power saving off). It builds
   # the QuickJS module, then runs the set six times and prints the spread, as docs/vs-quickjs.md does.
   bench:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.bench
     runs-on: [self-hosted, bench]
     defaults:
       run:
