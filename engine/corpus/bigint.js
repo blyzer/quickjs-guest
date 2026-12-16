@@ -188,3 +188,7 @@ var r = []; try { 2n ** 1048577n } catch (e) { r.push(e.name) } try { (2n ** 104
 var a = 1n << 1000000n; [a.toString(16).length, (a >> 999999n) === 2n, (a / a) === 1n].join()
 //// one bit more than the limit does not
 try { 1n << 1048577n; 'no' } catch (e) { e.name }
+//// toString in every radix, power-of-two radices included
+var r = []; var vals = [0n, 1n, -1n, 31n, 32n, 33n, 255n, 256n, 4294967295n, 4294967296n, -4294967297n, 2n ** 64n - 1n, 2n ** 64n, -(2n ** 100n) + 7n, 123456789012345678901234567890123456789n, (1n << 333n) - 1n, -(1n << 333n)]; for (var i = 0; i < vals.length; i++) for (var b = 2; b <= 36; b++) r.push(vals[i].toString(b)); var h = r.join(',').length; r.slice(0, 40).join('|') + '|' + h + '|' + r[r.length - 1] + '|' + r[r.length - 20]
+//// toString and parse round trip across radices
+var ok = true; var x = (1n << 700n) - (3n ** 200n); for (var b = 2; b <= 36; b++) { var s = x.toString(b); var back = 0n; var bb = BigInt(b); for (var i = (s[0] === '-' ? 1 : 0); i < s.length; i++) back = back * bb + BigInt(parseInt(s[i], b)); if (s[0] === '-') back = -back; if (back !== x) ok = false } ok

@@ -148,3 +148,49 @@ fn a_bigint_survives_a_collection() {
     ";
     assert_eq!(ok(src), "\"50\"");
 }
+
+#[test]
+fn printing_costs_fuel_by_radix() {
+    // A power of two is one pass over the bits; any other radix divides the whole number once
+    // per chunk of digits, which is quadratic, and is charged that way.
+    let hex = run_with("var x = (1n << 400000n) - 1n; x.toString(16).length", Limits::default()).fuel_used;
+    let dec = run_with("var x = (1n << 400000n) - 1n; x.toString(10).length", Limits::default()).fuel_used;
+    assert!(hex < 200_000, "{hex}");
+    assert!(dec > hex * 100, "{dec} vs {hex}");
+    // The largest value in decimal does not fit the default budget; in hex it is nearly free.
+    assert_eq!(
+        run_with(
+            "var x = (1n << 1048575n) - 1n; x.toString(10).length",
+            Limits::default()
+        )
+        .outcome,
+        Outcome::Trap(Trap::OutOfFuel)
+    );
+    assert_eq!(ok("((1n << 1048575n) - 1n).toString(16).length"), "262144");
+}
+
+#[test]
+fn power_of_two_radices_print_the_same_digits_as_division_would() {
+    let bits = format!("{:b}", (1u128 << 70) - 5);
+    assert_eq!(ok("(-(2n ** 70n) + 5n).toString(2)"), format!("\"-{bits}\""));
+    assert_eq!(ok("(2n ** 64n - 1n).toString(8)"), "\"1777777777777777777777\"");
+    assert_eq!(
+        ok("(0xdeadbeefcafebabe1234n).toString(32)"),
+        format!("\"{}\"", radix32(0xdeadbeefcafebabe1234u128))
+    );
+    assert_eq!(
+        ok("[(0n).toString(2), (1n).toString(4), (-1n).toString(16), (31n).toString(32), (32n).toString(32)].join()"),
+        "\"0,1,-1,v,10\""
+    );
+}
+
+fn radix32(mut n: u128) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuv";
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(digits[(n % 32) as usize]);
+        n /= 32;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}

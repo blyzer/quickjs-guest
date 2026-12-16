@@ -1419,6 +1419,14 @@ with the text in `code.strs`, parsed when it runs, so no opcode and no `Code` fi
 result is charged by size before it is built. Anything longer than `MAX_BITS` is a `RangeError`, so a script cannot ask
 for `2n ** 100000000n`; below that, `3n ** 600000n` runs out of fuel, not memory.
 
+*Printing.* A radix that is a power of two (`toString(2)`, `16`, `32`) reads the bits and is one pass. Any other radix,
+decimal included, divides the whole number once per chunk of nine digits, which is quadratic, and it is charged as such
+(about 9 ns per unit of fuel, like ordinary code; an earlier count was three times too low). So the largest value, a
+million bits, prints in hex for 52 thousand fuel and in decimal for 358 million, over the default budget of 200 million.
+
+*As the result of a script.* A BigInt as the completion value of a script is a `TypeError`, as in QuickJS's rendering: the
+result is reported as JSON and JSON has no BigInt. Return `String(x)` or a hex string instead.
+
 **Differences from QuickJS** (the differential run compares ok/err classes; the corpus keeps clear of these):
 - QuickJS refuses results at the very edge of its limit (`a * 1n`, `a / a` and `-1n` near `2 ** 20` bits, and
   `1n << 1048576n`) because it needs an extra limb there. This engine allows any result of up to `MAX_BITS` bits.

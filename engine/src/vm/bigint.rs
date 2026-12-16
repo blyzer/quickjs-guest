@@ -187,7 +187,7 @@ impl Vm {
     /// The digits of a BigInt, in `radix`.
     pub fn big_to_str(&mut self, h: Handle<Big>, radix: u32) -> R<Handle<Str>> {
         let limbs = self.heap.big(h).limbs();
-        self.charge_limbs(bigint::text_ops(limbs))?;
+        self.charge_limbs(bigint::print_ops(limbs, radix))?;
         let text = self.heap.big(h).to_string_radix(radix);
         Ok(self.heap.new_str_from(&text)?)
     }

@@ -260,6 +260,17 @@ pub fn text_ops(limbs: usize) -> u64 {
     (limbs as u64 + 1) * (limbs as u64 + 1) / 2 + limbs as u64
 }
 
+/// Limb operations of printing in `radix`. A power of two takes one pass over the bits. Any other
+/// radix divides the whole number once per chunk of digits, and a division costs several times
+/// what an addition does, so it is counted three times over, against the unit of `fuel_for`.
+pub fn print_ops(limbs: usize, radix: u32) -> u64 {
+    if radix.is_power_of_two() {
+        limbs as u64 + 1
+    } else {
+        text_ops(limbs) * 8 / 3
+    }
+}
+
 // ---- values --------------------------------------------------------------------------------
 
 impl Big {
@@ -622,13 +633,23 @@ impl Big {
         if self.mag.is_empty() {
             return "0".to_string();
         }
+        if radix.is_power_of_two() {
+            return self.to_string_pow2(radix.trailing_zeros());
+        }
         let (chunk, k) = chunk_for(radix);
         let mut parts: Vec<u32> = Vec::new();
         let mut cur = self.mag.clone();
         while !cur.is_empty() {
-            let (q, r) = mag_divrem_small(&cur, chunk);
-            parts.push(r);
-            cur = q;
+            // Divide in place: one pass, no new vector per chunk of digits.
+            let mut rem = 0u64;
+            for limb in cur.iter_mut().rev() {
+                let v = (rem << 32) | *limb as u64;
+                let q = v / chunk as u64;
+                rem = v - q * chunk as u64;
+                *limb = q as u32;
+            }
+            trim(&mut cur);
+            parts.push(rem as u32);
         }
         let mut out = String::new();
         if self.neg {
@@ -650,6 +671,29 @@ impl Big {
             out.push_str(std::str::from_utf8(&digits).unwrap_or(""));
         }
         out
+    }
+
+    /// The digits in a radix of `1 << shift`: groups of bits, with no division.
+    fn to_string_pow2(&self, shift: u32) -> String {
+        let bits = self.bit_len() as usize;
+        let count = bits.div_ceil(shift as usize);
+        let mut digits: Vec<u8> = Vec::with_capacity(count + 1);
+        for i in 0..count {
+            let at = i * shift as usize;
+            let (limb, off) = (at / 32, (at % 32) as u32);
+            let mut v = (self.mag[limb] >> off) as u64;
+            if off + shift > 32 {
+                if let Some(&next) = self.mag.get(limb + 1) {
+                    v |= (next as u64) << (32 - off);
+                }
+            }
+            digits.push(DIGITS[(v & ((1u64 << shift) - 1)) as usize]);
+        }
+        if self.neg {
+            digits.push(b'-');
+        }
+        digits.reverse();
+        String::from_utf8(digits).unwrap_or_default()
     }
 
     /// Parse digits (no sign, no prefix) in `radix`; `None` when one is not a digit or there are none.
