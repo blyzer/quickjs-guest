@@ -248,7 +248,7 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
 const HOST_262: &str =
     "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 
-fn judge(cfg: &Config, fuel: u64, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
+fn judge(cfg: &Config, fuel: u64, memory: u64, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
     // Raw tests are run byte for byte: a hashbang must be the first characters.
     let mut source = String::new();
     if strict {
@@ -262,10 +262,7 @@ fn judge(cfg: &Config, fuel: u64, src: &str, meta: &Meta, strict: bool, harness:
     if cfg.parse_only {
         return judge_parse(&source, meta, strict);
     }
-    let limits = Limits {
-        fuel,
-        memory: 64 * 1024 * 1024,
-    };
+    let limits = Limits { fuel, memory };
     let is_async = meta.flags.iter().any(|f| f == "async");
     let outcome = match catch_unwind(AssertUnwindSafe(|| {
         if is_async {
@@ -361,11 +358,29 @@ fn judge(cfg: &Config, fuel: u64, src: &str, meta: &Meta, strict: bool, harness:
 /// run to completion and still fail on a wrong answer.
 const PROPERTY_ESCAPE_FUEL: u64 = 4_000_000_000;
 
+/// The generated `CharacterClassEscapes` tests also test every code point, and match a greedy
+/// `+` over the whole 1.1-million-character string, which keeps a backtrack entry per character.
+const CLASS_ESCAPE_MEMORY: u64 = 256 * 1024 * 1024;
+
+/// Whether a test builds a string of every code point (see `PROPERTY_ESCAPE_FUEL`).
+fn builds_every_code_point(path: &Path) -> bool {
+    let p = path.to_string_lossy();
+    p.contains("/property-escapes/generated/") || p.contains("/RegExp/CharacterClassEscapes/")
+}
+
 fn fuel_for(cfg: &Config, path: &Path) -> u64 {
-    if path.to_string_lossy().contains("/property-escapes/generated/") {
+    if builds_every_code_point(path) {
         cfg.fuel.max(PROPERTY_ESCAPE_FUEL)
     } else {
         cfg.fuel
+    }
+}
+
+fn memory_for(path: &Path) -> u64 {
+    if builds_every_code_point(path) {
+        CLASS_ESCAPE_MEMORY
+    } else {
+        64 * 1024 * 1024
     }
 }
 
@@ -426,7 +441,15 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
     };
     let mut result: Option<Verdict> = None;
     for &strict in variants {
-        let v = judge(cfg, fuel_for(cfg, path), &src, &meta, strict, &harness);
+        let v = judge(
+            cfg,
+            fuel_for(cfg, path),
+            memory_for(path),
+            &src,
+            &meta,
+            strict,
+            &harness,
+        );
         result = Some(match result {
             None => v,
             Some(prev) => {
@@ -693,7 +716,7 @@ fn main() {
             })
             .unwrap_or_else(|| "unknown".into());
         let mut out = format!(
-            "# t262 results; test262 revision {rev}; fuel {} ({} for property-escapes/generated); dirs {}\n",
+            "# t262 results; test262 revision {rev}; fuel {} ({} and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes); dirs {}\n",
             cfg.fuel,
             PROPERTY_ESCAPE_FUEL,
             cfg.dirs.join(",")

@@ -170,6 +170,10 @@ impl C<'_> {
                     ic: self.cur.ic,
                 });
             }
+            Node::Strings(singles, strings) => {
+                let tree = strings_node(singles, strings, back);
+                self.emit(&tree, back)?;
+            }
             Node::Seq(items) => {
                 if back {
                     for n in items.iter().rev() {
@@ -365,4 +369,108 @@ impl C<'_> {
         }
         Ok(())
     }
+}
+
+/// Strings longer than this many code points are matched one by one, outside the trie, so a
+/// huge `\q{...}` cannot make the compiler recurse as deep as the string is long.
+const MAX_TRIE_DEPTH: usize = 32;
+
+#[derive(Default)]
+struct Trie {
+    kids: std::collections::BTreeMap<u32, Trie>,
+    end: bool,
+}
+
+/// The matcher of a class that holds strings, as a tree of the nodes the rest of the compiler
+/// already knows how to emit in either direction.
+///
+/// The specification tries the strings longest first and then the single code points, which is
+/// the order a trie gives when each node tries its longer continuations before it ends: two
+/// strings that diverge cannot both match at one position, so only the order along a path
+/// matters. Strings share their prefixes (or, matching backward, their suffixes), and the
+/// characters that end a string at the same place collapse into one class.
+fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
+    let mut long: Vec<Vec<u32>> = Vec::new();
+    let mut root = Trie::default();
+    for q in strings {
+        let q: Vec<u32> = if back {
+            q.iter().rev().copied().collect()
+        } else {
+            q.clone()
+        };
+        if q.len() > MAX_TRIE_DEPTH {
+            long.push(if back { q.iter().rev().copied().collect() } else { q });
+            continue;
+        }
+        let mut at = &mut root;
+        for &c in &q {
+            at = at.kids.entry(c).or_default();
+        }
+        at.end = true;
+    }
+    // The longest strings first, then the trie, then the single code points.
+    long.sort_by_key(|q| std::cmp::Reverse(q.len()));
+    let mut alts: Vec<Node> = long
+        .into_iter()
+        .map(|q| Node::Seq(q.into_iter().map(Node::Char).collect()))
+        .collect();
+    // The root's children that end a string with nothing after join the single code points.
+    let mut class = singles.clone();
+    for (&c, kid) in &root.kids {
+        if kid.kids.is_empty() {
+            class.push(c, c);
+        }
+    }
+    class.normalize();
+    alts.extend(trie_alts(&root, back, true));
+    if !class.is_empty() {
+        alts.push(Node::Class(ClassData { set: class, neg: false }));
+    }
+    if root.end {
+        alts.push(Node::Empty);
+    }
+    match alts.len() {
+        0 => Node::Class(ClassData {
+            set: Set::new(),
+            neg: false,
+        }),
+        1 => alts.pop().expect("one alternative"),
+        _ => Node::Alt(alts),
+    }
+}
+
+/// The alternatives at one trie node: the children that continue, each followed by what comes
+/// next, then the children that end here as one class, then the empty match when the node ends
+/// a string. At the root the ending children are the caller's (they join the single code points).
+fn trie_alts(node: &Trie, back: bool, root: bool) -> Vec<Node> {
+    let mut alts = Vec::new();
+    let mut ends = Set::new();
+    for (&c, kid) in &node.kids {
+        if kid.kids.is_empty() {
+            ends.push(c, c);
+            continue;
+        }
+        let rest = trie_alts(kid, back, false);
+        let rest = if rest.len() == 1 {
+            rest.into_iter().next().expect("one alternative")
+        } else {
+            Node::Alt(rest)
+        };
+        // Matching backward the nodes are emitted in reverse, so the character goes last.
+        alts.push(if back {
+            Node::Seq(vec![rest, Node::Char(c)])
+        } else {
+            Node::Seq(vec![Node::Char(c), rest])
+        });
+    }
+    if !root {
+        ends.normalize();
+        if !ends.is_empty() {
+            alts.push(Node::Class(ClassData { set: ends, neg: false }));
+        }
+        if node.end {
+            alts.push(Node::Empty);
+        }
+    }
+    alts
 }

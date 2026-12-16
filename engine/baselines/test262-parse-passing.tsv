@@ -1,4 +1,4 @@
-# t262 results; test262 revision e4a5a93b463b02653ce963c58c9fabbfaec528d3; fuel 20000000 (4000000000 for property-escapes/generated); dirs language,built-ins
+# t262 results; test262 revision e4a5a93b463b02653ce963c58c9fabbfaec528d3; fuel 20000000 (4000000000 and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes); dirs language,built-ins
 skip	built-ins/AbstractModuleSource/length.js
 skip	built-ins/AbstractModuleSource/name.js
 skip	built-ins/AbstractModuleSource/proto.js

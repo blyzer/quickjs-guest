@@ -309,6 +309,50 @@ pub fn is_case_ignorable(c: u32) -> bool {
     contains(cached(&T, "Case_Ignorable"), c)
 }
 
+// ---- properties of strings -----------------------------------------------------------------
+
+/// The six lists of emoji sequences, in the order of `tables::EMOJI_TYPES`.
+fn emoji_lists() -> &'static [Vec<Vec<u32>>] {
+    static T: OnceLock<Vec<Vec<Vec<u32>>>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut r = Reader { b: tables::EMOJI, i: 0 };
+        let n = r.varint() as usize;
+        let (mut dict, mut prev) = (Vec::with_capacity(n), 0u32);
+        for _ in 0..n {
+            prev += r.varint();
+            dict.push(prev);
+        }
+        let mut lists = Vec::new();
+        for _ in 0..tables::EMOJI_TYPES.len() {
+            let count = r.varint() as usize;
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = r.varint() as usize;
+                list.push((0..len).map(|_| dict[r.varint() as usize]).collect());
+            }
+            lists.push(list);
+        }
+        lists
+    })
+}
+
+/// The sequences of a property of strings (`Basic_Emoji`, `RGI_Emoji` and the like), or `None`
+/// when `name` is not one. Single code points are sequences of length one. `RGI_Emoji` is the
+/// union of the others.
+pub fn string_property(name: &str) -> Option<Vec<Vec<u32>>> {
+    let lists = emoji_lists();
+    if name == "RGI_Emoji" {
+        return Some(lists.iter().flatten().cloned().collect());
+    }
+    let i = tables::EMOJI_TYPES.iter().position(|t| *t == name)?;
+    Some(lists[i].clone())
+}
+
+/// Whether `name` names a property of strings.
+pub fn is_string_property(name: &str) -> bool {
+    name == "RGI_Emoji" || tables::EMOJI_TYPES.contains(&name)
+}
+
 // ---- case -----------------------------------------------------------------------------------
 
 fn upper_map() -> &'static [(u32, u32)] {
@@ -333,6 +377,21 @@ pub fn simple_upper(c: u32) -> u32 {
 
 pub fn simple_lower(c: u32) -> u32 {
     lookup(lower_map(), c).unwrap_or(c)
+}
+
+/// Every code point that simple case folding changes, with what it folds to, sorted by code point.
+pub fn fold_pairs() -> &'static [(u32, u32)] {
+    fold_map()
+}
+
+/// The code points that simple case folding changes (the sources of `fold_pairs`), as ranges.
+pub fn fold_sources() -> &'static Ranges {
+    static T: OnceLock<Ranges> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut r: Ranges = fold_map().iter().map(|&(c, _)| (c, c)).collect();
+        normalize(&mut r);
+        r
+    })
 }
 
 /// Simple case folding (`scf`): what `/iu` compares by.
@@ -451,6 +510,51 @@ mod tests {
 
     fn count(r: &[(u32, u32)]) -> u64 {
         r.iter().map(|&(lo, hi)| u64::from(hi - lo) + 1).sum()
+    }
+
+    #[test]
+    fn the_properties_of_strings_hold_the_emoji_sequences() {
+        let count = |n: &str| string_property(n).expect(n).len();
+        assert_eq!(count("Emoji_Keycap_Sequence"), 12);
+        assert_eq!(count("RGI_Emoji_Flag_Sequence"), 259);
+        assert_eq!(count("RGI_Emoji_Tag_Sequence"), 3);
+        let total: usize = [
+            "Basic_Emoji",
+            "Emoji_Keycap_Sequence",
+            "RGI_Emoji_Modifier_Sequence",
+            "RGI_Emoji_Flag_Sequence",
+            "RGI_Emoji_Tag_Sequence",
+            "RGI_Emoji_ZWJ_Sequence",
+        ]
+        .iter()
+        .map(|n| count(n))
+        .sum();
+        assert_eq!(count("RGI_Emoji"), total, "RGI_Emoji is the union of the other six");
+        // Shapes: a flag is two regional indicators, a keycap ends in U+20E3, a ZWJ sequence has a ZWJ.
+        for q in string_property("RGI_Emoji_Flag_Sequence").unwrap() {
+            assert!(q.len() == 2 && q.iter().all(|c| (0x1F1E6..=0x1F1FF).contains(c)));
+        }
+        for q in string_property("Emoji_Keycap_Sequence").unwrap() {
+            assert_eq!(*q.last().unwrap(), 0x20E3);
+        }
+        for q in string_property("RGI_Emoji_ZWJ_Sequence").unwrap() {
+            assert!(q.contains(&0x200D));
+        }
+        assert!(string_property("RGI_Emoji").unwrap().contains(&vec![0x1F44D]));
+        assert!(string_property("Basic_Emoji").unwrap().contains(&vec![0x231A]));
+        assert!(string_property("Nope").is_none() && !is_string_property("Emoji") && is_string_property("RGI_Emoji"));
+    }
+
+    #[test]
+    fn the_fold_pairs_are_what_case_folding_changes() {
+        assert!(fold_pairs().contains(&('A' as u32, 'a' as u32)));
+        assert!(fold_pairs().windows(2).all(|w| w[0].0 < w[1].0), "sorted by source");
+        for &(from, to) in fold_pairs() {
+            assert_ne!(from, to);
+            assert_eq!(simple_fold(from), to);
+            assert!(contains(fold_sources(), from));
+        }
+        assert!(!contains(fold_sources(), 'a' as u32));
     }
 
     #[test]

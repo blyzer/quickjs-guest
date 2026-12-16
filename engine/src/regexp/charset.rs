@@ -90,6 +90,58 @@ impl Set {
     pub fn len_ranges(&self) -> usize {
         self.ranges.len()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// The code points in both sets.
+    pub fn intersect(&self, other: &Set) -> Set {
+        let (mut out, mut i, mut j) = (Vec::new(), 0, 0);
+        while i < self.ranges.len() && j < other.ranges.len() {
+            let (a, b) = (self.ranges[i], other.ranges[j]);
+            let (lo, hi) = (a.0.max(b.0), a.1.min(b.1));
+            if lo <= hi {
+                out.push((lo, hi));
+            }
+            if a.1 < b.1 {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Set { ranges: out }
+    }
+
+    /// The code points in this set and not in `other`.
+    pub fn subtract(&self, other: &Set) -> Set {
+        self.intersect(&other.complement(MAX_CP))
+    }
+
+    /// The set after simple case folding: every code point that folds to something else is
+    /// replaced by what it folds to (`MaybeSimpleCaseFolding` of a `v`-flag pattern).
+    pub fn fold(&self) -> Set {
+        let sources = Set {
+            ranges: crate::unicode::fold_sources().clone(),
+        };
+        let mut out = self.subtract(&sources);
+        for &(from, to) in crate::unicode::fold_pairs() {
+            if self.contains(from) {
+                out.push(to, to);
+            }
+        }
+        out.normalize();
+        out
+    }
+}
+
+/// Every code point that simple case folding leaves alone: what `[^...]` and `\P{...}` take their
+/// complement in, in a `v`-flag pattern that ignores case.
+pub fn folded_universe() -> Set {
+    Set {
+        ranges: crate::unicode::fold_sources().clone(),
+    }
+    .complement(MAX_CP)
 }
 
 // ---- class escapes --------------------------------------------------------------------
@@ -171,6 +223,21 @@ mod tests {
         assert!(s.contains(1) && s.contains(9) && s.contains(25) && !s.contains(10) && !s.contains(0));
         assert_eq!(s.complement(40).ranges, vec![(0, 0), (10, 19), (31, 40)]);
         assert_eq!(Set::new().complement(5).ranges, vec![(0, 5)]);
+    }
+
+    #[test]
+    fn set_operations_and_folding() {
+        let a = Set::from_ranges(&[(1, 10), (20, 30)]);
+        let b = Set::from_ranges(&[(5, 22), (40, 50)]);
+        assert_eq!(a.intersect(&b).ranges, vec![(5, 10), (20, 22)]);
+        assert_eq!(a.subtract(&b).ranges, vec![(1, 4), (23, 30)]);
+        assert_eq!(b.subtract(&a).ranges, vec![(11, 19), (40, 50)]);
+        assert!(a.subtract(&a).is_empty());
+        // Folding sends the capital letters to the small ones and leaves the rest alone.
+        let f = Set::from_ranges(&[(0x41, 0x5A), (0x30, 0x39), (0x212A, 0x212A)]).fold();
+        assert_eq!(f.ranges, vec![(0x30, 0x39), (0x61, 0x7A)]);
+        let u = folded_universe();
+        assert!(u.contains(0x61) && !u.contains(0x41) && !u.contains(0x212A) && u.contains(0x1F600));
     }
 
     #[test]
