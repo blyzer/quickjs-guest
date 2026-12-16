@@ -273,13 +273,49 @@ fn generators_parse() {
 }
 
 #[test]
+fn the_head_of_a_for_of_may_not_start_with_let_or_be_async() {
+    must_reject(&[
+        "for (let of y) ;",
+        "for (let.x of y) ;",
+        "for (async of y) ;",
+        "async function f() { for await (let of y) ; }",
+        "async function f() { for await (let.x of y) ; }",
+    ]);
+    must_parse(&[
+        // An escaped `async` is an identifier, and `for await` has no `async of` rule.
+        "var async; for (\\u0061sync of [7]) ;",
+        "async function f() { for await (async of y) ; }",
+        "for (async.x of []) ;",
+        "for (async in {}) ;",
+        "for (let in {}) ;",
+        "for (let x of y) ;",
+        "for (let [a] of y) ;",
+    ]);
+}
+
+#[test]
 fn later_milestones_are_unsupported_not_misparsed() {
-    must_be_unsupported(&[
+    must_parse(&[
         "async function* f() {}",
-        "tag`template`",
-        "for await (x of y) ;",
-        "a?.b",
+        "async function f() { for await (x of y) ; }",
+        "async function f() { for await (var x of y) ; for await (const [a, b] of y) ; }",
         "({async *m() {}})",
+        "(async function* () { yield* x; await 1; })",
+    ]);
+    must_reject(&[
+        "for await (x of y) ;",
+        "function f() { for await (x of y) ; }",
+        "async function f() { for await (x in y) ; }",
+        "async function f() { for await (;;) ; }",
+        "async function f() { for await (x of y, z) ; }",
+        "async function* f(await) {}",
+        "async function f(await) {}",
+        "async (await) => 1",
+        "async await => 1",
+    ]);
+    must_be_unsupported(&[
+        "tag`template`",
+        "a?.b",
         "import('x')",
         "import x from 'y'",
         "export var a = 1",
@@ -593,8 +629,6 @@ fn class_syntax() {
         "class A { static #s = 1 }",
         "class A { m() { return this.#p; } }",
         "class A { static { } }",
-        "class A { async *g() {} }",
-        "class A { static async *g() {} }",
         "x = { m() { return super.x; } }",
     ]);
 }

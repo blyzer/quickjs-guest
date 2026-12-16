@@ -1033,6 +1033,17 @@ impl Vm {
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::GetIterator
+                    | Op::GetAsyncIterator
+                    | Op::AsyncIterCall
+                    | Op::AsyncIterStep(_)
+                    | Op::AsyncIterReturn(..)
+                    | Op::AsyncIterCloseCheck
+                    | Op::AsyncIterReturnQuiet(_)
+                    | Op::AsyncYsCall(..)
+                    | Op::AsyncYsStep(_)
+                    | Op::AsyncYsUnwrap(_)
+                    | Op::AsyncYsFinish(_)
+                    | Op::AsyncYsNoThrow
                     | Op::IterNext(_)
                     | Op::IterClose(_)
                     | Op::IterCloseThrow
@@ -1144,6 +1155,12 @@ impl Vm {
                         let v = pop!();
                         self.frames.last_mut().expect("a frame").pc = pc;
                         tri!(self.gen_suspend(false));
+                        return Ok(v);
+                    }
+                    Op::YieldAsync => {
+                        let v = pop!();
+                        self.frames.last_mut().expect("a frame").pc = pc;
+                        tri!(self.gen_suspend_async());
                         return Ok(v);
                     }
                     Op::YieldStar(t) => {
@@ -1515,6 +1532,98 @@ impl Vm {
                 let (it, next) = self.get_iterator(v)?;
                 self.stack.push(it);
                 self.stack.push(next);
+            }
+            Op::GetAsyncIterator => {
+                let v = self.stack.pop().expect("a value");
+                let (it, next) = self.get_async_iterator(v)?;
+                self.stack.push(it);
+                self.stack.push(next);
+            }
+            Op::AsyncIterCall => {
+                let n = self.stack.len();
+                let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
+                let r = self.call_value(next, it, &[])?;
+                self.stack.push(r);
+            }
+            Op::AsyncIterStep(t) => {
+                if self.async_iter_step()? {
+                    return Ok(Some(t));
+                }
+            }
+            Op::AsyncIterReturn(depth, skip) => {
+                let it = self.stack[self.stack.len() - 2 - depth as usize];
+                match self.async_iter_return(it, false)? {
+                    Some(r) => self.stack.push(r),
+                    None => return Ok(Some(skip)),
+                }
+            }
+            Op::AsyncIterReturnQuiet(skip) => {
+                let it = self.stack[self.stack.len() - 3];
+                match self.async_iter_return(it, true)? {
+                    Some(r) => self.stack.push(r),
+                    None => return Ok(Some(skip)),
+                }
+            }
+            Op::AsyncYsCall(ret_nomethod, nothrow) => {
+                let n = self.stack.len();
+                let (it, next, received, mode) = (
+                    self.stack[n - 4],
+                    self.stack[n - 3],
+                    self.stack[n - 2],
+                    self.stack[n - 1],
+                );
+                let m = match mode {
+                    Value::Number(m) => m as u8,
+                    _ => 0,
+                };
+                let method = match m {
+                    0 => next,
+                    1 => self.get_value(it, Key::Atom(self.atoms.throw))?,
+                    _ => self.get_value(it, Key::Atom(self.atoms.ret))?,
+                };
+                if m != 0 && matches!(method, Value::Undefined | Value::Null) {
+                    self.stack.pop();
+                    return Ok(Some(if m == 2 { ret_nomethod } else { nothrow }));
+                }
+                let result = self.call_value(method, it, &[received])?;
+                self.stack.truncate(n - 2);
+                self.stack.push(mode);
+                self.stack.push(result);
+            }
+            Op::AsyncYsStep(exit) => {
+                let result = *self.stack.last().expect("a result");
+                let Value::Object(ro) = result else {
+                    let what = self.describe(result);
+                    return Err(self.type_error(&format!("iterator result {what} is not an object")));
+                };
+                let done = self.get_obj(ro, Key::Atom(self.atoms.done), result)?;
+                let done = self.to_boolean(done);
+                let value = self.get_obj(ro, Key::Atom(self.atoms.value), result)?;
+                *self.stack.last_mut().expect("a result") = value;
+                if done {
+                    return Ok(Some(exit));
+                }
+            }
+            Op::AsyncYsUnwrap(lp) => {
+                if !matches!(self.stack.last(), Some(Value::Number(m)) if *m == 2.0) {
+                    return Ok(Some(lp));
+                }
+            }
+            Op::AsyncYsFinish(ret) => {
+                let n = self.stack.len();
+                let mode = self.stack.remove(n - 2);
+                if matches!(mode, Value::Number(m) if m == 2.0) {
+                    return Ok(Some(ret));
+                }
+            }
+            Op::AsyncYsNoThrow => {
+                return Err(self.type_error("the iterator does not have a throw method"));
+            }
+            Op::AsyncIterCloseCheck => {
+                let r = self.stack.pop().expect("a result");
+                if !matches!(r, Value::Object(_)) {
+                    return Err(self.type_error("iterator return result is not an object"));
+                }
             }
             Op::IterNext(t) => {
                 let n = self.stack.len();

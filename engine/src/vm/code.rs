@@ -171,6 +171,9 @@ pub enum Op {
     /// done this suspends the generator on the same instruction; when it is, it leaves the value,
     /// jumping to the label when the generator was asked to return.
     YieldStar(Label),
+    /// `value -> `: `Yield` for an async generator's `yield`. The driver tells it from an `await`
+    /// (which also suspends with `Yield`) by this op.
+    YieldAsync,
     /// `this` in a derived class's constructor: a ReferenceError until `super(...)` has returned.
     ThisChecked,
 
@@ -243,6 +246,39 @@ pub enum Op {
     GetIterator,
     /// `iterator next -> iterator next value`, or jump to the label when the iterator is done.
     IterNext(Label),
+    /// `iterable -> iterator next` for `for await`: the async iterator, or an async-from-sync
+    /// wrapper around the sync one.
+    GetAsyncIterator,
+    /// `iterator next -> iterator next result`: call `next` on `iterator`; the result is awaited by
+    /// the code that follows.
+    AsyncIterCall,
+    /// `iterator next result -> iterator next value`; or, when the awaited result says the iterator
+    /// is done, `iterator next` and a jump. A result that is not an object is a TypeError.
+    AsyncIterStep(Label),
+    /// Close the async iterator under the top `n` values: push the result of its `return` (to be
+    /// awaited), or jump when it has none.
+    AsyncIterReturn(u32, Label),
+    /// `result -> `: the awaited result of `return` must be an object.
+    AsyncIterCloseCheck,
+    /// `iterator next exception -> same result`, or the same stack and a jump: close for a throw,
+    /// dropping every error `return` makes.
+    AsyncIterReturnQuiet(Label),
+    /// `iterator next received mode -> iterator next mode result`: one step of an async `yield*`.
+    /// Calls `next`, `throw` or `return` (by mode) on the iterator with `received`; the result is
+    /// awaited by the code that follows. A missing `return` jumps to the first label and a missing
+    /// `throw` to the second, with `iterator next received` on the stack.
+    AsyncYsCall(Label, Label),
+    /// `iterator next mode result -> iterator next mode value`: the awaited result must be an
+    /// object. When it is done this jumps to the label (the value left is the return value of the
+    /// delegation); otherwise it falls through with the value to yield.
+    AsyncYsStep(Label),
+    /// `iterator next received mode`: jump to the label unless `mode` is a return, which has to
+    /// await `received` first.
+    AsyncYsUnwrap(Label),
+    /// `iterator next mode value -> iterator next value`; jumps to the label when `mode` was a return.
+    AsyncYsFinish(Label),
+    /// Throw the TypeError for a delegate that cannot take a `throw`.
+    AsyncYsNoThrow,
     /// Close (call `return` on) the iterator that sits under the top `n` values.
     IterClose(u32),
     /// `iterator next exception -> same`: close the iterator, dropping errors from `return`.

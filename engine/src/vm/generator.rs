@@ -18,6 +18,7 @@ use crate::shape::PropFlags;
 use crate::value::{Class, GenPhase, GenState, Obj, Value};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
+pub(super) const GEN_CONFIG: PropFlags = CONFIG;
 
 /// What `yield*` decided.
 pub(super) enum YStar {
@@ -58,14 +59,24 @@ impl Vm {
     #[inline(never)]
     pub(super) fn gen_start(&mut self, entry: usize) -> R<Option<Value>> {
         let f = self.frames.last().expect("a frame is running");
-        let is_async = match f.callee {
+        let (is_async, is_gen) = match f.callee {
             Value::Object(fo) => match self.heap.class(fo) {
-                Class::Function { code, .. } => self.codes[*code as usize].is_async,
-                _ => false,
+                Class::Function { code, .. } => {
+                    let c = &self.codes[*code as usize];
+                    (c.is_async, c.is_generator)
+                }
+                _ => (false, false),
             },
-            _ => false,
+            _ => (false, false),
         };
-        let (v, ret_sp) = if is_async {
+        let (v, ret_sp) = if is_async && is_gen {
+            // An async generator: a generator object with a queue for its requests.
+            let r = self.gen_create()?;
+            if let Value::Object(g) = r.0 {
+                self.heap.ag_init(g)?;
+            }
+            r
+        } else if is_async {
             self.async_create()?
         } else {
             self.gen_create()?
@@ -95,6 +106,9 @@ impl Vm {
         // closure, so no user code runs.
         let proto = match self.get_value(callee, Key::Atom(self.atoms.prototype))? {
             Value::Object(p) => p,
+            _ if self.codes[code as usize].is_async && self.codes[code as usize].is_generator => {
+                self.realm.async_generator_proto
+            }
             _ => self.realm.generator_proto,
         };
         let f = self.frames.last().expect("a frame is running");
@@ -111,6 +125,7 @@ impl Vm {
                 .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
                 .collect(),
             stack: self.stack[ret_sp..].to_vec(),
+            ag: None,
         };
         self.heap.budget.charge(Budget::copy_fuel(state.stack.len() as u64))?;
         let g = self
@@ -123,6 +138,15 @@ impl Vm {
 
     /// `yield`: save the running frame into the generator being run and pop it. `raw` says the
     /// value handed back is already an iterator result (`yield*` passes its delegate's through).
+    /// `yield` in an async generator: `gen_suspend`, and tell the driver this suspension is a
+    /// `yield` and not an `await`.
+    #[inline(never)]
+    pub(super) fn gen_suspend_async(&mut self) -> R<()> {
+        self.gen_suspend(false)?;
+        self.ag_yield = true;
+        Ok(())
+    }
+
     pub(super) fn gen_suspend(&mut self, raw: bool) -> R<()> {
         let g = *self.gen_stack.last().expect("a generator is running");
         let f = self.frames.last().expect("a frame is running");
@@ -145,6 +169,7 @@ impl Vm {
                 .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
                 .collect(),
             stack: self.stack[f.ret_sp..].to_vec(),
+            ag: None,
         };
         let ret_sp = f.ret_sp;
         self.heap.gen_put(g, state)?;
@@ -155,7 +180,7 @@ impl Vm {
     }
 
     /// Mark a generator finished and drop what it held.
-    fn gen_finish(&mut self, g: Handle<Obj>) {
+    pub(super) fn gen_finish(&mut self, g: Handle<Obj>) {
         let mut done = GenState::running();
         done.phase = GenPhase::Done;
         // Dropping the saved stack only gives bytes back, which cannot fail.
@@ -174,7 +199,9 @@ impl Vm {
     /// `next` (`mode` 0), `throw` (1) or `return` (2) on a generator.
     pub(super) fn gen_resume(&mut self, this: Value, mode: u8, v: Value) -> R<Value> {
         let g = match this {
-            Value::Object(g) if self.heap.gen_phase(g).is_some() => g,
+            // An async generator is not a generator for these methods: its own `next` answers
+            // with promises.
+            Value::Object(g) if self.heap.gen_phase(g).is_some() && self.heap.ag(g).is_none() => g,
             _ => {
                 let what = self.describe(this);
                 return Err(self.type_error(&format!("{what} is not a generator object")));

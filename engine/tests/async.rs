@@ -162,7 +162,6 @@ fn async_syntax_errors() {
         "async function f() { return () => await 1; }",
         "async (a = await 1) => 1",
         "class C { async constructor() {} }",
-        "async function* g() {}",
     ] {
         let r = run_with(
             src,

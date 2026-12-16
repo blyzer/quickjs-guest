@@ -8,6 +8,7 @@
 mod arguments;
 mod array;
 mod async_fn;
+mod async_gen;
 mod binops;
 mod buffer;
 pub mod code;
@@ -155,6 +156,14 @@ pub struct Realm {
     pub generator_proto: Handle<Obj>,
     /// `%GeneratorFunction.prototype%`, the prototype of generator functions.
     pub generator_function_proto: Handle<Obj>,
+    /// `%AsyncIteratorPrototype%`.
+    pub async_iterator_proto: Handle<Obj>,
+    /// `%AsyncGeneratorFunction.prototype.prototype%`, the prototype of async generator objects.
+    pub async_generator_proto: Handle<Obj>,
+    /// `%AsyncGeneratorFunction.prototype%`.
+    pub async_generator_function_proto: Handle<Obj>,
+    /// `%AsyncFromSyncIteratorPrototype%`.
+    pub async_from_sync_proto: Handle<Obj>,
     pub string_iter_proto: Handle<Obj>,
     pub map_proto: Handle<Obj>,
     pub date_proto: Handle<Obj>,
@@ -186,7 +195,7 @@ pub struct Realm {
     /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
     pub promise_ctor: Value,
     /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
-    pub promise_fns: [Value; 16],
+    pub promise_fns: [Value; 24],
 }
 
 pub(crate) struct Handler {
@@ -252,6 +261,9 @@ pub struct Vm {
     /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
     /// already an iterator result), not to return.
     pub(crate) gen_yielded: Option<bool>,
+    /// The body that just suspended did it with `YieldAsync` (a `yield` of an async generator),
+    /// not with an `await`.
+    pub(crate) ag_yield: bool,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
     /// One inline cache per property site of every loaded function (`ic.rs`).
@@ -456,6 +468,10 @@ impl Vm {
             r.array_iter_proto,
             r.generator_proto,
             r.generator_function_proto,
+            r.async_iterator_proto,
+            r.async_generator_proto,
+            r.async_generator_function_proto,
+            r.async_from_sync_proto,
             r.string_iter_proto,
             r.map_proto,
             r.date_proto,

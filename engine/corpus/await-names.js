@@ -1,7 +1,5 @@
 //// header note
 // `await` as a parameter or binding name: an early error in async code, an ordinary name elsewhere.
-//// async await => 1
-async await => 1
 //// async (a, await) => 1
 async (a, await) => 1
 //// async ({await}) => 1

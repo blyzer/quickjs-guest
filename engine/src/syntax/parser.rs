@@ -1089,9 +1089,34 @@ impl Parser {
 
     fn for_statement(&mut self) -> R<Stmt> {
         self.advance()?;
-        if self.is_word("await") {
-            return Err(self.unsupported("for await"));
+        let is_await = self.is_word("await");
+        if is_await {
+            if !self.ctx.in_async {
+                return Err(self.err("'for await' is only valid in an async function"));
+            }
+            self.advance()?;
         }
+        let at = self.cur.start;
+        let s = self.for_statement_rest(is_await)?;
+        match s {
+            Stmt::ForOf { left, right, body, .. } => Ok(Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            }),
+            other if is_await => {
+                let _ = other;
+                Err(ParseError {
+                    pos: at,
+                    ..self.err("'for await' needs 'of'")
+                })
+            }
+            other => Ok(other),
+        }
+    }
+
+    fn for_statement_rest(&mut self, is_await: bool) -> R<Stmt> {
         self.expect_punct("(")?;
         let mut init: Option<ForInit> = None;
         if self.is_punct(";") {
@@ -1122,6 +1147,7 @@ impl Parser {
                     left: ForTarget::Var(kind, d.target, None),
                     right,
                     body: Box::new(body),
+                    is_await: false,
                 });
             }
             if self.is_word("in") {
@@ -1153,6 +1179,18 @@ impl Parser {
             let e = self.expression(false)?;
             if self.is_word("of") || self.is_word("in") {
                 let is_of = self.is_word("of");
+                if is_of {
+                    // `for (let of ...)` and `for (async of ...)` (not `for await`) are errors: the
+                    // head may not start with `let`, nor be the lone word `async`. An escaped
+                    // spelling is an ordinary identifier.
+                    let starts_with =
+                        |w: &str| matches!(&start_tok.tok, Tok::Name { name, escaped: false } if name == w);
+                    let lone_async =
+                        !is_await && starts_with("async") && matches!(&e, Expr::Ident(n) if &**n == "async");
+                    if starts_with("let") || lone_async {
+                        return Err(self.err("the left side of a for-of cannot start this way"));
+                    }
+                }
                 let left = self.for_expr_target(e, &start_tok)?;
                 self.advance()?;
                 let right = if is_of {
@@ -1167,6 +1205,7 @@ impl Parser {
                         left,
                         right,
                         body: Box::new(body),
+                        is_await: false,
                     }
                 } else {
                     Stmt::ForIn {
@@ -1283,9 +1322,6 @@ impl Parser {
         self.expect_word("function")?;
         let generator = self.is_punct("*");
         if generator {
-            if is_async {
-                return Err(self.unsupported("async generator"));
-            }
             self.advance()?;
         }
         let name = if matches!(self.cur.tok, Tok::Name { .. }) {
@@ -1661,7 +1697,13 @@ impl Parser {
             self.ctx.in_async_params = saved.1;
             p?
         } else {
-            let (n, at) = self.param_name()?;
+            let saved = (self.ctx.in_gen_params, self.ctx.in_async_params);
+            self.ctx.in_gen_params = saved.0 || self.ctx.in_generator;
+            self.ctx.in_async_params = saved.1 || is_async || self.ctx.in_async;
+            let named = self.param_name();
+            self.ctx.in_gen_params = saved.0;
+            self.ctx.in_async_params = saved.1;
+            let (n, at) = named?;
             ParamList {
                 items: vec![ParamItem {
                     name: n,
@@ -2223,7 +2265,7 @@ impl Parser {
                 }
             }
             let member_start = if is_static { self.cur.start } else { member_start };
-            let generator = self.is_punct("*");
+            let mut generator = self.is_punct("*");
             if generator {
                 self.advance()?;
                 if self.is_punct("#") {
@@ -2253,7 +2295,8 @@ impl Parser {
             if is_async_method {
                 self.advance()?;
                 if self.is_punct("*") {
-                    return Err(self.unsupported("async generator"));
+                    self.advance()?;
+                    generator = true;
                 }
                 if self.is_punct("#") {
                     return Err(self.hash_error());
@@ -2654,7 +2697,7 @@ impl Parser {
                 continue;
             }
             let lit_start = self.cur.start;
-            let generator = self.is_punct("*");
+            let mut generator = self.is_punct("*");
             if generator {
                 self.advance()?;
             }
@@ -2691,7 +2734,8 @@ impl Parser {
             if is_async_method {
                 self.advance()?;
                 if self.is_punct("*") {
-                    return Err(self.unsupported("async generator"));
+                    self.advance()?;
+                    generator = true;
                 }
             }
             if let Some(is_get) = accessor {

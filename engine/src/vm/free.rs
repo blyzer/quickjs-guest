@@ -387,7 +387,7 @@ impl Walker<'_> {
                     self.scopes.pop();
                 }
             }
-            Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body } => {
+            Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body, .. } => {
                 self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {

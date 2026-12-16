@@ -86,6 +86,8 @@ enum Ctl {
         brk: Label,
         name: Name,
     },
+    /// A `for await` loop's iterator and `next` sit on the stack.
+    AsyncIter,
     /// An exception handler is active.
     Try,
     FinTry {
@@ -123,6 +125,8 @@ struct Func {
     role: FnRole,
     /// An arrow function inside reads `this` through the hidden variable `%this`.
     this_cell: bool,
+    /// An async generator: `yield` and `return` await their operand.
+    async_gen: bool,
 }
 
 /// What a function is to the class it belongs to, set by the class compiler just before it
@@ -875,6 +879,7 @@ impl Compiler<'_> {
             next_kind: KIND_FIRST_JUMP,
             role: FnRole::default(),
             this_cell: false,
+            async_gen: false,
         });
     }
 
@@ -899,6 +904,13 @@ impl Compiler<'_> {
                 Op::ResumeNext(l) => Op::ResumeNext(pc(l)),
                 Op::ResumeThrow(l) => Op::ResumeThrow(pc(l)),
                 Op::YieldStar(l) => Op::YieldStar(pc(l)),
+                Op::AsyncIterStep(l) => Op::AsyncIterStep(pc(l)),
+                Op::AsyncYsCall(a, b) => Op::AsyncYsCall(pc(a), pc(b)),
+                Op::AsyncYsStep(l) => Op::AsyncYsStep(pc(l)),
+                Op::AsyncYsUnwrap(l) => Op::AsyncYsUnwrap(pc(l)),
+                Op::AsyncYsFinish(l) => Op::AsyncYsFinish(pc(l)),
+                Op::AsyncIterReturn(n, l) => Op::AsyncIterReturn(n, pc(l)),
+                Op::AsyncIterReturnQuiet(l) => Op::AsyncIterReturnQuiet(pc(l)),
                 other => other,
             })
             .collect();
@@ -1025,6 +1037,7 @@ impl Compiler<'_> {
         );
         let args_slot = uses_args.then(|| nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
+        self.f().async_gen = func.generator && func.is_async;
         if func.arrow {
             // An arrow's `super` is the one of the function around it.
             let outer = self.stack.len() - 2;
@@ -1159,7 +1172,7 @@ impl Compiler<'_> {
         }
         // An async function's parameters are initialized inside its promise: an error there
         // rejects it instead of throwing at the call.
-        if func.is_async {
+        if func.is_async && !func.generator {
             self.emit(Op::GenStart);
         }
         // The arguments object comes before the parameters are initialized: a default may read it.
@@ -1350,7 +1363,12 @@ impl Compiler<'_> {
             }
             Stmt::Return(e) => {
                 match e {
-                    Some(e) => self.expr(e)?,
+                    Some(e) => {
+                        self.expr(e)?;
+                        if self.f().async_gen {
+                            self.emit_await();
+                        }
+                    }
                     None => self.emit(Op::Undef),
                 }
                 self.jump_out(None, 0, true)
@@ -1407,7 +1425,12 @@ impl Compiler<'_> {
                 body,
             } => self.for_stmt(s, init, test, update, body, labels),
             Stmt::ForIn { left, right, body } => self.for_in(s, left, right, body, labels),
-            Stmt::ForOf { left, right, body } => self.for_of(s, left, right, body, labels),
+            Stmt::ForOf {
+                left,
+                right,
+                body,
+                is_await,
+            } => self.for_of(s, left, right, body, labels, *is_await),
             Stmt::Break(label) => {
                 let (idx, target) = self.find_target(label.as_ref(), false)?;
                 self.jump_out(Some(idx), target, false)
@@ -1492,6 +1515,7 @@ impl Compiler<'_> {
             Drop,
             FinBody,
             Iter,
+            AsyncIter,
         }
         #[derive(Default, Clone)]
         struct Seg {
@@ -1528,6 +1552,11 @@ impl Compiler<'_> {
                     seg.iter = true;
                     seg.items.push(Item::Iter);
                 }
+                Ctl::AsyncIter => {
+                    seg.drop += 2;
+                    seg.iter = true;
+                    seg.items.push(Item::AsyncIter);
+                }
                 Ctl::FinTry { table, entry } => {
                     fins.push((*table, *entry));
                     segs.push(Seg::default());
@@ -1545,10 +1574,12 @@ impl Compiler<'_> {
                 match it {
                     Item::Leave => c.emit(Op::TryLeave),
                     Item::Env => c.emit(Op::PopEnv),
-                    Item::Drop | Item::FinBody | Item::Iter => {
+                    Item::Drop | Item::FinBody | Item::Iter | Item::AsyncIter => {
                         let cells = if *it == Item::Drop { 1 } else { 2 };
                         if *it == Item::Iter {
                             c.emit(Op::IterClose(top + above));
+                        } else if *it == Item::AsyncIter {
+                            c.async_iter_close(top + above);
                         }
                         for _ in 0..cells {
                             if is_return {
@@ -1758,13 +1789,57 @@ impl Compiler<'_> {
         }
     }
 
-    fn for_of(&mut self, whole: &Stmt, left: &ForTarget, right: &Expr, body: &Stmt, labels: Vec<Name>) -> CR<()> {
+    /// `await`: suspend with the value on top of the stack. Resumed with `received mode`: a
+    /// fulfillment continues with the value and a rejection throws it.
+    fn emit_await(&mut self) {
+        self.emit(Op::Yield);
+        let next = self.label();
+        self.emit(Op::ResumeNext(next));
+        self.emit(Op::ResumeThrow(next));
+        self.emit(Op::Throw);
+        self.bind(next);
+    }
+
+    /// `await` that drops a rejection: the value left is `undefined` then.
+    fn emit_await_quiet(&mut self) {
+        self.emit(Op::Yield);
+        let next = self.label();
+        self.emit(Op::ResumeNext(next));
+        self.emit(Op::ResumeThrow(next));
+        self.emit(Op::Pop);
+        self.emit(Op::Undef);
+        self.bind(next);
+    }
+
+    /// Close the `for await` iterator that sits under the top `depth` values, as a loop does
+    /// when it is left by `break`, `return` or a jump out: call `return` and await what it gives.
+    fn async_iter_close(&mut self, depth: u32) {
+        let skip = self.label();
+        self.emit(Op::AsyncIterReturn(depth, skip));
+        self.emit_await();
+        self.emit(Op::AsyncIterCloseCheck);
+        self.bind(skip);
+    }
+
+    fn for_of(
+        &mut self,
+        whole: &Stmt,
+        left: &ForTarget,
+        right: &Expr,
+        body: &Stmt,
+        labels: Vec<Name>,
+        is_await: bool,
+    ) -> CR<()> {
         self.set_completion_undefined();
         let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
         // The right side is evaluated outside the loop's scope.
         self.expr(right)?;
-        self.emit(Op::GetIterator);
-        self.f().ctl.push(Ctl::Iter);
+        self.emit(if is_await {
+            Op::GetAsyncIterator
+        } else {
+            Op::GetIterator
+        });
+        self.f().ctl.push(if is_await { Ctl::AsyncIter } else { Ctl::Iter });
         let (head, brk, done, handler) = (self.label(), self.label(), self.label(), self.label());
         self.f().ctl.push(Ctl::Loop {
             brk,
@@ -1774,7 +1849,15 @@ impl Compiler<'_> {
         self.bind(head);
         // An error from `next` or from the result's `done`/`value` does not close the iterator;
         // one from the binding or the body does.
-        self.emit(Op::IterNext(done));
+        if is_await {
+            // The call to `next` is awaited, and an error from it or from the result does not
+            // close the iterator.
+            self.emit(Op::AsyncIterCall);
+            self.emit_await();
+            self.emit(Op::AsyncIterStep(done));
+        } else {
+            self.emit(Op::IterNext(done));
+        }
         self.emit(Op::TryEnterBelow(handler));
         self.f().ctl.push(Ctl::Try);
         self.for_bind(whole, left, body)?;
@@ -1789,11 +1872,23 @@ impl Compiler<'_> {
         self.f().ctl.pop(); // the iterator
                             // iterator next exception
         self.bind(handler);
-        self.emit(Op::IterCloseThrow);
+        if is_await {
+            let skip = self.label();
+            self.emit(Op::AsyncIterReturnQuiet(skip));
+            self.emit_await_quiet();
+            self.emit(Op::Pop);
+            self.bind(skip);
+        } else {
+            self.emit(Op::IterCloseThrow);
+        }
         self.emit(Op::Throw);
         // `break` closes the iterator; running out of values does not.
         self.bind(brk);
-        self.emit(Op::IterClose(0));
+        if is_await {
+            self.async_iter_close(0);
+        } else {
+            self.emit(Op::IterClose(0));
+        }
         self.bind(done);
         self.emit(Op::Pop);
         self.emit(Op::Pop);
@@ -2294,29 +2389,100 @@ impl Compiler<'_> {
                     Some(e) => self.expr(e)?,
                     None => self.emit(Op::Undef),
                 }
-                self.emit(Op::Yield);
+                let async_gen = self.f().async_gen;
+                if async_gen {
+                    // `yield v` in an async generator awaits `v` first.
+                    self.emit_await();
+                    self.emit(Op::YieldAsync);
+                } else {
+                    self.emit(Op::Yield);
+                }
                 // Resumed with `received mode`: `next` continues with the value, `throw` throws it,
-                // and `return` returns it through any `finally` blocks around the `yield`.
+                // and `return` returns it through any `finally` blocks around the `yield` (an async
+                // generator awaits the value it is asked to return).
                 let (next, ret) = (self.label(), self.label());
                 self.emit(Op::ResumeNext(next));
                 self.emit(Op::ResumeThrow(ret));
                 self.emit(Op::Throw);
                 self.bind(ret);
+                if async_gen {
+                    self.emit_await();
+                }
                 self.jump_out(None, 0, true)?;
                 self.bind(next);
             }
             Expr::Await(e) => {
                 self.expr(e)?;
                 // The same suspension a `yield` makes; the driver of an async function treats it as
-                // an `await`. Resumed with `received mode`: a fulfillment continues with the value
-                // and a rejection throws it.
-                self.emit(Op::Yield);
-                let next = self.label();
-                self.emit(Op::ResumeNext(next));
-                self.emit(Op::ResumeThrow(next));
-                self.emit(Op::Throw);
-                self.bind(next);
+                // an `await`.
+                self.emit_await();
             }
+            Expr::Yield(Some(e), true) if self.f().async_gen => {
+                // `yield*` in an async generator: a loop over the delegate with `[iterator next
+                // received mode]` on the stack, every step awaited (the spec's algorithm).
+                self.expr(e)?;
+                self.emit(Op::GetAsyncIterator);
+                self.emit(Op::Undef);
+                self.emit(Op::Num(0.0));
+                let (lp, step_exit, ret_nomethod, nothrow, ret_exit, end, ok) = (
+                    self.label(),
+                    self.label(),
+                    self.label(),
+                    self.label(),
+                    self.label(),
+                    self.label(),
+                    self.label(),
+                );
+                self.bind(lp);
+                self.emit(Op::AsyncYsCall(ret_nomethod, nothrow));
+                self.emit_await();
+                self.emit(Op::AsyncYsStep(step_exit));
+                // Not done: yield the value as it is (it is not awaited again), then take what
+                // the consumer sends.
+                self.emit(Op::Swap);
+                self.emit(Op::Pop);
+                self.emit(Op::YieldAsync);
+                self.emit(Op::AsyncYsUnwrap(lp));
+                // A `return` is awaited; if that rejects it becomes a throw.
+                self.emit(Op::Swap);
+                self.emit(Op::Yield);
+                self.emit(Op::ResumeNext(ok));
+                self.emit(Op::ResumeThrow(ok));
+                self.emit(Op::Swap);
+                self.emit(Op::Pop);
+                self.emit(Op::Num(1.0));
+                self.emit(Op::Swap);
+                self.bind(ok);
+                self.emit(Op::Swap);
+                self.emit(Op::Jump(lp));
+                // The delegate finished.
+                self.bind(step_exit);
+                self.emit(Op::AsyncYsFinish(ret_exit));
+                self.emit(Op::Nip(1));
+                self.emit(Op::Nip(1));
+                self.emit(Op::Jump(end));
+                self.bind(ret_exit);
+                self.emit(Op::Nip(1));
+                self.emit(Op::Nip(1));
+                self.jump_out(None, 0, true)?;
+                // No `return` method: return what was received, awaited.
+                self.bind(ret_nomethod);
+                self.emit_await();
+                self.emit(Op::Nip(1));
+                self.emit(Op::Nip(1));
+                self.jump_out(None, 0, true)?;
+                // No `throw` method: close the delegate, then complain.
+                self.bind(nothrow);
+                self.emit(Op::Pop);
+                let skip = self.label();
+                self.emit(Op::AsyncIterReturn(0, skip));
+                self.emit_await();
+                self.emit(Op::AsyncIterCloseCheck);
+                self.bind(skip);
+                self.emit(Op::AsyncYsNoThrow);
+                self.bind(end);
+            }
+            Expr::Yield(_, true) if self.f().async_gen => return unsupported("yield* in an async generator"),
             Expr::Yield(arg, true) => {
                 let Some(e) = arg else {
                     unreachable!("yield* has an operand")

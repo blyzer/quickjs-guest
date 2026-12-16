@@ -1,9 +1,11 @@
 //! `Function.prototype`: `bind` and `toString`.
 
-use super::{Argv, Key, Vm, R};
+use super::{compile, Argv, Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
+use crate::syntax::ast::{Expr, Stmt};
+use crate::syntax::{parse_script, ErrKind};
 use crate::value::{Class, Obj, Value};
 
 impl Vm {
@@ -116,4 +118,66 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         }
     };
     Ok(Value::String(vm.heap.new_str(Chars::from_text(&text))?))
+}
+
+/// `Function`, `AsyncFunction` and `GeneratorFunction`: build the source text the way the
+/// spec does and run it as a script in the global scope. The text must parse as exactly one
+/// function expression, so parameters or a body cannot close the function early and add
+/// code of their own. Source and compiled code are charged like any script.
+pub(super) fn dynamic_function(vm: &mut Vm, args: Argv, prefix: &str) -> R<Value> {
+    let n = args.len;
+    let mut params = String::new();
+    for i in 0..n.saturating_sub(1) {
+        let v = vm.arg(args, i);
+        let h = vm.to_string(v)?;
+        if i > 0 {
+            params.push(',');
+        }
+        params.push_str(&vm.heap.to_rust_string(h)?);
+    }
+    let body = if n > 0 {
+        let v = vm.arg(args, n - 1);
+        let h = vm.to_string(v)?;
+        vm.heap.to_rust_string(h)?
+    } else {
+        String::new()
+    };
+    let source = format!("({prefix} anonymous({params}\n) {{\n{body}\n}})");
+    let program = match parse_script(&source, false) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(match e.kind {
+                ErrKind::Syntax => vm.syntax_error(&e.msg),
+                ErrKind::Unsupported => Ex::Unsupported("a construct in dynamic function source"),
+                ErrKind::TooDeep => Ex::Trap(crate::budget::Trap::TooDeep),
+            })
+        }
+    };
+    let single = matches!(program.body.as_slice(), [Stmt::Expr(Expr::Function(_))]);
+    if !single {
+        return Err(vm.syntax_error("invalid function parameters or body"));
+    }
+    let module = match compile::compile_program(&mut vm.heap, &program) {
+        Ok(m) => m,
+        Err(compile::CompileError::Syntax(m)) => return Err(vm.syntax_error(&m)),
+        Err(compile::CompileError::Unsupported(_)) => {
+            return Err(Ex::Unsupported("a construct in dynamic function source"))
+        }
+        Err(compile::CompileError::Trap(t)) => return Err(Ex::Trap(t)),
+    };
+    drop(program);
+    vm.exec_module(module, &source)
+}
+
+pub(super) fn function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    dynamic_function(vm, args, "function")
+}
+pub(super) fn async_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    dynamic_function(vm, args, "async function")
+}
+pub(super) fn generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    dynamic_function(vm, args, "function*")
+}
+pub(super) fn async_generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    dynamic_function(vm, args, "async function*")
 }
