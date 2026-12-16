@@ -38,6 +38,14 @@ impl Vm {
             errors: heap.intern_permanent("errors")?,
             status: heap.intern_permanent("status")?,
             reason: heap.intern_permanent("reason")?,
+            last_index: heap.intern_permanent("lastIndex")?,
+            index: heap.intern_permanent("index")?,
+            input: heap.intern_permanent("input")?,
+            groups: heap.intern_permanent("groups")?,
+            indices: heap.intern_permanent("indices")?,
+            exec: heap.intern_permanent("exec")?,
+            flags: heap.intern_permanent("flags")?,
+            source: heap.intern_permanent("source")?,
         };
         let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
             let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
@@ -74,6 +82,8 @@ impl Vm {
         let async_from_sync_proto = proto(&mut heap, async_iterator_proto)?;
         let map_proto = proto(&mut heap, object_proto)?;
         let date_proto = proto(&mut heap, object_proto)?;
+        let regexp_proto = proto(&mut heap, object_proto)?;
+        let regexp_iter_proto = proto(&mut heap, iterator_proto)?;
         let array_buffer_proto = proto(&mut heap, object_proto)?;
         let data_view_proto = proto(&mut heap, object_proto)?;
         let typed_array_proto = proto(&mut heap, object_proto)?;
@@ -131,6 +141,10 @@ impl Vm {
                 string_iter_proto,
                 map_proto,
                 date_proto,
+                regexp_proto,
+                regexp_iter_proto,
+                regexp_ctor: Value::Undefined,
+                regexp_exec: Value::Undefined,
                 array_buffer_proto,
                 data_view_proto,
                 typed_array_proto,
@@ -273,6 +287,7 @@ impl Vm {
         self.install_collections()?;
         self.install_reflect()?;
         self.install_date()?;
+        self.install_regexp()?;
         self.install_promises()?;
         self.install_async()?;
         self.install_async_gen()?;
@@ -399,6 +414,7 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Error => "Error",
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
+            Class::RegExp(_) => "RegExp",
             Class::ArrayBuffer(_) => "ArrayBuffer",
             Class::DataView { .. } => "DataView",
             Class::Primitive(Value::Bool(_)) => "Boolean",

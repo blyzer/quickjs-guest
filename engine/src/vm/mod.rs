@@ -29,6 +29,7 @@ mod math;
 mod number;
 mod promise;
 mod reflect;
+mod regexp;
 mod string;
 mod symbol;
 mod typed;
@@ -119,6 +120,14 @@ pub struct Atoms {
     pub errors: Atom,
     pub status: Atom,
     pub reason: Atom,
+    pub last_index: Atom,
+    pub index: Atom,
+    pub input: Atom,
+    pub groups: Atom,
+    pub indices: Atom,
+    pub exec: Atom,
+    pub flags: Atom,
+    pub source: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -167,6 +176,12 @@ pub struct Realm {
     pub string_iter_proto: Handle<Obj>,
     pub map_proto: Handle<Obj>,
     pub date_proto: Handle<Obj>,
+    pub regexp_proto: Handle<Obj>,
+    pub regexp_iter_proto: Handle<Obj>,
+    /// The intrinsic `RegExp`, and `RegExp.prototype.exec`, which the matching methods run without
+    /// a call when `exec` is still the original.
+    pub regexp_ctor: Value,
+    pub regexp_exec: Value,
     pub array_buffer_proto: Handle<Obj>,
     pub data_view_proto: Handle<Obj>,
     /// `%TypedArray%.prototype`, and the prototype and constructor of each element type.
@@ -475,6 +490,8 @@ impl Vm {
             r.string_iter_proto,
             r.map_proto,
             r.date_proto,
+            r.regexp_proto,
+            r.regexp_iter_proto,
             r.array_buffer_proto,
             r.data_view_proto,
             r.typed_array_proto,
@@ -502,6 +519,8 @@ impl Vm {
         roots.push(self.realm.typed_array_ctor);
         roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.promise_ctor);
+        roots.push(self.realm.regexp_ctor);
+        roots.push(self.realm.regexp_exec);
         roots.extend(self.realm.promise_fns);
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);

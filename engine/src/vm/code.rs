@@ -130,6 +130,9 @@ pub enum Op {
     /// `arr -> arr` with the length one more (an elision).
     ArrayHole,
     Closure(u32),
+    /// `-> regexp`: a new `RegExp` from a literal. The two operands index the pattern and the
+    /// flags in the code's strings.
+    RegExp(u32, u32),
 
     // ---- classes
     /// `[heritage] -> ctor proto`: make the class's constructor from the code and its prototype

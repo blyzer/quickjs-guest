@@ -978,6 +978,11 @@ impl Heap {
                                         work.extend(set.map(Edge::Obj));
                                     }
                                     Class::Primitive(v) => push(&mut work, v),
+                                    Class::RegExp(r) => push(&mut work, &Value::String(r.source)),
+                                    Class::ReIter(r) => {
+                                        push(&mut work, &r.matcher);
+                                        push(&mut work, &r.string);
+                                    }
                                     Class::Iter { target, .. } | Class::CollIter { target, .. } => {
                                         push(&mut work, target)
                                     }

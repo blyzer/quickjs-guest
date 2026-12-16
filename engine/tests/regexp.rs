@@ -301,3 +301,23 @@ fn a_huge_repeat_count_does_not_expand_the_program() {
     assert!(regexp::exec_unlimited(&prog, &Chars::from_text(&"ab".repeat(1000)), 0).is_some());
     assert!(regexp::exec_unlimited(&prog, &Chars::from_text(&"ab".repeat(999)), 0).is_none());
 }
+
+#[test]
+fn case_folding_follows_the_simple_fold_not_a_round_trip_through_upper_case() {
+    // The dotless i has an upper case (I) but folds to nothing else.
+    assert_eq!(exec("I", "iu", "\u{131}"), None);
+    assert_eq!(exec("i", "iu", "\u{131}"), None);
+    assert_eq!(exec("\u{131}", "iu", "I"), None);
+    assert!(exec("\u{131}", "iu", "\u{131}").is_some());
+    // Letters whose full upper case is several characters still fold to their one-character
+    // partners.
+    assert!(exec("\u{390}", "iu", "\u{1fd3}").is_some());
+    assert!(exec("\u{1f80}", "iu", "\u{1f88}").is_some());
+    assert!(exec("\u{1f88}", "iu", "\u{1f80}").is_some());
+    assert!(exec("\u{1ffc}", "iu", "\u{1ff3}").is_some());
+    assert!(exec("\u{fb05}", "iu", "\u{fb06}").is_some());
+    assert!(exec("[\u{1f88}]", "iu", "\u{1f80}").is_some());
+    // Without the u flag the upper-case rule applies: these stay apart, and so does the dotless i.
+    assert_eq!(exec("\u{1f80}", "i", "\u{1f88}"), None);
+    assert_eq!(exec("\u{131}", "i", "I"), None);
+}

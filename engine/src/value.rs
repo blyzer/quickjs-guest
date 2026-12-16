@@ -110,6 +110,10 @@ pub enum Class {
     },
     /// A Date: its time value in milliseconds since the epoch, `NaN` if invalid.
     Date(f64),
+    /// A regular expression: its compiled pattern and the text it was made from.
+    RegExp(Box<ReData>),
+    /// A `RegExp` string iterator (`matchAll`).
+    ReIter(Box<ReIter>),
     /// An array or string iterator: what it walks (`undefined` once it is done), the next
     /// position, and `keys`/`values`/`entries`/string (`vm::iter`).
     Iter {
@@ -141,6 +145,26 @@ pub enum Class {
         map: bool,
     },
 }
+
+/// What a `RegExp` object holds besides its `lastIndex`: the program (shared with nothing, but
+/// behind an `Rc` so a native can run it while it still borrows the machine) and the source text,
+/// which `source` and `compile` give back.
+pub struct ReData {
+    pub prog: Rc<crate::regexp::Program>,
+    pub source: Handle<Str>,
+}
+
+/// The state of an iterator made by `matchAll`.
+pub struct ReIter {
+    pub matcher: Value,
+    pub string: Value,
+    pub global: bool,
+    pub unicode: bool,
+    pub done: bool,
+}
+
+/// Bytes a `RegExp` iterator costs in the model.
+pub const REITER_BYTES: u64 = 48;
 
 /// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
 pub const COLL_ENTRY_BYTES: u64 = 48;
@@ -352,6 +376,8 @@ impl Class {
             Class::Generator(g) => Class::extra_size_of_gen(g),
             Class::Arguments { map, .. } => 4 * map.len() as u64,
             Class::ArrayBuffer(b) => b.data.len() as u64,
+            Class::RegExp(r) => r.prog.mem_bytes(),
+            Class::ReIter(_) => REITER_BYTES,
             Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
             _ => 0,

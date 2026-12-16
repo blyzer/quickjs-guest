@@ -1033,6 +1033,7 @@ impl Vm {
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::GetIterator
+                    | Op::RegExp(..)
                     | Op::GetAsyncIterator
                     | Op::AsyncIterCall
                     | Op::AsyncIterStep(_)
@@ -1532,6 +1533,12 @@ impl Vm {
                 let (it, next) = self.get_iterator(v)?;
                 self.stack.push(it);
                 self.stack.push(next);
+            }
+            Op::RegExp(p, f) => {
+                let code = self.frames.last().expect("a frame").code.clone();
+                let (pat, flags) = (code.strs[p as usize].clone(), code.strs[f as usize].clone());
+                let r = self.regexp_from_literal(pat, flags)?;
+                self.stack.push(r);
             }
             Op::GetAsyncIterator => {
                 let v = self.stack.pop().expect("a value");

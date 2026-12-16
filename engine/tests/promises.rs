@@ -65,12 +65,14 @@ fn a_million_pending_reactions_run_out_of_memory() {
 
 #[test]
 fn memory_for_reactions_and_jobs_comes_back_when_they_have_run() {
-    // Queue and run 3,000 jobs twice over. If the bytes did not come back the second round would
-    // not fit in a budget that holds one round with room to spare.
+    // Queue and run 3,000 jobs three times over. One round peaks near 1.15 MB and three rounds
+    // near 2.0 MB (the collector lets the heap grow to twice its live size before it runs, so the
+    // peak moves in steps with the realm). If the bytes did not come back, three rounds would
+    // need about 3.4 MB, well past this budget.
     let round = "var n = 0; for (var i = 0; i < 3000; i++) Promise.resolve(i).then(function () { n++; });";
     let limits = Limits {
         fuel: u64::MAX,
-        memory: 2_000_000,
+        memory: 2_500_000,
     };
     let v = value(&[round, round, round, "n"], limits);
     assert_eq!(v, "3000");
