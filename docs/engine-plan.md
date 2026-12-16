@@ -1389,10 +1389,15 @@ and following):
   52.3 MB to 3.4 MB, fuel 32.9M to 19.1M.
 - `/\p{RGI_Emoji}/gv` over 20,000 characters with 1,600 emoji: fuel 3.42M to 78 thousand.
 - The differential gained 150 random loop cases and 44 dispatch cases, and 2,700 more random loop cases from other seeds
-  agree with QuickJS (0 mismatch). The unicode-sticky mismatch below is why the random loop corpus has no `uy` flag.
+  agree with QuickJS (0 mismatch).
 
-**Found on the way, not fixed:** a sticky (or global) match in unicode mode at a `lastIndex` in the middle of a surrogate
-pair differs from QuickJS. The specification starts such a match at the pair; the engine starts at the lone low surrogate.
-It is the same before and after this change.
+**A match that starts in the middle of a pair.** In unicode mode (`u` or `v`) a position between the two halves of a
+surrogate pair is the pair: a search that starts there (a sticky or global `lastIndex` of 1 in `'\u{1F600}x'`) starts at the
+pair, so `/./uy` at `lastIndex` 1 matches the whole pair at index 0 and `/\ude00/uy` does not match. QuickJS, V8 and
+SpiderMonkey all do this. The specification's text starts the matcher at the pair but then reports `lastIndex` as the
+match's start and a substring from the middle of the pair, which for an empty match would be a substring that ends before it
+starts, so the engines agree on the sensible reading and so does this one. Before this change the engine started at the lone
+low surrogate (`corpus/regexp-sticky-pair.js`, 295 cases, and the `uy`/`vy` flags of `tools/fuzz-regexp-loops.mjs`, agree
+with QuickJS; the unit test is `a_match_that_starts_in_the_middle_of_a_pair_starts_at_the_pair`). test262 does not pin it.
 
-**Next:** `BigInt` and `Proxy`, and the sticky `lastIndex` in the middle of a pair.
+**Next:** `BigInt` and `Proxy`.

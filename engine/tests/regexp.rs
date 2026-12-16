@@ -652,12 +652,11 @@ fn a_run_steps_back_over_a_surrogate_pair_whole() {
         exec("^.*(.)$", "", "a\u{1F600}").map(|v| v[0].clone()),
         Some(Some("a\u{1F600}".to_string()))
     );
-    // A run that starts in the middle of a pair never gives back more than it took.
-    let all: Vec<u16> = "\u{1F600}".encode_utf16().collect();
-    assert_eq!(all.len(), 2);
+    // A search that starts between the halves of a pair starts at the pair, so a run never begins
+    // in the middle of one (and the clamp in `Bt::Run` only guards the run's own start).
     assert_eq!(
         exec_from("[\\ude00]*", "u", "\u{1F600}", 1).map(|v| v[0].clone()),
-        Some(Some("\u{FFFD}".to_string())) // the lone low surrogate, read lossily
+        Some(Some(String::new()))
     );
 }
 
@@ -683,4 +682,26 @@ fn a_big_class_of_strings_is_matched_by_its_first_character() {
     let (fuel, r) = cost("\\p{RGI_Emoji}", "v", &"abcd".repeat(500));
     assert!(r.is_none());
     assert!(fuel < 12_000, "2,000 positions cost {fuel}");
+}
+
+#[test]
+fn a_match_that_starts_in_the_middle_of_a_pair_starts_at_the_pair() {
+    // In unicode mode a position between the halves of a surrogate pair is the pair, as in QuickJS
+    // and the other engines: sticky or not, the match starts at the pair.
+    let pair = "\u{1F600}";
+    let caps = |pat: &str, flags: &str, input: &str, from: usize| {
+        let prog = compile(pat, flags).expect("compiles");
+        regexp::exec_unlimited(&prog, &Chars::from_text(input), from).map(|c| (c[0], c[1]))
+    };
+    assert_eq!(caps(".", "uy", pair, 1), Some((0, 2)));
+    assert_eq!(caps("\\u{1F600}", "uy", pair, 1), Some((0, 2)));
+    assert_eq!(caps("(?:)", "uy", pair, 1), Some((0, 0)));
+    assert_eq!(caps(".", "vy", pair, 1), Some((0, 2)));
+    assert_eq!(caps("x", "ug", "\u{1F600}x", 1), Some((2, 3)));
+    // A lone half is still a character of its own, and without the flag the halves are separate.
+    assert_eq!(caps("\\ude00", "uy", pair, 1), None);
+    assert_eq!(caps(".", "y", pair, 1), Some((1, 2)));
+    // Past the end, and at the start of the pair, nothing moves.
+    assert_eq!(caps(".", "uy", pair, 2), None);
+    assert_eq!(caps(".", "uy", pair, 0), Some((0, 2)));
 }
