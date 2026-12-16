@@ -444,6 +444,19 @@ fn v_flag_a_negated_class_may_not_contain_strings_by_the_specification() {
     }
 }
 
+/// Outside a class the `v` flag changes nothing: `-`, `&&` and `!!` are ordinary characters, as in
+/// `u` mode. QuickJS 0.18 rejects them (a bug), which is why the differential corpus leaves them out.
+#[test]
+fn v_flag_leaves_the_text_outside_a_class_alone() {
+    assert_eq!(m("a-b", "v", "xa-b"), "\"a-b\"");
+    assert_eq!(m("a--b", "v", "a--b"), "\"a--b\"");
+    assert_eq!(m("a&&b", "v", "a&&b"), "\"a&&b\"");
+    assert_eq!(m("a!!b", "v", "a!!b"), "\"a!!b\"");
+    assert_eq!(m("[\\p{L}\\p{N}]--\\p{Nd}", "v", "a--7"), "\"a--7\"");
+    assert_eq!(m("[\\p{L}\\p{N}]--\\p{Nd}", "v", "a--"), "null");
+    assert_eq!(m("a-b", "u", "a-b"), "\"a-b\"");
+}
+
 #[test]
 fn v_flag_syntax_characters_and_doubled_punctuators() {
     for p in [

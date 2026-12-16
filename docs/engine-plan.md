@@ -1338,6 +1338,8 @@ about regular expressions).
 - A negated class whose operand text may contain strings is a `SyntaxError` even when the result is empty
   (`[^\q{ab}--\q{ab}]`, `[^\q{ab}&&\q{cd}]`); QuickJS 0.18 looks at the result and accepts them.
 - A class of strings inside a lookbehind works; QuickJS 0.18 throws a `TypeError`.
+- Outside a class the `v` flag changes nothing: `a-b`, `a--b` and `a&&b` are valid, as in `u` mode. QuickJS 0.18 throws
+  a `SyntaxError` for them (a bug).
 
 **Cost.** `\p{RGI_Emoji}` compiles to about 0.85 MB of program (the trie of 3,953 sequences), counted against the memory
 limit; matching it costs a few thousand steps per start position, because the root alternation tries each first
