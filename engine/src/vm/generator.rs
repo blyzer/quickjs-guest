@@ -138,6 +138,15 @@ impl Vm {
 
     /// `yield`: save the running frame into the generator being run and pop it. `raw` says the
     /// value handed back is already an iterator result (`yield*` passes its delegate's through).
+    /// `yield` in an async generator: `gen_suspend`, and tell the driver this suspension is a
+    /// `yield` and not an `await`.
+    #[inline(never)]
+    pub(super) fn gen_suspend_async(&mut self) -> R<()> {
+        self.gen_suspend(false)?;
+        self.ag_yield = true;
+        Ok(())
+    }
+
     pub(super) fn gen_suspend(&mut self, raw: bool) -> R<()> {
         let g = *self.gen_stack.last().expect("a generator is running");
         let f = self.frames.last().expect("a frame is running");

@@ -1160,8 +1160,7 @@ impl Vm {
                     Op::YieldAsync => {
                         let v = pop!();
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        tri!(self.gen_suspend(false));
-                        self.ag_yield = true;
+                        tri!(self.gen_suspend_async());
                         return Ok(v);
                     }
                     Op::YieldStar(t) => {
