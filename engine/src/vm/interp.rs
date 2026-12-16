@@ -1,6 +1,8 @@
 //! The interpreter loop. A script-to-script call pushes a [`Frame`] and
 //! continues in the same loop, so call depth is a counter, not native stack.
 
+use super::bigint::NumOp;
+use super::binops::cmp_num;
 use super::code::*;
 use super::desc::Desc;
 use super::generator::YStar;
@@ -192,6 +194,7 @@ impl Vm {
                 let t = self.heap.to_rust_string(s).unwrap_or_default();
                 format!("\"{t}\"")
             }
+            Value::BigInt(b) => format!("{}n", self.heap.big(b).to_string_radix(10)),
             Value::Symbol(a) => format!("Symbol({})", self.heap.symbol_description_text(a)),
             Value::Object(_) => "object".into(),
         }
@@ -1199,51 +1202,43 @@ impl Vm {
                         let a = top!();
                         let r = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
-                            _ => tri!(self.add(a, b)),
+                            _ => tri!(self.slow_add(a, b)),
                         };
                         set_top!(r);
                     }
                     Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
                         let b = pop!();
                         let a = top!();
-                        let (x, y) = match (a, b) {
-                            (Value::Number(x), Value::Number(y)) => (x, y),
-                            _ => {
-                                let x = tri!(self.to_number(a));
-                                let y = tri!(self.to_number(b));
-                                (x, y)
-                            }
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => Value::Number(match op {
+                                Op::Sub => x - y,
+                                Op::Mul => x * y,
+                                Op::Div => x / y,
+                                Op::Rem => js_rem(x, y),
+                                _ => js_pow(x, y),
+                            }),
+                            _ => tri!(self.slow_numeric(NumOp::from_op(op), a, b)),
                         };
-                        let r = match op {
-                            Op::Sub => x - y,
-                            Op::Mul => x * y,
-                            Op::Div => x / y,
-                            Op::Rem => js_rem(x, y),
-                            _ => js_pow(x, y),
-                        };
-                        set_top!(Value::Number(r));
+                        set_top!(r);
                     }
                     Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
                         let b = pop!();
                         let a = top!();
-                        let x = match a {
-                            Value::Number(x) => x,
-                            _ => tri!(self.to_number(a)),
+                        let r = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => {
+                                let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
+                                Value::Number(match op {
+                                    Op::Shl => (xi << yu) as f64,
+                                    Op::Shr => (xi >> yu) as f64,
+                                    Op::UShr => (to_uint32(x) >> yu) as f64,
+                                    Op::BitAnd => (xi & to_int32(y)) as f64,
+                                    Op::BitOr => (xi | to_int32(y)) as f64,
+                                    _ => (xi ^ to_int32(y)) as f64,
+                                })
+                            }
+                            _ => tri!(self.slow_numeric(NumOp::from_op(op), a, b)),
                         };
-                        let y = match b {
-                            Value::Number(y) => y,
-                            _ => tri!(self.to_number(b)),
-                        };
-                        let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
-                        let r = match op {
-                            Op::Shl => (xi << yu) as f64,
-                            Op::Shr => (xi >> yu) as f64,
-                            Op::UShr => (to_uint32(x) >> yu) as f64,
-                            Op::BitAnd => (xi & to_int32(y)) as f64,
-                            Op::BitOr => (xi | to_int32(y)) as f64,
-                            _ => (xi ^ to_int32(y)) as f64,
-                        };
-                        set_top!(Value::Number(r));
+                        set_top!(r);
                     }
                     Op::Lt | Op::Gt | Op::Le | Op::Ge => {
                         let b = pop!();
@@ -1255,12 +1250,15 @@ impl Vm {
                                 Op::Le => x <= y,
                                 _ => x >= y,
                             },
-                            _ => match op {
-                                Op::Lt => tri!(self.less_than(a, b, true)) == Some(true),
-                                Op::Gt => tri!(self.less_than(b, a, false)) == Some(true),
-                                Op::Le => tri!(self.less_than(b, a, false)) == Some(false),
-                                _ => tri!(self.less_than(a, b, true)) == Some(false),
-                            },
+                            _ => {
+                                let bk = match op {
+                                    Op::Lt => Bk::Lt,
+                                    Op::Gt => Bk::Gt,
+                                    Op::Le => Bk::Le,
+                                    _ => Bk::Ge,
+                                };
+                                tri!(self.slow_relational(bk, a, b))
+                            }
                         };
                         set_top!(Value::Bool(r));
                     }
@@ -1269,7 +1267,7 @@ impl Vm {
                         let a = top!();
                         let r = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => x == y,
-                            _ => tri!(self.loose_equals(a, b)),
+                            _ => tri!(self.slow_loose_eq(a, b)),
                         };
                         set_top!(Value::Bool(r == matches!(op, Op::Eq)));
                     }
@@ -1283,32 +1281,29 @@ impl Vm {
                         set_top!(Value::Bool(r == matches!(op, Op::StrictEq)));
                     }
                     Op::In => {
-                        let o = pop!();
-                        let k = pop!();
-                        let r = tri!(self.in_operator(k, o));
+                        let r = tri!(self.slow_in());
                         self.stack.push(Value::Bool(r));
                     }
                     Op::Instanceof => {
-                        let c = pop!();
-                        let v = pop!();
-                        let r = tri!(self.instance_of(v, c));
+                        let r = tri!(self.slow_instanceof());
                         self.stack.push(Value::Bool(r));
                     }
                     Op::Neg => {
                         let a = top!();
-                        let n = match a {
-                            Value::Number(n) => n,
-                            _ => tri!(self.to_number(a)),
+                        let r = match a {
+                            Value::Number(n) => Value::Number(-n),
+                            _ => tri!(self.numeric_neg(a)),
                         };
-                        set_top!(Value::Number(-n));
+                        set_top!(r);
                     }
                     Op::Plus | Op::ToNumeric => {
                         let a = top!();
-                        let n = match a {
-                            Value::Number(n) => n,
-                            _ => tri!(self.to_number(a)),
+                        let r = match a {
+                            Value::Number(_) => a,
+                            _ if matches!(op, Op::Plus) => Value::Number(tri!(self.to_number(a))),
+                            _ => tri!(self.to_numeric(a)),
                         };
-                        set_top!(Value::Number(n));
+                        set_top!(r);
                     }
                     Op::Not => {
                         let a = top!();
@@ -1317,11 +1312,11 @@ impl Vm {
                     }
                     Op::BitNot => {
                         let a = top!();
-                        let n = match a {
-                            Value::Number(n) => n,
-                            _ => tri!(self.to_number(a)),
+                        let r = match a {
+                            Value::Number(n) => Value::Number(!to_int32(n) as f64),
+                            _ => tri!(self.numeric_not(a)),
                         };
-                        set_top!(Value::Number(!to_int32(n) as f64));
+                        set_top!(r);
                     }
                     Op::ToStr => {
                         let a = pop!();
@@ -1336,11 +1331,11 @@ impl Vm {
                     }
                     Op::Inc | Op::Dec => {
                         let a = top!();
-                        let n = match a {
-                            Value::Number(n) => n,
-                            _ => tri!(self.to_number(a)),
+                        let r = match a {
+                            Value::Number(n) => Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }),
+                            _ => tri!(self.numeric_step(a, matches!(op, Op::Inc))),
                         };
-                        set_top!(Value::Number(if matches!(op, Op::Inc) { n + 1.0 } else { n - 1.0 }));
+                        set_top!(r);
                     }
 
                     // ---- control
@@ -1463,7 +1458,13 @@ impl Vm {
                     Op::JNot(bk, t) => {
                         let b = pop!();
                         let a = pop!();
-                        if !tri!(self.cmp_bk(bk, a, b)) {
+                        let ok = match (a, b) {
+                            (Value::Number(x), Value::Number(y)) => cmp_num(bk, x, y),
+                            // Strict (in)equality runs no user code; the relational operators may.
+                            _ if matches!(bk, Bk::StrictEq | Bk::StrictNe) => tri!(self.cmp_bk(bk, a, b)),
+                            _ => tri!(self.cmp_rooted(bk, a, b)),
+                        };
+                        if !ok {
                             pc = t as usize;
                         } else {
                             pc += 1;
@@ -1533,6 +1534,11 @@ impl Vm {
                 let (it, next) = self.get_iterator(v)?;
                 self.stack.push(it);
                 self.stack.push(next);
+            }
+            Op::RegExp(site, super::code::BIGINT_SITE) => {
+                let code = self.frames.last().expect("a frame").code.clone();
+                let v = self.big_literal(&code.strs[site as usize])?;
+                self.stack.push(v);
             }
             Op::RegExp(site, p) => {
                 let code = self.frames.last().expect("a frame").code.clone();

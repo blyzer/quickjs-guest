@@ -38,6 +38,7 @@ impl Vm {
                     out.push_str("null");
                 }
             }
+            Value::BigInt(_) => return Err(self.type_error("Do not know how to serialize a BigInt")),
             Value::String(s) => {
                 let c = self.heap.flat(s)?;
                 quote(&c, out);

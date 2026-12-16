@@ -225,7 +225,7 @@ impl<'h> Interp<'h> {
                     Value::Bool(_) => "boolean",
                     Value::Number(_) => "number",
                     Value::String(_) => "string",
-                    Value::Empty | Value::Symbol(_) => unreachable!("internal value"),
+                    Value::Empty | Value::Symbol(_) | Value::BigInt(_) => unreachable!("internal value"),
                 };
                 self.str_value(t)
             }
@@ -346,7 +346,9 @@ impl<'h> Interp<'h> {
                 }
                 Ok(Value::Undefined)
             }
-            Value::Number(_) | Value::Bool(_) | Value::Symbol(_) | Value::Empty => Ok(Value::Undefined),
+            Value::Number(_) | Value::Bool(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Empty => {
+                Ok(Value::Undefined)
+            }
             Value::Undefined | Value::Null => Err(Ex::Error(
                 "TypeError",
                 format!("cannot read property '{}' of {}", self.name(a), Self::describe(base)),
@@ -389,7 +391,7 @@ impl<'h> Interp<'h> {
             Value::Number(n) => !(n == 0.0 || n.is_nan()),
             Value::String(s) => self.heap.str_len(s) > 0,
             Value::Object(_) => true,
-            Value::Empty | Value::Symbol(_) => unreachable!("internal value"),
+            Value::Empty | Value::Symbol(_) | Value::BigInt(_) => unreachable!("internal value"),
         }
     }
 
@@ -404,7 +406,7 @@ impl<'h> Interp<'h> {
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 string_to_number(&c.to_units())
             }
-            Value::Object(_) | Value::Empty | Value::Symbol(_) => f64::NAN,
+            Value::Object(_) | Value::Empty | Value::Symbol(_) | Value::BigInt(_) => f64::NAN,
         })
     }
 
@@ -415,7 +417,9 @@ impl<'h> Interp<'h> {
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
             Value::Number(n) => self.heap.new_str_from(&number_to_string(n))?,
-            Value::Object(_) | Value::Empty | Value::Symbol(_) => self.heap.new_str_from("[object Object]")?,
+            Value::Object(_) | Value::Empty | Value::Symbol(_) | Value::BigInt(_) => {
+                self.heap.new_str_from("[object Object]")?
+            }
         })
     }
 
@@ -525,7 +529,7 @@ impl<'h> Interp<'h> {
     fn json(&mut self, v: Value, stack: &mut Vec<Handle<Obj>>, out: &mut String) -> R<bool> {
         self.heap.budget.charge(1)?;
         match v {
-            Value::Undefined | Value::Empty | Value::Symbol(_) => return Ok(false),
+            Value::Undefined | Value::Empty | Value::Symbol(_) | Value::BigInt(_) => return Ok(false),
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
             Value::Number(n) => {

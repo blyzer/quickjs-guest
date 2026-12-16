@@ -335,6 +335,10 @@ pub enum Bk {
     StrictNe,
 }
 
+/// The second operand of `Op::RegExp` that makes it a `BigInt` literal: the first operand then
+/// indexes the literal's source text in the code's strings.
+pub const BIGINT_SITE: u32 = u32::MAX;
+
 /// Completion kinds of a `finally` record. Kinds from [`KIND_FIRST_JUMP`] up are
 /// registered per `break`, `continue` or `return` that crosses a `finally`.
 pub const KIND_NORMAL: u32 = 0;

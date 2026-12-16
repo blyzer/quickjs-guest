@@ -9,6 +9,7 @@
 
 pub mod arena;
 pub mod atom;
+pub mod bigint;
 pub mod budget;
 pub mod chars;
 pub mod heap;

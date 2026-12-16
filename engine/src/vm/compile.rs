@@ -2107,7 +2107,20 @@ impl Compiler<'_> {
                 let i = self.str_const(c);
                 self.emit(Op::Str(i));
             }
-            Expr::BigInt(_) => return unsupported("BigInt"),
+            Expr::BigInt(text) => {
+                // The literal's text is kept with the code's strings and read when the op runs. It
+                // rides on the regexp op, whose second operand marks it: a variant of its own in
+                // `Op` would move the interpreter loop's code and cost every program instructions,
+                // and a field in `Code` would charge every program for it.
+                let Some(b) = crate::bigint::Big::parse_literal(text) else {
+                    return syntax("Invalid BigInt literal".to_string());
+                };
+                if b.bit_len() > crate::bigint::MAX_BITS {
+                    return syntax("BigInt literal is too large".to_string());
+                }
+                let text = self.str_const(&Chars::from_text(text));
+                self.emit(Op::RegExp(text, super::code::BIGINT_SITE));
+            }
             Expr::Regex { pattern, flags } => {
                 let units: Vec<u16> = pattern.encode_utf16().collect();
                 let Some(fl) = crate::regexp::Flags::parse(&flags.encode_utf16().collect::<Vec<u16>>()) else {

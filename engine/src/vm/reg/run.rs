@@ -14,7 +14,7 @@ use crate::arena::Handle;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
-use crate::vm::ops::{js_pow, to_int32, to_uint32};
+use crate::vm::bigint::NumOp;
 use crate::vm::{Ex, Handler, Key, Vm, R};
 
 impl Vm {
@@ -451,22 +451,20 @@ impl Vm {
                 RI::Gen(g, d, a, b) => {
                     let (x, y) = (reg!(a), reg!(b));
                     let r = match g {
-                        GenBin::Exp => {
-                            let (p, q) = tri!(self.num2(x, y));
-                            Value::Number(js_pow(p, q))
-                        }
+                        GenBin::Exp => tri!(self.numeric_op(NumOp::Exp, x, y)),
                         GenBin::Shl | GenBin::Shr | GenBin::UShr | GenBin::BitAnd | GenBin::BitOr | GenBin::BitXor => {
-                            let p = tri!(self.to_number(x));
-                            let q = tri!(self.to_number(y));
-                            let (xi, yu) = (to_int32(p), to_uint32(q) & 31);
-                            Value::Number(match g {
-                                GenBin::Shl => (xi << yu) as f64,
-                                GenBin::Shr => (xi >> yu) as f64,
-                                GenBin::UShr => (to_uint32(p) >> yu) as f64,
-                                GenBin::BitAnd => (xi & to_int32(q)) as f64,
-                                GenBin::BitOr => (xi | to_int32(q)) as f64,
-                                _ => (xi ^ to_int32(q)) as f64,
-                            })
+                            tri!(self.numeric_op(
+                                match g {
+                                    GenBin::Shl => NumOp::Shl,
+                                    GenBin::Shr => NumOp::Shr,
+                                    GenBin::UShr => NumOp::UShr,
+                                    GenBin::BitAnd => NumOp::And,
+                                    GenBin::BitOr => NumOp::Or,
+                                    _ => NumOp::Xor,
+                                },
+                                x,
+                                y
+                            ))
                         }
                         GenBin::Eq => Value::Bool(tri!(self.loose_equals(x, y))),
                         GenBin::Ne => Value::Bool(!tri!(self.loose_equals(x, y))),
@@ -478,10 +476,10 @@ impl Vm {
                 RI::Un(k, d, a) => {
                     let x = reg!(a);
                     reg!(d) = match k {
-                        UnKind::Neg => Value::Number(-tri!(self.to_number(x))),
+                        UnKind::Neg => tri!(self.numeric_neg(x)),
                         UnKind::Plus => Value::Number(tri!(self.to_number(x))),
                         UnKind::Not => Value::Bool(!self.to_boolean(x)),
-                        UnKind::BitNot => Value::Number(!to_int32(tri!(self.to_number(x))) as f64),
+                        UnKind::BitNot => tri!(self.numeric_not(x)),
                         UnKind::Typeof => {
                             let t = self.typeof_str(x);
                             tri!(self.new_str(t))
@@ -490,23 +488,15 @@ impl Vm {
                 }
                 RI::Inc(d, a) => {
                     let x = reg!(a);
-                    let n = match x {
-                        Value::Number(n) => n,
-                        _ => tri!(self.to_number(x)),
-                    };
-                    reg!(d) = Value::Number(n + 1.0);
+                    reg!(d) = tri!(self.numeric_step(x, true));
                 }
                 RI::Dec(d, a) => {
                     let x = reg!(a);
-                    let n = match x {
-                        Value::Number(n) => n,
-                        _ => tri!(self.to_number(x)),
-                    };
-                    reg!(d) = Value::Number(n - 1.0);
+                    reg!(d) = tri!(self.numeric_step(x, false));
                 }
                 RI::ToNum(d, a) => {
                     let x = reg!(a);
-                    reg!(d) = Value::Number(tri!(self.to_number(x)));
+                    reg!(d) = tri!(self.to_numeric(x));
                 }
 
                 // ---- control

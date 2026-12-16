@@ -9,6 +9,7 @@ mod arguments;
 mod array;
 mod async_fn;
 mod async_gen;
+mod bigint;
 mod binops;
 mod buffer;
 pub mod code;
@@ -195,6 +196,7 @@ pub struct Realm {
     pub set_iter_proto: Handle<Obj>,
     pub string_proto: Handle<Obj>,
     pub number_proto: Handle<Obj>,
+    pub bigint_proto: Handle<Obj>,
     pub boolean_proto: Handle<Obj>,
     pub error_proto: Handle<Obj>,
     pub type_error_proto: Handle<Obj>,
@@ -503,6 +505,7 @@ impl Vm {
             r.set_iter_proto,
             r.string_proto,
             r.number_proto,
+            r.bigint_proto,
             r.boolean_proto,
             r.error_proto,
             r.type_error_proto,
