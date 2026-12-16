@@ -56,10 +56,13 @@ fn the_pattern_protocols_are_looked_up_on_objects_only() {
         ok("var o = {}; o[Symbol.replace] = function (s, r) { return s + '|' + r }; 'abc'.replace(o, 'Z')"),
         "\"abc|Z\""
     );
-    // Without a regular-expression engine the string fallbacks of match/search are not guessed.
-    assert_eq!(err("'abc'.match('b')"), "Unsupported: regular expression");
-    assert_eq!(err("'abc'.search('b')"), "Unsupported: regular expression");
-    assert_eq!(err("'abc'.matchAll('b')"), "Unsupported: regular expression");
+    // A string argument to match/search/matchAll is made into a regular expression first.
+    assert_eq!(ok("'abc'.match('b').index"), "1");
+    assert_eq!(ok("'abc'.search('c')"), "2");
+    assert_eq!(
+        ok("[...'a1b2'.matchAll('[0-9]')].map(function (m) { return m[0] + m.index }).join()"),
+        "\"11,23\""
+    );
 }
 
 #[test]

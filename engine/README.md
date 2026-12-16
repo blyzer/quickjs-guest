@@ -101,13 +101,13 @@ calls never recurse natively (call depth is a counter). Built: arrows, template 
 rest parameters, destructuring, spread, iterators and `for-of`, generators (`function*`, `yield`, `yield*`,
 generator methods), `Promise` with a job queue, `async` functions and `await`, and classes (constructors,
 methods, accessors, static members, `extends` and `super`, public instance and static fields, `new.target`).
-Not built yet, and reported as `unsupported` instead of guessed: `with`, regular expressions, BigInt,
+Not built yet, and reported as `unsupported` instead of guessed: `with`, BigInt,
 direct `eval`, async generators, `for await` and top-level `await`, private names (`#x`),
 `static { }` blocks, `super` inside an object-literal method or an arrow's `super()`, and part of the
 standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
-`JSON`, `Reflect`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, the `arguments` object and the `Error`
-family exist; `RegExp`, `Proxy`, typed arrays and the rest do not; the regexp-dependent `String` methods
-report `Unsupported`). A script that ends in a promise is awaited: the job queue drains and the outcome is
+`JSON`, `Reflect`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, the `arguments` object and the `Error`
+family exist; `Proxy`, typed arrays and the rest do not; a regular expression with the `v` flag or a
+`\p{...}` property other than the few listed in `docs/engine-plan.md` reports `Unsupported`). A script that ends in a promise is awaited: the job queue drains and the outcome is
 the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only

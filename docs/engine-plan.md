@@ -384,8 +384,8 @@ agree with QuickJS, 35 of them new in `corpus/symbols.js`; `tests/symbols.rs` co
 symbol keys, id reuse, the registry across collections, descriptor and `this` checks, and
 determinism. The benchmark is unchanged (1.73x QuickJS on the last run, bar 2x).
 
-Not built: `@@match`, `@@replace`, `@@search`, `@@split`, `@@iterator` and `@@asyncIterator` exist as symbols but
-nothing reads them yet: they arrive with the regexp engine, strings and iterators. A symbol-keyed
+`@@match`, `@@matchAll`, `@@replace`, `@@search` and `@@split` are read by the `String` methods and implemented
+by `RegExp.prototype` (stage 6d); `@@iterator` and `@@asyncIterator` are read by iteration (stage 5a). A symbol-keyed
 property on an array element index is not special; a symbol never becomes an index.
 
 ### Stage 3d: `String`
@@ -400,7 +400,7 @@ BMP simple mappings), and the legacy HTML methods.
 - **Pattern methods** (`replace`, `replaceAll`, `split`, `match`, `matchAll`, `search`) look up the
   protocol symbol method **only when the argument is an object**, as the current spec says. The string
   forms of `replace`, `replaceAll` and `split` are real. The string fallbacks of `match`, `matchAll`
-  and `search` build a RegExp, so they are `Unsupported("regular expression")` until the regexp engine exists.
+  and `search` build a RegExp and call its symbol method (stage 6d).
 - **`localeCompare` and `normalize`** are ASCII-only; any other input is `Unsupported`, not a guess.
 - **Cost:** `repeat`, `padStart`/`padEnd` and any result past the string cap end the run with
   `Trap::StringTooLong`, and the memory use is checked before the buffer is built.
@@ -629,7 +629,7 @@ on 848 programs. Fuel and peak memory of every existing benchmark program are un
 instruction count against QuickJS is still 1.82x. test262: **12,965 pass** (was 11,036), 0 lost, 1,929 gained;
 the parse-only ratchet is 24,512 (was 22,410), 0 lost.
 
-**Next:** generators and `async`, then the regexp engine (which unlocks the regexp-dependent
+**Next (as written then):** generators and `async`, then the regexp engine (which unlocks the regexp-dependent
 `String` methods). `Function` constructor, `Reflect`, `Error` extras, `JSON`, `Map`/`Set` and `arguments` are the
 other big test262 buckets. Each stage keeps the differential corpus and both ratchets green.
 
@@ -1154,3 +1154,75 @@ way. `built-ins/Promise`: 86.32% of eligible tests on the engine (QuickJS 87.55%
 tests that need `eval`, and one that needs `Proxy`. Determinism now also covers the date, typed-array, reflect,
 arguments, inline-cache and array-fastpath corpora (1,632 programs, native and wasm32 identical). Full differential:
 9,812 cases (9,807 agree, 5 unsupported, 0 mismatch); test262 **59.58%** of eligible, 661 gained, 0 lost.
+
+### Stage 6d: regular expressions
+
+**The matcher** (`src/regexp/`, no `unsafe`, no dependency) is a backtracking matcher over a compiled program, written for
+this engine's budget instead of ported from `libregexp`. `parse.rs` reads ES2023 patterns with Annex B in non-unicode mode
+(legacy octal escapes, `\8`, literal `{`, `]` and `}`, `\c`, an identity `\k` without named groups, a quantified
+lookahead) and the strict grammar under `u`; `compile.rs` lowers the tree to instructions; `exec.rs` runs them.
+- **No recursion.** The matcher keeps an explicit backtrack stack (`Branch`, `Cap`, `Reg`, `Look` entries), so nesting
+  depth and input length cost memory, not native stack. A 200,000-character input and 5,000-deep groups (refused by
+  the parser's nesting limit of 300) are both safe. The parser's own recursion is bounded by that limit.
+- **Counted loops are not expanded.** `(?:ab){1000}` is a counter and a mark register, not a thousand copies, so a
+  pattern's program size does not depend on its repeat counts. `x*` and `x?` use a split plus a progress check, which
+  gives the specification's empty-iteration rule, and every iteration clears the captures it contains.
+- **Resource accounting is exact.** Every 128 instructions cost 128 fuel, and work that one instruction does over many
+  units is charged for it: a backreference costs a step per four units it compares, a capture reset a step per four
+  slots, and each start position a step per sixteen capture slots (found in review: before this, a pattern with a
+  backreference ran about 240 times longer per unit of fuel than one without). The backtrack stack is charged to the memory
+  budget in 16 KiB chunks and released when the match ends; a compiled program charges `Program::mem_bytes()` (fixed
+  constants, never `size_of`) to the heap and gives it back when the `RegExp` is collected. `(a+)+$` on a failing input
+  therefore ends in `OutOfFuel` with the same fuel on every target, where QuickJS runs it to completion.
+- **Lookbehind** is compiled backwards, so captures inside it are filled right to left and a backreference sees them in
+  the order the specification gives. Case-insensitive matching uses `canon_unit` (the upper-case rule) without `u` and a
+  simple case fold with `u`, plus an equivalence table for the letters a single upper/lower step cannot reach.
+
+**The object** (`src/vm/regexp.rs`): the constructor (callable and constructable, `Symbol.species`, `IsRegExp`, copying a
+regexp or a regexp-like), `exec`, `test`, `toString`, `compile`, every flag getter and `flags`, `source` with the
+specification's `EscapeRegExpPattern`, and the five symbol methods (`@@match`, `@@matchAll`, `@@replace`, `@@search`,
+`@@split`) written to the specification, including `lastIndex` coercion and writes, a user-defined `exec`,
+`$` replacement patterns, named groups and `d` indices, and the `RegExp String Iterator`. When `exec` is the intrinsic
+the symbol methods take a direct path that is observably identical. `String.prototype.match`, `matchAll` and `search`
+with a non-regexp argument now build a `RegExp` and call its symbol method, as the specification says. A literal is
+compiled once per evaluation (`Op::RegExp`, a cold op) and is a new object each time it is evaluated.
+
+**Checked against QuickJS** (`corpus/regexp.js`, 133 cases, 131 agree, including 14 that force collections inside user callbacks; the other two are the catastrophic pattern above and
+the `\p{Lu}` that is `Unsupported`). `tools/casefold.mjs` builds, for every character that has a case mapping, the set of
+characters its `/i` and `/iu` expressions match, in both engines, and compares the sets: **0 real differences**. It found
+two bugs the corpus did not: the dotless `ı` was merged with `I` and `i` (its upper case is `I`, but it has no simple
+fold), and about 40 Greek and ligature letters whose full upper case is several characters were missing from their
+fold classes. Native and wasm32 agree on all 2,067 corpus programs; `tests/regexp.rs` (19) covers the matcher and
+`tests/regexp_vm.rs` (6) the object-level limits.
+
+**Differences from QuickJS, on purpose:**
+- `source` escapes U+2028, U+2029 and a line feed (` `, `\n`), as test262 requires. QuickJS leaves them raw.
+- A catastrophic pattern ends in `OutOfFuel` instead of finishing, and a `flags` override that makes `match` loop for
+  ever ends in a resource limit (QuickJS: `InternalError`).
+- **Unicode data comes from the Rust toolchain.** Case folding and `\p{Alphabetic|Lowercase|Uppercase|White_Space}` use
+  `core`'s tables, which are Unicode 17 here. QuickJS 0.18 has Unicode 16, so 8 characters differ under `/i` and 40
+  under `/iu` (U+A7DD, U+A7E2, U+AB4B, U+AB4C, U+AB6C, U+AB6D, U+277, U+27C and the U+1DF40 range), and three
+  test262 files for those properties fail on characters newer than that suite's data. `tools/casefold.mjs` allows
+  exactly those and nothing else. The consequence for determinism: **the same binary behaves the same everywhere, but
+  a toolchain upgrade can change results for newly assigned characters.** The proper fix is a pinned table of our own
+  (generated from the UCD), which `\p{General_Category}` and `\p{Script}` need anyway.
+
+**Not built, reported as `Unsupported` and never guessed:** the `v` flag; `\p{...}` other than `Any`, `ASCII`,
+`ASCII_Hex_Digit`, `Alphabetic`, `Lowercase`, `Uppercase` and `White_Space` (general categories, scripts and the rest need
+tables). **Not built, rejected as a `SyntaxError`:** duplicate named groups and the ES2025 modifiers `(?i:...)`. Not
+built at all: `RegExp.escape` and the legacy statics (`RegExp.$1`, `lastMatch`). Of the 110 `built-ins/RegExp` tests that
+fail, 70 are modifiers, 19 are `RegExp.escape`, 13 are duplicate named groups, 7 are the generated `\p` files (four
+only run out of the runner's 20 million fuel and pass with more; three fail on characters newer than the suite's
+Unicode data) and 1 needs a host `print`; 748 more are `Unsupported`, nearly all of them `\p` and the `v` flag.
+
+**Verification.** `cargo test` (30 test binaries), clippy `-D warnings`, fmt and the spike build pass. The full
+differential is 2,197 cases: 2,186 agree, 10 are `Unsupported`, 1 is stopped by a limit, **0 mismatch**. Native and wasm32
+agree on 2,067 programs. The instruction count against QuickJS is unchanged at 1.82x and the 1% gate passes (the new op
+is a cold one). test262: **29,779 pass (75.04% of eligible, was 70.99%)**, 1,605 gained, **0 lost**; the parse-only
+ratchet shows 0 lost. The realm grew by one constructor and two prototypes, so every program costs about 285 more
+fuel and about 10 KB more peak memory: the fuel golden and the bench baselines were regenerated on purpose.
+`tests/promises.rs` raised its memory budget from 2.0 MB to 2.5 MB for the same reason (the collector lets the heap grow
+to twice its live size, so the peak moves in steps; a real leak would need about 3.4 MB).
+
+**Next:** the engine's own Unicode tables (general categories, scripts, case folding, so the version is pinned),
+then `RegExp.escape`, duplicate named groups and modifiers, then `Proxy` and `BigInt`.

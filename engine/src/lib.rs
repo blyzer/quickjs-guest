@@ -15,6 +15,7 @@ pub mod heap;
 pub mod lang;
 pub mod num;
 pub mod numfmt;
+pub mod regexp;
 pub mod selftest;
 pub mod shape;
 pub mod syntax;

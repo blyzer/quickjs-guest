@@ -18,8 +18,6 @@ use std::rc::Rc;
 
 type Cs = Rc<Chars>;
 
-const UNSUPPORTED_REGEXP: &str = "regular expression";
-
 impl Vm {
     pub(super) fn install_string(&mut self) -> R<()> {
         let sp = self.realm.string_proto;
@@ -200,15 +198,9 @@ fn get_method(vm: &mut Vm, v: Value, atom: crate::atom::Atom) -> R<Option<Value>
     Ok(Some(m))
 }
 
-/// `IsRegExp(v)`: an object whose `@@match` is truthy. (There is no built-in matcher slot
-/// yet, so a real `RegExp` will be recognised through `@@match` too.)
+/// `IsRegExp(v)`.
 fn is_regexp(vm: &mut Vm, v: Value) -> R<bool> {
-    let Value::Object(_) = v else { return Ok(false) };
-    let m = vm.get_value(v, Key::Atom(vm.realm.sym.match_))?;
-    if !matches!(m, Value::Undefined | Value::Empty) {
-        return Ok(vm.to_boolean(m));
-    }
-    Ok(false)
+    vm.is_regexp(v)
 }
 
 /// The `flags` of a regexp-like value must contain `g` (for `replaceAll`/`matchAll`).
@@ -889,8 +881,21 @@ fn pattern_method(vm: &mut Vm, this: Value, args: Argv, method: crate::atom::Ato
             return vm.call_value(m, re, &[this]);
         }
     }
-    this_chars(vm, this)?;
-    Err(Ex::Unsupported(UNSUPPORTED_REGEXP))
+    // Not a regexp-like object: make a `RegExp` of it (global for `matchAll`) and hand it the
+    // string.
+    let s = vm.to_string(this)?;
+    vm.with_root(Value::String(s), |vm| {
+        let flags = if needs_global {
+            vm.new_str("g")?
+        } else {
+            Value::Undefined
+        };
+        let rx = vm.regexp_create(re, flags)?;
+        vm.with_root(Value::Object(rx), |vm| {
+            let f = vm.get_obj(rx, Key::Atom(method), Value::Object(rx))?;
+            vm.call_value(f, Value::Object(rx), &[Value::String(s)])
+        })
+    })
 }
 
 fn match_(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

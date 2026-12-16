@@ -1,0 +1,365 @@
+//! The pattern matcher on its own: syntax, matching, captures, and the limits.
+
+use fabric_engine::budget::{Budget, Trap};
+use fabric_engine::chars::Chars;
+use fabric_engine::regexp::{self, Error, Flags};
+
+fn units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn compile(pat: &str, flags: &str) -> Result<regexp::Program, Error> {
+    regexp::compile(&units(pat), Flags::parse(&units(flags)).expect("valid flags"))
+}
+
+/// The whole match and each group as text (`None` for a group that did not take part), from
+/// the first match at or after `from`.
+fn exec_from(pat: &str, flags: &str, input: &str, from: usize) -> Option<Vec<Option<String>>> {
+    let prog = compile(pat, flags).unwrap_or_else(|e| panic!("/{pat}/{flags} does not compile: {e:?}"));
+    let chars = Chars::from_text(input);
+    let caps = regexp::exec_unlimited(&prog, &chars, from)?;
+    let all: Vec<u16> = input.encode_utf16().collect();
+    Some(
+        caps.chunks(2)
+            .map(|c| {
+                if c[0] == regexp::UNSET || c[1] == regexp::UNSET {
+                    None
+                } else {
+                    Some(String::from_utf16_lossy(&all[c[0] as usize..c[1] as usize]))
+                }
+            })
+            .collect(),
+    )
+}
+
+fn exec(pat: &str, flags: &str, input: &str) -> Option<Vec<Option<String>>> {
+    exec_from(pat, flags, input, 0)
+}
+
+fn m(pat: &str, flags: &str, input: &str) -> String {
+    match exec(pat, flags, input) {
+        None => "null".to_string(),
+        Some(v) => v
+            .iter()
+            .map(|s| s.as_deref().map_or("undefined".to_string(), |s| format!("{s:?}")))
+            .collect::<Vec<_>>()
+            .join(","),
+    }
+}
+
+fn syntax_error(pat: &str, flags: &str) -> bool {
+    matches!(compile(pat, flags), Err(Error::Syntax(_)))
+}
+
+#[test]
+fn literals_classes_and_alternation() {
+    assert_eq!(m("abc", "", "xxabcxx"), "\"abc\"");
+    assert_eq!(m("a|ab", "", "abc"), "\"a\"");
+    assert_eq!(m("[a-c]+", "", "xxbcaz"), "\"bca\"");
+    assert_eq!(m("[^a-c]+", "", "abxyc"), "\"xy\"");
+    assert_eq!(m("\\d+", "", "ab 123 c"), "\"123\"");
+    assert_eq!(m("\\s\\S", "", "a b"), "\" b\"");
+    assert_eq!(m("^$", "", ""), "\"\"");
+    assert_eq!(m("a.c", "", "a\nc"), "null");
+    assert_eq!(m("a.c", "s", "a\nc"), "\"a\\nc\"");
+}
+
+#[test]
+fn quantifiers_are_greedy_or_lazy() {
+    assert_eq!(m("a+", "", "aaa"), "\"aaa\"");
+    assert_eq!(m("a+?", "", "aaa"), "\"a\"");
+    assert_eq!(m("a{2,3}", "", "aaaa"), "\"aaa\"");
+    assert_eq!(m("a{2,3}?", "", "aaaa"), "\"aa\"");
+    assert_eq!(m("a{2}", "", "a"), "null");
+    assert_eq!(m("a{2,}", "", "aaaaa"), "\"aaaaa\"");
+    assert_eq!(m("(a|ab)(c|bcd)(d*)", "", "abcd"), "\"abcd\",\"a\",\"bcd\",\"\"");
+    assert_eq!(m("a{0}b", "", "ab"), "\"b\"");
+    assert_eq!(m("x*", "", "yyy"), "\"\"");
+}
+
+#[test]
+fn captures_backreferences_and_names() {
+    assert_eq!(m("(a)(b)?", "", "ac"), "\"a\",\"a\",undefined");
+    assert_eq!(m("(a)\\1", "", "aa"), "\"aa\",\"a\"");
+    assert_eq!(m("(?<x>a)\\k<x>", "", "aa"), "\"aa\",\"a\"");
+    assert_eq!(m("\\1(a)", "", "a"), "\"a\",\"a\"", "a forward reference matches empty");
+    assert_eq!(m("(?:a)(b)", "", "ab"), "\"ab\",\"b\"");
+    let prog = compile("(?<year>\\d{4})-(?<month>\\d{2})", "").expect("compiles");
+    assert_eq!(prog.names, vec![("year".to_string(), 1), ("month".to_string(), 2)]);
+    assert_eq!(prog.ncap, 2);
+}
+
+#[test]
+fn an_empty_iteration_clears_what_it_matched() {
+    assert_eq!(m("(a*)*", "", "b"), "\"\",undefined");
+    assert_eq!(m("(a*)?", "", "b"), "\"\",undefined");
+    assert_eq!(
+        m("(z)((a+)?(b+)?(c))*", "", "zaacbbbcac"),
+        "\"zaacbbbcac\",\"z\",\"ac\",\"a\",undefined,\"c\""
+    );
+    assert_eq!(m("(a|b)*", "", "ab"), "\"ab\",\"b\"");
+}
+
+#[test]
+fn lookaround() {
+    assert_eq!(m("(?=(a+))a*b\\1", "", "baaabac"), "\"aba\",\"a\"");
+    assert_eq!(
+        m("(.*?)a(?!(a+)b\\2c)\\2(.*)", "", "baaabaac"),
+        "\"baaabaac\",\"ba\",undefined,\"abaac\""
+    );
+    assert_eq!(m("(?<=\\$)\\d+(\\.\\d*)?", "", "cost $10.50"), "\"10.50\",\".50\"");
+    assert_eq!(m("(?<!a)b", "", "abcb"), "\"b\"");
+    assert_eq!(exec_from("(?<!a)b", "", "abcb", 0).map(|v| v.len()), Some(1));
+    assert_eq!(
+        m("(?<=(\\d+)(\\d+))$", "", "1053"),
+        "\"\",\"1\",\"053\"",
+        "a lookbehind captures backwards"
+    );
+    assert_eq!(m("(?<=\\1(a))b", "", "aab"), "\"b\",\"a\"");
+    assert_eq!(m("(?!a)\\w", "", "ab"), "\"b\"");
+}
+
+#[test]
+fn case_insensitive_matching() {
+    assert_eq!(m("abc", "i", "xABCx"), "\"ABC\"");
+    assert_eq!(m("[a-z]+", "i", "HeLLo"), "\"HeLLo\"");
+    assert_eq!(m("[^a-z]", "i", "AB1"), "\"1\"");
+    assert_eq!(
+        m("k", "i", "\u{212A}"),
+        "null",
+        "the Kelvin sign is not k without the u flag"
+    );
+    assert_eq!(m("k", "iu", "\u{212A}"), "\"\u{212A}\"");
+    assert_eq!(m("\\w", "iu", "\u{17F}"), "\"\u{17F}\"");
+    assert_eq!(m("\\w", "i", "\u{17F}"), "null");
+    assert_eq!(m("(a)\\1", "i", "aA"), "\"aA\",\"a\"");
+    assert_eq!(m("σ", "iu", "ς"), "\"ς\"");
+}
+
+#[test]
+fn unicode_mode_reads_code_points() {
+    assert_eq!(m("^.$", "u", "\u{1F600}"), "\"\u{1F600}\"");
+    assert_eq!(m("^.$", "", "\u{1F600}"), "null");
+    assert_eq!(m("\\u{1F600}", "u", "x\u{1F600}"), "\"\u{1F600}\"");
+    assert_eq!(m("[\u{1F600}-\u{1F64F}]", "u", "a\u{1F601}"), "\"\u{1F601}\"");
+    assert_eq!(m("\\ud83d\\ude00", "u", "\u{1F600}"), "\"\u{1F600}\"");
+    assert_eq!(m("^[^x]$", "u", "\u{1F600}"), "\"\u{1F600}\"");
+    assert_eq!(m("^\\S$", "u", "\u{1F600}"), "\"\u{1F600}\"");
+    assert_eq!(m("\\p{ASCII}+", "u", "abc\u{e9}"), "\"abc\"");
+    assert_eq!(m("\\P{ASCII}", "u", "abc\u{e9}"), "\"\u{e9}\"");
+    assert_eq!(m("\\p{Lowercase}", "u", "ABc"), "\"c\"");
+    assert_eq!(m("(?<=\u{1F600})a", "u", "\u{1F600}a"), "\"a\"");
+}
+
+#[test]
+fn anchors_and_word_boundaries() {
+    assert_eq!(m("^b", "", "a\nb"), "null");
+    assert_eq!(m("^b", "m", "a\nb"), "\"b\"");
+    assert_eq!(m("a$", "m", "a\nb"), "\"a\"");
+    assert_eq!(m("\\bfoo\\b", "", "a foo b"), "\"foo\"");
+    assert_eq!(m("\\Boo", "", "foo"), "\"oo\"");
+    assert_eq!(m("\\b", "", ""), "null");
+}
+
+#[test]
+fn sticky_matches_only_at_the_start_position() {
+    assert_eq!(exec_from("b", "y", "abc", 0), None);
+    assert_eq!(
+        exec_from("b", "y", "abc", 1).map(|v| v[0].clone()),
+        Some(Some("b".to_string()))
+    );
+    assert_eq!(exec_from("b", "", "abc", 2), None);
+}
+
+#[test]
+fn annex_b_syntax_without_the_u_flag() {
+    assert_eq!(m("\\8", "", "8"), "\"8\"");
+    assert_eq!(m("a{", "", "a{"), "\"a{\"");
+    assert_eq!(m("a{1", "", "a{1"), "\"a{1\"");
+    assert_eq!(m("a{,5}", "", "a{,5}"), "\"a{,5}\"");
+    assert_eq!(m("[\\d-x]+", "", "1-x"), "\"1-x\"");
+    assert_eq!(m("\\0", "", "\0"), "\"\\0\"");
+    assert_eq!(m("\\101", "", "A"), "\"A\"");
+    assert_eq!(m("\\x4", "", "x4"), "\"x4\"");
+    assert_eq!(m("\\u12", "", "u12"), "\"u12\"");
+    assert_eq!(m("\\c", "", "\\c"), "\"\\\\c\"");
+    assert_eq!(m("\\ca", "", "\u{1}"), "\"\\u{1}\"");
+    assert_eq!(m("]", "", "]"), "\"]\"");
+    assert_eq!(m("}", "", "}"), "\"}\"");
+    assert_eq!(m("\\k", "", "k"), "\"k\"");
+    assert_eq!(m("(?=a)*b", "", "b"), "\"b\"", "a lookahead can be quantified");
+    assert_eq!(
+        m("\\2(a)", "", "\u{2}a"),
+        "\"\\u{2}a\",\"a\"",
+        "\\2 with one group is an octal escape"
+    );
+}
+
+#[test]
+fn syntax_errors() {
+    for (p, f) in [
+        ("(", ""),
+        (")", ""),
+        ("*", ""),
+        ("a**", ""),
+        ("+a", ""),
+        ("[b-a]", ""),
+        ("\\k<x>(?<y>a)", ""),
+        ("(?<n>a)(?<n>b)", ""),
+        ("{1}", ""),
+        ("a{2,1}", ""),
+        ("[", ""),
+        ("(?<=a)*", ""),
+        ("^*", ""),
+        ("\\", ""),
+        ("(?", ""),
+        ("(?<1a>x)", ""),
+        ("{", "u"),
+        ("}", "u"),
+        ("]", "u"),
+        ("\\u{110000}", "u"),
+        ("\\u12", "u"),
+        ("\\x4", "u"),
+        ("\\-", "u"),
+        ("\\c", "u"),
+        ("a{", "u"),
+        ("[\\d-x]", "u"),
+        ("\\1", "u"),
+        ("(?=a)*", "u"),
+        ("\\00", "u"),
+        ("\\p{", "u"),
+    ] {
+        assert!(syntax_error(p, f), "/{p}/{f} should be a syntax error");
+    }
+}
+
+#[test]
+fn unsupported_is_reported_not_guessed() {
+    assert!(matches!(compile("a", "v"), Err(Error::Unsupported(_))));
+    assert!(matches!(compile("\\p{Script=Greek}", "u"), Err(Error::Unsupported(_))));
+    assert!(matches!(compile("\\p{Lu}", "u"), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn flags_parse_and_print() {
+    let f = Flags::parse(&units("gimsuy")).expect("valid");
+    assert!(f.global && f.ignore_case && f.multiline && f.dot_all && f.unicode && f.sticky && !f.has_indices);
+    assert_eq!(f.text(), "gimsuy");
+    assert_eq!(Flags::parse(&units("gg")), None);
+    assert_eq!(Flags::parse(&units("x")), None);
+    assert_eq!(Flags::parse(&units("uv")), None);
+    assert_eq!(
+        Flags::parse(&units("ydgsmiv")).map(|f| f.text()),
+        Some("dgimsvy".to_string())
+    );
+}
+
+#[test]
+fn a_pattern_that_backtracks_for_ever_runs_out_of_fuel() {
+    let prog = compile("(a+)+$", "").expect("compiles");
+    let input = Chars::from_text(&format!("{}b", "a".repeat(40)));
+    let mut b = Budget::new(200_000, u64::MAX);
+    assert_eq!(regexp::find(&prog, &input, 0, false, &mut b), Err(Trap::OutOfFuel));
+    // And it spent the same amount every time.
+    let mut b2 = Budget::new(200_000, u64::MAX);
+    assert_eq!(regexp::find(&prog, &input, 0, false, &mut b2), Err(Trap::OutOfFuel));
+    assert_eq!(b.fuel_used(), b2.fuel_used());
+}
+
+#[test]
+fn the_backtrack_stack_is_charged_and_given_back() {
+    let prog = compile("(?:a|b)*c", "").expect("compiles");
+    let input = Chars::from_text(&"ab".repeat(1500));
+    let mut small = Budget::new(u64::MAX, 100_000);
+    assert_eq!(
+        regexp::find(&prog, &input, 0, false, &mut small),
+        Err(Trap::OutOfMemory)
+    );
+    let mut big = Budget::new(u64::MAX, u64::MAX);
+    assert!(regexp::find(&prog, &input, 0, false, &mut big).expect("fits").is_none());
+    assert_eq!(big.mem_used(), 0, "the stack is released when the search ends");
+}
+
+#[test]
+fn a_long_input_and_a_long_match_do_not_recurse() {
+    let long = "a".repeat(200_000);
+    let prog = compile("^(?:a|b)*$", "").expect("compiles");
+    let caps = regexp::exec_unlimited(&prog, &Chars::from_text(&long), 0).expect("matches");
+    assert_eq!(caps[1] as usize, long.len());
+}
+
+#[test]
+fn deeply_nested_groups_are_refused_not_overflowed() {
+    let pat = format!("{}a{}", "(".repeat(5000), ")".repeat(5000));
+    assert!(syntax_error(&pat, ""));
+}
+
+#[test]
+fn a_huge_repeat_count_does_not_expand_the_program() {
+    let prog = compile("(?:ab){1000}", "").expect("compiles");
+    assert!(prog.mem_bytes() < 2000);
+    assert!(regexp::exec_unlimited(&prog, &Chars::from_text(&"ab".repeat(1000)), 0).is_some());
+    assert!(regexp::exec_unlimited(&prog, &Chars::from_text(&"ab".repeat(999)), 0).is_none());
+}
+
+#[test]
+fn case_folding_follows_the_simple_fold_not_a_round_trip_through_upper_case() {
+    // The dotless i has an upper case (I) but folds to nothing else.
+    assert_eq!(exec("I", "iu", "\u{131}"), None);
+    assert_eq!(exec("i", "iu", "\u{131}"), None);
+    assert_eq!(exec("\u{131}", "iu", "I"), None);
+    assert!(exec("\u{131}", "iu", "\u{131}").is_some());
+    // Letters whose full upper case is several characters still fold to their one-character
+    // partners.
+    assert!(exec("\u{390}", "iu", "\u{1fd3}").is_some());
+    assert!(exec("\u{1f80}", "iu", "\u{1f88}").is_some());
+    assert!(exec("\u{1f88}", "iu", "\u{1f80}").is_some());
+    assert!(exec("\u{1ffc}", "iu", "\u{1ff3}").is_some());
+    assert!(exec("\u{fb05}", "iu", "\u{fb06}").is_some());
+    assert!(exec("[\u{1f88}]", "iu", "\u{1f80}").is_some());
+    // Without the u flag the upper-case rule applies: these stay apart, and so does the dotless i.
+    assert_eq!(exec("\u{1f80}", "i", "\u{1f88}"), None);
+    assert_eq!(exec("\u{131}", "i", "I"), None);
+}
+
+/// Fuel for one match of `pat` against `input`, with the budget unlimited.
+fn fuel_of(pat: &str, flags: &str, input: &str) -> u64 {
+    let prog = compile(pat, flags).expect("compiles");
+    let chars = Chars::from_text(input);
+    let mut b = Budget::unlimited();
+    let found = regexp::find(&prog, &chars, 0, false, &mut b).expect("no trap");
+    assert!(found.is_some(), "/{pat}/ should match");
+    b.fuel_used()
+}
+
+#[test]
+fn a_backreference_is_charged_for_the_text_it_compares() {
+    // Both patterns read 2,000 units for the second half. The plain one does it in 2,000
+    // instructions; the backreference does it in one, so it has to be charged for the comparison
+    // or a long capture would make a pattern's wall time far larger than its fuel.
+    let input = "a".repeat(4000);
+    let plain = fuel_of("^(a{2000})a{2000}$", "", &input);
+    let back = fuel_of("^(a{2000})\\1$", "", &input);
+    assert!(
+        back >= 2000 + 400,
+        "backreference fuel {back} does not cover the comparison"
+    );
+    assert!(
+        back <= plain,
+        "backreference {back} should not cost more than reading it out ({plain})"
+    );
+    // The charge grows with the capture, not with the number of instructions.
+    let short = fuel_of("^(a{200})\\1$", "", &"a".repeat(400));
+    assert!(back > 5 * short, "{back} vs {short}");
+}
+
+#[test]
+fn clearing_many_captures_is_charged_by_how_many() {
+    // Every iteration takes the cheap `x` branch, but the loop body holds many groups and each
+    // iteration clears all of them: that scan is work the instructions do not show.
+    let input = "x".repeat(4000);
+    let few = fuel_of("^(?:(a)|x)*$", "", &input);
+    let groups: String = (0..200).map(|_| "(a)").collect();
+    let many = fuel_of(&format!("^(?:{groups}|x)*$"), "", &input);
+    assert!(many > few * 8, "{many} vs {few}");
+}

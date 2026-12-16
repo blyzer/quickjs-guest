@@ -65,7 +65,8 @@ fn redeclarations_are_syntax_errors() {
 fn unfinished_features_are_reported() {
     for (src, what) in [
         ("with (a) b", "with"),
-        ("/x/", "regular expression"),
+        ("/\\p{Script=Greek}/u", "unicode property escape"),
+        ("/x/v", "v flag"),
         ("1n", "BigInt"),
         ("eval('1')", "eval"),
     ] {

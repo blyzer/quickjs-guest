@@ -2105,7 +2105,23 @@ impl Compiler<'_> {
                 self.emit(Op::Str(i));
             }
             Expr::BigInt(_) => return unsupported("BigInt"),
-            Expr::Regex { .. } => return unsupported("regular expression"),
+            Expr::Regex { pattern, flags } => {
+                let units: Vec<u16> = pattern.encode_utf16().collect();
+                let Some(fl) = crate::regexp::Flags::parse(&flags.encode_utf16().collect::<Vec<u16>>()) else {
+                    return syntax("Invalid regular expression flags".to_string());
+                };
+                // A literal that cannot compile is an early error of the whole script.
+                match crate::regexp::compile(&units, fl) {
+                    Ok(_) => {}
+                    Err(crate::regexp::Error::Syntax(m)) => return syntax(format!("Invalid regular expression: {m}")),
+                    Err(crate::regexp::Error::Unsupported(w)) => return unsupported(w),
+                }
+                let (p, f) = (
+                    self.str_const(&Chars::from_text(pattern)),
+                    self.str_const(&Chars::from_text(flags)),
+                );
+                self.emit(Op::RegExp(p, f));
+            }
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
