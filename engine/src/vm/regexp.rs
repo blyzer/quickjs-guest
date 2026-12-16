@@ -238,10 +238,22 @@ impl Vm {
             return Ok(Value::Undefined);
         }
         let g = self.heap.new_object(None)?;
-        for (name, idx) in &prog.names {
+        for (i, (name, idx)) in prog.names.iter().enumerate() {
+            // A name used by several groups (in different alternatives) gets one property, at
+            // the first group's place, holding the value of whichever group took part.
+            if prog.names[..i].iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let value = prog
+                .names
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, j)| values[*j as usize])
+                .find(|v| !v.is_undefined())
+                .unwrap_or(values[*idx as usize]);
             let k = self.new_str(name)?;
             let key = self.to_key(k)?;
-            self.define_data(g, key, values[*idx as usize], PropFlags::DEFAULT)?;
+            self.define_data(g, key, value, PropFlags::DEFAULT)?;
         }
         Ok(Value::Object(g))
     }
@@ -531,6 +543,69 @@ fn get_source(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 
 fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     Ok(this)
+}
+
+/// `RegExp.escape(string)`: the string as text a pattern can contain literally.
+fn regexp_escape(vm: &mut Vm, _this: Value, args: Argv, _: bool) -> R<Value> {
+    let Value::String(s) = vm.arg(args, 0) else {
+        return Err(vm.type_error("RegExp.escape requires a string"));
+    };
+    let chars = vm.heap.flat(s)?;
+    vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
+    let units: Vec<u16> = chars.units().collect();
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let hex = |out: &mut Vec<u16>, prefix: char, v: u32, width: usize| {
+        out.push(b'\\' as u16);
+        out.push(prefix as u16);
+        for shift in (0..width).rev() {
+            out.push(char::from_digit((v >> (4 * shift)) & 0xF, 16).expect("a hex digit") as u16);
+        }
+    };
+    let mut i = 0;
+    while i < units.len() {
+        let mut c = u32::from(units[i]);
+        i += 1;
+        // A surrogate pair is one code point; a lone surrogate stays a surrogate.
+        if (0xD800..0xDC00).contains(&c) && i < units.len() && (0xDC00..0xE000).contains(&u32::from(units[i])) {
+            c = 0x10000 + ((c - 0xD800) << 10) + (u32::from(units[i]) - 0xDC00);
+            i += 1;
+        }
+        let first = out.is_empty();
+        let ch = char::from_u32(c);
+        match ch {
+            // The first character cannot be a digit or a letter, or an earlier escape such as
+            // `\1` or `\k` could join it into something else.
+            Some(a) if first && a.is_ascii_alphanumeric() => hex(&mut out, 'x', c, 2),
+            Some('^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/') => {
+                out.push(b'\\' as u16);
+                out.push(c as u16);
+            }
+            Some(a @ ('\t' | '\n' | '\u{B}' | '\u{C}' | '\r')) => {
+                out.push(b'\\' as u16);
+                out.push(match a {
+                    '\t' => b't',
+                    '\n' => b'n',
+                    '\u{B}' => b'v',
+                    '\u{C}' => b'f',
+                    _ => b'r',
+                } as u16);
+            }
+            Some(a) if ",-=<>#&!%:;@~'`\"".contains(a) || crate::regexp::charset::is_space(c) => {
+                if c <= 0xFF {
+                    hex(&mut out, 'x', c, 2);
+                } else {
+                    hex(&mut out, 'u', c, 4);
+                }
+            }
+            // A lone surrogate.
+            None => hex(&mut out, 'u', c, 4),
+            Some(_) => {
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(char::from_u32(c).expect("a scalar value").encode_utf16(&mut buf));
+            }
+        }
+    }
+    vm.re_str(Chars::from_vec(out))
 }
 
 // ---- @@match, @@matchAll, @@search ----------------------------------------------------------
@@ -967,6 +1042,7 @@ impl Vm {
         let ctor = self.constructor("RegExp", 2, regexp_ctor, proto)?;
         self.realm.regexp_ctor = Value::Object(ctor);
         self.getter(ctor, Key::Atom(w.species), "[Symbol.species]", species_getter)?;
+        self.method(ctor, "escape", 1, regexp_escape)?;
         let exec = self.method(proto, "exec", 1, regexp_exec)?;
         self.realm.regexp_exec = Value::Object(exec);
         for (name, len, f) in [

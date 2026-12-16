@@ -19,5 +19,6 @@ pub mod regexp;
 pub mod selftest;
 pub mod shape;
 pub mod syntax;
+pub mod unicode;
 pub mod value;
 pub mod vm;

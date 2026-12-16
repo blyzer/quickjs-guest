@@ -48,38 +48,27 @@ pub fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// ECMAScript `WhiteSpace`: tab, VT, FF, SP, ZWNBSP and any code point whose General_Category is `Zs`
+/// (which includes NBSP). It is not Unicode's `White_Space` property, which also holds U+0085 and the
+/// line terminators.
 fn is_whitespace(c: char) -> bool {
-    matches!(c, '\t' | '\u{b}' | '\u{c}' | ' ' | '\u{a0}' | '\u{feff}')
-        || (c as u32 > 0x7f && c.is_whitespace() && !is_line_terminator(c))
+    matches!(c, '\t' | '\u{b}' | '\u{c}' | ' ' | '\u{feff}')
+        || (c as u32 > 0x7f && crate::unicode::category_name(c as u32) == "Zs")
 }
 
+/// `$`, `_`, or a code point with the Unicode `ID_Start` property (from the pinned tables).
 pub fn id_start(c: char) -> bool {
-    c == '$' || c == '_' || c.is_ascii_alphabetic() || (c as u32 > 0x7f && (c.is_alphabetic() || is_other_id_start(c)))
+    c == '$' || c == '_' || c.is_ascii_alphabetic() || (c as u32 > 0x7f && crate::unicode::is_id_start(c as u32))
 }
 
+/// `$`, ZWNJ, ZWJ, or a code point with the Unicode `ID_Continue` property.
 pub fn id_part(c: char) -> bool {
-    id_start(c)
-        || c.is_ascii_digit()
+    c == '$'
         || c == '\u{200c}'
         || c == '\u{200d}'
-        || (c as u32 > 0x7f && (c.is_alphanumeric() || is_mark(c) || is_other_id_continue(c)))
-}
-
-/// The code points Unicode's `Other_ID_Start` adds to `ID_Start`.
-fn is_other_id_start(c: char) -> bool {
-    matches!(c as u32, 0x1885 | 0x1886 | 0x2118 | 0x212e | 0x309b | 0x309c)
-}
-
-/// The code points Unicode's `Other_ID_Continue` adds to `ID_Continue`.
-fn is_other_id_continue(c: char) -> bool {
-    matches!(c as u32, 0xb7 | 0x387 | 0x1369..=0x1371 | 0x19da | 0x30fb | 0xff65)
-}
-
-/// Combining marks and connector punctuation, which `char` does not classify.
-/// A conservative set: the ranges of the common combining blocks.
-fn is_mark(c: char) -> bool {
-    matches!(c as u32, 0x300..=0x36f | 0x483..=0x487 | 0x591..=0x5bd | 0x610..=0x61a | 0x64b..=0x65f | 0x900..=0x903 | 0x93a..=0x94f
-        | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x203f | 0x2040 | 0x20d0..=0x20ff | 0x3099 | 0x309a | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0xff3f)
+        || c.is_ascii_alphanumeric()
+        || c == '_'
+        || (c as u32 > 0x7f && crate::unicode::is_id_continue(c as u32))
 }
 
 /// One piece of a template literal: see `Lexer::template_chunk`.

@@ -46,7 +46,6 @@ struct M<'a, U: Unit> {
     prog: &'a Program,
     s: &'a [U],
     unicode: bool,
-    ic: bool,
     caps: Vec<u32>,
     regs: Vec<u32>,
     stack: Vec<Bt>,
@@ -82,7 +81,6 @@ fn run<U: Unit>(
         prog,
         s,
         unicode: prog.flags.unicode || prog.flags.unicode_sets,
-        ic: prog.flags.ignore_case,
         caps: vec![UNSET; 2 * (prog.ncap as usize + 1)],
         regs: vec![0; prog.nregs as usize],
         stack: Vec::new(),
@@ -177,17 +175,17 @@ impl<U: Unit> M<'_, U> {
         }
     }
 
-    fn word_at(&self, i: Option<usize>) -> bool {
+    fn word_at(&self, i: Option<usize>, ic: bool) -> bool {
         let Some(i) = i else { return false };
         let Some(u) = self.s.get(i) else { return false };
         let c = u.u();
         matches!(c, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
-            || (self.unicode && self.ic && (c == 0x17F || c == 0x212A))
+            || (self.unicode && ic && (c == 0x17F || c == 0x212A))
     }
 
-    fn class_hit(&mut self, set: u32, c: u32) -> bool {
+    fn class_hit(&mut self, set: u32, c: u32, ic: bool) -> bool {
         let (s, neg) = &self.prog.sets[set as usize];
-        let hit = if self.ic {
+        let hit = if ic {
             charset::equivalents(c, self.unicode, &mut self.eq);
             self.eq.iter().any(|&x| s.contains(x))
         } else {
@@ -282,8 +280,8 @@ impl<U: Unit> M<'_, U> {
                     }
                     _ => false,
                 },
-                Inst::Class { set, back } => match self.read(pos, back) {
-                    Some((ch, next)) if self.class_hit(set, ch) => {
+                Inst::Class { set, back, ic } => match self.read(pos, back) {
+                    Some((ch, next)) if self.class_hit(set, ch, ic) => {
                         pos = next;
                         pc += 1;
                         true
@@ -386,24 +384,23 @@ impl<U: Unit> M<'_, U> {
                         true
                     }
                 }
-                Inst::Bol => {
-                    let ok = pos == 0 || (prog.flags.multiline && charset::is_line_terminator(self.s[pos - 1].u()));
+                Inst::Bol { multi } => {
+                    let ok = pos == 0 || (multi && charset::is_line_terminator(self.s[pos - 1].u()));
                     if ok {
                         pc += 1;
                     }
                     ok
                 }
-                Inst::Eol => {
-                    let ok =
-                        pos == self.s.len() || (prog.flags.multiline && charset::is_line_terminator(self.s[pos].u()));
+                Inst::Eol { multi } => {
+                    let ok = pos == self.s.len() || (multi && charset::is_line_terminator(self.s[pos].u()));
                     if ok {
                         pc += 1;
                     }
                     ok
                 }
-                Inst::WordB(neg) => {
-                    let a = self.word_at(pos.checked_sub(1));
-                    let b = self.word_at(Some(pos));
+                Inst::WordB { neg, ic } => {
+                    let a = self.word_at(pos.checked_sub(1), ic);
+                    let b = self.word_at(Some(pos), ic);
                     if (a != b) != neg {
                         pc += 1;
                         true
@@ -411,7 +408,7 @@ impl<U: Unit> M<'_, U> {
                         false
                     }
                 }
-                Inst::BackRef { group, back } => {
+                Inst::BackRef { group, back, ic } => {
                     let (s0, e0) = (self.caps[2 * group as usize], self.caps[2 * group as usize + 1]);
                     if s0 == UNSET || e0 == UNSET {
                         pc += 1;
@@ -419,7 +416,7 @@ impl<U: Unit> M<'_, U> {
                     } else {
                         // The comparison reads the whole capture: charge a step per four units.
                         self.steps += u64::from(e0.saturating_sub(s0)) / 4;
-                        match self.backref(s0 as usize, e0 as usize, pos, back) {
+                        match self.backref(s0 as usize, e0 as usize, pos, back, ic) {
                             Some(next) => {
                                 pos = next;
                                 pc += 1;
@@ -484,13 +481,13 @@ impl<U: Unit> M<'_, U> {
     }
 
     /// Match the text of a capture again at `pos`: the position after it, or `None`.
-    fn backref(&self, s0: usize, e0: usize, pos: usize, back: bool) -> Option<usize> {
+    fn backref(&self, s0: usize, e0: usize, pos: usize, back: bool, ic: bool) -> Option<usize> {
         let n = e0.checked_sub(s0)?;
         let at = if back { pos.checked_sub(n)? } else { pos };
         if at + n > self.s.len() {
             return None;
         }
-        if !self.ic {
+        if !ic {
             for i in 0..n {
                 if self.s[s0 + i].u() != self.s[at + i].u() {
                     return None;

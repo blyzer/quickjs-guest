@@ -5,7 +5,7 @@
 //! before the position and moves it down.
 
 use super::charset::{self, Set};
-use super::parse::{ClassData, Node, INF};
+use super::parse::{ClassData, Mods, Node, INF};
 use super::{Error, Flags};
 
 #[derive(Clone, Copy, Debug)]
@@ -23,9 +23,11 @@ pub enum Inst {
         dotall: bool,
         back: bool,
     },
+    /// `ic` is `/i` where the class is written, which a modifier group can change.
     Class {
         set: u32,
         back: bool,
+        ic: bool,
     },
     /// Try `first`; on failure, `second`.
     Split {
@@ -62,12 +64,21 @@ pub enum Inst {
     MarkPos(u32),
     /// Fail when the position is where `MarkPos` put it: an iteration that matched nothing.
     CheckProgress(u32),
-    Bol,
-    Eol,
-    WordB(bool),
+    /// `multi` is `/m` where the anchor is written.
+    Bol {
+        multi: bool,
+    },
+    Eol {
+        multi: bool,
+    },
+    WordB {
+        neg: bool,
+        ic: bool,
+    },
     BackRef {
         group: u32,
         back: bool,
+        ic: bool,
     },
     LookStart {
         neg: bool,
@@ -87,7 +98,8 @@ struct C<'a> {
     insts: Vec<Inst>,
     sets: Vec<(Set, bool)>,
     nregs: u32,
-    flags: Flags,
+    /// The `i`, `m` and `s` flags in force at the node being compiled.
+    cur: Mods,
     unicode: bool,
     names: &'a [(String, u32)],
     ncap: u32,
@@ -98,7 +110,11 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
         insts: Vec::new(),
         sets: Vec::new(),
         nregs: 0,
-        flags,
+        cur: Mods {
+            ic: flags.ignore_case,
+            multi: flags.multiline,
+            dotall: flags.dot_all,
+        },
         unicode: flags.unicode || flags.unicode_sets,
         names,
         ncap,
@@ -127,7 +143,7 @@ impl C<'_> {
             Node::Empty => {}
             Node::Char(ch) => {
                 let ch = *ch;
-                if self.flags.ignore_case {
+                if self.cur.ic {
                     let mut eq = Vec::new();
                     charset::equivalents(ch, self.unicode, &mut eq);
                     if eq.len() > 1 {
@@ -143,7 +159,7 @@ impl C<'_> {
                 self.insts.push(Inst::Char { c: ch, back });
             }
             Node::Dot => self.insts.push(Inst::Any {
-                dotall: self.flags.dot_all,
+                dotall: self.cur.dotall,
                 back,
             }),
             Node::Class(ClassData { set, neg }) => {
@@ -151,6 +167,7 @@ impl C<'_> {
                 self.insts.push(Inst::Class {
                     set: self.sets.len() as u32 - 1,
                     back,
+                    ic: self.cur.ic,
                 });
             }
             Node::Seq(items) => {
@@ -204,20 +221,43 @@ impl C<'_> {
                 first,
                 last,
             } => self.quant(node, *min, *max, *greedy, *first, *last, back)?,
-            Node::Bol => self.insts.push(Inst::Bol),
-            Node::Eol => self.insts.push(Inst::Eol),
-            Node::WordBoundary(neg) => self.insts.push(Inst::WordB(*neg)),
+            Node::Bol => self.insts.push(Inst::Bol { multi: self.cur.multi }),
+            Node::Eol => self.insts.push(Inst::Eol { multi: self.cur.multi }),
+            Node::WordBoundary(neg) => self.insts.push(Inst::WordB {
+                neg: *neg,
+                ic: self.cur.ic,
+            }),
+            Node::Modify(mods, inner) => {
+                let outer = std::mem::replace(&mut self.cur, *mods);
+                let r = self.emit(inner, back);
+                self.cur = outer;
+                r?;
+            }
             Node::BackRef(n) => {
                 if *n > self.ncap {
                     return Err(Error::Syntax("invalid backreference".into()));
                 }
-                self.insts.push(Inst::BackRef { group: *n, back });
+                self.insts.push(Inst::BackRef {
+                    group: *n,
+                    back,
+                    ic: self.cur.ic,
+                });
             }
             Node::NamedBackRef(name) => {
-                let Some((_, g)) = self.names.iter().find(|(n, _)| n == name) else {
+                // Several groups can share a name, but at most one of them took part in the match;
+                // a reference to a group that did not take part matches the empty string, so a
+                // run of references matches the text of the one that did.
+                let groups: Vec<u32> = self.names.iter().filter(|(n, _)| n == name).map(|(_, g)| *g).collect();
+                if groups.is_empty() {
                     return Err(Error::Syntax("invalid named capture referenced".into()));
-                };
-                self.insts.push(Inst::BackRef { group: *g, back });
+                }
+                for group in groups {
+                    self.insts.push(Inst::BackRef {
+                        group,
+                        back,
+                        ic: self.cur.ic,
+                    });
+                }
             }
             Node::Look { ahead, neg, node } => {
                 let at = self.pc();

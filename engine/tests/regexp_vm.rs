@@ -95,7 +95,7 @@ fn program_memory_is_charged_and_comes_back() {
 
 #[test]
 fn unsupported_regexp_features_are_reported_and_never_guessed() {
-    for src in ["/x/v", "new RegExp('x', 'v')", "/\\p{Script=Greek}/u"] {
+    for src in ["/x/v", "new RegExp('x', 'v')", "/[\\p{L}--x]/v"] {
         match run_with(src, Limits::default()).outcome {
             Outcome::Unsupported { .. } => {}
             other => panic!("{src:?}: {other:?}"),
@@ -152,5 +152,47 @@ fn compiled_literals_are_counted_when_the_script_loads() {
     match roomy.outcome {
         Outcome::Ok { value } => assert_eq!(value, "29"),
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn escape_follows_the_specification_where_quickjs_escapes_more() {
+    // `EncodeForRegExpEscape` leaves a code point alone unless it is a syntax character, a
+    // punctuator, white space, a line terminator or a lone surrogate. QuickJS 0.18 also escapes
+    // letters outside ASCII and each half of a surrogate pair; test262 expects the specification.
+    assert_eq!(ok("RegExp.escape('\\u00e9\\u4e2d')"), "\"\u{e9}\u{4e2d}\"");
+    assert_eq!(ok("RegExp.escape('\\ud83d\\ude00')"), "\"\u{1F600}\"");
+    assert_eq!(ok("RegExp.escape('a\\ud83d\\ude00')"), "\"\\\\x61\u{1F600}\"");
+    assert_eq!(ok("RegExp.escape('\\ud83d')"), "\"\\\\ud83d\"");
+    assert_eq!(ok("RegExp.escape('\\ude00x')"), "\"\\\\ude00x\"");
+}
+
+#[test]
+fn escape_output_is_a_valid_pattern_that_matches_the_text_literally() {
+    assert_eq!(
+        ok("var s = '1-2 \\ud83d\\ude00,/a.b*c'; new RegExp('^' + RegExp.escape(s) + '$', 'u').test(s)"),
+        "true"
+    );
+    assert_eq!(ok("RegExp.escape('')"), "\"\"");
+}
+
+#[test]
+fn modifiers_keep_the_flags_of_the_pattern_outside_the_group() {
+    // The `i`, `m` and `s` a group changes are put back after it, in every direction.
+    assert_eq!(ok("/(?i:a)b/.test('AB')"), "false");
+    assert_eq!(ok("/a(?-i:b)c/i.test('AbC')"), "true");
+    assert_eq!(ok("/a(?-i:b)c/i.test('ABC')"), "false");
+    assert_eq!(ok("/(?m:^a)^b/.test('a\\nb')"), "false");
+}
+
+#[test]
+fn two_groups_with_one_name_must_be_in_different_alternatives() {
+    assert_eq!(ok("new RegExp('(?<a>x)|(?<a>y)') instanceof RegExp"), "true");
+    for bad in ["(?<a>x)(?<a>y)", "(?<a>x(?<a>y))", "(?<a>x)|(?<a>y)(?<a>z)"] {
+        assert_eq!(
+            ok(&format!("try {{ new RegExp('{bad}'); 'ok' }} catch (e) {{ e.name }}")),
+            "\"SyntaxError\"",
+            "{bad}"
+        );
     }
 }
