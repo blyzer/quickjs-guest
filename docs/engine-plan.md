@@ -1249,7 +1249,7 @@ to twice its live size, so the peak moves in steps; a real leak would need about
   U+FF), a lone surrogate `\uHHHH`, and a first character that is a digit or an ASCII letter `\xHH`. **QuickJS 0.18
   escapes more** (letters outside ASCII and each half of a surrogate pair); the specification and test262 do not, so
   this engine follows them. Two cases in `tests/regexp_vm.rs` pin it; the rest of `RegExp.escape` is compared with
-  QuickJS in `corpus/regexp-modern.js` (57 cases, with the modifier and duplicate-name ones).
+  QuickJS in `corpus/regexp-modern.js` (75 cases, with the modifier and duplicate-name ones).
 - **Numbers.** test262 **29,879 pass (75.29% of eligible)**, 100 gained, **0 lost**; the parse-only ratchet shows 0
   lost. The full differential is 2,268 cases with **0 mismatch**; native and wasm32 agree on 2,138 programs; the
   instruction count against QuickJS is unchanged at 1.82x. `RegExp.escape` adds one native function to the realm, so

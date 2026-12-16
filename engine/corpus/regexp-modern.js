@@ -112,3 +112,39 @@ RegExp.escape('hello world')
 (function () { var r = /(?i:a)/y; return [r.test('A'), r.lastIndex].join() })()
 //// mod many nested
 (function () { var p = '', i; for (i = 0; i < 40; i++) p += '(?' + (i % 2 ? '-' : '') + 'i:'; p += 'a'; for (i = 0; i < 40; i++) p += ')'; return new RegExp(p, 'i').test('A') + ':' + new RegExp(p, 'i').test('a') })()
+//// modifier inside lookbehind with backreference
+/(?<=(a)(?i:\1))b/.test('aAb') + ':' + /(?<=(a)(?i:\1))b/.test('aab')
+//// modifier group quantified with captures
+(function () { var m = /(?:(?i:(a))|(b))+/.exec('AbA'); return JSON.stringify([m[0], m[1], m[2]]) })()
+//// dup names under quantifier min zero
+(function () { var m = /(?:(?<a>x)|(?<a>y)){0,2}z/.exec('xyz'); return JSON.stringify([m[0], m.groups.a, m[1], m[2]]) })()
+//// dup names lazy
+(function () { var m = /(?:(?<a>x)|(?<a>y))+?z/.exec('xyz'); return m.groups.a + m[0] })()
+//// dup names backreference in later alternative
+(function () { var m = /(?:(?<a>x)|(?<a>y))|\k<a>/.exec('q'); return m === null ? 'null' : m[0] })()
+//// dup names ignoreCase backref
+/(?:(?<a>x)|(?<a>y))\k<a>/i.test('xX') + ':' + /(?:(?<a>x)|(?<a>y))\k<a>/i.test('yY')
+//// dup names many
+(function () { var p = [], i; for (i = 0; i < 30; i++) p.push('(?<n>' + String.fromCharCode(97 + i % 26) + ')'); var m = new RegExp(p.join('|')).exec('k'); return m.groups.n + ':' + m.length })()
+//// dup names unicode named groups
+(function () { var m = /(?<\u{61}>x)|(?<a>y)/u.exec('y'); return m.groups.a })()
+//// dup names in replace with function groups arg
+'ab'.replace(/(?<p>a)|(?<p>b)/g, function (m, a, b, off, str, g) { return '[' + g.p + ']' })
+//// dup names symbol.match groups
+'ab'.match(/(?<p>a)|(?<p>b)/).groups.p
+//// dup names exec property order
+(function () { var m = /(?<z>a)|(?<y>b)|(?<z>c)/.exec('c'); return Object.keys(m.groups).join() + ':' + m.groups.z + ':' + m.groups.y })()
+//// modifiers dotall dot in class stays
+/(?s:[.])/.test('\n') + ':' + /(?s:[.])/.test('.')
+//// modifiers multiline eol
+/(?m:a$)b/.test('a\nb') + ':' + /(?m:a$)\nb/.test('a\nb') + ':' + /a(?m:$)\nb/.test('a\nb')
+//// modifiers ic fold unicode canon
+/(?i:\u00df)/u.test('SS') + ':' + /(?i:[\u00e0-\u00ef])/.test('\u00c1')
+//// escape big
+RegExp.escape('x'.repeat(5000)).length + ':' + RegExp.escape('.'.repeat(5000)).length
+//// escape call with this
+RegExp.escape.call(undefined, 'a.') + RegExp.escape.call(1, '^')
+//// escape is not a constructor
+(function () { try { new RegExp.escape('a'); return 'ok' } catch (e) { return e.name } })()
+//// escape non-string objects with toString
+(function () { try { RegExp.escape({ toString: function () { return 'a' } }); return 'ok' } catch (e) { return e.name } })()
