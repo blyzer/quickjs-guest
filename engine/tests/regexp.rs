@@ -578,3 +578,109 @@ fn v_flag_huge_string_disjunctions_do_not_recurse_with_their_length() {
     assert_eq!(m(&pat, "v", "b"), "\"b\"");
     assert_eq!(m(&pat, "v", &long[1..]), "null");
 }
+
+// ---- runs of one character and first-character dispatch ---------------------------------
+
+/// The fuel and the peak memory `pat` costs on `input` (the budget has room for both).
+fn cost(pat: &str, flags: &str, input: &str) -> (u64, Option<Vec<u32>>) {
+    let prog = compile(pat, flags).expect("compiles");
+    let mut b = Budget::new(u64::MAX, u64::MAX);
+    let r = regexp::find(&prog, &Chars::from_text(input), 0, false, &mut b).expect("fits");
+    (b.fuel_used(), r)
+}
+
+#[test]
+fn a_loop_over_one_character_keeps_one_backtrack_entry() {
+    // A greedy loop that has to give characters back used to keep two entries per character; a
+    // run keeps one in all, so a long input fits in a small memory budget.
+    let input = "a".repeat(300_000);
+    for pat in ["^a*b", "^[a-c]+b", "^.*b", "^a{2,}b", "^a*?b", "^[^b]*?c"] {
+        let prog = compile(pat, "").expect("compiles");
+        let mut small = Budget::new(u64::MAX, 300_000);
+        assert_eq!(
+            regexp::find(&prog, &Chars::from_text(&input), 0, true, &mut small),
+            Ok(None),
+            "/{pat}/ fits in 300 KB on 300,000 characters"
+        );
+        assert_eq!(small.mem_used(), 0);
+    }
+}
+
+#[test]
+fn a_run_is_charged_for_what_it_reads_and_gives_back() {
+    let (read, _) = cost("^a*", "", &"a".repeat(10_000));
+    assert!(
+        (10_000..40_000).contains(&read),
+        "reading 10,000 characters costs about that many: {read}"
+    );
+    // Giving every character back is charged too, so it cannot be free.
+    let (back, r) = cost("^a*b", "", &"a".repeat(10_000));
+    assert!(r.is_none());
+    assert!(
+        back > read + 9_000,
+        "the way back costs a step a character: {back} against {read}"
+    );
+    // The cost of a search that tries every start grows with the square, not faster.
+    let (twice, _) = cost("a*b", "", &"a".repeat(2_000));
+    let (four, _) = cost("a*b", "", &"a".repeat(4_000));
+    assert!(four < twice * 5, "{four} against {twice}");
+}
+
+#[test]
+fn a_run_counts_its_minimum_and_its_maximum() {
+    assert_eq!(m("^a{2,3}", "", "aaaaa"), "\"aaa\"");
+    assert_eq!(m("^a{2,3}?", "", "aaaaa"), "\"aa\"");
+    assert_eq!(m("^a{2,3}", "", "a"), "null");
+    assert_eq!(m("^a{0,2}b", "", "aab"), "\"aab\"");
+    assert_eq!(m("^a{0}b", "", "b"), "\"b\"");
+    assert_eq!(m("^(a*)(a{2})", "", "aaaa"), "\"aaaa\",\"aa\",\"aa\"");
+    assert_eq!(m("^(a*?)(a{2})(a*)", "", "aaaa"), "\"aaaa\",\"\",\"aa\",\"aa\"");
+    assert_eq!(m("^a*?$", "", "aaa"), "\"aaa\"");
+    assert_eq!(m("(?:a*)*b", "", "aab"), "\"aab\"");
+}
+
+#[test]
+fn a_run_steps_back_over_a_surrogate_pair_whole() {
+    // In unicode mode the run takes pairs as one character and gives them back whole.
+    assert_eq!(
+        m("^.*\\u{1F600}", "u", "\u{1F600}\u{1F600}\u{1F600}"),
+        "\"\u{1F600}\u{1F600}\u{1F600}\""
+    );
+    assert_eq!(m("^.*(.)$", "u", "a\u{1F600}"), "\"a\u{1F600}\",\"\u{1F600}\"");
+    // Without it the halves are separate characters: the whole input still matches.
+    assert_eq!(
+        exec("^.*(.)$", "", "a\u{1F600}").map(|v| v[0].clone()),
+        Some(Some("a\u{1F600}".to_string()))
+    );
+    // A run that starts in the middle of a pair never gives back more than it took.
+    let all: Vec<u16> = "\u{1F600}".encode_utf16().collect();
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        exec_from("[\\ude00]*", "u", "\u{1F600}", 1).map(|v| v[0].clone()),
+        Some(Some("\u{FFFD}".to_string())) // the lone low surrogate, read lossily
+    );
+}
+
+#[test]
+fn a_big_class_of_strings_is_matched_by_its_first_character() {
+    let alts = "ab|bb|cb|db|eb|fb|gb|hb|ib|jb|a|j";
+    let pat = format!("[\\q{{{alts}}}]");
+    // Every string is found, the longest first, and the shorter ones are tried after it fails.
+    assert_eq!(m(&pat, "v", "xab"), "\"ab\"");
+    assert_eq!(m(&pat, "v", "xaa"), "\"a\"");
+    // `ab` fits first and leaves no `b`, so the shorter `a` is tried and the match is `a` then `b`.
+    assert_eq!(m(&format!("^{pat}b"), "v", "ab"), "\"ab\"");
+    assert_eq!(m(&format!("^{pat}b$"), "v", "bb"), "null");
+    assert_eq!(m(&format!("^{pat}b$"), "v", "bbb"), "\"bbb\"");
+    assert_eq!(m(&format!("^{pat}b"), "v", "abb"), "\"abb\"");
+    assert_eq!(m(&format!("^{pat}$"), "iv", "JB"), "\"JB\"");
+    // Looking at the next character instead of trying each string costs a few steps a position,
+    // not one per string.
+    let (fuel, r) = cost(&pat, "v", &"zzzz".repeat(500));
+    assert!(r.is_none());
+    assert!(fuel < 8_000, "2,000 positions cost {fuel}");
+    // The emoji list (about 1,400 strings) is the same: a position costs a few steps.
+    let (fuel, r) = cost("\\p{RGI_Emoji}", "v", &"abcd".repeat(500));
+    assert!(r.is_none());
+    assert!(fuel < 12_000, "2,000 positions cost {fuel}");
+}

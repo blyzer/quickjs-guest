@@ -1342,14 +1342,13 @@ about regular expressions).
   a `SyntaxError` for them (a bug).
 
 **Cost.** `\p{RGI_Emoji}` compiles to about 0.85 MB of program (the trie of 3,953 sequences), counted against the memory
-limit; matching it costs a few thousand steps per start position, because the root alternation tries each first
-character in turn. A first-character dispatch would make it constant; it is not built.
+limit. Matching it no longer tries each first character in turn: see "Runs and dispatch" below.
 
 **Test runner.** The generated `CharacterClassEscapes` tests build the same 1.1-million-character string as the
-property-escape ones and match a greedy `+` over it, which keeps a backtrack entry per character (about 112 MB, with
-or without the `v` flag). `t262` gives them the property-escape fuel and 256 MB of memory (the baseline header says
-so); they still fail on a wrong answer. A greedy loop over a single-character class could keep one entry for the whole
-run instead of one per character; that is the larger memory saving still open in the matcher.
+property-escape ones and match a greedy `+` over it. `t262` gives them the property-escape fuel and 256 MB of memory (the
+baseline header says so); they still fail on a wrong answer. The memory those tests needed (about 112 MB, with or without
+the `v` flag) came from one backtrack entry or two per character; a run now keeps one in all (below), and the allowance is
+kept so the baseline stays comparable.
 
 **Numbers.** test262 **30,654 pass (77.24% of eligible)**, 187 gained, **0 lost**; the parse-only ratchet is unchanged at
 34,150. The full differential is 2,366 cases with **0 mismatch** (plus 400 more random cases from another seed); native and
@@ -1357,4 +1356,43 @@ wasm32 agree on 2,236 programs; the instruction count against QuickJS is unchang
 80 KB (1,676,217 to 1,756,367 bytes raw, 527,800 to 555,156 gzipped), 1.33x the raw size of the QuickJS module, inside
 the 1.5x bar. The fuel and memory baselines did not move.
 
-**Next:** `BigInt` and `Proxy`, a first-character dispatch for large string classes, and the single-class greedy loop.
+## Runs and dispatch (matcher)
+
+Two changes to the matcher, with no change to what any pattern matches.
+
+**Runs.** A loop whose body is one character-matching instruction (`a*`, `[a-c]+?`, `.{2,4}`, `\p{L}*`), forward only, is one
+instruction pair: `Run { min, max, greedy }` followed by the character instruction it repeats. A greedy run reads as many
+characters as it can (up to `max`) in a loop, remembers where the `min`-th ended, and leaves **one** backtrack entry
+`Bt::Run { pc, lo, pos }` for the whole run. Failing later gives one character back at a time: the entry steps back over one
+character (a surrogate pair in unicode mode, a lone half otherwise) and stays until it reaches `lo`. A lazy run takes `min`
+characters and leaves `Bt::Lazy { at, pos, count }`, which on failure takes one more character, if the run may be longer and
+one fits. Before, each iteration of a greedy loop kept two entries (the choice and the progress mark), so a loop over a
+million characters held 2 million; now it holds 1. Reading back from the end of a run finds the same characters the run took
+going forward, except where a surrogate pair straddles `lo`, so the run is never shortened past `lo`. A loop with captures,
+a loop in a lookbehind, and a loop over a group take the general path as before.
+
+*Fuel.* A run is charged one step per character it reads and one per character it gives back, and the catch-up is charged
+at once, so a long run cannot pass the fuel limit. The old loop cost about five steps per character, so a program that runs
+loops over long strings costs less fuel; that is the only observable change besides memory.
+
+**Dispatch.** A class of strings whose trie node has eight children or more, going forward, compiles to
+`Switch { table, fallback, ic }`: it reads the next character, looks it up in a sorted table (by the character, or by its
+canonical form when ignoring case), pushes a backtrack entry to `fallback`, and jumps to the one child that starts with it. No
+entry in the table goes straight to `fallback`. `fallback` holds what comes after the longer strings in the specification's
+order: the class of the strings that end here, then the empty string. If two children share a key after canonicalization, the
+node stays a plain alternation. Backward (lookbehind) the character to look at is the last one of the string, so those
+classes keep the alternation.
+
+**Numbers** (`corpus/regexp-v-dispatch.js`, `tools/fuzz-regexp-loops.mjs`, tests `a_loop_over_one_character_keeps_one_backtrack_entry`
+and following):
+- `^[a-z]+!$`, `^.*z$`, `^[a-z]*?z$`, `a+?b{2}` and `(?:a|b)+$` over a 1,040,000-character string: peak memory
+  52.3 MB to 3.4 MB, fuel 32.9M to 19.1M.
+- `/\p{RGI_Emoji}/gv` over 20,000 characters with 1,600 emoji: fuel 3.42M to 78 thousand.
+- The differential gained 150 random loop cases and 44 dispatch cases, and 2,700 more random loop cases from other seeds
+  agree with QuickJS (0 mismatch). The unicode-sticky mismatch below is why the random loop corpus has no `uy` flag.
+
+**Found on the way, not fixed:** a sticky (or global) match in unicode mode at a `lastIndex` in the middle of a surrogate
+pair differs from QuickJS. The specification starts such a match at the pair; the engine starts at the lone low surrogate.
+It is the same before and after this change.
+
+**Next:** `BigInt` and `Proxy`, and the sticky `lastIndex` in the middle of a pair.
