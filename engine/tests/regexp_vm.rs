@@ -122,3 +122,35 @@ fn an_invalid_literal_is_an_early_error_and_nothing_runs() {
     let r = run_with("print('ran'); /(/", Limits::default());
     assert!(matches!(r.outcome, Outcome::SyntaxError { .. }), "{:?}", r.outcome);
 }
+
+#[test]
+fn compiled_literals_are_counted_when_the_script_loads() {
+    // The programs of a script's regexp literals live as long as its code, so they count against
+    // the memory limit when it loads: a script of many literals cannot hide their cost.
+    let src: String = (0..3000)
+        .map(|i| format!("var r{i} = /(a|b)+x{i}[a-z]{{3,9}}(?:c|d)*/;\n"))
+        .collect();
+    let tight = run_with(
+        &src,
+        Limits {
+            fuel: u64::MAX,
+            memory: 1_000_000,
+        },
+    );
+    assert!(
+        matches!(tight.outcome, Outcome::Trap(Trap::OutOfMemory)),
+        "{:?}",
+        tight.outcome
+    );
+    let roomy = run_with(
+        &(src + "r2999.source.length"),
+        Limits {
+            fuel: u64::MAX,
+            memory: 64_000_000,
+        },
+    );
+    match roomy.outcome {
+        Outcome::Ok { value } => assert_eq!(value, "29"),
+        other => panic!("{other:?}"),
+    }
+}

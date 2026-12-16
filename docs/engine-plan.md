@@ -1185,7 +1185,13 @@ specification's `EscapeRegExpPattern`, and the five symbol methods (`@@match`, `
 `$` replacement patterns, named groups and `d` indices, and the `RegExp String Iterator`. When `exec` is the intrinsic
 the symbol methods take a direct path that is observably identical. `String.prototype.match`, `matchAll` and `search`
 with a non-regexp argument now build a `RegExp` and call its symbol method, as the specification says. A literal is
-compiled once per evaluation (`Op::RegExp`, a cold op) and is a new object each time it is evaluated.
+compiled once, when its script is compiled: the compiler keeps the program in `Code.regexps` and `Op::RegExp(site, src)`
+(a cold op) points at it, so each evaluation only builds a new object and its `source` string and never parses or
+compiles. The programs are counted against the memory limit when the script loads (`CODE_BASE_BYTES` went from 160 to
+192 because `Code` grew by one `Vec`; the guard test checks the constant, and the fuel golden and bench baselines were
+regenerated for it). Measured over 100,000 evaluations of one literal in a loop: 390 ms and 10.47M fuel before, 198 ms
+and 9.67M fuel after, against 128 ms and 8.37M fuel for a hoisted `RegExp` object. The remaining gap is the object and
+source string each evaluation allocates, as the specification requires.
 
 **Checked against QuickJS** (`corpus/regexp.js`, 133 cases, 131 agree, including 14 that force collections inside user callbacks; the other two are the catastrophic pattern above and
 the `\p{Lu}` that is `Unsupported`). `tools/casefold.mjs` builds, for every character that has a case mapping, the set of

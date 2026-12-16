@@ -114,11 +114,19 @@ impl Vm {
         self.set_last_index(o, 0.0)
     }
 
-    /// A new `RegExp` for a literal in a program.
-    pub(super) fn regexp_from_literal(&mut self, pattern: Chars, flags: Chars) -> R<Value> {
+    /// A new `RegExp` for a literal in a program: the object only, around the program the
+    /// compiler built when it read the script. Nothing is parsed or compiled here, so a literal
+    /// inside a loop costs one object per evaluation, as in QuickJS.
+    pub(super) fn regexp_from_program(&mut self, prog: Rc<regexp::Program>, pattern: Chars) -> R<Value> {
         let o = self.regexp_alloc(self.realm.regexp_proto)?;
-        let (p, f) = (self.re_str(pattern)?, self.re_str(flags)?);
-        rooted(self, &[Value::Object(o), p, f], |vm| vm.regexp_initialize(o, p, f))?;
+        let src = self.re_str(pattern)?;
+        let Value::String(source) = src else {
+            unreachable!("re_str makes a string")
+        };
+        // The object is charged for the program it points at, as one made by the constructor is,
+        // and gives the bytes back when it is collected.
+        self.heap.alloc_charge(prog.mem_bytes())?;
+        *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData { prog, source }));
         Ok(Value::Object(o))
     }
 

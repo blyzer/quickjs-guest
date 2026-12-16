@@ -109,6 +109,7 @@ enum Ctl {
 struct Func {
     ops: Vec<Op>,
     strs: Vec<Chars>,
+    regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
     labels: Vec<Option<u32>>,
     fin_tables: Vec<Vec<FinAction>>,
     scopes: Vec<Scope>,
@@ -866,6 +867,7 @@ impl Compiler<'_> {
         self.stack.push(Func {
             ops: Vec::new(),
             strs: Vec::new(),
+            regexps: Vec::new(),
             labels: Vec::new(),
             fin_tables: Vec::new(),
             scopes: Vec::new(),
@@ -945,6 +947,7 @@ impl Compiler<'_> {
             source: 0,
             ops,
             strs: f.strs,
+            regexps: f.regexps,
             fin_tables,
             src,
         }
@@ -2110,17 +2113,20 @@ impl Compiler<'_> {
                 let Some(fl) = crate::regexp::Flags::parse(&flags.encode_utf16().collect::<Vec<u16>>()) else {
                     return syntax("Invalid regular expression flags".to_string());
                 };
-                // A literal that cannot compile is an early error of the whole script.
-                match crate::regexp::compile(&units, fl) {
-                    Ok(_) => {}
+                // A literal that cannot compile is an early error of the whole script. One that
+                // can is kept: the program is built here, once, and every evaluation shares it.
+                let prog = match crate::regexp::compile(&units, fl) {
+                    Ok(p) => p,
                     Err(crate::regexp::Error::Syntax(m)) => return syntax(format!("Invalid regular expression: {m}")),
                     Err(crate::regexp::Error::Unsupported(w)) => return unsupported(w),
-                }
-                let (p, f) = (
-                    self.str_const(&Chars::from_text(pattern)),
-                    self.str_const(&Chars::from_text(flags)),
-                );
-                self.emit(Op::RegExp(p, f));
+                };
+                let site = {
+                    let f = self.f();
+                    f.regexps.push(std::rc::Rc::new(prog));
+                    f.regexps.len() as u32 - 1
+                };
+                let p = self.str_const(&Chars::from_text(pattern));
+                self.emit(Op::RegExp(site, p));
             }
             Expr::Bool(true) => self.emit(Op::True),
             Expr::Bool(false) => self.emit(Op::False),

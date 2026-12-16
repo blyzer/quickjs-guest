@@ -130,8 +130,9 @@ pub enum Op {
     /// `arr -> arr` with the length one more (an elision).
     ArrayHole,
     Closure(u32),
-    /// `-> regexp`: a new `RegExp` from a literal. The two operands index the pattern and the
-    /// flags in the code's strings.
+    /// `-> regexp`: a new `RegExp` from a literal. The operands index the compiled program in the
+    /// code's `regexps` and the pattern text in its strings. The program is built once, when the
+    /// script is compiled; each evaluation only makes the object.
     RegExp(u32, u32),
 
     // ---- classes
@@ -392,6 +393,9 @@ pub struct Code {
     pub source: u32,
     pub ops: Vec<Op>,
     pub strs: Vec<Chars>,
+    /// The compiled programs of this function's regular-expression literals, shared by every
+    /// object a literal makes.
+    pub regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
     pub fin_tables: Vec<Vec<FinAction>>,
     /// Source text range, for `Function.prototype.toString`.
     pub src: (u32, u32),

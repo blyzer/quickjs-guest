@@ -1534,10 +1534,10 @@ impl Vm {
                 self.stack.push(it);
                 self.stack.push(next);
             }
-            Op::RegExp(p, f) => {
+            Op::RegExp(site, p) => {
                 let code = self.frames.last().expect("a frame").code.clone();
-                let (pat, flags) = (code.strs[p as usize].clone(), code.strs[f as usize].clone());
-                let r = self.regexp_from_literal(pat, flags)?;
+                let prog = code.regexps[site as usize].clone();
+                let r = self.regexp_from_program(prog, code.strs[p as usize].clone())?;
                 self.stack.push(r);
             }
             Op::GetAsyncIterator => {
