@@ -102,3 +102,23 @@ fn unsupported_regexp_features_are_reported_and_never_guessed() {
         }
     }
 }
+
+#[test]
+fn an_invalid_literal_is_an_early_error_and_nothing_runs() {
+    for src in [
+        "var ran = 1; /(/",
+        "var ran = 1; /a/gg",
+        "var ran = 1; /a/x",
+        "var ran = 1; /(?<n>a)(?<n>b)/",
+        "var ran = 1; /[b-a]/",
+        "var ran = 1; /\\u{110000}/u",
+    ] {
+        match run_with(src, Limits::default()).outcome {
+            Outcome::SyntaxError { .. } => {}
+            other => panic!("{src:?}: {other:?}"),
+        }
+    }
+    // The early error stops the whole script: a statement before the bad literal never runs.
+    let r = run_with("print('ran'); /(/", Limits::default());
+    assert!(matches!(r.outcome, Outcome::SyntaxError { .. }), "{:?}", r.outcome);
+}

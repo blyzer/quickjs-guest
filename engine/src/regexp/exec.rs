@@ -107,6 +107,9 @@ impl<U: Unit> M<'_, U> {
         while start <= len {
             self.caps.iter_mut().for_each(|c| *c = UNSET);
             self.stack.clear();
+            // Resetting the captures costs a step per few slots, so a pattern with many groups
+            // cannot make a long input cheap.
+            self.steps += self.caps.len() as u64 / 16;
             if let Some(end) = self.attempt(start, budget)? {
                 let mut caps = std::mem::take(&mut self.caps);
                 caps[0] = start as u32;
@@ -308,6 +311,7 @@ impl<U: Unit> M<'_, U> {
                     true
                 }
                 Inst::ResetCaps { from, to } => {
+                    self.steps += u64::from(to - from) / 4;
                     for slot in from..to {
                         if self.caps[slot as usize] != UNSET {
                             self.set_cap(slot, UNSET, budget)?;
@@ -413,6 +417,8 @@ impl<U: Unit> M<'_, U> {
                         pc += 1;
                         true
                     } else {
+                        // The comparison reads the whole capture: charge a step per four units.
+                        self.steps += u64::from(e0.saturating_sub(s0)) / 4;
                         match self.backref(s0 as usize, e0 as usize, pos, back) {
                             Some(next) => {
                                 pos = next;

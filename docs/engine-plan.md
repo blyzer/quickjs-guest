@@ -1167,7 +1167,10 @@ lookahead) and the strict grammar under `u`; `compile.rs` lowers the tree to ins
 - **Counted loops are not expanded.** `(?:ab){1000}` is a counter and a mark register, not a thousand copies, so a
   pattern's program size does not depend on its repeat counts. `x*` and `x?` use a split plus a progress check, which
   gives the specification's empty-iteration rule, and every iteration clears the captures it contains.
-- **Resource accounting is exact.** Every 128 instructions cost 128 fuel; the backtrack stack is charged to the memory
+- **Resource accounting is exact.** Every 128 instructions cost 128 fuel, and work that one instruction does over many
+  units is charged for it: a backreference costs a step per four units it compares, a capture reset a step per four
+  slots, and each start position a step per sixteen capture slots (found in review: before this, a pattern with a
+  backreference ran about 240 times longer per unit of fuel than one without). The backtrack stack is charged to the memory
   budget in 16 KiB chunks and released when the match ends; a compiled program charges `Program::mem_bytes()` (fixed
   constants, never `size_of`) to the heap and gives it back when the `RegExp` is collected. `(a+)+$` on a failing input
   therefore ends in `OutOfFuel` with the same fuel on every target, where QuickJS runs it to completion.
@@ -1184,7 +1187,7 @@ the symbol methods take a direct path that is observably identical. `String.prot
 with a non-regexp argument now build a `RegExp` and call its symbol method, as the specification says. A literal is
 compiled once per evaluation (`Op::RegExp`, a cold op) and is a new object each time it is evaluated.
 
-**Checked against QuickJS** (`corpus/regexp.js`, 119 cases, 117 agree; the other two are the catastrophic pattern above and
+**Checked against QuickJS** (`corpus/regexp.js`, 133 cases, 131 agree, including 14 that force collections inside user callbacks; the other two are the catastrophic pattern above and
 the `\p{Lu}` that is `Unsupported`). `tools/casefold.mjs` builds, for every character that has a case mapping, the set of
 characters its `/i` and `/iu` expressions match, in both engines, and compares the sets: **0 real differences**. It found
 two bugs the corpus did not: the dotless `ı` was merged with `I` and `i` (its upper case is `I`, but it has no simple

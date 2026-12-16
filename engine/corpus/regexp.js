@@ -236,3 +236,31 @@ var log = []; var r = new RegExp({ toString: function () { log.push('p'); return
 [new RegExp().source, new RegExp(undefined).source, new RegExp(null).source, new RegExp(undefined, undefined).flags, RegExp('a', undefined).flags].join()
 //// dotless i and the iota-subscript letters
 ['\u0131'.match(/I/iu), '\u0131'.match(/i/iu), 'I'.match(/\u0131/iu), '\u0131'.match(/\u0131/iu)[0].length, '\u1f88'.match(/\u1f80/iu) !== null, '\u0390'.match(/\u1fd3/iu) !== null, '\u1f88'.match(/\u1f80/i)].join()
+//// gc in lastIndex valueOf during exec
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, b: [i, i + 1], c: 'x' + i }; } var r = /a(b)?/g; r.lastIndex = { valueOf: function () { churn(); return 1 } }; var m = r.exec('xabab'); [m[0], m[1], m.index, m.input, r.lastIndex].join()
+//// gc in argument toString
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, b: [i], c: 'y' + i }; } var s = { toString: function () { churn(); return 'foo' + 'bar' + 1 } }; [/o+/.exec(s)[0], /(b)(a)/.exec(s).join('|'), /r1/.test(s)].join()
+//// gc in replace function
+var junk; function churn() { for (var i = 0; i < 2000; i++) junk = { a: i, b: [i], c: 'z' + i }; } var out = 'a1b22c333'.replace(/(\d+)/g, function (m, g, off, str) { churn(); return '<' + m + g + off + str.length + '>' }); out
+//// gc in replace function with named groups and long input
+var junk; function churn() { for (var i = 0; i < 1500; i++) junk = [i, { k: i }]; } var s = ''; for (var i = 0; i < 200; i++) s += 'k' + i + ';'; var n = 0; var out = s.replace(/(?<k>k\d+);/g, function () { churn(); n++; return arguments[arguments.length - 1].k.toUpperCase() + '.' }); [n, out.length, out.slice(0, 30)].join()
+//// gc in split with species
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 'q' + i }; } var r = /,/; r.constructor = function (p, f) { churn(); return new RegExp(p, f) }; r.constructor[Symbol.species] = r.constructor; 'a,b,c,d'.split(r).join('|')
+//// gc in custom exec and match
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 'w' + i }; } var calls = 0; var r = /a/g; r.exec = function (s) { churn(); calls++; if (calls > 3) return null; return { 0: 'm' + calls, index: calls, length: 1 } }; var m = 'aaaaa'.match(r); [m.join(), calls].join()
+//// gc between matchAll steps
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 'v' + i }; } var out = []; for (var m of 'a1b2c3d4'.matchAll(/([a-z])(\d)/g)) { churn(); out.push(m[0] + m[1] + m[2] + m.index) } out.join()
+//// gc during a global match loop with a getter on flags
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 'u' + i }; } var r = /\d/g; Object.defineProperty(r, 'flags', { get: function () { churn(); return 'g' } }); 'a1b2c3'.match(r).join()
+//// gc in the flags getters during replace
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i }; } var r = /b/g; Object.defineProperty(r, 'unicode', { get: function () { churn(); return false } }); 'abcbd'.replace(r, '[$&]')
+//// gc while coercing the replacement
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i }; } var rep = { toString: function () { churn(); return '<$1>' } }; 'a1b2'.replace(/([a-z])/g, rep)
+//// gc in exec result getters during replace
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 'p' + i }; } var r = /(a)/g; var calls = 0; r.exec = function (s) { if (calls++ > 1) return null; var res = ['A' + calls, 'g' + calls]; res.index = calls - 1; Object.defineProperty(res, 'groups', { get: function () { churn(); return undefined } }); return res }; 'aaa'.replace(r, '[$1|$&]')
+//// gc with lastIndex coerced in sticky split loop
+var junk; function churn() { for (var i = 0; i < 2000; i++) junk = { a: i }; } var r = /,/y; var out = 'a,b,c'.split(r); out.join('|')
+//// many matches with a tight memory pattern
+var s = 'ab'.repeat(3000); var out = s.replace(/a(b)/g, function (m, g) { return g + 'a' }); [out.length, out.slice(0, 8)].join()
+//// gc inside a symbol-keyed replace on a custom object
+var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 't' + i }; } var o = {}; o[Symbol.replace] = function (s, r) { churn(); return s + '|' + r }; 'abc'.replace(o, 'Z')

@@ -321,3 +321,45 @@ fn case_folding_follows_the_simple_fold_not_a_round_trip_through_upper_case() {
     assert_eq!(exec("\u{1f80}", "i", "\u{1f88}"), None);
     assert_eq!(exec("\u{131}", "i", "I"), None);
 }
+
+/// Fuel for one match of `pat` against `input`, with the budget unlimited.
+fn fuel_of(pat: &str, flags: &str, input: &str) -> u64 {
+    let prog = compile(pat, flags).expect("compiles");
+    let chars = Chars::from_text(input);
+    let mut b = Budget::unlimited();
+    let found = regexp::find(&prog, &chars, 0, false, &mut b).expect("no trap");
+    assert!(found.is_some(), "/{pat}/ should match");
+    b.fuel_used()
+}
+
+#[test]
+fn a_backreference_is_charged_for_the_text_it_compares() {
+    // Both patterns read 2,000 units for the second half. The plain one does it in 2,000
+    // instructions; the backreference does it in one, so it has to be charged for the comparison
+    // or a long capture would make a pattern's wall time far larger than its fuel.
+    let input = "a".repeat(4000);
+    let plain = fuel_of("^(a{2000})a{2000}$", "", &input);
+    let back = fuel_of("^(a{2000})\\1$", "", &input);
+    assert!(
+        back >= 2000 + 400,
+        "backreference fuel {back} does not cover the comparison"
+    );
+    assert!(
+        back <= plain,
+        "backreference {back} should not cost more than reading it out ({plain})"
+    );
+    // The charge grows with the capture, not with the number of instructions.
+    let short = fuel_of("^(a{200})\\1$", "", &"a".repeat(400));
+    assert!(back > 5 * short, "{back} vs {short}");
+}
+
+#[test]
+fn clearing_many_captures_is_charged_by_how_many() {
+    // Every iteration takes the cheap `x` branch, but the loop body holds many groups and each
+    // iteration clears all of them: that scan is work the instructions do not show.
+    let input = "x".repeat(4000);
+    let few = fuel_of("^(?:(a)|x)*$", "", &input);
+    let groups: String = (0..200).map(|_| "(a)").collect();
+    let many = fuel_of(&format!("^(?:{groups}|x)*$"), "", &input);
+    assert!(many > few * 8, "{many} vs {few}");
+}
