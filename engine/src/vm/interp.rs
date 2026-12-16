@@ -1567,7 +1567,12 @@ impl Vm {
             }
             Op::AsyncYsCall(ret_nomethod, nothrow) => {
                 let n = self.stack.len();
-                let (it, next, received, mode) = (self.stack[n - 4], self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+                let (it, next, received, mode) = (
+                    self.stack[n - 4],
+                    self.stack[n - 3],
+                    self.stack[n - 2],
+                    self.stack[n - 1],
+                );
                 let m = match mode {
                     Value::Number(m) => m as u8,
                     _ => 0,

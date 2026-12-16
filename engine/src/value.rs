@@ -339,7 +339,9 @@ impl Class {
         GEN_BYTES
             + SLOT_BYTES * g.stack.len() as u64
             + HANDLER_BYTES * g.handlers.len() as u64
-            + g.ag.as_ref().map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64)
+            + g.ag
+                .as_ref()
+                .map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64)
     }
 
     pub fn extra_size(&self) -> u64 {

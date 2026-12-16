@@ -190,7 +190,9 @@ impl Vm {
     /// `next` (`mode` 0), `throw` (1) or `return` (2) on a generator.
     pub(super) fn gen_resume(&mut self, this: Value, mode: u8, v: Value) -> R<Value> {
         let g = match this {
-            Value::Object(g) if self.heap.gen_phase(g).is_some() => g,
+            // An async generator is not a generator for these methods: its own `next` answers
+            // with promises.
+            Value::Object(g) if self.heap.gen_phase(g).is_some() && self.heap.ag(g).is_none() => g,
             _ => {
                 let what = self.describe(this);
                 return Err(self.type_error(&format!("{what} is not a generator object")));

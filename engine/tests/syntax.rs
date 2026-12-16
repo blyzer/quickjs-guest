@@ -273,6 +273,27 @@ fn generators_parse() {
 }
 
 #[test]
+fn the_head_of_a_for_of_may_not_start_with_let_or_be_async() {
+    must_reject(&[
+        "for (let of y) ;",
+        "for (let.x of y) ;",
+        "for (async of y) ;",
+        "async function f() { for await (let of y) ; }",
+        "async function f() { for await (let.x of y) ; }",
+    ]);
+    must_parse(&[
+        // An escaped `async` is an identifier, and `for await` has no `async of` rule.
+        "var async; for (\\u0061sync of [7]) ;",
+        "async function f() { for await (async of y) ; }",
+        "for (async.x of []) ;",
+        "for (async in {}) ;",
+        "for (let in {}) ;",
+        "for (let x of y) ;",
+        "for (let [a] of y) ;",
+    ]);
+}
+
+#[test]
 fn later_milestones_are_unsupported_not_misparsed() {
     must_parse(&[
         "async function* f() {}",

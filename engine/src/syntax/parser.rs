@@ -1097,7 +1097,7 @@ impl Parser {
             self.advance()?;
         }
         let at = self.cur.start;
-        let s = self.for_statement_rest()?;
+        let s = self.for_statement_rest(is_await)?;
         match s {
             Stmt::ForOf { left, right, body, .. } => Ok(Stmt::ForOf {
                 left,
@@ -1116,7 +1116,7 @@ impl Parser {
         }
     }
 
-    fn for_statement_rest(&mut self) -> R<Stmt> {
+    fn for_statement_rest(&mut self, is_await: bool) -> R<Stmt> {
         self.expect_punct("(")?;
         let mut init: Option<ForInit> = None;
         if self.is_punct(";") {
@@ -1179,6 +1179,18 @@ impl Parser {
             let e = self.expression(false)?;
             if self.is_word("of") || self.is_word("in") {
                 let is_of = self.is_word("of");
+                if is_of {
+                    // `for (let of ...)` and `for (async of ...)` (not `for await`) are errors: the
+                    // head may not start with `let`, nor be the lone word `async`. An escaped
+                    // spelling is an ordinary identifier.
+                    let starts_with =
+                        |w: &str| matches!(&start_tok.tok, Tok::Name { name, escaped: false } if name == w);
+                    let lone_async =
+                        !is_await && starts_with("async") && matches!(&e, Expr::Ident(n) if &**n == "async");
+                    if starts_with("let") || lone_async {
+                        return Err(self.err("the left side of a for-of cannot start this way"));
+                    }
+                }
                 let left = self.for_expr_target(e, &start_tok)?;
                 self.advance()?;
                 let right = if is_of {

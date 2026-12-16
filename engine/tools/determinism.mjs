@@ -105,7 +105,7 @@ function cases(file) {
 }
 
 const all = [];
-for (const file of ["math.js", "numbers.js", "strings.js", "symbols.js", "arrays.js", "objects.js", "arrows.js", "templates.js", "params.js", "iterators.js", "fused.js", "ic.js", "destructuring.js", "classes.js", "generators.js", "json.js", "collections.js", "reflect.js", "arguments.js", "date.js", "typed-arrays.js", "promises.js", "promises-extra.js", "async.js", "async-more.js", "async-gen.js", "function-ctor.js", "await-names.js", "inline-cache.js", "array-fastpaths.js"]) all.push(...cases(file));
+for (const file of ["math.js", "numbers.js", "strings.js", "symbols.js", "arrays.js", "objects.js", "arrows.js", "templates.js", "params.js", "iterators.js", "fused.js", "ic.js", "destructuring.js", "classes.js", "generators.js", "json.js", "collections.js", "reflect.js", "arguments.js", "date.js", "typed-arrays.js", "promises.js", "promises-extra.js", "async.js", "async-more.js", "async-gen.js", "async-gen-more.js", "async-for-await.js", "function-ctor.js", "await-names.js", "inline-cache.js", "array-fastpaths.js"]) all.push(...cases(file));
 
 const bytes = Array.from(readFileSync(wasmPath));
 let wasm;

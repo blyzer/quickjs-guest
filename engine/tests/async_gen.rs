@@ -77,7 +77,13 @@ fn memory_comes_back_when_the_requests_are_served() {
 #[test]
 fn an_unreachable_suspended_generator_with_waiting_requests_is_collected() {
     let src = "for (var i = 0; i < 3000; i++) { var it = (async function* () { await new Promise(function () {}); })(); it.next(); it.next(); } 1";
-    let r = steps(&[src], Limits { fuel: u64::MAX, memory: 2 << 20 });
+    let r = steps(
+        &[src],
+        Limits {
+            fuel: u64::MAX,
+            memory: 2 << 20,
+        },
+    );
     assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
     assert!(r.collections > 0);
 }
@@ -142,6 +148,19 @@ fn an_error_from_next_does_not_close_a_for_await_iterator() {
         big(),
     );
     assert_eq!(v, "\"RangeError\"");
+}
+
+#[test]
+fn a_sync_iterator_whose_next_throws_is_not_closed_by_for_await() {
+    // The async-from-sync iterator rejects without closing; QuickJS calls `return` here.
+    let v = value(
+        &[
+            "var log = []; var it = { [Symbol.iterator]() { return { next() { throw 'next-err'; }, return() { log.push('ret'); return {}; } }; } }; (async function () { try { for await (var x of it) {} } catch (e) { log.push(e); } })();",
+            "log.join()",
+        ],
+        big(),
+    );
+    assert_eq!(v, "\"next-err\"");
 }
 
 #[test]

@@ -12,9 +12,9 @@ use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
-use crate::value::{AgData, AgReq, AG_BYTES, AGREQ_BYTES, 
-    Class, GenPhase, GenState, Obj, Str, StrRepr, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN,
-    OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+use crate::value::{
+    AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
+    COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 use std::rc::Rc;
@@ -383,7 +383,8 @@ impl Heap {
         let (old, kept) = match &self.obj(h).class {
             Class::Generator(b) => (
                 Class::extra_size_of_gen(b),
-                b.ag.as_ref().map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64),
+                b.ag.as_ref()
+                    .map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64),
             ),
             _ => panic!("a generator"),
         };

@@ -1,11 +1,11 @@
 //! `Function.prototype`: `bind` and `toString`.
 
 use super::{compile, Argv, Ex, Key, Vm, R};
-use crate::syntax::ast::{Expr, Stmt};
-use crate::syntax::{parse_script, ErrKind};
 use crate::arena::Handle;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
+use crate::syntax::ast::{Expr, Stmt};
+use crate::syntax::{parse_script, ErrKind};
 use crate::value::{Class, Obj, Value};
 
 impl Vm {

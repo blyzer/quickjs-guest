@@ -45439,13 +45439,13 @@ pass	language/statements/for-of/head-let-fresh-binding-per-iteration.js
 pass	language/statements/for-of/head-let-init.js
 pass	language/statements/for-of/head-lhs-async-dot.js
 pass	language/statements/for-of/head-lhs-async-escaped.js
-fail	language/statements/for-of/head-lhs-async-invalid.js
+pass	language/statements/for-of/head-lhs-async-invalid.js
 pass	language/statements/for-of/head-lhs-async-parens.js
 pass	language/statements/for-of/head-lhs-cover-non-asnmt-trgt.js
 pass	language/statements/for-of/head-lhs-cover.js
 pass	language/statements/for-of/head-lhs-invalid-asnmt-ptrn-ary.js
 pass	language/statements/for-of/head-lhs-invalid-asnmt-ptrn-obj.js
-fail	language/statements/for-of/head-lhs-let.js
+pass	language/statements/for-of/head-lhs-let.js
 pass	language/statements/for-of/head-lhs-member.js
 pass	language/statements/for-of/head-lhs-non-asnmt-trgt.js
 skip	language/statements/for-of/head-using-bound-names-fordecl-tdz.js

@@ -856,8 +856,7 @@ callbacks; deep recursion through generators ends in a `RangeError`, never a cra
 frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
 gives the bytes back. A generator that resumes itself is a `TypeError`.
 
-**Not built:** async generators, and `for await` (stage 6c), and the `GeneratorFunction` constructor (so
-`Object.getPrototypeOf(function*(){}).constructor` is `Function` here and `GeneratorFunction` in QuickJS).
+**Not built in this stage:** async generators, `for await` and the `GeneratorFunction` constructor; stage 6c has them.
 
 **Known limit: recursion through generators is about 59 levels deep.** Resuming a generator runs a nested
 interpreter loop, and a `yield*` to another generator or a `for-of` over one costs two levels of the native-depth
@@ -1105,7 +1104,15 @@ constructors.
 corpus): `return(v)` on a finished generator drains the requests queued behind it once `v` has settled (QuickJS never
 settles them); an error thrown by `next` in `for await` does not close the iterator (QuickJS calls `return`); the text
 of a dynamic function cannot close the function early (QuickJS accepts it); and `async await => 1` is a SyntaxError (its
-parameter is a `BindingIdentifier[+Await]`; QuickJS accepts it; pinned in `tests/syntax.rs`).
+parameter is a `BindingIdentifier[+Await]`; QuickJS accepts it; pinned in `tests/syntax.rs`); and an async-from-sync
+iterator whose sync `next` throws is not closed by `for await` (`tests/async_gen.rs`).
+
+**An independent check.** A second implementation of this stage (written without sight of this one) was run against this
+one through the differential harness: 64 cases (`corpus/async-gen-more.js` and `corpus/async-for-await.js`, now part of
+the corpus) agreed except for two bugs here, both fixed: `Generator.prototype.next` and its siblings accepted an
+async generator object (they now throw a `TypeError`, as in QuickJS), and `for (let of x)` and `for (async of x)`
+were accepted (SyntaxErrors in QuickJS and the spec; an escaped `\u0061sync` is an identifier and stays valid, and
+`for await (async of x)` has no `async of` rule). Pinned in `tests/syntax.rs`.
 
 **Verification.** `corpus/async-gen.js` has 53 cases and `corpus/function-ctor.js` 14, all agreeing with QuickJS and run
 natively and on wasm32 by the determinism check. `tests/async_gen.rs` has 10 tests: a loop that never ends runs out of

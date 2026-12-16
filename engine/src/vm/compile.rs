@@ -1834,7 +1834,11 @@ impl Compiler<'_> {
         let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
         // The right side is evaluated outside the loop's scope.
         self.expr(right)?;
-        self.emit(if is_await { Op::GetAsyncIterator } else { Op::GetIterator });
+        self.emit(if is_await {
+            Op::GetAsyncIterator
+        } else {
+            Op::GetIterator
+        });
         self.f().ctl.push(if is_await { Ctl::AsyncIter } else { Ctl::Iter });
         let (head, brk, done, handler) = (self.label(), self.label(), self.label(), self.label());
         self.f().ctl.push(Ctl::Loop {

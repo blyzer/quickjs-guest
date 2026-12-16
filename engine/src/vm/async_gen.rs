@@ -54,7 +54,8 @@ impl Vm {
         );
         // %AsyncIteratorPrototype%[@@asyncIterator]() returns `this`.
         let me = self.native("[Symbol.asyncIterator]", 0, async_iterator_self, false)?;
-        self.heap.define(aip, w.async_iterator, Value::Object(me), super::realm::HIDDEN)?;
+        self.heap
+            .define(aip, w.async_iterator, Value::Object(me), super::realm::HIDDEN)?;
         for (name, len, f) in [
             ("next", 1, ag_next as NativeFn),
             ("return", 1, ag_return),
@@ -103,7 +104,14 @@ impl Vm {
                     return Err(e);
                 }
             };
-            self.heap.ag_enqueue(g, AgReq { mode, value: v, promise: p })?;
+            self.heap.ag_enqueue(
+                g,
+                AgReq {
+                    mode,
+                    value: v,
+                    promise: p,
+                },
+            )?;
             let a = self.heap.ag(g).expect("an async generator");
             if !a.executing && !a.awaiting_return {
                 self.ag_drain(g)?;
