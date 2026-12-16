@@ -39,11 +39,22 @@ pub enum Node {
     WordBoundary(bool),
     BackRef(u32),
     NamedBackRef(String),
+    /// A group with modifiers, `(?i-m:...)`: the flags that apply inside it, already resolved
+    /// against the ones outside.
+    Modify(Mods, Box<Node>),
     Look {
         ahead: bool,
         neg: bool,
         node: Box<Node>,
     },
+}
+
+/// The flags a modifier group can change: `i`, `m` and `s`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mods {
+    pub ic: bool,
+    pub multi: bool,
+    pub dotall: bool,
 }
 
 pub struct Parsed {
@@ -69,14 +80,21 @@ struct P {
     s: Vec<u32>,
     i: usize,
     unicode: bool,
-    /// `/i`: the class escapes take the extra word characters.
-    fold_word: bool,
+    /// The flags in force at the cursor: the pattern's, changed by any enclosing modifier group.
+    mods: Mods,
     /// The number of capture groups in the whole pattern (found before parsing).
     total: u32,
     /// Some group has a name, which makes `\k` mean a reference.
     named: bool,
     ncap: u32,
     names: Vec<(String, u32)>,
+    /// For each entry of `names`, the disjunctions around the group and which alternative of
+    /// each it is in: two groups can share a name only if some disjunction puts them in
+    /// different alternatives.
+    name_paths: Vec<Vec<(u32, u32)>>,
+    /// The disjunctions open at the cursor: its number and the alternative being read.
+    open: Vec<(u32, u32)>,
+    disjunctions: u32,
     depth: u32,
 }
 
@@ -96,11 +114,18 @@ pub fn parse(src: &[u16], flags: Flags) -> R<Parsed> {
         s,
         i: 0,
         unicode,
-        fold_word: unicode && flags.ignore_case,
+        mods: Mods {
+            ic: flags.ignore_case,
+            multi: flags.multiline,
+            dotall: flags.dot_all,
+        },
         total: 0,
         named: false,
         ncap: 0,
         names: Vec::new(),
+        name_paths: Vec::new(),
+        open: Vec::new(),
+        disjunctions: 0,
         depth: 0,
     };
     p.prescan();
@@ -117,6 +142,11 @@ pub fn parse(src: &[u16], flags: Flags) -> R<Parsed> {
 }
 
 impl P {
+    /// `/iu`: the class escapes take the extra word characters.
+    fn fold_word(&self) -> bool {
+        self.unicode && self.mods.ic
+    }
+
     fn peek(&self) -> Option<u32> {
         self.s.get(self.i).copied()
     }
@@ -173,10 +203,14 @@ impl P {
     // ---- structure -------------------------------------------------------------
 
     fn disjunction(&mut self) -> R<Node> {
+        self.disjunctions += 1;
+        self.open.push((self.disjunctions, 0));
         let mut alts = vec![self.alternative()?];
         while self.eat('|') {
+            self.open.last_mut().expect("this disjunction").1 += 1;
             alts.push(self.alternative()?);
         }
+        self.open.pop();
         Ok(if alts.len() == 1 {
             alts.pop().expect("one")
         } else {
@@ -365,16 +399,29 @@ impl P {
                         ))
                     } else {
                         let name = self.group_name()?;
-                        if self.names.iter().any(|(n, _)| *n == name) {
-                            return syntax("duplicate capture group name");
+                        // The same name is allowed when the groups can never both take part.
+                        let apart = |other: &Vec<(u32, u32)>, here: &Vec<(u32, u32)>| {
+                            here.iter()
+                                .any(|(d, alt)| other.iter().any(|(od, oalt)| od == d && oalt != alt))
+                        };
+                        let here = self.open.clone();
+                        for (i, (n, _)) in self.names.iter().enumerate() {
+                            if *n == name && !apart(&self.name_paths[i], &here) {
+                                return syntax("duplicate capture group name");
+                            }
                         }
                         self.ncap += 1;
                         let idx = self.ncap;
                         self.names.push((name, idx));
+                        self.name_paths.push(here);
                         let n = self.disjunction()?;
                         self.close()?;
                         Ok((Node::Group(idx, Box::new(n)), true))
                     }
+                }
+                'i' | 'm' | 's' | '-' => {
+                    self.i -= 1;
+                    self.modifier_group()
                 }
                 _ => syntax("invalid group"),
             }
@@ -385,6 +432,54 @@ impl P {
             self.close()?;
             Ok((Node::Group(idx, Box::new(n)), true))
         }
+    }
+
+    /// `(?` has been read and the cursor is on the flags: `ims`, then optionally `-` and the flags
+    /// to remove, then `:`. A flag may not repeat, appear on both sides, and `(?-:` is empty.
+    fn modifier_group(&mut self) -> R<(Node, bool)> {
+        const I: u8 = 1;
+        const M: u8 = 2;
+        const S: u8 = 4;
+        let (mut add, mut rem, mut dash) = (0u8, 0u8, false);
+        loop {
+            let Some(c) = self.next() else {
+                return syntax("invalid group");
+            };
+            let bit = match char::from_u32(c).unwrap_or('\0') {
+                ':' => break,
+                '-' if !dash => {
+                    dash = true;
+                    continue;
+                }
+                'i' => I,
+                'm' => M,
+                's' => S,
+                _ => return syntax("invalid regular expression modifiers"),
+            };
+            let side = if dash { &mut rem } else { &mut add };
+            if *side & bit != 0 {
+                return syntax("repeated regular expression modifier");
+            }
+            *side |= bit;
+        }
+        if add & rem != 0 {
+            return syntax("a regular expression modifier is both added and removed");
+        }
+        if dash && add == 0 && rem == 0 {
+            return syntax("empty regular expression modifiers");
+        }
+        let apply = |on: bool, bit: u8| (on || add & bit != 0) && rem & bit == 0;
+        let inside = Mods {
+            ic: apply(self.mods.ic, I),
+            multi: apply(self.mods.multi, M),
+            dotall: apply(self.mods.dotall, S),
+        };
+        let outside = std::mem::replace(&mut self.mods, inside);
+        let body = self.disjunction();
+        self.mods = outside;
+        let n = body?;
+        self.close()?;
+        Ok((Node::Modify(inside, Box::new(n)), true))
     }
 
     fn close(&mut self) -> R<()> {
@@ -453,8 +548,8 @@ impl P {
             'D' => (self.class_node(charset::digit_set(), true), true),
             's' => (self.class_node(charset::space_set(), false), true),
             'S' => (self.class_node(charset::space_set(), true), true),
-            'w' => (self.class_node(charset::word_set(self.fold_word), false), true),
-            'W' => (self.class_node(charset::word_set(self.fold_word), true), true),
+            'w' => (self.class_node(charset::word_set(self.fold_word()), false), true),
+            'W' => (self.class_node(charset::word_set(self.fold_word()), true), true),
             '1'..='9' => {
                 let save = self.i;
                 self.i -= 1;
@@ -750,8 +845,8 @@ impl P {
             'D' => Atom::Set(charset::digit_set().complement(max)),
             's' => Atom::Set(charset::space_set()),
             'S' => Atom::Set(charset::space_set().complement(max)),
-            'w' => Atom::Set(charset::word_set(self.fold_word)),
-            'W' => Atom::Set(charset::word_set(self.fold_word).complement(max)),
+            'w' => Atom::Set(charset::word_set(self.fold_word())),
+            'W' => Atom::Set(charset::word_set(self.fold_word()).complement(max)),
             'b' => Atom::Char(8),
             '-' if self.unicode => Atom::Char('-' as u32),
             'p' | 'P' if self.unicode => Atom::Set(self.property(ch == 'P')?),

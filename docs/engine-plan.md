@@ -1215,11 +1215,11 @@ fold classes. Native and wasm32 agree on all 2,067 corpus programs; `tests/regex
 
 **Not built, reported as `Unsupported` and never guessed:** the `v` flag; `\p{...}` other than `Any`, `ASCII`,
 `ASCII_Hex_Digit`, `Alphabetic`, `Lowercase`, `Uppercase` and `White_Space` (general categories, scripts and the rest need
-tables). **Not built, rejected as a `SyntaxError`:** duplicate named groups and the ES2025 modifiers `(?i:...)`. Not
-built at all: `RegExp.escape` and the legacy statics (`RegExp.$1`, `lastMatch`). Of the 110 `built-ins/RegExp` tests that
-fail, 70 are modifiers, 19 are `RegExp.escape`, 13 are duplicate named groups, 7 are the generated `\p` files (four
-only run out of the runner's 20 million fuel and pass with more; three fail on characters newer than the suite's
-Unicode data) and 1 needs a host `print`; 748 more are `Unsupported`, nearly all of them `\p` and the `v` flag.
+tables). **Built after the first merge:** the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named
+groups in different alternatives, and `RegExp.escape` (see "Modifiers, duplicate names and `escape`" below). Not built:
+the legacy statics (`RegExp.$1`, `lastMatch`). Of the `built-ins/RegExp` tests that fail, 7 are the generated `\p` files
+(four only run out of the runner's 20 million fuel and pass with more; three fail on characters newer than the suite's
+Unicode data) and 1 needs a host `print`; 752 more are `Unsupported`, nearly all of them `\p` and the `v` flag.
 
 **Verification.** `cargo test` (30 test binaries), clippy `-D warnings`, fmt and the spike build pass. The full
 differential is 2,197 cases: 2,186 agree, 10 are `Unsupported`, 1 is stopped by a limit, **0 mismatch**. Native and wasm32
@@ -1230,5 +1230,31 @@ fuel and about 10 KB more peak memory: the fuel golden and the bench baselines w
 `tests/promises.rs` raised its memory budget from 2.0 MB to 2.5 MB for the same reason (the collector lets the heap grow
 to twice its live size, so the peak moves in steps; a real leak would need about 3.4 MB).
 
+**Modifiers, duplicate names and `escape`.**
+
+- **Modifiers.** The parser tracks the `i`, `m` and `s` in force and resolves a group's flags against the ones outside it
+  (`Node::Modify`); the compiler carries them down, and the matcher no longer reads a pattern-wide `/i` or `/m`. Each
+  instruction that depends on one now holds it (`Class`, `WordB` and `BackRef` hold `ic`; `Bol` and `Eol` hold `multi`;
+  `Any` already held `dotall`), so a backtrack into or out of a modifier group needs no state to restore. `\w` under
+  `/iu` follows the flag in force. A flag may not repeat, appear on both sides, or leave `(?-:` empty, as the
+  specification says.
+- **Duplicate names.** Two groups may share a name only when some disjunction around both puts them in different
+  alternatives (`MightBothParticipate`). The parser keeps, for each named group, the open disjunctions and the
+  alternative it is in. At most one of the groups takes part in a match, so `\k<name>` compiles to a run of
+  back-references, one per group: the ones that did not take part match the empty string, and a loop clears the groups
+  it contains on every iteration. The `groups` and `indices.groups` objects get one property per name, at the first
+  group's place, holding the group that took part (or `undefined`).
+- **`RegExp.escape`.** It follows `EncodeForRegExpEscape` exactly: syntax characters and `/` get a backslash, the five
+  control escapes their letter, the other punctuators, white space and line terminators `\xHH` (or `\uHHHH` above
+  U+FF), a lone surrogate `\uHHHH`, and a first character that is a digit or an ASCII letter `\xHH`. **QuickJS 0.18
+  escapes more** (letters outside ASCII and each half of a surrogate pair); the specification and test262 do not, so
+  this engine follows them. Two cases in `tests/regexp_vm.rs` pin it; the rest of `RegExp.escape` is compared with
+  QuickJS in `corpus/regexp-modern.js` (57 cases, with the modifier and duplicate-name ones).
+- **Numbers.** test262 **29,879 pass (75.29% of eligible)**, 100 gained, **0 lost**; the parse-only ratchet shows 0
+  lost. The full differential is 2,268 cases with **0 mismatch**; native and wasm32 agree on 2,138 programs; the
+  instruction count against QuickJS is unchanged at 1.82x. `RegExp.escape` adds one native function to the realm, so
+  every program costs 9 more fuel and 252 more bytes of peak memory: the fuel golden and the bench baselines were
+  regenerated on purpose.
+
 **Next:** the engine's own Unicode tables (general categories, scripts, case folding, so the version is pinned),
-then `RegExp.escape`, duplicate named groups and modifiers, then `Proxy` and `BigInt`.
+then `Proxy` and `BigInt`.
