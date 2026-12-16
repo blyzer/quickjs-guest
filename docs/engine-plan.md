@@ -1208,12 +1208,12 @@ fold classes. Native and wasm32 agree on all 2,067 corpus programs; `tests/regex
 - **Unicode data is pinned** (see "Pinned Unicode tables" below): it no longer comes from the Rust toolchain, so a
   toolchain upgrade cannot change results.
 
-**Not built, reported as `Unsupported` and never guessed:** the `v` flag; `\p{...}` string properties and set
-operations (the `v` flag's part); every other property escape is built (see "Pinned Unicode tables"). **Built after the first merge:** the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named
-groups in different alternatives, and `RegExp.escape` (see "Modifiers, duplicate names and `escape`" below). Not built:
-the legacy statics (`RegExp.$1`, `lastMatch`). Of the `built-ins/RegExp` tests that fail, 7 are the generated `\p` files
-(four only run out of the runner's 20 million fuel and pass with more; three fail on characters newer than the suite's
-Unicode data) and 1 needs a host `print`; 752 more are `Unsupported`, nearly all of them `\p` and the `v` flag.
+**Not built, reported as `Unsupported` and never guessed:** the legacy statics (`RegExp.$1`, `lastMatch`). Built after the
+first merge: the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named groups in different
+alternatives, and `RegExp.escape` (see "Modifiers, duplicate names and `escape`" below), then every `\p{...}`
+property (see "Pinned Unicode tables") and the `v` flag (see "The `v` flag"). Of the `built-ins/RegExp` tests that
+fail, 1 needs a host `print`; the 19 that are `Unsupported` are not about regular expressions (BigInt, direct
+`eval`, tagged templates).
 
 **Verification.** `cargo test` (30 test binaries), clippy `-D warnings`, fmt and the spike build pass. The full
 differential is 2,197 cases: 2,186 agree, 10 are `Unsupported`, 1 is stopped by a limit, **0 mismatch**. Native and wasm32
@@ -1275,8 +1275,8 @@ deterministic: running the generator twice gives identical bytes. `src/unicode/m
   language-sensitive `SpecialCasing` entries are not used: ES uses the locale-independent forms.
 
 **Verified**
-- **Exhaustively against test262's own generated data:** all 592 `built-ins/RegExp/property-escapes` tests pass (21
-  more use the `v` flag's string properties and stay `Unsupported`), for every property, script, script extension
+- **Exhaustively against test262's own generated data:** all 592 `built-ins/RegExp/property-escapes` tests pass (the 21 that use the `v` flag's string
+  properties pass too, since the `v` flag is built), for every property, script, script extension
   and category. Those files build a 1.1-million-code-point string in JavaScript, which needs far more than the
   runner's default 20 million fuel, so `t262` gives tests under `property-escapes/generated/` 4 billion
   (`PROPERTY_ESCAPE_FUEL`); the baseline header records it. They still fail on a wrong answer.
@@ -1299,4 +1299,62 @@ gzipped), 1.27x the raw size of the QuickJS module, inside the 1.5x bar. The fue
 **Differences from QuickJS, on purpose:** none new. QuickJS 0.18 ships Unicode 16 and this engine Unicode 17, but the
 two agree on every case mapping and fold; they differ only in properties of characters assigned in 17.
 
-**Next:** the `v` flag (set operations, string properties, `\q{}`), then `Proxy` and `BigInt`.
+## The `v` flag
+
+`/.../v` (`unicodeSets`) is built: nested classes, the `&&` and `--` operators, `\q{abc|d}` string alternatives, the
+properties of strings (`\p{RGI_Emoji}`, `Basic_Emoji`, `Emoji_Keycap_Sequence`, `RGI_Emoji_Flag_Sequence`,
+`RGI_Emoji_Modifier_Sequence`, `RGI_Emoji_Tag_Sequence`, `RGI_Emoji_ZWJ_Sequence`), and the stricter syntax (the
+syntax characters `( ) [ ] { } / - \ |` and the doubled punctuators `&& !! ## $$ %% ** ++ ,, .. :: ;; << == >> ?? @@ ^^
+`` ~~` must be escaped).
+
+**Design**
+- **Sets of strings.** A class is parsed to a `VSet`: a set of code points, the other strings (any length but one, the
+  empty string too), and the static `MayContainStrings` bit. Union, intersection and subtraction work on both parts.
+  A negated class, and `\P{...}` of a property of strings, are `SyntaxError`s when they may contain strings. As in the
+  specification, `MayContainStrings` is a property of the text: `[\q{ab}&&\q{cd}]` is empty but may contain strings,
+  an intersection may only if both operands may, and a subtraction if its first operand may.
+- **Ignore case** (`iv`): the sets are case-folded (`MaybeSimpleCaseFolding`) when they are built and complements are taken
+  among the characters folding leaves alone (`CharacterComplement`), so `\P{Lu}` and `[^\p{Lu}]` match no letter under
+  `iv`, where they match under `iu`. Strings are folded code point by code point. The matcher is unchanged: it asks
+  whether any case equivalent of the input is in the set.
+- **Matching strings.** A class that holds strings compiles to a trie (`Node::Strings`): the strings share their prefixes
+  and the characters that end a string at the same place collapse into one class. A string is tried before its prefixes
+  and the single code points last, which is the specification's longest-first order (two strings that diverge cannot
+  both match at one position). In a lookbehind the trie is built over the reversed strings and emitted backward, so
+  each string is matched from its last character. Strings longer than 32 code points stay outside the trie, so a huge
+  `\q{...}` does not recurse as deep as it is long.
+- **Data.** The properties of strings come from `emoji-sequences.txt` and `emoji-zwj-sequences.txt` of Emoji 17.0 (the
+  generator checks their version and records their hashes): 3,953 sequences, stored as indices into a dictionary of the
+  1,451 code points they use (about 24 KB). `RGI_Emoji` is the union of the six lists.
+- Nesting is bounded like groups (300 deep).
+
+**Checked against QuickJS** (`corpus/regexp-v.js`, 45 cases; `corpus/regexp-v-random.js`, 150 generated cases; the
+generator is `tools/fuzz-regexp-v.mjs`, and seeds 1, 2, 3 and 9 (1,550 cases in all) agree): every case agrees. test262:
+all of `built-ins/RegExp/unicodeSets` (118 tests), the 21 string-property tests, and the `CharacterClassEscapes` tests
+that run the `v` variant pass; `built-ins/RegExp` is 1,851 passing, 1 failing (a host `print`), 19 unsupported (none
+about regular expressions).
+
+**Differences from QuickJS, on purpose** (unit tests in `tests/regexp.rs` pin each one):
+- A negated class whose operand text may contain strings is a `SyntaxError` even when the result is empty
+  (`[^\q{ab}--\q{ab}]`, `[^\q{ab}&&\q{cd}]`); QuickJS 0.18 looks at the result and accepts them.
+- A class of strings inside a lookbehind works; QuickJS 0.18 throws a `TypeError`.
+- Outside a class the `v` flag changes nothing: `a-b`, `a--b` and `a&&b` are valid, as in `u` mode. QuickJS 0.18 throws
+  a `SyntaxError` for them (a bug).
+
+**Cost.** `\p{RGI_Emoji}` compiles to about 0.85 MB of program (the trie of 3,953 sequences), counted against the memory
+limit; matching it costs a few thousand steps per start position, because the root alternation tries each first
+character in turn. A first-character dispatch would make it constant; it is not built.
+
+**Test runner.** The generated `CharacterClassEscapes` tests build the same 1.1-million-character string as the
+property-escape ones and match a greedy `+` over it, which keeps a backtrack entry per character (about 112 MB, with
+or without the `v` flag). `t262` gives them the property-escape fuel and 256 MB of memory (the baseline header says
+so); they still fail on a wrong answer. A greedy loop over a single-character class could keep one entry for the whole
+run instead of one per character; that is the larger memory saving still open in the matcher.
+
+**Numbers.** test262 **30,654 pass (77.24% of eligible)**, 187 gained, **0 lost**; the parse-only ratchet is unchanged at
+34,150. The full differential is 2,366 cases with **0 mismatch** (plus 400 more random cases from another seed); native and
+wasm32 agree on 2,236 programs; the instruction count against QuickJS is unchanged at 1.82x. The wasm32 module grows by
+80 KB (1,676,217 to 1,756,367 bytes raw, 527,800 to 555,156 gzipped), 1.33x the raw size of the QuickJS module, inside
+the 1.5x bar. The fuel and memory baselines did not move.
+
+**Next:** `BigInt` and `Proxy`, a first-character dispatch for large string classes, and the single-class greedy loop.

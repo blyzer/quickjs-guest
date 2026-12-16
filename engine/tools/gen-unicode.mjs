@@ -31,6 +31,8 @@ const FILES = [
   "SpecialCasing.txt",
   "PropertyAliases.txt",
   "PropertyValueAliases.txt",
+  "emoji-sequences.txt",
+  "emoji-zwj-sequences.txt",
 ];
 const text = {};
 const hashes = [];
@@ -43,6 +45,12 @@ const version = /^# \w+-(\d+\.\d+\.\d+)\.txt/m.exec(text["Scripts.txt"])?.[1];
 if (!version) throw new Error("cannot read the UCD version from Scripts.txt");
 for (const f of FILES) {
   if (f === "UnicodeData.txt" || f === "emoji-data.txt") continue; // these two carry no version in their header
+  if (f.startsWith("emoji-") && f.endsWith("sequences.txt")) {
+    // "# Version: 17.0": the emoji files are versioned as major.minor
+    const ev = /^# Version: (\d+\.\d+)/m.exec(text[f])?.[1];
+    if (ev !== version.replace(/\.0$/, "")) throw new Error(`${f} is ${ev}, not ${version}`);
+    continue;
+  }
   const v = /^# \S+-(\d+\.\d+\.\d+)\.txt/m.exec(text[f])?.[1];
   if (v !== version) throw new Error(`${f} is ${v}, not ${version}`);
 }
@@ -334,6 +342,57 @@ specialUpper.sort((a, b) => a[0] - b[0]);
 const seqRs = (list) =>
   "&[\n" + list.map(([cp, s]) => `    (0x${cp.toString(16).toUpperCase()}, &[${s.map((c) => "0x" + c.toString(16).toUpperCase()).join(", ")}]),`).join("\n") + "\n]";
 
+// ---- properties of strings (emoji sequences) -----------------------------------------------
+
+// The seven properties of strings ES2024 names. A line is "cp [cp...] or cp..cp ; Type ; name".
+const STRING_TYPES = [
+  "Basic_Emoji",
+  "Emoji_Keycap_Sequence",
+  "RGI_Emoji_Modifier_Sequence",
+  "RGI_Emoji_Flag_Sequence",
+  "RGI_Emoji_Tag_Sequence",
+  "RGI_Emoji_ZWJ_Sequence",
+];
+const emojiSeqs = new Map(STRING_TYPES.map((t) => [t, []]));
+for (const f of ["emoji-sequences.txt", "emoji-zwj-sequences.txt"]) {
+  for (const line of text[f].split("\n")) {
+    const body = line.replace(/#.*/, "").trim();
+    if (!body) continue;
+    const [cps, type] = body.split(";").map((x) => x.trim());
+    if (!emojiSeqs.has(type)) throw new Error(`unknown emoji sequence type ${type}`);
+    if (cps.includes("..")) {
+      const [lo, hi] = rangeOf(cps);
+      for (let c = lo; c <= hi; c++) emojiSeqs.get(type).push([c]);
+    } else {
+      emojiSeqs.get(type).push(cps.split(/\s+/).map(hex));
+    }
+  }
+}
+// The code points the sequences use, in order, so a sequence is a list of small indices.
+const emojiDict = [...new Set([...emojiSeqs.values()].flat(2))].sort((a, b) => a - b);
+const emojiIndex = new Map(emojiDict.map((c, i) => [c, i]));
+function encodeEmoji() {
+  const bytes = [];
+  // The dictionary: count, then gaps between consecutive code points.
+  bytes.push(...varint(emojiDict.length));
+  let prev = 0;
+  for (const c of emojiDict) {
+    bytes.push(...varint(c - prev));
+    prev = c;
+  }
+  // Each type: sequence count, then (length, indices...) per sequence. Sorted so the output is stable.
+  for (const t of STRING_TYPES) {
+    const seqs = emojiSeqs.get(t).map((q) => q.slice());
+    seqs.sort((a, b) => {
+      for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
+      return a.length - b.length;
+    });
+    bytes.push(...varint(seqs.length));
+    for (const q of seqs) bytes.push(...varint(q.length), ...q.flatMap((c) => varint(emojiIndex.get(c))));
+  }
+  return bytes;
+}
+
 // ---- write ------------------------------------------------------------------------------------
 
 const parts = [];
@@ -359,10 +418,13 @@ parts.push(`pub static UPPER_SIMPLE: &[u8] = ${rs(encodeMap(upperSimple))};\n`);
 parts.push(`pub static LOWER_SIMPLE: &[u8] = ${rs(encodeMap(lowerSimple))};\n`);
 parts.push(`/// Simple case folding (status C and S of CaseFolding.txt).\npub static FOLD_SIMPLE: &[u8] = ${rs(encodeMap(foldSimple))};\n`);
 parts.push(`/// Unconditional full lower-case mappings that are not the simple one.\npub static SPECIAL_LOWER: &[(u32, &[u32])] = ${seqRs(specialLower)};\n`);
+parts.push(`/// The names of the properties of strings, in the order of the lists in \`EMOJI\` (RGI_Emoji is their union).\npub static EMOJI_TYPES: &[&str] = &[${STRING_TYPES.map(str).join(", ")}];\n`);
+parts.push(`/// Emoji sequences: the dictionary of code points (count, gaps) and, per type, the sequences (count, then length and dictionary indices each).\npub static EMOJI: &[u8] = ${rs(encodeEmoji())};\n`);
 parts.push(`/// Unconditional full upper-case mappings that are not the simple one.\npub static SPECIAL_UPPER: &[(u32, &[u32])] = ${seqRs(specialUpper)};\n`);
 
 writeFileSync(out, parts.join("\n"));
 const total = parts.join("\n").length;
 console.log(`UCD ${version}: ${gcValues.length} category names, ${scriptRows.length} scripts, ${scxSets.length} extension sets, ${binary.size} binary properties`);
+console.log(`emoji: ${[...emojiSeqs].map(([t, q]) => `${t} ${q.length}`).join(', ')}; ${emojiDict.length} distinct code points`);
 console.log(`maps: upper ${upperSimple.size}, lower ${lowerSimple.size}, fold ${foldSimple.size}; special: upper ${specialUpper.length}, lower ${specialLower.length}`);
 console.log(`wrote ${out} (${total} bytes of source)`);

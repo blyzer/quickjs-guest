@@ -94,10 +94,17 @@ fn program_memory_is_charged_and_comes_back() {
 }
 
 #[test]
-fn unsupported_regexp_features_are_reported_and_never_guessed() {
-    for src in ["/x/v", "new RegExp('x', 'v')", "/[\\p{L}--x]/v"] {
+fn the_v_flag_works_through_the_object_api() {
+    for (src, expect) in [
+        ("/[\\p{L}--x]/v.test('x')", "false"),
+        ("new RegExp('[\\\\q{ab|c}]', 'v').exec('zab')[0]", "\"ab\""),
+        ("'a1b2'.replace(/[\\d--[2]]/gv, '#')", "\"a#b2\""),
+        ("/\\p{RGI_Emoji}/v.exec('x\\u{1F44D}\\u{1F3FD}')[0].length", "4"),
+        ("[...'\\u{1F600}a'.matchAll(/./gv)].length", "2"),
+        ("/x/v.flags + /x/v.unicodeSets + /x/u.unicodeSets", "\"vtruefalse\""),
+    ] {
         match run_with(src, Limits::default()).outcome {
-            Outcome::Unsupported { .. } => {}
+            Outcome::Ok { value } => assert_eq!(value, expect, "{src}"),
             other => panic!("{src:?}: {other:?}"),
         }
     }

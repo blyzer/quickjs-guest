@@ -63,12 +63,7 @@ fn redeclarations_are_syntax_errors() {
 
 #[test]
 fn unfinished_features_are_reported() {
-    for (src, what) in [
-        ("with (a) b", "with"),
-        ("/x/v", "v flag"),
-        ("1n", "BigInt"),
-        ("eval('1')", "eval"),
-    ] {
+    for (src, what) in [("with (a) b", "with"), ("1n", "BigInt"), ("eval('1')", "eval")] {
         match compile(src) {
             Err(CompileError::Unsupported(w)) if w.contains(what) => {}
             other => panic!("{src:?} should be unsupported ({what}), got {other:?}"),

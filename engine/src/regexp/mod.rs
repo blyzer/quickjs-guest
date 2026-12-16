@@ -5,9 +5,8 @@
 //! backtracking matcher (`exec`) that keeps its choice points on an explicit stack and charges
 //! the fuel and memory budgets, so no pattern can run the native stack out or spin forever.
 //!
-//! Strings are matched as UTF-16 code units, or as code points when the pattern has the `u`
-//! flag. The `v` flag and the Unicode properties other than the handful with exact tables in
-//! the standard library are `Unsupported`, never guessed.
+//! Strings are matched as UTF-16 code units, or as code points when the pattern has the `u` or
+//! `v` flag. Something the engine has no implementation of is `Unsupported`, never guessed.
 
 pub mod charset;
 mod compile;
@@ -110,9 +109,6 @@ impl Program {
 }
 
 pub fn compile(pattern: &[u16], flags: Flags) -> Result<Program, Error> {
-    if flags.unicode_sets {
-        return Err(Error::Unsupported("the v flag of a regular expression"));
-    }
     let parsed = parse::parse(pattern, flags)?;
     let out = compile::compile(&parsed.node, parsed.ncap, &parsed.names, flags)?;
     Ok(Program {

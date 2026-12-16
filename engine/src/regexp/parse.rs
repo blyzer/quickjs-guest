@@ -21,6 +21,9 @@ pub enum Node {
     Char(u32),
     Dot,
     Class(ClassData),
+    /// A `v`-flag class that holds strings: the single code points, and the other strings
+    /// (any length but one, the empty string included), sorted and without repeats.
+    Strings(Set, Vec<Vec<u32>>),
     Seq(Vec<Node>),
     Alt(Vec<Node>),
     /// A capturing group; `0` is never used (that is the whole match).
@@ -76,10 +79,89 @@ enum Atom {
     Set(Set),
 }
 
+/// A set of strings of a `v`-flag class: single code points in `set`, every other string (the
+/// empty one too) in `strings`. `mcs` is the static `MayContainStrings`: it is a property of the
+/// pattern text, not of the set, so `[\q{ab}&&\q{cd}]` is empty but still may contain strings.
+#[derive(Clone, Default)]
+struct VSet {
+    set: Set,
+    strings: Vec<Vec<u32>>,
+    mcs: bool,
+}
+
+impl VSet {
+    fn of_set(set: Set) -> VSet {
+        VSet {
+            set,
+            strings: Vec::new(),
+            mcs: false,
+        }
+    }
+
+    fn union(mut self, o: VSet) -> VSet {
+        self.set.push_set(&o.set);
+        self.set.normalize();
+        self.strings.extend(o.strings);
+        self.strings.sort();
+        self.strings.dedup();
+        self.mcs |= o.mcs;
+        self
+    }
+
+    fn intersect(self, o: VSet) -> VSet {
+        VSet {
+            set: self.set.intersect(&o.set),
+            strings: self
+                .strings
+                .into_iter()
+                .filter(|q| o.strings.binary_search(q).is_ok())
+                .collect(),
+            mcs: self.mcs && o.mcs,
+        }
+    }
+
+    fn subtract(self, o: VSet) -> VSet {
+        VSet {
+            set: self.set.subtract(&o.set),
+            strings: self
+                .strings
+                .into_iter()
+                .filter(|q| o.strings.binary_search(q).is_err())
+                .collect(),
+            mcs: self.mcs,
+        }
+    }
+
+    /// From strings: those of one code point join the set.
+    fn of_strings(list: Vec<Vec<u32>>, mcs: bool) -> VSet {
+        let mut set = Set::new();
+        let mut strings = Vec::new();
+        for q in list {
+            if q.len() == 1 {
+                set.push(q[0], q[0]);
+            } else {
+                strings.push(q);
+            }
+        }
+        set.normalize();
+        strings.sort();
+        strings.dedup();
+        VSet { set, strings, mcs }
+    }
+}
+
+/// What a `v`-flag class operand is: one character (which may start a range) or a set.
+enum Operand {
+    Char(u32),
+    Set(VSet),
+}
+
 struct P {
     s: Vec<u32>,
     i: usize,
     unicode: bool,
+    /// The `v` flag: classes are sets with operators and strings.
+    v: bool,
     /// The flags in force at the cursor: the pattern's, changed by any enclosing modifier group.
     mods: Mods,
     /// The number of capture groups in the whole pattern (found before parsing).
@@ -114,6 +196,7 @@ pub fn parse(src: &[u16], flags: Flags) -> R<Parsed> {
         s,
         i: 0,
         unicode,
+        v: flags.unicode_sets,
         mods: Mods {
             ic: flags.ignore_case,
             multi: flags.multiline,
@@ -242,6 +325,10 @@ impl P {
             '$' => (Node::Eol, false),
             '(' => self.group()?,
             '.' => (Node::Dot, true),
+            '[' if self.v => {
+                let v = self.class_v()?;
+                (Self::vset_node(v), true)
+            }
             '[' => (self.class()?, true),
             '\\' => self.atom_escape()?,
             '*' | '+' | '?' => return syntax("nothing to repeat"),
@@ -544,6 +631,10 @@ impl P {
         Ok(match ch {
             'b' => (Node::WordBoundary(false), false),
             'B' => (Node::WordBoundary(true), false),
+            'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P' if self.v => {
+                let v = self.class_escape_v(ch)?;
+                (Self::vset_node(v), true)
+            }
             'd' => (self.class_node(charset::digit_set(), false), true),
             'D' => (self.class_node(charset::digit_set(), true), true),
             's' => (self.class_node(charset::space_set(), false), true),
@@ -748,8 +839,8 @@ impl P {
         })
     }
 
-    /// After `\p` or `\P`: `{Name}` or `{Name=Value}`.
-    fn property(&mut self, negate: bool) -> R<Set> {
+    /// After `\p` or `\P`: `{Name}` or `{Name=Value}`, as (name, value).
+    fn property_name(&mut self) -> R<(String, Option<String>)> {
         if !self.eat('{') {
             return syntax("invalid property name");
         }
@@ -775,6 +866,12 @@ impl P {
         if name.is_empty() || value.as_deref() == Some("") {
             return syntax("invalid property name");
         }
+        Ok((name, value))
+    }
+
+    /// After `\p` or `\P` without the `v` flag.
+    fn property(&mut self, negate: bool) -> R<Set> {
+        let (name, value) = self.property_name()?;
         match charset::property_set(&name, value.as_deref()) {
             Some(s) => Ok(if negate { s.complement(MAX_CP) } else { s }),
             None => syntax("invalid property name"),
@@ -866,5 +963,264 @@ impl P {
                 Atom::Char(self.char_escape(true)?)
             }
         })
+    }
+
+    // ---- classes of the `v` flag --------------------------------------------------------------
+
+    /// A set (or a class holding strings) as a node.
+    fn vset_node(v: VSet) -> Node {
+        if v.strings.is_empty() {
+            Node::Class(ClassData { set: v.set, neg: false })
+        } else {
+            Node::Strings(v.set, v.strings)
+        }
+    }
+
+    /// `MaybeSimpleCaseFolding` of a set: folded when the pattern ignores case.
+    fn vfold(&self, set: Set) -> Set {
+        if self.mods.ic {
+            set.fold()
+        } else {
+            set
+        }
+    }
+
+    /// `CharacterComplement`: everything the set leaves out, among the folded characters when the
+    /// pattern ignores case.
+    fn vcomplement(&self, set: &Set) -> Set {
+        if self.mods.ic {
+            charset::folded_universe().subtract(set)
+        } else {
+            set.complement(MAX_CP)
+        }
+    }
+
+    fn vfold_char(&self, c: u32) -> u32 {
+        if self.mods.ic {
+            crate::unicode::simple_fold(c)
+        } else {
+            c
+        }
+    }
+
+    /// `\d \D \s \S \w \W \p{..} \P{..}` in a `v`-flag pattern; `ch` is the letter after the backslash.
+    fn class_escape_v(&mut self, ch: char) -> R<VSet> {
+        let base = |s: Set| s;
+        let set = match ch {
+            'd' => base(charset::digit_set()),
+            'D' => self.vcomplement(&charset::digit_set()),
+            's' => base(charset::space_set()),
+            'S' => self.vcomplement(&charset::space_set()),
+            'w' => self.vfold(charset::word_set(self.fold_word())),
+            'W' => {
+                let w = self.vfold(charset::word_set(self.fold_word()));
+                self.vcomplement(&w)
+            }
+            _ => return self.property_v(ch == 'P'),
+        };
+        Ok(VSet::of_set(set))
+    }
+
+    /// After `\p` or `\P` with the `v` flag, which also names the properties of strings.
+    fn property_v(&mut self, negate: bool) -> R<VSet> {
+        let (name, value) = self.property_name()?;
+        if value.is_none() && crate::unicode::is_string_property(&name) {
+            if negate {
+                return syntax("a property of strings cannot be negated");
+            }
+            let mut list = crate::unicode::string_property(&name).expect("a known property of strings");
+            if self.mods.ic {
+                for q in &mut list {
+                    for c in q.iter_mut() {
+                        *c = crate::unicode::simple_fold(*c);
+                    }
+                }
+            }
+            return Ok(VSet::of_strings(list, true));
+        }
+        let Some(set) = charset::property_set(&name, value.as_deref()) else {
+            return syntax("invalid property name");
+        };
+        let set = self.vfold(set);
+        Ok(VSet::of_set(if negate { self.vcomplement(&set) } else { set }))
+    }
+
+    /// After a `[` of a `v`-flag pattern: the class through its `]`.
+    fn class_v(&mut self) -> R<VSet> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return syntax("character classes nested too deeply");
+        }
+        let neg = self.eat('^');
+        let v = self.class_contents_v()?;
+        self.depth -= 1;
+        if !neg {
+            return Ok(v);
+        }
+        if v.mcs {
+            return syntax("a negated class cannot contain strings");
+        }
+        Ok(VSet::of_set(self.vcomplement(&v.set)))
+    }
+
+    /// The text of a class through its `]`: a union, an intersection or a subtraction.
+    fn class_contents_v(&mut self) -> R<VSet> {
+        if self.eat(']') {
+            return Ok(VSet::default());
+        }
+        let (first, is_range) = self.class_item_v()?;
+        let double = |p: &P, c: char| p.peek() == Some(c as u32) && p.peek_at(1) == Some(c as u32);
+        if !is_range && (double(self, '&') || double(self, '-')) {
+            let op = if double(self, '&') { '&' } else { '-' };
+            let mut acc = first;
+            while double(self, op) {
+                self.i += 2;
+                if op == '&' && self.peek() == Some('&' as u32) {
+                    return syntax("invalid class intersection");
+                }
+                let next = self.class_operand_v()?;
+                let next = self.operand_set(next);
+                acc = if op == '&' {
+                    acc.intersect(next)
+                } else {
+                    acc.subtract(next)
+                };
+            }
+            if !self.eat(']') {
+                return syntax("invalid character class");
+            }
+            return Ok(acc);
+        }
+        let mut acc = first;
+        loop {
+            match self.peek() {
+                None => return syntax("unterminated character class"),
+                Some(c) if c == ']' as u32 => {
+                    self.i += 1;
+                    return Ok(acc);
+                }
+                _ => {}
+            }
+            let (item, _) = self.class_item_v()?;
+            acc = acc.union(item);
+        }
+    }
+
+    /// One member of a class union: an operand, or a range `a-z`. Also whether it was a range.
+    fn class_item_v(&mut self) -> R<(VSet, bool)> {
+        let op = self.class_operand_v()?;
+        if let Operand::Char(lo) = op {
+            if self.peek() == Some('-' as u32) && self.peek_at(1) != Some('-' as u32) {
+                self.i += 1;
+                let Operand::Char(hi) = self.class_operand_v()? else {
+                    return syntax("invalid character class range");
+                };
+                if lo > hi {
+                    return syntax("range out of order in character class");
+                }
+                return Ok((VSet::of_set(self.vfold(Set::from_ranges(&[(lo, hi)]))), true));
+            }
+        }
+        Ok((self.operand_set(op), false))
+    }
+
+    fn operand_set(&self, op: Operand) -> VSet {
+        match op {
+            Operand::Char(c) => {
+                let c = self.vfold_char(c);
+                VSet::of_set(Set::from_ranges(&[(c, c)]))
+            }
+            Operand::Set(v) => v,
+        }
+    }
+
+    /// A class operand: a nested class, `\q{..}`, a class escape, or one character.
+    fn class_operand_v(&mut self) -> R<Operand> {
+        match self.peek() {
+            None => return syntax("unterminated character class"),
+            Some(c) if c == '[' as u32 => {
+                self.i += 1;
+                return Ok(Operand::Set(self.class_v()?));
+            }
+            Some(c) if c == '\\' as u32 => {
+                if let Some(e) = self.peek_at(1).and_then(char::from_u32) {
+                    match e {
+                        'd' | 'D' | 's' | 'S' | 'w' | 'W' | 'p' | 'P' => {
+                            self.i += 2;
+                            return Ok(Operand::Set(self.class_escape_v(e)?));
+                        }
+                        'q' => {
+                            self.i += 2;
+                            return Ok(Operand::Set(self.class_strings()?));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(Operand::Char(self.class_set_character()?))
+    }
+
+    /// After `\q`: `{abc|d|}`, the strings it lists.
+    fn class_strings(&mut self) -> R<VSet> {
+        if !self.eat('{') {
+            return syntax("invalid escape");
+        }
+        let mut list: Vec<Vec<u32>> = vec![Vec::new()];
+        let mut mcs = false;
+        loop {
+            match self.peek() {
+                None => return syntax("unterminated class string disjunction"),
+                Some(c) if c == '}' as u32 => {
+                    self.i += 1;
+                    break;
+                }
+                Some(c) if c == '|' as u32 => {
+                    self.i += 1;
+                    list.push(Vec::new());
+                }
+                _ => {
+                    let c = self.class_set_character()?;
+                    let c = self.vfold_char(c);
+                    list.last_mut().expect("a string").push(c);
+                }
+            }
+        }
+        for q in &list {
+            mcs |= q.len() != 1;
+        }
+        Ok(VSet::of_strings(list, mcs))
+    }
+
+    /// `ClassSetCharacter`: a character that is not a syntax character (and does not start a
+    /// reserved doubled punctuator), or an escape that stands for one.
+    fn class_set_character(&mut self) -> R<u32> {
+        let Some(c) = self.next() else {
+            return syntax("unterminated character class");
+        };
+        let ch = char::from_u32(c).unwrap_or('\0');
+        if c != '\\' as u32 {
+            if "()[]{}/-|".contains(ch) {
+                return syntax("invalid character in a character class");
+            }
+            if "&!#$%*+,.:;<=>?@^`~".contains(ch) && self.peek() == Some(c) {
+                return syntax("invalid doubled punctuator in a character class");
+            }
+            return Ok(c);
+        }
+        let Some(e) = self.peek() else {
+            return syntax("\\ at end of pattern");
+        };
+        let ech = char::from_u32(e).unwrap_or('\0');
+        if "&-!#%,:;<=>@`~".contains(ech) {
+            self.i += 1;
+            return Ok(e);
+        }
+        if ech == 'b' {
+            self.i += 1;
+            return Ok(8);
+        }
+        self.char_escape(true)
     }
 }

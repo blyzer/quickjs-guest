@@ -235,12 +235,11 @@ fn syntax_errors() {
 
 #[test]
 fn unsupported_is_reported_not_guessed() {
-    assert!(matches!(compile("a", "v"), Err(Error::Unsupported(_))));
     // Property escapes are built from pinned Unicode tables; only the `v` flag's string
     // properties and set operations are still unsupported.
     assert!(compile("\\p{Script=Greek}", "u").is_ok());
     assert!(compile("\\p{Lu}", "u").is_ok());
-    assert!(matches!(compile("[a--b]", "v"), Err(Error::Unsupported(_))));
+    assert!(compile("[a--b]", "v").is_ok());
 }
 
 #[test]
@@ -379,4 +378,203 @@ fn clearing_many_captures_is_charged_by_how_many() {
     let groups: String = (0..200).map(|_| "(a)").collect();
     let many = fuel_of(&format!("^(?:{groups}|x)*$"), "", &input);
     assert!(many > few * 8, "{many} vs {few}");
+}
+
+// ---- the v flag -------------------------------------------------------------------------
+
+#[test]
+fn v_flag_set_operations() {
+    assert_eq!(m("^[[a-z]--[aeiou]]+$", "v", "bcd"), "\"bcd\"");
+    assert_eq!(m("^[[a-z]--[aeiou]]+$", "v", "bad"), "null");
+    assert_eq!(m("^[[a-m]&&[h-z]]+$", "v", "hijklm"), "\"hijklm\"");
+    assert_eq!(m("^[\\w&&\\d&&[0-5]]+$", "v", "0123"), "\"0123\"");
+    assert_eq!(m("^[a[b[c]]]+$", "v", "abc"), "\"abc\"");
+    assert_eq!(m("^[^[a-c]d]$", "v", "e"), "\"e\"");
+    assert_eq!(m("^[^[a-c]d]$", "v", "d"), "null");
+    assert_eq!(m("^[^]$", "v", "\u{1F600}"), "\"\u{1F600}\"");
+}
+
+#[test]
+fn v_flag_strings_match_longest_first_and_backtrack() {
+    assert_eq!(m("[\\q{a|ab|abc}]", "v", "abcd"), "\"abc\"");
+    assert_eq!(m("^[\\q{ab|a}]b?c$", "v", "abc"), "\"abc\"");
+    assert_eq!(m("^[\\q{ab|a}]bc$", "v", "abc"), "\"abc\"");
+    assert_eq!(m("^(?:[\\q{ab|a}]){3}$", "v", "aab"), "null");
+    assert_eq!(m("^(?:[\\q{ab|a}]){2}$", "v", "aab"), "\"aab\"");
+    assert_eq!(m("[\\q{}]", "v", "abc"), "\"\"");
+    assert_eq!(m("^[\\q{|a}]", "v", "abc"), "\"a\"");
+}
+
+#[test]
+fn v_flag_strings_match_backward_in_a_lookbehind() {
+    // QuickJS 0.18 throws a TypeError for a class of strings in a lookbehind; this follows the
+    // specification (each string is matched from its last character).
+    assert_eq!(m("(?<=[\\q{abc|b}])d", "v", "xabcd"), "\"d\"");
+    assert_eq!(m("(?<=[\\q{abc|b}])d", "v", "xabd"), "\"d\"");
+    assert_eq!(m("(?<=[\\q{abc|ab}])d", "v", "abd"), "\"d\"");
+    assert_eq!(m("(?<![\\q{abc|b}])d", "v", "xad"), "\"d\"");
+    assert_eq!(m("(?<![\\q{abc|b}])d", "v", "xbd"), "null");
+    assert_eq!(
+        m("(?<=\\p{RGI_Emoji_Flag_Sequence})!", "v", "\u{1F1E9}\u{1F1EA}!"),
+        "\"!\""
+    );
+    assert_eq!(m("(?<=\\p{RGI_Emoji_Flag_Sequence})!", "v", "\u{1F1E9}!"), "null");
+}
+
+#[test]
+fn v_flag_a_negated_class_may_not_contain_strings_by_the_specification() {
+    // `MayContainStrings` is a property of the pattern text: an intersection may contain strings
+    // when both operands may, a subtraction when its first operand may. QuickJS 0.18 looks at the
+    // result instead and accepts the first two.
+    for p in [
+        "[^\\q{ab}]",
+        "[^\\q{}]",
+        "[^[\\q{ab}]]",
+        "[^\\q{ab}--\\q{ab}]",
+        "[^\\q{ab}&&\\q{cd}]",
+        "[^\\p{RGI_Emoji}]",
+        "[^\\p{RGI_Emoji}&&\\p{RGI_Emoji}]",
+        "\\P{RGI_Emoji}",
+        "[\\P{Basic_Emoji}]",
+    ] {
+        assert!(syntax_error(p, "v"), "/{p}/v should be a syntax error");
+    }
+    for p in ["[^\\q{a}]", "[^\\q{a|b}]", "[^\\q{ab}&&a]", "[^\\q{a}--\\q{ab}]"] {
+        assert!(compile(p, "v").is_ok(), "/{p}/v should compile");
+    }
+}
+
+/// Outside a class the `v` flag changes nothing: `-`, `&&` and `!!` are ordinary characters, as in
+/// `u` mode. QuickJS 0.18 rejects them (a bug), which is why the differential corpus leaves them out.
+#[test]
+fn v_flag_leaves_the_text_outside_a_class_alone() {
+    assert_eq!(m("a-b", "v", "xa-b"), "\"a-b\"");
+    assert_eq!(m("a--b", "v", "a--b"), "\"a--b\"");
+    assert_eq!(m("a&&b", "v", "a&&b"), "\"a&&b\"");
+    assert_eq!(m("a!!b", "v", "a!!b"), "\"a!!b\"");
+    assert_eq!(m("[\\p{L}\\p{N}]--\\p{Nd}", "v", "a--7"), "\"a--7\"");
+    assert_eq!(m("[\\p{L}\\p{N}]--\\p{Nd}", "v", "a--"), "null");
+    assert_eq!(m("a-b", "u", "a-b"), "\"a-b\"");
+}
+
+#[test]
+fn v_flag_syntax_characters_and_doubled_punctuators() {
+    for p in [
+        "[(]",
+        "[)]",
+        "[{]",
+        "[}]",
+        "[/]",
+        "[-]",
+        "[|]",
+        "[a-]",
+        "[-a]",
+        "[a-b-c]",
+        "[&&]",
+        "[!!]",
+        "[##]",
+        "[$$]",
+        "[%%]",
+        "[**]",
+        "[++]",
+        "[,,]",
+        "[..]",
+        "[::]",
+        "[;;]",
+        "[<<]",
+        "[==]",
+        "[>>]",
+        "[??]",
+        "[@@]",
+        "[a^^]",
+        "[``]",
+        "[~~]",
+        "[a&&&b]",
+        "[a&&b--c]",
+        "[a--b&&c]",
+        "[ab&&c]",
+        "[a&&bc]",
+        "[a-z&&b]",
+        "[--a]",
+        "[a--]",
+        "[z-a]",
+        "[\\d-a]",
+        "[a-\\d]",
+        "[a-[b]]",
+        "\\q{a}",
+        "[\\q{a]",
+        "[\\q{(}]",
+        "[\\q{a-b}]",
+    ] {
+        assert!(syntax_error(p, "v"), "/{p}/v should be a syntax error");
+    }
+    for p in [
+        "[\\(\\)\\[\\]\\{\\}\\/\\-\\|]",
+        "[\\&\\!\\#\\%\\,\\:\\;\\<\\=\\>\\@\\`\\~]",
+        "[a!b]",
+        "[a&b]",
+        "[\\q{\\|\\}}]",
+        "[\\b]",
+        "[\\q{\\b}]",
+    ] {
+        assert!(compile(p, "v").is_ok(), "/{p}/v should compile");
+    }
+}
+
+#[test]
+fn v_flag_ignore_case_complements_the_folded_characters() {
+    // `\P{Lu}` and `[^\p{Lu}]` ignoring case in v mode are the complement of the folded set, so
+    // neither matches a letter; in u mode the complement is of the unfolded set and matches.
+    assert_eq!(m("^\\P{Lu}$", "iv", "A"), "null");
+    assert_eq!(m("^\\P{Lu}$", "iv", "a"), "null");
+    assert_eq!(m("^\\P{Lu}$", "iu", "A"), "\"A\"");
+    assert_eq!(m("^[^\\p{Lu}]$", "iv", "a"), "null");
+    assert_eq!(m("^[^\\p{Lu}]$", "iu", "A"), "null");
+    assert_eq!(m("^\\P{Lu}$", "iv", "1"), "\"1\"");
+    assert_eq!(m("^[\\p{Lu}--[A-Z]]$", "iv", "a"), "null");
+    assert_eq!(m("^[\\q{abc}]$", "iv", "ABC"), "\"ABC\"");
+    assert_eq!(m("^[\\q{abc|x}--\\q{ABC}]$", "iv", "abc"), "null");
+}
+
+#[test]
+fn v_flag_properties_of_strings() {
+    assert_eq!(
+        m("^\\p{RGI_Emoji}$", "v", "\u{1F44D}\u{1F3FD}"),
+        "\"\u{1F44D}\u{1F3FD}\""
+    );
+    assert_eq!(m("^\\p{RGI_Emoji}$", "v", "\u{1F1EB}\u{1F1EB}"), "null");
+    assert_eq!(
+        m("^\\p{Emoji_Keycap_Sequence}$", "v", "#\u{FE0F}\u{20E3}"),
+        format!("{:?}", "#\u{FE0F}\u{20E3}")
+    );
+    assert_eq!(
+        m("\\p{RGI_Emoji}", "v", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}x"),
+        format!("{:?}", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}")
+    );
+    for p in [
+        "\\p{RGI_Emoji}",
+        "\\p{Basic_Emoji}",
+        "[\\p{RGI_Emoji}]",
+        "\\p{RGI_Emoji=Yes}",
+    ] {
+        assert!(syntax_error(p, "u"), "/{p}/u should be a syntax error");
+    }
+    assert!(syntax_error("\\p{rgi_emoji}", "v"));
+}
+
+#[test]
+fn v_flag_nesting_is_bounded() {
+    let deep = format!("{}x{}", "[".repeat(5000), "]".repeat(5000));
+    assert!(syntax_error(&deep, "v"));
+    let ok = format!("{}x{}", "[".repeat(50), "]".repeat(50));
+    assert_eq!(m(&ok, "v", "x"), "\"x\"");
+}
+
+#[test]
+fn v_flag_huge_string_disjunctions_do_not_recurse_with_their_length() {
+    let long = "a".repeat(5000);
+    let pat = format!("^[\\q{{{long}|b}}]$");
+    assert_eq!(m(&pat, "v", &long), format!("\"{long}\""));
+    assert_eq!(m(&pat, "v", "b"), "\"b\"");
+    assert_eq!(m(&pat, "v", &long[1..]), "null");
 }
