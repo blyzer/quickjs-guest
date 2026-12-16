@@ -95,7 +95,7 @@ fn program_memory_is_charged_and_comes_back() {
 
 #[test]
 fn unsupported_regexp_features_are_reported_and_never_guessed() {
-    for src in ["/x/v", "new RegExp('x', 'v')", "/\\p{Script=Greek}/u"] {
+    for src in ["/x/v", "new RegExp('x', 'v')", "/[\\p{L}--x]/v"] {
         match run_with(src, Limits::default()).outcome {
             Outcome::Unsupported { .. } => {}
             other => panic!("{src:?}: {other:?}"),

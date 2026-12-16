@@ -1205,17 +1205,11 @@ fold classes. Native and wasm32 agree on all 2,067 corpus programs; `tests/regex
 - `source` escapes U+2028, U+2029 and a line feed (` `, `\n`), as test262 requires. QuickJS leaves them raw.
 - A catastrophic pattern ends in `OutOfFuel` instead of finishing, and a `flags` override that makes `match` loop for
   ever ends in a resource limit (QuickJS: `InternalError`).
-- **Unicode data comes from the Rust toolchain.** Case folding and `\p{Alphabetic|Lowercase|Uppercase|White_Space}` use
-  `core`'s tables, which are Unicode 17 here. QuickJS 0.18 has Unicode 16, so 8 characters differ under `/i` and 40
-  under `/iu` (U+A7DD, U+A7E2, U+AB4B, U+AB4C, U+AB6C, U+AB6D, U+277, U+27C and the U+1DF40 range), and three
-  test262 files for those properties fail on characters newer than that suite's data. `tools/casefold.mjs` allows
-  exactly those and nothing else. The consequence for determinism: **the same binary behaves the same everywhere, but
-  a toolchain upgrade can change results for newly assigned characters.** The proper fix is a pinned table of our own
-  (generated from the UCD), which `\p{General_Category}` and `\p{Script}` need anyway.
+- **Unicode data is pinned** (see "Pinned Unicode tables" below): it no longer comes from the Rust toolchain, so a
+  toolchain upgrade cannot change results.
 
-**Not built, reported as `Unsupported` and never guessed:** the `v` flag; `\p{...}` other than `Any`, `ASCII`,
-`ASCII_Hex_Digit`, `Alphabetic`, `Lowercase`, `Uppercase` and `White_Space` (general categories, scripts and the rest need
-tables). **Built after the first merge:** the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named
+**Not built, reported as `Unsupported` and never guessed:** the `v` flag; `\p{...}` string properties and set
+operations (the `v` flag's part); every other property escape is built (see "Pinned Unicode tables"). **Built after the first merge:** the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named
 groups in different alternatives, and `RegExp.escape` (see "Modifiers, duplicate names and `escape`" below). Not built:
 the legacy statics (`RegExp.$1`, `lastMatch`). Of the `built-ins/RegExp` tests that fail, 7 are the generated `\p` files
 (four only run out of the runner's 20 million fuel and pass with more; three fail on characters newer than the suite's
@@ -1256,5 +1250,53 @@ to twice its live size, so the peak moves in steps; a real leak would need about
   every program costs 9 more fuel and 252 more bytes of peak memory: the fuel golden and the bench baselines were
   regenerated on purpose.
 
-**Next:** the engine's own Unicode tables (general categories, scripts, case folding, so the version is pinned),
-then `Proxy` and `BigInt`.
+## Pinned Unicode tables
+
+The engine carries its own Unicode data instead of asking the Rust toolchain, so results depend only on this source
+tree. `tools/gen-unicode.mjs` reads the UCD 17.0.0 files (UnicodeData, Scripts, ScriptExtensions, PropList,
+DerivedCoreProperties, DerivedNormalizationProps, emoji-data, CaseFolding, SpecialCasing, PropertyAliases,
+PropertyValueAliases), checks each file's version header, and writes `src/unicode/tables.rs` (varint-coded runs and
+ranges, about 40 KB, with the version and the SHA-256 of every source recorded in the header). The output is
+deterministic: running the generator twice gives identical bytes. `src/unicode/mod.rs` decodes lazily into
+`OnceLock` caches (a pure function of constant data, so there is no fuel or memory to charge).
+
+**What uses it**
+- **`\p{...}` and `\P{...}` under `u`:** `General_Category` (and every value alias), `Script`, `Script_Extensions`, the
+  50 binary properties ES allows, `Any`, `ASCII` and `Assigned`, with exact, case-sensitive names. An unknown name or
+  value is a `SyntaxError` (it was `Unsupported`).
+- **`/i` and `/iu`:** simple case folding and the reverse index for `/iu`, and `toUpperCase` for the non-`u` canonical
+  form.
+- **Identifiers:** the lexer's `ID_Start`, `ID_Continue` and `White_Space` (this replaces `char::is_alphabetic` and a
+  hand-written list of marks, so U+2118 and the other `Other_ID_*` characters follow from the data), and the identifier
+  rule for regexp group names.
+- **`String.prototype.toUpperCase` / `toLowerCase`:** the unconditional `SpecialCasing` entries (`ß` → `SS`, `ŉ`,
+  `ǰ`, the ligatures and so on) plus the simple mappings, and the Final_Sigma rule (a `Σ` after a cased letter and not
+  before one, skipping case-ignorable characters, lower-cases to `ς`). ASCII strings keep a fast path. The
+  language-sensitive `SpecialCasing` entries are not used: ES uses the locale-independent forms.
+
+**Verified**
+- **Exhaustively against test262's own generated data:** all 592 `built-ins/RegExp/property-escapes` tests pass (21
+  more use the `v` flag's string properties and stay `Unsupported`), for every property, script, script extension
+  and category. Those files build a 1.1-million-code-point string in JavaScript, which needs far more than the
+  runner's default 20 million fuel, so `t262` gives tests under `property-escapes/generated/` 4 billion
+  (`PROPERTY_ESCAPE_FUEL`); the baseline header records it. They still fail on a wrong answer.
+- **Against QuickJS:** `tools/casefold.mjs` is now strict (the Unicode-17 allowance is gone): `/i` 2,313 characters
+  and `/iu` 2,994, **0 differences**. A program that upper- and lower-cases every code point and compares the
+  results agrees, and `corpus/unicode-props.js` (28 cases: categories, scripts, binary properties, emoji, `/iu`,
+  astral characters, 28 invalid property names, group-name identifiers, special casing, Final_Sigma, lone surrogates)
+  agrees on all 28.
+- **A bug the generator had:** `SpecialCasing.txt` is not sorted by code point, and `full_upper`/`full_lower` binary
+  search it. U+1F82 then returned its simple mapping and about 20 characters showed false `/i` equivalents. The
+  generator now sorts both lists, and a unit test checks they stay sorted.
+
+**Numbers.** test262 **30,467 pass (76.77% of eligible)**, 588 gained, **0 lost**; the parse-only ratchet is 34,150
+(+30), 0 lost; `built-ins/RegExp` is 1,669 passing, 1 failing, 201 unsupported. The full differential is 2,314 cases
+with **0 mismatch**; native and wasm32 agree on 2,184 programs; the instruction count against QuickJS is unchanged
+at 1.82x (an ASCII fast path in `toUpperCase`/`toLowerCase` keeps `text-processing` where it was; without it that
+workload cost 8% more). The wasm32 module grows by 56 KB (1,619,784 to 1,676,217 bytes raw, 505,634 to 527,800
+gzipped), 1.27x the raw size of the QuickJS module, inside the 1.5x bar. The fuel and memory baselines did not move.
+
+**Differences from QuickJS, on purpose:** none new. QuickJS 0.18 ships Unicode 16 and this engine Unicode 17, but the
+two agree on every case mapping and fold; they differ only in properties of characters assigned in 17.
+
+**Next:** the `v` flag (set operations, string properties, `\q{}`), then `Proxy` and `BigInt`.

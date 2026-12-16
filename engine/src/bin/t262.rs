@@ -4,7 +4,8 @@
 //!
 //!   --dir D            test directory under <root>/test (repeatable; default: language, built-ins)
 //!   --jobs N           worker threads (default: all cores)
-//!   --fuel N           fuel per test, the deterministic timeout (default 20000000)
+//!   --fuel N           fuel per test, the deterministic timeout (default 20000000; the generated
+//!                      property-escape tests, which build a string of every code point, get more)
 //!   --save FILE        write per-test results (TSV: status<TAB>path)
 //!   --passing-only     with --save, write only the passing tests (the ratchet needs no more)
 //!   --baseline FILE    compare with a saved run; exit 1 if any test that passed no longer does
@@ -247,7 +248,7 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
 const HOST_262: &str =
     "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 
-fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
+fn judge(cfg: &Config, fuel: u64, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
     // Raw tests are run byte for byte: a hashbang must be the first characters.
     let mut source = String::new();
     if strict {
@@ -262,7 +263,7 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
         return judge_parse(&source, meta, strict);
     }
     let limits = Limits {
-        fuel: cfg.fuel,
+        fuel,
         memory: 64 * 1024 * 1024,
     };
     let is_async = meta.flags.iter().any(|f| f == "async");
@@ -354,6 +355,20 @@ fn judge(cfg: &Config, src: &str, meta: &Meta, strict: bool, harness: &str) -> V
     }
 }
 
+/// The generated Unicode property tests build a string of every code point in JavaScript before
+/// they match it: a fixed workload of tens of millions of steps that belongs to the suite and
+/// says nothing about the engine, so they get a larger budget than the other tests. They still
+/// run to completion and still fail on a wrong answer.
+const PROPERTY_ESCAPE_FUEL: u64 = 4_000_000_000;
+
+fn fuel_for(cfg: &Config, path: &Path) -> u64 {
+    if path.to_string_lossy().contains("/property-escapes/generated/") {
+        cfg.fuel.max(PROPERTY_ESCAPE_FUEL)
+    } else {
+        cfg.fuel
+    }
+}
+
 fn run_test(cfg: &Config, path: &Path) -> Verdict {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -411,7 +426,7 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
     };
     let mut result: Option<Verdict> = None;
     for &strict in variants {
-        let v = judge(cfg, &src, &meta, strict, &harness);
+        let v = judge(cfg, fuel_for(cfg, path), &src, &meta, strict, &harness);
         result = Some(match result {
             None => v,
             Some(prev) => {
@@ -678,8 +693,9 @@ fn main() {
             })
             .unwrap_or_else(|| "unknown".into());
         let mut out = format!(
-            "# t262 results; test262 revision {rev}; fuel {}; dirs {}\n",
+            "# t262 results; test262 revision {rev}; fuel {} ({} for property-escapes/generated); dirs {}\n",
             cfg.fuel,
+            PROPERTY_ESCAPE_FUEL,
             cfg.dirs.join(",")
         );
         for (p, s) in &status_of {

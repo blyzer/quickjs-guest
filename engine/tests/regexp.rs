@@ -236,8 +236,25 @@ fn syntax_errors() {
 #[test]
 fn unsupported_is_reported_not_guessed() {
     assert!(matches!(compile("a", "v"), Err(Error::Unsupported(_))));
-    assert!(matches!(compile("\\p{Script=Greek}", "u"), Err(Error::Unsupported(_))));
-    assert!(matches!(compile("\\p{Lu}", "u"), Err(Error::Unsupported(_))));
+    // Property escapes are built from pinned Unicode tables; only the `v` flag's string
+    // properties and set operations are still unsupported.
+    assert!(compile("\\p{Script=Greek}", "u").is_ok());
+    assert!(compile("\\p{Lu}", "u").is_ok());
+    assert!(matches!(compile("[a--b]", "v"), Err(Error::Unsupported(_))));
+}
+
+#[test]
+fn an_unknown_property_is_a_syntax_error_not_unsupported() {
+    for p in [
+        "\\p{Nope}",
+        "\\p{Script=Nope}",
+        "\\p{lu}",
+        "\\p{Line_Break=Alphabetic}",
+        "\\p{Script}",
+        "\\p{ASCII=Yes}",
+    ] {
+        assert!(syntax_error(p, "u"), "{p} should be a syntax error");
+    }
 }
 
 #[test]

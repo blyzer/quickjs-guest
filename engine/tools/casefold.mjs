@@ -4,9 +4,8 @@
 // of it matches, in QuickJS (the oracle) and in the engine, and compares the two sets. It runs for
 // `/i` (BMP, upper-case canonicalisation) and `/iu` (simple case folding).
 //
-// The engine takes its case mappings from the Rust toolchain's Unicode tables, which can be newer
-// than the QuickJS data. The characters added in Unicode 17 (listed in NEWER) are therefore
-// allowed to differ, and only they. Any other difference fails the run.
+// The engine takes its case mappings from its own pinned Unicode tables (src/unicode), so the two
+// are expected to agree exactly; any difference fails the run.
 //
 //   node tools/casefold.mjs
 import { readFileSync } from "node:fs";
@@ -42,18 +41,15 @@ out.join(';')`;
 const a = await oracle(prog), b = engine(prog);
 if (!a.ok || !b.ok) { console.log(a.ok ? "" : a.text.slice(0, 200), b.ok ? "" : b.text.slice(0, 200)); return 1; }
 const A = new Map(a.text.split(";").filter(Boolean).map(x => x.split(":"))), B = new Map(b.text.split(";").filter(Boolean).map(x => x.split(":")));
-let bad = 0, newer = 0;
+let bad = 0;
 for (const k of new Set([...A.keys(), ...B.keys()])) {
   const x = A.get(k), y = B.get(k);
   if (x === y) continue;
-  if (x === undefined && NEWER(parseInt(k, 16))) { newer++; continue; }
   bad++;
   if (bad <= 20) console.log(`  U+${k.toUpperCase()}  quickjs=[${x ?? "-"}]  engine=[${y ?? "-"}]`);
 }
-console.log(`/${flags}: ${A.size} characters with equivalents in QuickJS, ${B.size} in the engine; ${newer} differ only because Unicode 17 added them; ${bad} real differences`);
+console.log(`/${flags}: ${A.size} characters with equivalents in QuickJS, ${B.size} in the engine; ${bad} differences`);
 return bad;
 }
-// Letters Unicode 17 added case pairs for, which QuickJS 0.18 does not know.
-const NEWER = (c) => [0x277, 0x27c, 0xa7dd, 0xa7e2, 0xab4b, 0xab4c, 0xab6c, 0xab6d].includes(c) || (c >= 0x1df00 && c <= 0x1dfff);
 const bad = (await check("i")) + (await check("iu"));
 process.exit(bad === 0 ? 0 : 1);

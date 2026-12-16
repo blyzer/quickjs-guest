@@ -586,29 +586,55 @@ fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 // ---- case and whitespace -----------------------------------------------------------------
 
-/// Case-map `c`. Lone surrogates are neither cased nor case-ignorable, so they split the
-/// text into runs that can be mapped independently (which keeps the final-sigma rule right).
+/// Case-map `c` with the pinned Unicode tables (`SpecialCasing` unconditional entries plus the
+/// simple mappings, and the Final_Sigma rule for lower-casing). A lone surrogate is a code point
+/// that is neither cased nor case-ignorable and maps to itself.
 fn case_map(c: &Chars, upper: bool) -> Vec<u16> {
-    let mut out: Vec<u16> = Vec::with_capacity(c.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut Vec<u16>| {
-        if !run.is_empty() {
-            let mapped = if upper { run.to_uppercase() } else { run.to_lowercase() };
-            out.extend(mapped.encode_utf16());
-            run.clear();
+    let cps: Vec<u32> = char::decode_utf16(c.units())
+        .map(|r| match r {
+            Ok(ch) => ch as u32,
+            Err(e) => e.unpaired_surrogate() as u32,
+        })
+        .collect();
+    let mut out: Vec<u16> = Vec::with_capacity(cps.len());
+    let push = |cp: u32, out: &mut Vec<u16>| match char::from_u32(cp) {
+        Some(ch) => {
+            let mut b = [0u16; 2];
+            out.extend_from_slice(ch.encode_utf16(&mut b));
         }
+        None => out.push(cp as u16),
     };
-    for r in char::decode_utf16(c.units()) {
-        match r {
-            Ok(ch) => run.push(ch),
-            Err(e) => {
-                flush(&mut run, &mut out);
-                out.push(e.unpaired_surrogate());
+    for (i, &cp) in cps.iter().enumerate() {
+        if upper {
+            let (m, n) = crate::unicode::full_upper(cp);
+            for &x in &m[..n] {
+                push(x, &mut out);
+            }
+        } else if cp == 0x3a3 && final_sigma(&cps, i) {
+            push(0x3c2, &mut out);
+        } else {
+            let (m, n) = crate::unicode::full_lower(cp);
+            for &x in &m[..n] {
+                push(x, &mut out);
             }
         }
     }
-    flush(&mut run, &mut out);
     out
+}
+
+/// Unicode's Final_Sigma condition at `i`: a cased letter before it (skipping case-ignorable
+/// characters) and none after it.
+fn final_sigma(cps: &[u32], i: usize) -> bool {
+    let before = cps[..i]
+        .iter()
+        .rev()
+        .find(|&&c| !crate::unicode::is_case_ignorable(c))
+        .is_some_and(|&c| crate::unicode::is_cased(c));
+    let after = cps[i + 1..]
+        .iter()
+        .find(|&&c| !crate::unicode::is_case_ignorable(c))
+        .is_some_and(|&c| crate::unicode::is_cased(c));
+    before && !after
 }
 
 fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
@@ -628,7 +654,20 @@ fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
         }
     }
     vm.guard_units(c.len().saturating_mul(3))?;
-    let out = case_map(&c, upper);
+    // ASCII maps one unit to one unit, with no special cases.
+    let out = if c.units().all(|u| u < 128) {
+        c.units()
+            .map(|u| {
+                if upper {
+                    u16::from((u as u8).to_ascii_uppercase())
+                } else {
+                    u16::from((u as u8).to_ascii_lowercase())
+                }
+            })
+            .collect()
+    } else {
+        case_map(&c, upper)
+    };
     vm.units_value(out)
 }
 

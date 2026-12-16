@@ -518,9 +518,9 @@ impl P {
                 return syntax("invalid capture group name");
             };
             let ok = if name.is_empty() {
-                ch == '$' || ch == '_' || ch.is_alphabetic()
+                ch == '$' || ch == '_' || crate::unicode::is_id_start(c)
             } else {
-                ch == '$' || ch == '_' || ch.is_alphanumeric() || ch == '\u{200C}' || ch == '\u{200D}'
+                ch == '$' || ch == '_' || crate::unicode::is_id_continue(c) || ch == '\u{200C}' || ch == '\u{200D}'
             };
             if !ok {
                 return syntax("invalid capture group name");
@@ -777,7 +777,7 @@ impl P {
         }
         match charset::property_set(&name, value.as_deref()) {
             Some(s) => Ok(if negate { s.complement(MAX_CP) } else { s }),
-            None => Err(Error::Unsupported("unicode property escape")),
+            None => syntax("invalid property name"),
         }
     }
 
