@@ -494,7 +494,7 @@ impl Vm {
     fn json_prep(&mut self, st: &mut Ser, key: Key, holder: Handle<Obj>) -> R<Prep> {
         self.heap.budget.charge(1)?;
         let mut value = self.get_value(Value::Object(holder), key)?;
-        if matches!(value, Value::Object(_)) {
+        if matches!(value, Value::Object(_) | Value::BigInt(_)) {
             let f = self.get_value(value, Key::Atom(st.to_json))?;
             if self.is_callable(f) {
                 let k = self.key_value(key)?;
@@ -514,8 +514,12 @@ impl Vm {
                 Class::Primitive(Value::Number(_)) => value = Value::Number(self.to_number(value)?),
                 Class::Primitive(Value::String(_)) => value = Value::String(self.to_string(value)?),
                 Class::Primitive(Value::Bool(b)) => value = Value::Bool(*b),
+                Class::Primitive(Value::BigInt(h)) => value = Value::BigInt(*h),
                 _ => {}
             }
+        }
+        if matches!(value, Value::BigInt(_)) {
+            return Err(self.type_error("Do not know how to serialize a BigInt"));
         }
         Ok(match value {
             Value::Null => Prep::Null,

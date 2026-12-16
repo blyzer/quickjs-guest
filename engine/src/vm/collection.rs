@@ -51,6 +51,16 @@ impl Vm {
                 n.to_bits() ^ 0x9e37_79b9_7f4a_7c15
             }
             Value::Symbol(a) => (u64::from(a.id()) << 8) | 5,
+            Value::BigInt(b) => {
+                // Equal values hash alike, whatever cell they are in.
+                let big = self.heap.big(b);
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(big.is_neg());
+                for l in big.mag_limbs() {
+                    h ^= u64::from(*l);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h ^ 8
+            }
             Value::Object(h) => (u64::from(h.index()) << 8) | 6,
             Value::String(s) => {
                 let c = self.heap.flat(s)?;

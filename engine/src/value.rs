@@ -2,6 +2,7 @@
 
 use crate::arena::Handle;
 use crate::atom::Atom;
+use crate::bigint::Big;
 use crate::chars::Chars;
 use crate::shape::Shape;
 use std::rc::Rc;
@@ -13,6 +14,8 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     String(Handle<Str>),
+    /// An arbitrary-precision integer, immutable once made.
+    BigInt(Handle<Big>),
     /// A symbol is an atom no string equals; the value keeps the atom alive.
     Symbol(Atom),
     Object(Handle<Obj>),
@@ -24,11 +27,18 @@ pub enum Value {
 pub const STR_BASE: u64 = 24;
 pub const ROPE_NODE: u64 = 16;
 pub const OBJ_BASE: u64 = 32;
+/// A `BigInt` cell, before its limbs.
+pub const BIG_BASE: u64 = 24;
 pub const SLOT_BYTES: u64 = 16;
 /// Longest string, in code units.
 pub const MAX_STRING_LEN: usize = (1 << 30) - 1;
 /// Concatenations shorter than this are copied; longer ones become rope nodes.
 pub const ROPE_THRESHOLD: usize = 32;
+
+/// Cost-model bytes of a `BigInt` cell: fixed constants, so the same on every target.
+pub fn big_size(b: &Big) -> u64 {
+    BIG_BASE + 4 * b.limbs() as u64
+}
 
 pub enum StrRepr {
     Flat(Rc<Chars>),

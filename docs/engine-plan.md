@@ -1400,4 +1400,52 @@ starts, so the engines agree on the sensible reading and so does this one. Befor
 low surrogate (`corpus/regexp-sticky-pair.js`, 295 cases, and the `uy`/`vy` flags of `tools/fuzz-regexp-loops.mjs`, agree
 with QuickJS; the unit test is `a_match_that_starts_in_the_middle_of_a_pair_starts_at_the_pair`). test262 does not pin it.
 
-**Next:** `BigInt` and `Proxy`.
+## `BigInt`
+
+**Representation.** `Value::BigInt(Handle<Big>)`: a sign and a little-endian `Vec<u32>` magnitude in its own arena
+(`bigs`), collected with the rest of the heap and charged by size (`24 + 4 * limbs` bytes). `src/bigint.rs` is the
+arithmetic and has no knowledge of the VM: add, subtract, schoolbook multiply, Knuth algorithm D division (truncating),
+power by squaring, shifts (floor for right shifts of negatives), the bitwise operators in two's complement, exact
+comparison with a Number (no rounding of either side), `asIntN`/`asUintN`, radix 2 to 36 both ways, and correctly rounded
+conversion to a double (round half to even). Zero is never negative. `MAX_BITS` is `1 << 20`.
+
+**Where it plugs in.** The Number paths of the hot loop are unchanged; every other operand pair takes an out-of-line slow
+path (`slow_add`, `slow_numeric`, `slow_relational`, `slow_loose_eq`, `numeric_neg`/`not`/`step`) that converts with
+`ToNumeric`, then computes on two BigInts or throws the `TypeError` for a mix. A literal is `Op::RegExp(site, BIGINT_SITE)`
+with the text in `code.strs`, parsed when it runs, so no opcode and no `Code` field were added.
+
+**Fuel and memory.** Each operation is charged for the limb operations it does (`1 + ops / 4`, with the usual
+`n * m` and `n * (n - m)` counts for multiplication and division, and a per-limb cost for text conversion), and the
+result is charged by size before it is built. Anything longer than `MAX_BITS` is a `RangeError`, so a script cannot ask
+for `2n ** 100000000n`; below that, `3n ** 600000n` runs out of fuel, not memory.
+
+**Differences from QuickJS** (the differential run compares ok/err classes; the corpus keeps clear of these):
+- QuickJS refuses results at the very edge of its limit (`a * 1n`, `a / a` and `-1n` near `2 ** 20` bits, and
+  `1n << 1048576n`) because it needs an extra limb there. This engine allows any result of up to `MAX_BITS` bits.
+- QuickJS compares a BigInt with a *negative* Number wrongly: `-5n < -3.5` is `false` and `-5n < -4294967296` is `true`.
+  The engine's answers are exact, and `tests/bigint.rs` pins them. `tools/fuzz-bigint.mjs` skips that comparison for a
+  negative operand.
+- A BigInt literal too large for the limit is a `SyntaxError` here (a compile error can only be that or `Unsupported`) and a
+  `RangeError` in QuickJS.
+- `BigInt.prototype.toLocaleString` exists (the specification has it; QuickJS 0.18 does not).
+
+**A bug in the operators on `main`, fixed on the way.** The slow path of a binary operator popped the right operand and
+then converted the left one, and `valueOf` on the left could start a collection that freed the right one
+(`stale object handle` panic). The operands now stay on the stack (a root) while user code runs, for `+ - * / % **`, the
+shifts and bitwise operators, the relational and equality operators, `in` and `instanceof`.
+
+**Numbers.**
+- `corpus/bigint.js` (95 hand-written cases) and `corpus/bigint-random.js` (250 random cases of 30 expressions each; seeds 2
+  and 3 give 500 more) agree with QuickJS, 0 mismatch. The whole differential is 3,350 cases, 0 mismatch.
+- test262: 30,953 passing (77.99% of eligible), 299 more than before and 0 lost; `built-ins/BigInt` is 76 of 77. The
+  parse-only ratchet is unchanged.
+- Native and wasm32 agree on 3,220 programs.
+- Instructions against QuickJS: geometric mean 1.82x, as before. Putting the BigInt slow paths in the hot loop first cost
+  1.1% to 3.4% on nine workloads; moving each out of line, and keeping strict (in)equality off the rooted path, brought it
+  back to no regression.
+- The realm grew, so every program costs about 77 more accounted bytes of peak memory and a few more fuel; the fuel golden
+  and both bench baselines were regenerated on purpose.
+
+**Not built yet:** `BigInt64Array`, `BigUint64Array` and `DataView.getBigInt64`/`setBigInt64`.
+
+**Next:** `BigInt64Array` and `BigUint64Array`, then `Proxy`.

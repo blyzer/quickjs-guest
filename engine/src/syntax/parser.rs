@@ -2662,8 +2662,10 @@ impl Parser {
                 Ok(PropKey::Num(value))
             }
             Tok::BigInt(d) => {
+                // The property is named by the number's decimal text: `{0x10n: 1}` is `"16"`.
+                let name = crate::bigint::Big::parse_literal(&d).map_or_else(|| d.clone(), |b| b.to_string_radix(10));
                 self.advance()?;
-                Ok(PropKey::Name(d.into()))
+                Ok(PropKey::Name(name.into()))
             }
             Tok::Punct("[") => {
                 self.advance()?;

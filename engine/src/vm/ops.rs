@@ -1,5 +1,6 @@
 //! Conversions and operators: the abstract operations of the language.
 
+use super::bigint::NumOp;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
@@ -57,6 +58,7 @@ impl Vm {
             Value::Bool(b) => b,
             Value::Number(n) => !(n == 0.0 || n.is_nan()),
             Value::String(s) => self.heap.str_len(s) > 0,
+            Value::BigInt(b) => !self.big_is_zero(b),
             Value::Symbol(_) | Value::Object(_) => true,
         }
     }
@@ -68,6 +70,7 @@ impl Vm {
             Value::Bool(_) => "boolean",
             Value::Number(_) => "number",
             Value::String(_) => "string",
+            Value::BigInt(_) => "bigint",
             Value::Symbol(_) => "symbol",
             Value::Object(_) => {
                 if self.is_callable(v) {
@@ -134,6 +137,7 @@ impl Vm {
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 string_to_number(&c.to_units())
             }
+            Value::BigInt(_) => return Err(self.type_error("Cannot convert a BigInt value to a number")),
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a number")),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::Number)?;
@@ -149,6 +153,7 @@ impl Vm {
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
             Value::Number(n) => self.heap.new_str_from(&number_to_string(n))?,
+            Value::BigInt(b) => self.big_to_str(b, 10)?,
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
@@ -172,6 +177,9 @@ impl Vm {
             Value::String(_) => Ok(self
                 .heap
                 .new_object_of(Some(self.realm.string_proto), Class::Primitive(v))?),
+            Value::BigInt(_) => Ok(self
+                .heap
+                .new_object_of(Some(self.realm.bigint_proto), Class::Primitive(v))?),
             Value::Symbol(_) => Ok(self
                 .heap
                 .new_object_of(Some(self.realm.symbol_proto), Class::Primitive(v))?),
@@ -220,6 +228,7 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
             (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
+            (Value::BigInt(x), Value::BigInt(y)) => x == y || self.heap.big(x) == self.heap.big(y),
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             _ => false,
@@ -247,47 +256,96 @@ impl Vm {
                 let y = self.to_number(b)?;
                 x == y
             }
+            (BigInt(_), Number(_) | String(_)) | (Number(_) | String(_), BigInt(_)) => return self.big_loose_eq(a, b),
             _ => self.strict_equals(a, b)?,
         })
     }
 
-    /// `a + b`.
+    /// `a + b`. The caller keeps `a` and `b` reachable.
     pub fn add(&mut self, a: Value, b: Value) -> R<Value> {
         if let (Value::Number(x), Value::Number(y)) = (a, b) {
             return Ok(Value::Number(x + y));
         }
+        // Two primitives: no user code can run, so nothing needs rooting.
+        if !matches!(a, Value::Object(_)) && !matches!(b, Value::Object(_)) {
+            return self.add_primitives(a, b);
+        }
         let pa = self.to_primitive(a, Hint::Default)?;
-        let pb = self.to_primitive(b, Hint::Default)?;
+        // `pa` can be a string made just now: keep it while `b` converts.
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(pa);
+        let pb = self.to_primitive(b, Hint::Default);
+        self.temp_roots.push(pb.unwrap_or(Value::Undefined));
+        let r = match pb {
+            Ok(pb) => self.add_primitives(pa, pb),
+            Err(e) => Err(e),
+        };
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn add_primitives(&mut self, pa: Value, pb: Value) -> R<Value> {
         if matches!(pa, Value::String(_)) || matches!(pb, Value::String(_)) {
+            // Both are primitives, so converting runs no user code and no collection.
             let sa = self.to_string(pa)?;
             let sb = self.to_string(pb)?;
             return Ok(Value::String(self.heap.concat(sa, sb)?));
         }
-        let x = self.to_number(pa)?;
-        let y = self.to_number(pb)?;
-        Ok(Value::Number(x + y))
+        match (pa, pb) {
+            (Value::BigInt(_), Value::BigInt(_)) => self.numeric_op(NumOp::Add, pa, pb),
+            (Value::BigInt(_), _) | (_, Value::BigInt(_)) => {
+                // The other side must convert to a Number first (a Symbol throws there).
+                let x = self.to_numeric(pa)?;
+                let y = self.to_numeric(pb)?;
+                match (x, y) {
+                    (Value::Number(p), Value::Number(q)) => Ok(Value::Number(p + q)),
+                    _ => Err(self.type_error("Cannot mix BigInt and other types, use explicit conversions")),
+                }
+            }
+            _ => {
+                let x = self.to_number(pa)?;
+                let y = self.to_number(pb)?;
+                Ok(Value::Number(x + y))
+            }
+        }
     }
 
-    /// The abstract relational comparison `a < b`; `None` is "undefined" (NaN).
+    /// The abstract relational comparison `a < b`; `None` is "undefined" (NaN). The caller keeps
+    /// `a` and `b` reachable.
     pub fn less_than(&mut self, a: Value, b: Value, left_first: bool) -> R<Option<bool>> {
+        let keep = self.temp_roots.len();
+        let r = self.less_than_inner(a, b, left_first);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn less_than_inner(&mut self, a: Value, b: Value, left_first: bool) -> R<Option<bool>> {
         let (pa, pb) = if left_first {
             let pa = self.to_primitive(a, Hint::Number)?;
+            self.temp_roots.push(pa);
             let pb = self.to_primitive(b, Hint::Number)?;
+            self.temp_roots.push(pb);
             (pa, pb)
         } else {
             let pb = self.to_primitive(b, Hint::Number)?;
+            self.temp_roots.push(pb);
             let pa = self.to_primitive(a, Hint::Number)?;
+            self.temp_roots.push(pa);
             (pa, pb)
         };
         if let (Value::String(x), Value::String(y)) = (pa, pb) {
             return Ok(Some(self.heap.str_cmp(x, y)? == Ordering::Less));
         }
-        let x = self.to_number(pa)?;
-        let y = self.to_number(pb)?;
-        if x.is_nan() || y.is_nan() {
-            return Ok(None);
+        if matches!(
+            (pa, pb),
+            (Value::BigInt(_), Value::String(_)) | (Value::String(_), Value::BigInt(_))
+        ) {
+            return Ok(self.big_string_cmp(pa, pb)?.map(|o| o == Ordering::Less));
         }
-        Ok(Some(x < y))
+        let x = self.to_numeric(pa)?;
+        self.temp_roots.push(x);
+        let y = self.to_numeric(pb)?;
+        Ok(self.numeric_cmp(x, y)?.map(|o| o == Ordering::Less))
     }
 
     pub fn instance_of(&mut self, v: Value, ctor: Value) -> R<bool> {

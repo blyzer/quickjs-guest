@@ -113,7 +113,12 @@ fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     let n = if args.len == 0 {
         0.0
     } else {
-        vm.to_number(vm.arg(args, 0))?
+        // A BigInt converts here (`Number(10n)` is 10); everywhere else it is a TypeError.
+        match vm.to_numeric(vm.arg(args, 0))? {
+            Value::BigInt(h) => vm.heap.big(h).to_f64(),
+            Value::Number(n) => n,
+            _ => unreachable!("ToNumeric gives a Number or a BigInt"),
+        }
     };
     if construct {
         if let Value::Object(o) = this {

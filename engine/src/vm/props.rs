@@ -266,6 +266,7 @@ impl Vm {
             Value::Number(_) => self.realm.number_proto,
             Value::Bool(_) => self.realm.boolean_proto,
             Value::Symbol(_) => self.realm.symbol_proto,
+            Value::BigInt(_) => self.realm.bigint_proto,
             Value::Undefined | Value::Null | Value::Empty => {
                 let what = if matches!(base, Value::Null) {
                     "null"

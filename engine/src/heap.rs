@@ -8,12 +8,13 @@
 
 use crate::arena::{Arena, Handle};
 use crate::atom::{Atom, AtomTable};
+use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
-    AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
+    big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
     COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
@@ -32,6 +33,7 @@ pub struct RootId(u32);
 pub struct GcStats {
     pub collections: u32,
     pub freed_strings: u64,
+    pub freed_bigints: u64,
     pub freed_objects: u64,
     pub freed_shapes: u64,
     pub freed_atoms: u64,
@@ -48,6 +50,7 @@ pub enum SetResult {
 enum Edge {
     Atom(Atom),
     Str(Handle<Str>),
+    Big(Handle<Big>),
     Obj(Handle<Obj>),
     Shape(Handle<Shape>),
 }
@@ -58,6 +61,7 @@ pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
 pub struct Heap {
     pub budget: Budget,
     strs: Arena<Str>,
+    bigs: Arena<Big>,
     objs: Arena<Obj>,
     shapes: Arena<Shape>,
     pub atoms: AtomTable,
@@ -82,6 +86,7 @@ impl Heap {
         Heap {
             budget,
             strs: Arena::new(),
+            bigs: Arena::new(),
             objs: Arena::new(),
             shapes,
             atoms: AtomTable::new(),
@@ -155,6 +160,16 @@ impl Heap {
 
     pub fn new_str_from(&mut self, s: &str) -> Result<Handle<Str>, Trap> {
         self.new_str(Chars::from_text(s))
+    }
+
+    /// A new `BigInt` cell. The caller has checked the size against `bigint::MAX_BITS`.
+    pub fn new_big(&mut self, b: Big) -> Result<Handle<Big>, Trap> {
+        self.alloc_charge(big_size(&b))?;
+        Ok(self.bigs.alloc(b))
+    }
+
+    pub fn big(&self, h: Handle<Big>) -> &Big {
+        self.bigs.get(h).expect("live bigint handle")
     }
 
     pub fn str_len(&self, h: Handle<Str>) -> u32 {
@@ -915,6 +930,7 @@ impl Heap {
         fn push(work: &mut Vec<Edge>, v: &Value) {
             match v {
                 Value::String(s) => work.push(Edge::Str(*s)),
+                Value::BigInt(b) => work.push(Edge::Big(*b)),
                 Value::Symbol(a) => work.push(Edge::Atom(*a)),
                 Value::Object(o) => work.push(Edge::Obj(*o)),
                 _ => {}
@@ -936,6 +952,9 @@ impl Heap {
             while let Some(e) = work.pop() {
                 match e {
                     Edge::Atom(a) => self.atoms.mark(a),
+                    Edge::Big(h) => {
+                        self.bigs.mark(h);
+                    }
                     Edge::Str(h) => {
                         if self.strs.mark(h) {
                             if let Some(Str {
@@ -1070,13 +1089,15 @@ impl Heap {
             }
         }
         let (fs, bs) = self.strs.sweep(|s| s.size());
+        let (fb, bb) = self.bigs.sweep(big_size);
         let (fo, bo) = self.objs.sweep(|o| o.size());
         let (fh, bh) = self.shapes.sweep(|s| s.size());
         let (fa, ba) = self.atoms.sweep();
-        let freed = bs + bo + bh + ba + pruned * SHAPE_TRANSITION;
+        let freed = bs + bb + bo + bh + ba + pruned * SHAPE_TRANSITION;
         self.budget.release(freed);
         self.stats.collections += 1;
         self.stats.freed_strings += fs as u64;
+        self.stats.freed_bigints += fb as u64;
         self.stats.freed_objects += fo as u64;
         self.stats.freed_shapes += fh as u64;
         self.stats.freed_atoms += fa as u64;
@@ -1121,6 +1142,10 @@ impl Heap {
                         }
                         Value::String(st) if !self.strs.is_marked(st) => {
                             work.push(Edge::Str(st));
+                            added = true;
+                        }
+                        Value::BigInt(b) if !self.bigs.is_marked(b) => {
+                            work.push(Edge::Big(b));
                             added = true;
                         }
                         Value::Symbol(a) => symbols.push(a),
@@ -1197,9 +1222,10 @@ impl Heap {
     /// at all times; tests check that.
     pub fn recount(&self) -> u64 {
         let s: u64 = self.strs.iter().map(|(_, s)| s.size()).sum();
+        let g: u64 = self.bigs.iter().map(|(_, b)| big_size(b)).sum();
         let o: u64 = self.objs.iter().map(|(_, o)| o.size()).sum();
         let h: u64 = self.shapes.iter().map(|(_, s)| s.size()).sum();
-        s + o + h + self.atoms.total_bytes()
+        s + g + o + h + self.atoms.total_bytes()
     }
 
     /// A hash of observable heap state. Two runs of the same program give the
@@ -1208,6 +1234,7 @@ impl Heap {
         let mut h = Fnv::default();
         let mut put = |n: u64| h.write(&n.to_le_bytes());
         put(self.strs.len() as u64);
+        put(self.bigs.len() as u64);
         put(self.objs.len() as u64);
         put(self.shapes.len() as u64);
         put(self.atoms.len() as u64);
@@ -1226,6 +1253,7 @@ impl Heap {
                     Value::Bool(b) => put(2 + *b as u64),
                     Value::Number(n) => put(n.to_bits()),
                     Value::String(s) => put(1 << 40 | s.index() as u64),
+                    Value::BigInt(b) => put(5 << 40 | b.index() as u64),
                     Value::Symbol(a) => put(4 << 40 | a.id() as u64),
                     Value::Object(p) => put(2 << 40 | p.index() as u64),
                     Value::Empty => put(3 << 40),

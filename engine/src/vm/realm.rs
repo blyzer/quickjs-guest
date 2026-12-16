@@ -96,6 +96,7 @@ impl Vm {
         let set_iter_proto = proto(&mut heap, iterator_proto)?;
         let symbol_proto = proto(&mut heap, object_proto)?;
         let number_proto = proto(&mut heap, object_proto)?;
+        let bigint_proto = proto(&mut heap, object_proto)?;
         let boolean_proto = proto(&mut heap, object_proto)?;
         let error_proto = proto(&mut heap, object_proto)?;
         let type_error_proto = proto(&mut heap, error_proto)?;
@@ -157,6 +158,7 @@ impl Vm {
                 set_iter_proto,
                 string_proto,
                 number_proto,
+                bigint_proto,
                 boolean_proto,
                 error_proto,
                 type_error_proto,
@@ -282,6 +284,7 @@ impl Vm {
         self.install_iterators()?;
         self.install_generators()?;
         self.install_number()?;
+        self.install_bigint()?;
         self.install_math()?;
         self.install_json()?;
         self.install_collections()?;
