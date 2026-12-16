@@ -242,6 +242,8 @@ impl Walker<'_> {
                 s.insert(h.into());
             }
             s.extend(c.field_keys.iter().cloned());
+            s.extend(c.privates.iter().cloned());
+            s.extend(c.priv_fns.iter().cloned());
             self.scopes.push(s);
         }
         if let Some(h) = &c.heritage {
@@ -480,7 +482,7 @@ impl Walker<'_> {
             // An arrow function reads the `this` of the function around it, so `this` is a
             // reference to a hidden variable that every non-arrow function declares.
             Expr::This => self.reference(&Name::from("%this")),
-            Expr::Ident(n) => self.reference(n),
+            Expr::Ident(n) | Expr::PrivKey(n) => self.reference(n),
             Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
             Expr::Yield(a, _) => a.iter().for_each(|e| self.expr(e)),
             Expr::Await(a) => self.expr(a),
@@ -544,6 +546,17 @@ impl Walker<'_> {
             Expr::DefineField(k, v) => {
                 self.expr(k);
                 if let Some(v) = v {
+                    self.expr(v);
+                }
+            }
+            Expr::PrivIn(a, b) => {
+                self.expr(a);
+                self.expr(b);
+            }
+            Expr::PrivDefine(_, n, a, b) => {
+                // It reads `this` and the private name `n`.
+                self.reference(n);
+                for v in [a, b].into_iter().flatten() {
                     self.expr(v);
                 }
             }

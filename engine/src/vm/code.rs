@@ -145,6 +145,17 @@ pub enum Op {
     ClassMemberElem(u8),
     /// `obj key value -> obj`: define a class field (an own, enumerable, writable data property).
     DefField,
+    /// `str -> private`: a fresh private name with that description.
+    NewPrivate,
+    /// `obj private -> value`: read a private field, method or accessor.
+    PrivGet,
+    /// `obj private value -> value`: write a private field (or call a private setter).
+    PrivSet,
+    /// `private obj -> bool`: `#x in obj`.
+    PrivIn,
+    /// Define a private member on `obj` (which stays): `obj private value ->` for a field (0) or
+    /// a method (1), `obj private getter setter ->` for an accessor (2).
+    PrivDef(u8),
     /// `obj -> proto`: the prototype of `obj` (`null` for none), the base of a `super.x` lookup.
     ProtoOf,
     /// `proto this -> value`: `super.name`.

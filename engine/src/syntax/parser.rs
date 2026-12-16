@@ -6,7 +6,7 @@
 use super::ast::*;
 use super::lexer::{Lexer, Tok, Token};
 use super::{ErrKind, ParseError};
-use crate::chars::Chars;
+use crate::chars::{Chars, DetMap};
 use std::rc::Rc;
 
 type R<T> = Result<T, ParseError>;
@@ -85,6 +85,11 @@ struct FnCtx {
     super_call: bool,
     /// A class field's initializer, and arrows inside it: `arguments` is a SyntaxError there.
     in_field: bool,
+    /// A class static block (not the arrows inside it, whose bodies are parsed without `[Await]`):
+    /// `await` is reserved.
+    static_block: bool,
+    /// Inside a class static block, arrows included: `new.target` is `undefined`.
+    in_static_init: bool,
     /// The body of a generator: `yield` is an operator and not a name.
     in_generator: bool,
     /// A generator's parameter list: `yield` may not be used at all.
@@ -120,6 +125,30 @@ pub struct Parser {
     last_unary_end: usize,
     /// `{a = 1}` shorthands seen in object literals and not yet turned into a pattern.
     cover_inits: usize,
+    /// The private names each enclosing class body declares and the ones it uses.
+    priv_scopes: Vec<PrivScope>,
+}
+
+/// The private names of one class body: what it declares and what the code in it refers to
+/// (checked at the end of the body, since a name may be used before its declaration).
+#[derive(Default)]
+struct PrivScope {
+    /// Name to (`PRIV_*` bits, static).
+    declared: DetMap<Name, (u8, bool)>,
+    refs: Vec<(Name, usize)>,
+}
+
+const PRIV_PLAIN: u8 = 1;
+const PRIV_GET: u8 = 2;
+const PRIV_SET: u8 = 4;
+
+/// A private method or accessor to install on each instance (or on the class, if static).
+struct PrivMethod {
+    name: Name,
+    is_static: bool,
+    kind: PrivKind,
+    get: Option<Name>,
+    set: Option<Name>,
 }
 
 /// One parameter as parsed: its name (a hidden one for a pattern), position, default and pattern.
@@ -287,6 +316,7 @@ impl Parser {
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
             cover_inits: 0,
+            priv_scopes: Vec::new(),
         })
     }
 
@@ -308,14 +338,67 @@ impl Parser {
         }
     }
 
-    /// A `#` that starts a private name is a feature we do not have yet; any other
-    /// `#` (a stray hashbang, `# 1`) is simply a syntax error.
-    fn hash_error(&self) -> ParseError {
-        let next = self.src.get(self.cur.end).copied();
-        match next {
-            Some(c) if crate::syntax::lexer::id_start(c) || c == '\\' => self.unsupported("private name"),
-            _ => self.err("unexpected '#'"),
+    /// At a `#`: read the private name that follows it (the name keeps its `#`).
+    fn private_name(&mut self) -> R<Name> {
+        let hash_end = self.cur.end;
+        self.advance()?;
+        match &self.cur.tok {
+            Tok::Name { name, .. } if self.cur.start == hash_end => {
+                let n: Name = format!("#{name}").as_str().into();
+                self.advance()?;
+                Ok(n)
+            }
+            _ => Err(self.err("unexpected '#'")),
         }
+    }
+
+    /// Note a use of the private name `n`, to be checked against the enclosing classes.
+    fn private_ref(&mut self, n: &Name, pos: usize) -> R<()> {
+        match self.priv_scopes.last_mut() {
+            Some(s) => {
+                s.refs.push((n.clone(), pos));
+                Ok(())
+            }
+            None => Err(ParseError {
+                kind: ErrKind::Syntax,
+                msg: format!("private name {n} is not defined"),
+                pos,
+            }),
+        }
+    }
+
+    /// Declare a private name in the class being parsed. A getter and a setter of the same
+    /// kind of member may share one; anything else repeated is a syntax error. Returns whether
+    /// the name is new.
+    fn declare_private(&mut self, n: &Name, bits: u8, is_static: bool, pos: usize) -> R<bool> {
+        let scope = self.priv_scopes.last_mut().expect("a class body");
+        match scope.declared.get_mut(n) {
+            None => {
+                scope.declared.insert(n.clone(), (bits, is_static));
+                Ok(true)
+            }
+            Some((old, st)) => {
+                let pair = (*old | bits) & (PRIV_GET | PRIV_SET) == (PRIV_GET | PRIV_SET)
+                    && (*old & PRIV_PLAIN == 0)
+                    && (bits & PRIV_PLAIN == 0)
+                    && (*old & bits) == 0
+                    && *st == is_static;
+                if !pair {
+                    return Err(ParseError {
+                        kind: ErrKind::Syntax,
+                        msg: format!("private name {n} is already declared"),
+                        pos,
+                    });
+                }
+                *old |= bits;
+                Ok(false)
+            }
+        }
+    }
+
+    /// A `#` where nothing may start a private name.
+    fn hash_error(&self) -> ParseError {
+        self.err("unexpected '#'")
     }
 
     fn too_deep(&self) -> ParseError {
@@ -423,7 +506,7 @@ impl Parser {
     fn reserved(&self, name: &str) -> bool {
         is_reserved_word(name, self.strict)
             || (name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params))
-            || (name == "await" && (self.ctx.in_async || self.ctx.in_async_params))
+            || (name == "await" && (self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block))
     }
 
     /// An identifier used as a binding or reference.
@@ -1671,7 +1754,7 @@ impl Parser {
                 if name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params) {
                     return Err(self.err("'yield' is reserved here"));
                 }
-                if name == "await" && (self.ctx.in_async || self.ctx.in_async_params) {
+                if name == "await" && (self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block) {
                     return Err(self.err("'await' is reserved here"));
                 }
                 self.advance()?;
@@ -1729,6 +1812,7 @@ impl Parser {
                 super_prop: self.ctx.super_prop,
                 super_call: self.ctx.super_call,
                 in_field: self.ctx.in_field,
+                in_static_init: self.ctx.in_static_init,
                 in_async: is_async,
                 ..FnCtx::default()
             };
@@ -1748,9 +1832,11 @@ impl Parser {
         } else {
             let was_gen = std::mem::replace(&mut self.ctx.in_generator, false);
             let was_async = std::mem::replace(&mut self.ctx.in_async, is_async);
+            let was_block = std::mem::replace(&mut self.ctx.static_block, false);
             let e = self.assign(allow_in);
             self.ctx.in_generator = was_gen;
             self.ctx.in_async = was_async;
+            self.ctx.static_block = was_block;
             let e = e?;
             end = self.prev_end;
             body = vec![Stmt::Return(Some(e))];
@@ -1998,7 +2084,24 @@ impl Parser {
     }
 
     fn binary_inner(&mut self, min: u8, allow_in: bool) -> R<(Expr, Option<LogicalOp>)> {
-        let mut left = self.unary()?;
+        // `#x in o`: a private name may only start a relational `in`.
+        let mut private_left = false;
+        let mut left = if self.is_punct("#") {
+            let at = self.cur.start;
+            let n = self.private_name()?;
+            if !(allow_in && min < 8 && matches!(&self.cur.tok, Tok::Name { name, escaped: false } if name == "in")) {
+                return Err(ParseError {
+                    kind: ErrKind::Syntax,
+                    msg: format!("unexpected private name {n}"),
+                    pos: at,
+                });
+            }
+            self.private_ref(&n, at)?;
+            private_left = true;
+            Expr::PrivKey(n)
+        } else {
+            self.unary()?
+        };
         let mut left_unary = self.prev_end == self.last_unary_end;
         let mut left_logical: Option<LogicalOp> = None;
         while let Some((prec, op)) = self.binary_op(allow_in) {
@@ -2030,7 +2133,12 @@ impl Parser {
                 }
                 BinOrLogical::Bin(b) => {
                     left_logical = None;
-                    Expr::Binary(b, Box::new(left), Box::new(right))
+                    if private_left {
+                        private_left = false;
+                        Expr::PrivIn(Box::new(left), Box::new(right))
+                    } else {
+                        Expr::Binary(b, Box::new(left), Box::new(right))
+                    }
                 }
             };
             left_unary = false;
@@ -2064,6 +2172,9 @@ impl Parser {
             let operand = self.unary()?;
             if op == UnaryOp::Delete && self.strict && matches!(operand, Expr::Ident(_)) {
                 return Err(self.err("'delete' of an identifier in strict code"));
+            }
+            if op == UnaryOp::Delete && matches!(&operand, Expr::Index(_, k) if matches!(**k, Expr::PrivKey(_))) {
+                return Err(self.err("private fields can not be deleted"));
             }
             self.last_unary_end = self.prev_end;
             return Ok(Expr::Unary(op, Box::new(operand)));
@@ -2140,7 +2251,12 @@ impl Parser {
             if self.is_punct(".") {
                 self.advance()?;
                 if self.is_punct("#") {
-                    return Err(self.hash_error());
+                    let at = self.cur.start;
+                    let n = self.private_name()?;
+                    self.private_ref(&n, at)?;
+                    self.link()?;
+                    e = Expr::Index(Box::new(e), Box::new(Expr::PrivKey(n)));
+                    continue;
                 }
                 let n = self.property_name()?;
                 self.link()?;
@@ -2195,7 +2311,7 @@ impl Parser {
         }
         if self.eat_punct(".")? {
             if self.is_punct("#") {
-                return Err(self.hash_error());
+                return Err(self.err("unexpected private name after 'super'"));
             }
             let n = self.property_name()?;
             self.link()?;
@@ -2234,17 +2350,18 @@ impl Parser {
         };
         let derived = heritage.is_some();
         self.expect_punct("{")?;
+        self.priv_scopes.push(PrivScope::default());
         let mut ctor: Option<Rc<Function>> = None;
         let mut members: Vec<ClassMember> = Vec::new();
         let mut init_body: Vec<Stmt> = Vec::new();
         let mut static_body: Vec<Stmt> = Vec::new();
         let mut field_keys: Vec<Name> = Vec::new();
+        let mut privates: Vec<Name> = Vec::new();
+        let mut priv_fns: Vec<Name> = Vec::new();
+        let mut priv_methods: Vec<PrivMethod> = Vec::new();
         while !self.is_punct("}") {
             if self.eat_punct(";")? {
                 continue;
-            }
-            if self.is_punct("#") {
-                return Err(self.hash_error());
             }
             let member_start = self.cur.start;
             let mut is_static = false;
@@ -2255,22 +2372,58 @@ impl Parser {
                     Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}")
                 ) {
                     if matches!(next.tok, Tok::Punct("{")) {
-                        return Err(self.unsupported("static block"));
+                        let block_start = self.cur.start;
+                        self.advance()?;
+                        self.advance()?;
+                        // The body is a function of its own (its own `var` scope, `this` the class)
+                        // that runs in place, in order with the static fields: an arrow called at once.
+                        let saved = std::mem::replace(
+                            &mut self.ctx,
+                            FnCtx {
+                                new_target: true,
+                                super_prop: 2,
+                                in_field: true,
+                                static_block: true,
+                                in_static_init: true,
+                                ..FnCtx::default()
+                            },
+                        );
+                        let saved_paren = self.last_paren_end;
+                        let r = self.body(false);
+                        self.last_paren_end = saved_paren;
+                        self.ctx = saved;
+                        let (stmts, _) = r?;
+                        if !self.is_punct("}") {
+                            return Err(self.err("expected '}'"));
+                        }
+                        let block_end = self.cur.end;
+                        self.advance()?;
+                        let f = Rc::new(Function {
+                            name: None,
+                            params: Vec::new(),
+                            defaults: Vec::new(),
+                            rest: None,
+                            patterns: Vec::new(),
+                            rest_pattern: None,
+                            body: stmts,
+                            strict: true,
+                            arrow: true,
+                            generator: false,
+                            is_async: false,
+                            start: block_start as u32,
+                            end: block_end as u32,
+                        });
+                        static_body.push(Stmt::Expr(Expr::Call(Box::new(Expr::Function(f)), Vec::new())));
+                        continue;
                     }
                     self.advance()?;
                     is_static = true;
-                    if self.is_punct("#") {
-                        return Err(self.hash_error());
-                    }
                 }
             }
             let member_start = if is_static { self.cur.start } else { member_start };
             let mut generator = self.is_punct("*");
             if generator {
                 self.advance()?;
-                if self.is_punct("#") {
-                    return Err(self.hash_error());
-                }
             }
             let ends_name =
                 |t: &Tok| matches!(t, Tok::Punct("(") | Tok::Punct("=") | Tok::Punct(";") | Tok::Punct("}"));
@@ -2298,20 +2451,27 @@ impl Parser {
                     self.advance()?;
                     generator = true;
                 }
-                if self.is_punct("#") {
-                    return Err(self.hash_error());
-                }
             }
             if accessor.is_some() {
                 self.advance()?;
-                if self.is_punct("#") {
-                    return Err(self.hash_error());
-                }
             }
             if self.is_punct("*") {
                 return Err(self.err("unexpected '*' after an accessor keyword"));
             }
-            let key = self.prop_key()?;
+            let key_at = self.cur.start;
+            let key = if self.is_punct("#") {
+                let n = self.private_name()?;
+                if &*n == "#constructor" {
+                    return Err(ParseError {
+                        kind: ErrKind::Syntax,
+                        msg: "a class may not have a private member named '#constructor'".into(),
+                        pos: key_at,
+                    });
+                }
+                PropKey::Private(n)
+            } else {
+                self.prop_key()?
+            };
             let key_name = match &key {
                 PropKey::Name(n) => Some(n.to_string()),
                 PropKey::Str(c) => Some(c.to_rust_string()),
@@ -2357,12 +2517,64 @@ impl Parser {
                     Some(false) => MemberKind::Set(f),
                     None => MemberKind::Method(f),
                 };
-                members.push(ClassMember { is_static, key, kind });
+                let mut hidden_fn = None;
+                if let PropKey::Private(pn) = &key {
+                    let bits = match accessor {
+                        Some(true) => PRIV_GET,
+                        Some(false) => PRIV_SET,
+                        None => PRIV_PLAIN,
+                    };
+                    if self.declare_private(pn, bits, is_static, key_at)? {
+                        privates.push(pn.clone());
+                    }
+                    let h: Name = format!("%pf{}", priv_fns.len()).as_str().into();
+                    priv_fns.push(h.clone());
+                    // Where this function is installed: a plain method on its own, and a getter
+                    // and a setter of one name together.
+                    let slot = priv_methods
+                        .iter_mut()
+                        .find(|m| &m.name == pn && m.kind == PrivKind::Accessor);
+                    match (accessor, slot) {
+                        (Some(is_get), Some(m)) => {
+                            if is_get {
+                                m.get = Some(h.clone());
+                            } else {
+                                m.set = Some(h.clone());
+                            }
+                        }
+                        (Some(is_get), None) => priv_methods.push(PrivMethod {
+                            name: pn.clone(),
+                            is_static,
+                            kind: PrivKind::Accessor,
+                            get: is_get.then(|| h.clone()),
+                            set: (!is_get).then(|| h.clone()),
+                        }),
+                        (None, _) => priv_methods.push(PrivMethod {
+                            name: pn.clone(),
+                            is_static,
+                            kind: PrivKind::Method,
+                            get: Some(h.clone()),
+                            set: None,
+                        }),
+                    }
+                    hidden_fn = Some(h);
+                }
+                members.push(ClassMember {
+                    is_static,
+                    key,
+                    kind,
+                    hidden_fn,
+                });
                 continue;
             }
             // A field.
             if key_name.as_deref() == Some("constructor") {
                 return Err(self.err("a class field may not be named 'constructor'"));
+            }
+            if let PropKey::Private(pn) = &key {
+                if self.declare_private(pn, PRIV_PLAIN, is_static, key_at)? {
+                    privates.push(pn.clone());
+                }
             }
             let hidden = match &key {
                 PropKey::Computed(_) => {
@@ -2393,14 +2605,19 @@ impl Parser {
             if !self.eat_punct(";")? && !self.is_punct("}") && !self.cur.nl_before {
                 return Err(self.err("expected ';' after a class field"));
             }
-            let key_expr = match (&key, &hidden) {
-                (_, Some(h)) => Expr::Ident(h.clone()),
-                (PropKey::Name(n), _) => Expr::Str(Chars::from_text(n)),
-                (PropKey::Str(c), _) => Expr::Str(c.clone()),
-                (PropKey::Num(f), _) => Expr::Num(*f),
-                (PropKey::Computed(_), None) => unreachable!("a computed key has a hidden name"),
+            let def = if let PropKey::Private(pn) = &key {
+                Stmt::Expr(Expr::PrivDefine(PrivKind::Field, pn.clone(), value, None))
+            } else {
+                let key_expr = match (&key, &hidden) {
+                    (_, Some(h)) => Expr::Ident(h.clone()),
+                    (PropKey::Name(n), _) => Expr::Str(Chars::from_text(n)),
+                    (PropKey::Str(c), _) => Expr::Str(c.clone()),
+                    (PropKey::Num(f), _) => Expr::Num(*f),
+                    (PropKey::Computed(_), None) => unreachable!("a computed key has a hidden name"),
+                    (PropKey::Private(_), None) => unreachable!("a private key is handled above"),
+                };
+                Stmt::Expr(Expr::DefineField(Box::new(key_expr), value))
             };
-            let def = Stmt::Expr(Expr::DefineField(Box::new(key_expr), value));
             if is_static {
                 static_body.push(def);
             } else {
@@ -2410,10 +2627,42 @@ impl Parser {
                 is_static,
                 key,
                 kind: MemberKind::Field(hidden),
+                hidden_fn: None,
             });
         }
         let end = self.cur.end;
         self.advance()?;
+        // Every private name used inside must be declared here or by an enclosing class.
+        let scope = self.priv_scopes.pop().expect("this class's scope");
+        for (n, pos) in scope.refs {
+            if scope.declared.contains_key(&n) {
+                continue;
+            }
+            match self.priv_scopes.last_mut() {
+                Some(outer) => outer.refs.push((n, pos)),
+                None => {
+                    return Err(ParseError {
+                        kind: ErrKind::Syntax,
+                        msg: format!("private name {n} is not defined"),
+                        pos,
+                    })
+                }
+            }
+        }
+        // Private methods and accessors are installed before the fields run.
+        let (mut init_pre, mut static_pre): (Vec<Stmt>, Vec<Stmt>) = (Vec::new(), Vec::new());
+        for m in priv_methods {
+            let hole = |h: Option<Name>| h.map(|h| Box::new(Expr::Ident(h)));
+            let def = Stmt::Expr(Expr::PrivDefine(m.kind, m.name, hole(m.get), hole(m.set)));
+            if m.is_static {
+                static_pre.push(def);
+            } else {
+                init_pre.push(def);
+            }
+        }
+        init_pre.append(&mut init_body);
+        static_pre.append(&mut static_body);
+        let (init_body, static_body) = (init_pre, static_pre);
         let (start32, end32) = (start as u32, end as u32);
         let blank = |body: Vec<Stmt>, rest: Option<Name>| {
             Rc::new(Function {
@@ -2456,6 +2705,8 @@ impl Parser {
             init,
             static_init,
             field_keys,
+            privates,
+            priv_fns,
         }))
     }
 
@@ -2477,6 +2728,9 @@ impl Parser {
                 return Err(self.err("expected 'target' after 'new.'"));
             }
             self.advance()?;
+            if self.ctx.in_static_init {
+                return Ok(Expr::Unary(UnaryOp::Void, Box::new(Expr::Num(0.0))));
+            }
             return Ok(Expr::NewTarget);
         }
         let base = self.height;
@@ -2488,6 +2742,14 @@ impl Parser {
         loop {
             if self.is_punct(".") {
                 self.advance()?;
+                if self.is_punct("#") {
+                    let at = self.cur.start;
+                    let n = self.private_name()?;
+                    self.private_ref(&n, at)?;
+                    self.link()?;
+                    callee = Expr::Index(Box::new(callee), Box::new(Expr::PrivKey(n)));
+                    continue;
+                }
                 let n = self.property_name()?;
                 self.link()?;
                 callee = Expr::Member(Box::new(callee), n);

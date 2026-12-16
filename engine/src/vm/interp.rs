@@ -1060,6 +1060,11 @@ impl Vm {
                     | Op::ClassMember(..)
                     | Op::ClassMemberElem(_)
                     | Op::DefField
+                    | Op::NewPrivate
+                    | Op::PrivGet
+                    | Op::PrivSet
+                    | Op::PrivIn
+                    | Op::PrivDef(_)
                     | Op::ProtoOf
                     | Op::SuperGetProp(_)
                     | Op::SuperGetElem
@@ -1774,6 +1779,83 @@ impl Vm {
                     return Err(self.type_error(&format!("Cannot define property {k}, object is not extensible")));
                 }
             }
+            Op::NewPrivate => {
+                let Some(Value::String(s)) = self.stack.pop() else {
+                    unreachable!("a string")
+                };
+                let text = self.heap.flat(s)?;
+                let a = self.heap.new_private(&text)?;
+                self.stack.push(Value::Symbol(a));
+            }
+            Op::PrivGet => {
+                let Some(Value::Symbol(a)) = self.stack.pop() else {
+                    unreachable!("a private name")
+                };
+                let base = self.stack.pop().expect("a value");
+                let v = self.private_get(base, a)?;
+                self.stack.push(v);
+            }
+            Op::PrivSet => {
+                let v = self.stack.pop().expect("a value");
+                let Some(Value::Symbol(a)) = self.stack.pop() else {
+                    unreachable!("a private name")
+                };
+                let base = self.stack.pop().expect("a value");
+                self.private_set(base, a, v)?;
+                self.stack.push(v);
+            }
+            Op::PrivIn => {
+                let base = self.stack.pop().expect("a value");
+                let Some(Value::Symbol(a)) = self.stack.pop() else {
+                    unreachable!("a private name")
+                };
+                let Value::Object(h) = base else {
+                    let name = self.heap.symbol_description_text(a);
+                    return Err(self.type_error(&format!(
+                        "Cannot use 'in' operator to search for '{name}' in a non-object"
+                    )));
+                };
+                let has = self.heap.find_own(h, a).is_some();
+                self.stack.push(Value::Bool(has));
+            }
+            Op::PrivDef(kind) => {
+                let (get, set) = if kind == 2 {
+                    let set = self.stack.pop().expect("a value");
+                    (self.stack.pop().expect("a value"), set)
+                } else {
+                    (self.stack.pop().expect("a value"), Value::Undefined)
+                };
+                let Some(Value::Symbol(a)) = self.stack.pop() else {
+                    unreachable!("a private name")
+                };
+                let Some(Value::Object(o)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                if self.heap.find_own(o, a).is_some() {
+                    let name = self.heap.symbol_description_text(a);
+                    return Err(self.type_error(&format!("Cannot initialize {name} twice on the same object")));
+                }
+                // PrivateFieldAdd refuses a non-extensible object, though a private member is
+                // not a property and nothing a script can list. A field is writable; a method
+                // or accessor is not.
+                if !self.heap.is_extensible(o) {
+                    let name = self.heap.symbol_description_text(a);
+                    return Err(self.type_error(&format!(
+                        "Cannot define private member {name}, object is not extensible"
+                    )));
+                }
+                match kind {
+                    0 => self.heap.define(o, a, get, PropFlags(PropFlags::WRITABLE))?,
+                    1 => self.heap.define(o, a, get, PropFlags(0))?,
+                    _ => {
+                        let pick = |v: Value| match v {
+                            Value::Object(f) => Some(f),
+                            _ => None,
+                        };
+                        self.heap.define_accessor(o, a, pick(get), pick(set), PropFlags(0))?;
+                    }
+                }
+            }
             Op::ProtoOf => {
                 let Some(Value::Object(o)) = self.stack.pop() else {
                     unreachable!("an object")
@@ -2072,6 +2154,60 @@ impl Vm {
         }
         self.frames.last_mut().expect("a frame").this = r;
         self.stack.push(r);
+        Ok(())
+    }
+
+    /// `base.#x`: the own private member `a` of `base`, or a TypeError if `base` lacks it.
+    #[inline(never)]
+    fn private_get(&mut self, base: Value, a: Atom) -> R<Value> {
+        let missing = |vm: &mut Self| {
+            let name = vm.heap.symbol_description_text(a);
+            vm.type_error(&format!(
+                "Cannot read private member {name} from an object whose class did not declare it"
+            ))
+        };
+        let Value::Object(h) = base else {
+            return Err(missing(self));
+        };
+        let Some((v, flags)) = self.heap.get_own(h, a) else {
+            return Err(missing(self));
+        };
+        if !flags.accessor() {
+            return Ok(v);
+        }
+        match self.heap.accessor_of(h, a) {
+            Some((Some(getter), _)) => self.call_value(Value::Object(getter), base, &[]),
+            _ => {
+                let name = self.heap.symbol_description_text(a);
+                Err(self.type_error(&format!("'{name}' was defined without a getter")))
+            }
+        }
+    }
+
+    /// `base.#x = v`.
+    #[inline(never)]
+    fn private_set(&mut self, base: Value, a: Atom, v: Value) -> R<()> {
+        let name = self.heap.symbol_description_text(a);
+        let Value::Object(h) = base else {
+            return Err(self.type_error(&format!(
+                "Cannot write private member {name} to an object whose class did not declare it"
+            )));
+        };
+        let Some((idx, flags)) = self.heap.find_own(h, a) else {
+            return Err(self.type_error(&format!(
+                "Cannot write private member {name} to an object whose class did not declare it"
+            )));
+        };
+        if flags.accessor() {
+            return match self.heap.accessor_of(h, a) {
+                Some((_, Some(setter))) => self.call_value(Value::Object(setter), base, &[v]).map(|_| ()),
+                _ => Err(self.type_error(&format!("'{name}' was defined without a setter"))),
+            };
+        }
+        if !flags.writable() {
+            return Err(self.type_error(&format!("Private method '{name}' is not writable")));
+        }
+        self.heap.set_slot(h, idx, v);
         Ok(())
     }
 

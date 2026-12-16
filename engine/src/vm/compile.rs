@@ -192,6 +192,7 @@ enum Prepared {
     No,
     Member(Atom),
     Index,
+    PrivIndex,
 }
 
 /// A property key of an object pattern.
@@ -245,6 +246,7 @@ impl Compiler<'_> {
                 self.atom(&s)?
             }
             PropKey::Computed(_) => unreachable!("a computed key has no atom"),
+            PropKey::Private(_) => unreachable!("a private key has no atom"),
         })
     }
 
@@ -549,11 +551,22 @@ impl Compiler<'_> {
         for k in &c.field_keys {
             decls.push((k.clone(), BKind::Var));
         }
+        for k in c.privates.iter().chain(c.priv_fns.iter()) {
+            decls.push((k.clone(), BKind::Var));
+        }
         let mut captured = self.free.nested_free_class(c);
         if has_init {
             captured.insert(init_n.clone());
         }
         self.open_scope(&decls, &captured)?;
+        // A fresh private name for each `#x` the class declares.
+        for pn in &c.privates {
+            let text = Chars::from_text(pn);
+            let i = self.str_const(&text);
+            self.emit(Op::Str(i));
+            self.emit(Op::NewPrivate);
+            self.init_name(pn, VarKind::Var)?;
+        }
         if let Some(h) = &c.heritage {
             self.expr(h)?;
         }
@@ -583,6 +596,19 @@ impl Compiler<'_> {
                         self.emit(Op::ToKey);
                         self.init_name(h, VarKind::Var)?;
                     }
+                }
+                (MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f), PropKey::Private(pn)) => {
+                    // The function is made once and installed on each instance (or on the class).
+                    let text = pn.to_string();
+                    let name = match &m.kind {
+                        MemberKind::Get(_) => self.atom(&format!("get {text}"))?,
+                        MemberKind::Set(_) => self.atom(&format!("set {text}"))?,
+                        _ => self.atom(&text)?,
+                    };
+                    let idx = self.class_fn(f, m.is_static, Some(name))?;
+                    self.emit(Op::Closure(idx));
+                    let h = m.hidden_fn.as_ref().expect("a private function has a hidden variable");
+                    self.init_name(h, VarKind::Var)?;
                 }
                 (MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f), key) => {
                     let kind: u8 = match &m.kind {
@@ -724,6 +750,7 @@ impl Compiler<'_> {
                             self.emit(Op::InitLocal(t));
                             KeyRef::Slot(t)
                         }
+                        PropKey::Private(_) => unreachable!("an object pattern has no private key"),
                     };
                     let prep = self.prep_target(&pp.target)?;
                     self.emit(Op::GetLocal(src));
@@ -774,7 +801,11 @@ impl Compiler<'_> {
                 Expr::Index(o, k) => {
                     self.expr(o)?;
                     self.expr(k)?;
-                    Ok(Prepared::Index)
+                    Ok(if matches!(**k, Expr::PrivKey(_)) {
+                        Prepared::PrivIndex
+                    } else {
+                        Prepared::Index
+                    })
                 }
                 _ => syntax("Invalid destructuring assignment target".into()),
             },
@@ -792,6 +823,11 @@ impl Compiler<'_> {
             }
             Prepared::Index => {
                 self.emit(Op::SetElem);
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::PrivIndex => {
+                self.emit(Op::PrivSet);
                 self.emit(Op::Pop);
                 Ok(())
             }
@@ -1917,7 +1953,7 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.expr(k)?;
                 self.emit(Op::Rot3);
-                self.emit(Op::SetElem);
+                self.emit(elem_set(k));
                 self.emit(Op::Pop);
             }
             Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
@@ -2210,7 +2246,44 @@ impl Compiler<'_> {
                 // The object stays as the expression's value; the statement around it pops it.
                 self.emit(Op::DefField);
             }
-            Expr::Ident(n) => self.load_name(n)?,
+            Expr::Ident(n) | Expr::PrivKey(n) => self.load_name(n)?,
+            Expr::PrivIn(k, o) => {
+                self.expr(k)?;
+                self.expr(o)?;
+                self.emit(Op::PrivIn);
+            }
+            Expr::PrivDefine(kind, name, a, b) => {
+                self.emit_this()?;
+                self.load_name(name)?;
+                match kind {
+                    PrivKind::Field => match a {
+                        None => self.emit(Op::Undef),
+                        Some(v) => {
+                            let at = self.atom(name)?;
+                            // The hint names an anonymous function or class `#x`.
+                            self.expr_hint(v, Some(at))?;
+                        }
+                    },
+                    PrivKind::Method => match a {
+                        Some(v) => self.expr(v)?,
+                        None => self.emit(Op::Undef),
+                    },
+                    PrivKind::Accessor => {
+                        for v in [a, b] {
+                            match v {
+                                Some(v) => self.expr(v)?,
+                                None => self.emit(Op::Undef),
+                            }
+                        }
+                    }
+                }
+                self.emit(Op::PrivDef(match kind {
+                    PrivKind::Field => 0,
+                    PrivKind::Method => 1,
+                    PrivKind::Accessor => 2,
+                }));
+                // `this` stays as the expression's value, as for a public field.
+            }
             Expr::Array(items) => {
                 self.emit(Op::NewArray);
                 for it in items {
@@ -2374,7 +2447,7 @@ impl Compiler<'_> {
                         self.expr(o)?;
                         self.emit(Op::Dup);
                         self.expr(k)?;
-                        self.emit(Op::GetElem);
+                        self.emit(elem_get(k));
                         self.emit(Op::Swap);
                     }
                     // `super.m()` calls with the current `this`.
@@ -2417,7 +2490,7 @@ impl Compiler<'_> {
             Expr::Index(o, k) => {
                 self.expr(o)?;
                 self.expr(k)?;
-                self.emit(Op::GetElem);
+                self.emit(elem_get(k));
             }
             Expr::Yield(arg, false) => {
                 match arg {
@@ -2662,15 +2735,15 @@ impl Compiler<'_> {
                 self.expr(o)?;
                 self.expr(k)?;
                 self.emit(Op::Dup2);
-                self.emit(Op::GetElem);
+                self.emit(elem_get(k));
                 if prefix {
                     self.emit(step);
-                    self.emit(Op::SetElem);
+                    self.emit(elem_set(k));
                 } else {
                     self.emit(Op::ToNumeric);
                     self.emit(Op::Insert2);
                     self.emit(step);
-                    self.emit(Op::SetElem);
+                    self.emit(elem_set(k));
                     self.emit(Op::Pop);
                 }
             }
@@ -2740,22 +2813,22 @@ impl Compiler<'_> {
                 match op {
                     AssignOp::Assign => {
                         self.expr(value)?;
-                        self.emit(Op::SetElem);
+                        self.emit(elem_set(k));
                     }
                     AssignOp::Op(b) => {
                         self.emit(Op::Dup2);
-                        self.emit(Op::GetElem);
+                        self.emit(elem_get(k));
                         self.expr(value)?;
                         self.emit(binary_op(b));
-                        self.emit(Op::SetElem);
+                        self.emit(elem_set(k));
                     }
                     AssignOp::Logical(l) => {
                         self.emit(Op::Dup2);
-                        self.emit(Op::GetElem);
+                        self.emit(elem_get(k));
                         let (short, end) = (self.label(), self.label());
                         self.emit(logical_jump(l, short));
                         self.expr(value)?;
-                        self.emit(Op::SetElem);
+                        self.emit(elem_set(k));
                         self.emit(Op::Jump(end));
                         self.bind(short);
                         self.emit(Op::Swap);
@@ -2770,6 +2843,23 @@ impl Compiler<'_> {
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
+    }
+}
+
+/// The op that reads `o[k]`: a private name reads the private member instead.
+fn elem_get(k: &Expr) -> Op {
+    if matches!(k, Expr::PrivKey(_)) {
+        Op::PrivGet
+    } else {
+        Op::GetElem
+    }
+}
+
+fn elem_set(k: &Expr) -> Op {
+    if matches!(k, Expr::PrivKey(_)) {
+        Op::PrivSet
+    } else {
+        Op::SetElem
     }
 }
 

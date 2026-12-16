@@ -683,8 +683,7 @@ outside `ID_Start`/`ID_Continue` that Unicode adds through `Other_ID_Start`/`Oth
 U+2118) are accepted. A stack-balance bug in field definitions (an extra `Pop`) showed up as a panic with
 more than a few fields; `corpus/classes.js` now has a case with ten.
 
-**Not built (`Unsupported`, never guessed):** private names and methods (`#x`, `#m()`, `x in #y`), `static { }`
-blocks, async methods (generator methods came with stage 6a), `accessor` fields, `super` in an object-literal method, `super()` and
+**Not built (`Unsupported`, never guessed):** `accessor` fields, `super` in an object-literal method, `super()` and
 `new.target` inside an arrow function, `super.x = v` and `delete super.x`.
 
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
@@ -1457,3 +1456,47 @@ shifts and bitwise operators, the relational and equality operators, `in` and `i
 **Not built yet:** `BigInt64Array`, `BigUint64Array` and `DataView.getBigInt64`/`setBigInt64`.
 
 **Next:** `BigInt64Array` and `BigUint64Array`, then `Proxy`.
+
+## Private names and `static {}` blocks
+
+**Private names.** `#x` fields, methods, getters and setters, instance and static, `o.#x` in every place a member
+expression can be an assignment target (assignment, compound and logical assignment, `++`/`--`, destructuring and `for`
+heads), calls `o.#m()` that keep `this`, and `#x in o`.
+- **Representation.** A private name is a symbol atom with a `private` flag. The atom table skips it when an object lists its
+  keys, so it never reaches `Object.keys`, `getOwnPropertyNames`, `getOwnPropertySymbols`, `Reflect.ownKeys`, `for-in`, spread,
+  `Object.assign`, `JSON.stringify` or `freeze`; a script has no way to name one. A private member is stored as an own slot
+  under that atom: a field is writable, a method is not, an accessor is an accessor pair. Reads and writes look at the object
+  itself only (never the prototype chain) and throw a `TypeError` when the member is missing.
+- **Names are per class evaluation.** Each `#x` a class declares is a hidden variable of the class scope (named `#x`, which
+  no identifier can be) that holds a fresh private name made when the class is evaluated. Closures capture it like any other
+  variable, so a nested class sees the outer names and can shadow them, and two evaluations of one class do not share names.
+- **Syntax.** `o.#x` is `Index(o, PrivKey(#x))`, so every member-expression form reused the computed-access code with a
+  different op; only `PrivGet`, `PrivSet`, `PrivIn`, `PrivDef` and `NewPrivate` are new, all out of line. Early errors: an
+  undeclared name (checked when the class body ends, so a use before the declaration is fine, and a use inside a nested class
+  falls through to the enclosing one), a duplicate (except one getter and one setter of the same staticness), `#constructor`,
+  `delete o.#x` (also parenthesised), `super.#x`, a private name outside any class (also in `Function(...)` bodies), and
+  `#x in` only where a relational `in` may stand (`1 + #x in o`, `#x in #y in o` and a `for` head are errors).
+- **Installation order.** Private methods and accessors are installed first on each instance (or on the class, if static), then
+  the fields in source order, as in the specification. Installing a name twice, or on a non-extensible object, is a
+  `TypeError` (`PrivateFieldAdd`; QuickJS 0.18 agrees, and this is what the current test262 expects).
+- **Names of functions.** A private method is named `#m`, a getter `get #m`, a setter `set #m`; an anonymous function or class
+  stored in a private field is named after the field.
+
+**`static { }` blocks.** Each block is parsed as an arrow function called at once in order with the static fields, so it has its
+own `var` scope and `this` is the class. `new.target` is `undefined` in it (also in arrows inside it), `arguments`, `return`,
+`yield` and `super()` are early errors, and `await` is reserved there (but an arrow body inside the block is parsed without
+it, as the specification says; QuickJS reports a `ReferenceError` for `await` there instead).
+
+**Numbers.**
+- `corpus/classes-private.js` (143 cases) and `corpus/static-blocks.js` (31 cases) agree with QuickJS, 0 mismatch. The whole
+  differential is 3,526 cases, 0 mismatch (9 unsupported: direct `eval` and two self-reading default parameters).
+- test262: 35,075 passing (88.38% of eligible), 4,122 more than before and 0 lost; parse-only is 38,375, 4,225 more and 0 lost.
+  The 94 `class/elements` tests that still fail are almost all indirect `eval`, `Proxy` and `__lookupGetter__`.
+- Native and wasm32 agree on 3,396 programs.
+- The instruction count against QuickJS is unchanged (geometric mean 1.82x) and the fuel and peak-memory baselines match: the
+  realm did not grow.
+
+**Not built:** private names in an object literal are not a feature of the language; `accessor` fields, and decorators, are not
+part of this stage.
+
+**Next:** `BigInt64Array` and `BigUint64Array`, then `Proxy` and the `Iterator` helpers.
