@@ -129,6 +129,12 @@ impl<U: Unit> M<'_, U> {
     fn search(&mut self, from: usize, sticky: bool, budget: &mut Budget) -> Result<Option<Vec<u32>>, Trap> {
         let len = self.s.len();
         let mut start = from;
+        // In unicode mode a position in the middle of a surrogate pair is the pair: a match that
+        // starts there starts at the pair (as in QuickJS and the other engines; the
+        // specification's text would start the matcher there and report the middle).
+        if self.unicode && start > 0 && start < len && self.pair_at(start - 1) {
+            start -= 1;
+        }
         while start <= len {
             self.caps.iter_mut().for_each(|c| *c = UNSET);
             self.stack.clear();

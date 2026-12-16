@@ -25,10 +25,7 @@ function term(depth) {
   return '(?<=' + a + pick(quants.slice(0, 2)) + ')' + term(depth - 1);
 }
 const inputs = ['', 'a', 'aa', 'aaaa', 'ab', 'abab', 'aabbcc', 'abcabc', 'ba', 'bbb', 'AAaa', 'kK\u212A', 'ss\u017F', 'a1 b2', 'caab', '\u{1F600}', '\u{1F600}a\u{1F600}b', 'a\u{1F601}\u{1F602}', '\ud83d', '\ude00', '\ude00\ud83d', 'a\ude00b\ud83d', '\u00e9a\u00e9'];
-// No `uy`: a sticky match at a `lastIndex` in the middle of a surrogate pair differs from QuickJS in
-// the engine's matcher before and after the single-character loops (the specification starts such a
-// match at the pair; the engine starts at the lone surrogate), which is not what this file tests.
-const flagsets = ['', '', 'i', 's', 'u', 'u', 'iu', 'su', 'y', 'iy', 'm', 'v'];
+const flagsets = ['', '', 'i', 's', 'u', 'u', 'iu', 'su', 'y', 'uy', 'iy', 'm', 'v', 'vy'];
 const out = [];
 for (let i = 0; i < count; i++) {
   const flags = pick(flagsets);
