@@ -36,10 +36,37 @@ impl Unit for u16 {
 
 #[derive(Clone, Copy)]
 enum Bt {
-    Branch { pc: u32, pos: u32 },
-    Cap { slot: u32, old: u32 },
-    Reg { reg: u32, old: u32 },
-    Look { pc: u32, pos: u32, neg: bool },
+    Branch {
+        pc: u32,
+        pos: u32,
+    },
+    Cap {
+        slot: u32,
+        old: u32,
+    },
+    Reg {
+        reg: u32,
+        old: u32,
+    },
+    Look {
+        pc: u32,
+        pos: u32,
+        neg: bool,
+    },
+    /// The rest of a greedy run (`Inst::Run`): resume at `pc` one character shorter each time,
+    /// from `pos` down to `lo`.
+    Run {
+        pc: u32,
+        lo: u32,
+        pos: u32,
+    },
+    /// The rest of a lazy run: resume at `pc` after one more character, `count` taken so far.
+    /// `at` is where the run's own instruction is.
+    Lazy {
+        at: u32,
+        pos: u32,
+        count: u32,
+    },
 }
 
 struct M<'a, U: Unit> {
@@ -240,9 +267,66 @@ impl<U: Unit> M<'_, U> {
                         return true;
                     }
                 }
+                Bt::Run { pc: p, lo, pos: q } => {
+                    // Give back one character. Reading back from the end of the run finds the same
+                    // characters the run took going forward, except at its start, where a surrogate
+                    // pair can straddle `lo`: the run is never shortened past it.
+                    let np = self.read_back(q as usize).map_or(lo, |(_, b)| (b as u32).max(lo));
+                    self.steps += 1;
+                    if np > lo {
+                        self.stack.push(Bt::Run { pc: p, lo, pos: np });
+                    }
+                    *pc = p as usize;
+                    *pos = np as usize;
+                    return true;
+                }
+                Bt::Lazy { at, pos: q, count } => {
+                    // Take one more character, if there is one that fits and the run may be longer.
+                    self.steps += 1;
+                    let Inst::Run { max, .. } = self.prog.insts[at as usize] else {
+                        unreachable!("a lazy entry points at its run")
+                    };
+                    if count < max {
+                        if let Some(next) = self.atom(at as usize + 1, q as usize) {
+                            self.stack.push(Bt::Lazy {
+                                at,
+                                pos: next as u32,
+                                count: count + 1,
+                            });
+                            *pc = at as usize + 2;
+                            *pos = next;
+                            return true;
+                        }
+                    }
+                }
             }
         }
         false
+    }
+
+    /// Match the single-character instruction at `pc` (forward) at `pos`: the position after it.
+    #[inline]
+    fn atom(&mut self, pc: usize, pos: usize) -> Option<usize> {
+        let prog = self.prog;
+        match prog.insts[pc] {
+            Inst::Char { c, .. } => match self.read_fwd(pos) {
+                Some((ch, next)) if ch == c => Some(next),
+                _ => None,
+            },
+            Inst::CharI { c, .. } => match self.read_fwd(pos) {
+                Some((ch, next)) if ch == c || self.canon(ch) == c => Some(next),
+                _ => None,
+            },
+            Inst::Any { dotall, .. } => match self.read_fwd(pos) {
+                Some((ch, next)) if dotall || !charset::is_line_terminator(ch) => Some(next),
+                _ => None,
+            },
+            Inst::Class { set, ic, .. } => match self.read_fwd(pos) {
+                Some((ch, next)) if self.class_hit(set, ch, ic) => Some(next),
+                _ => None,
+            },
+            _ => unreachable!("a run holds a single-character instruction"),
+        }
     }
 
     /// One attempt to match at `start`: the end position of the match.
@@ -471,6 +555,82 @@ impl<U: Unit> M<'_, U> {
                         pc += 1;
                         true
                     }
+                }
+                Inst::Run { min, max, greedy } => {
+                    let at = pc;
+                    let (mut n, mut p, mut lo) = (0u32, pos, pos);
+                    // The characters the run must take, and then, greedily, as many as it can.
+                    let stop = if greedy { max } else { min };
+                    while n < stop {
+                        match self.atom(at + 1, p) {
+                            Some(next) => {
+                                p = next;
+                                n += 1;
+                                if n == min {
+                                    lo = p;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    // A run of any length is charged for what it read, as the loop it replaces was.
+                    self.steps += u64::from(n);
+                    while self.steps - self.charged >= FUEL_CHUNK {
+                        budget.charge(FUEL_CHUNK)?;
+                        self.charged += FUEL_CHUNK;
+                    }
+                    if n < min {
+                        false
+                    } else {
+                        if greedy {
+                            if p > lo {
+                                self.push(
+                                    Bt::Run {
+                                        pc: at as u32 + 2,
+                                        lo: lo as u32,
+                                        pos: p as u32,
+                                    },
+                                    budget,
+                                )?;
+                            }
+                        } else if n < max {
+                            self.push(
+                                Bt::Lazy {
+                                    at: at as u32,
+                                    pos: p as u32,
+                                    count: n,
+                                },
+                                budget,
+                            )?;
+                        }
+                        pos = p;
+                        pc = at + 2;
+                        true
+                    }
+                }
+                Inst::Switch { table, fallback, ic } => {
+                    let found = match self.read_fwd(pos) {
+                        Some((ch, _)) => {
+                            let key = if ic { self.canon(ch) } else { ch };
+                            let t = &prog.switches[table as usize];
+                            t.binary_search_by_key(&key, |&(k, _)| k).ok().map(|i| t[i].1)
+                        }
+                        None => None,
+                    };
+                    match found {
+                        Some(target) => {
+                            self.push(
+                                Bt::Branch {
+                                    pc: fallback,
+                                    pos: pos as u32,
+                                },
+                                budget,
+                            )?;
+                            pc = target as usize;
+                        }
+                        None => pc = fallback as usize,
+                    }
+                    true
                 }
                 Inst::Match => return Ok(Some(pos)),
             };

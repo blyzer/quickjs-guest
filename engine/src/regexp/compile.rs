@@ -85,18 +85,35 @@ pub enum Inst {
         end: u32,
     },
     LookEnd,
+    /// A loop over one character-matching instruction (the next one): it takes as many as it can
+    /// (greedy) or as few as it must (lazy) in one go and keeps one backtrack entry for the whole
+    /// run, where a loop of general code keeps a few per iteration. Forward only.
+    Run {
+        min: u32,
+        max: u32,
+        greedy: bool,
+    },
+    /// Pick the alternative that starts with the next character: `table` indexes a sorted list of
+    /// (character, target); no entry, or an alternative that fails, goes on to `fallback`.
+    Switch {
+        table: u32,
+        fallback: u32,
+        ic: bool,
+    },
     Match,
 }
 
 pub struct Out {
     pub insts: Vec<Inst>,
     pub sets: Vec<(Set, bool)>,
+    pub switches: Vec<Vec<(u32, u32)>>,
     pub nregs: u32,
 }
 
 struct C<'a> {
     insts: Vec<Inst>,
     sets: Vec<(Set, bool)>,
+    switches: Vec<Vec<(u32, u32)>>,
     nregs: u32,
     /// The `i`, `m` and `s` flags in force at the node being compiled.
     cur: Mods,
@@ -109,6 +126,7 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
     let mut c = C {
         insts: Vec::new(),
         sets: Vec::new(),
+        switches: Vec::new(),
         nregs: 0,
         cur: Mods {
             ic: flags.ignore_case,
@@ -124,6 +142,7 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
     Ok(Out {
         insts: c.insts,
         sets: c.sets,
+        switches: c.switches,
         nregs: c.nregs,
     })
 }
@@ -131,6 +150,59 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
 impl C<'_> {
     fn pc(&self) -> u32 {
         self.insts.len() as u32
+    }
+
+    /// Alternatives keyed by their first character, matched by looking at the next character.
+    /// The table is searched by the character itself, or by its canonical form when ignoring
+    /// case; an alternative that is picked and fails goes on to `fallback`, so the order the
+    /// specification asks for (longer strings first) is kept.
+    fn dispatch(&mut self, children: &[(u32, Node)], fallback: &Node) -> Result<(), Error> {
+        let (ic, unicode) = (self.cur.ic, self.unicode);
+        let key = |c: u32| {
+            if !ic {
+                c
+            } else if unicode {
+                charset::canon_unicode(c)
+            } else {
+                charset::canon_unit(c)
+            }
+        };
+        let mut keys: Vec<u32> = children.iter().map(|(c, _)| key(*c)).collect();
+        keys.sort_unstable();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            // Two alternatives that one character can start: try them in order.
+            let mut alts: Vec<Node> = children.iter().map(|(_, n)| n.clone()).collect();
+            alts.push(fallback.clone());
+            return self.emit(&Node::Alt(alts), false);
+        }
+        let at = self.pc();
+        self.insts.push(Inst::Switch {
+            table: 0,
+            fallback: 0,
+            ic,
+        });
+        let mut table = Vec::with_capacity(children.len());
+        let mut jumps = Vec::with_capacity(children.len());
+        for (c, node) in children {
+            table.push((key(*c), self.pc()));
+            self.emit(node, false)?;
+            jumps.push(self.pc());
+            self.insts.push(Inst::Jmp(0));
+        }
+        let fb = self.pc();
+        self.emit(fallback, false)?;
+        let end = self.pc();
+        for j in jumps {
+            self.insts[j as usize] = Inst::Jmp(end);
+        }
+        table.sort_unstable();
+        self.switches.push(table);
+        self.insts[at as usize] = Inst::Switch {
+            table: self.switches.len() as u32 - 1,
+            fallback: fb,
+            ic,
+        };
+        Ok(())
     }
 
     fn reg(&mut self) -> u32 {
@@ -174,6 +246,7 @@ impl C<'_> {
                 let tree = strings_node(singles, strings, back);
                 self.emit(&tree, back)?;
             }
+            Node::Dispatch(children, fallback) => self.dispatch(children, fallback)?,
             Node::Seq(items) => {
                 if back {
                     for n in items.iter().rev() {
@@ -288,6 +361,16 @@ impl C<'_> {
     ) -> Result<(), Error> {
         if max == 0 {
             return Ok(());
+        }
+        // A loop over one character: one instruction runs it (see `Inst::Run`).
+        if !back && matches!(node, Node::Char(_) | Node::Dot | Node::Class(_)) {
+            let at = self.pc();
+            self.emit(node, false)?;
+            if self.insts.len() == at as usize + 1 {
+                self.insts.insert(at as usize, Inst::Run { min, max, greedy });
+                return Ok(());
+            }
+            unreachable!("a single character is one instruction");
         }
         let caps = (2 * first, 2 * last);
         let body = |c: &mut C, mark: Option<u32>| -> Result<(), Error> {
@@ -415,20 +498,7 @@ fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
         .map(|q| Node::Seq(q.into_iter().map(Node::Char).collect()))
         .collect();
     // The root's children that end a string with nothing after join the single code points.
-    let mut class = singles.clone();
-    for (&c, kid) in &root.kids {
-        if kid.kids.is_empty() {
-            class.push(c, c);
-        }
-    }
-    class.normalize();
-    alts.extend(trie_alts(&root, back, true));
-    if !class.is_empty() {
-        alts.push(Node::Class(ClassData { set: class, neg: false }));
-    }
-    if root.end {
-        alts.push(Node::Empty);
-    }
+    alts.extend(trie_alts(&root, back, singles));
     match alts.len() {
         0 => Node::Class(ClassData {
             set: Set::new(),
@@ -439,38 +509,57 @@ fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
     }
 }
 
+/// A node with at least this many continuing children is matched by looking at the next
+/// character (`Node::Dispatch`) instead of trying the children in turn.
+const DISPATCH_MIN: usize = 8;
+
 /// The alternatives at one trie node: the children that continue, each followed by what comes
-/// next, then the children that end here as one class, then the empty match when the node ends
-/// a string. At the root the ending children are the caller's (they join the single code points).
-fn trie_alts(node: &Trie, back: bool, root: bool) -> Vec<Node> {
+/// next, then the children that end here (and `extra`, the single code points at the root) as
+/// one class, then the empty match when the node ends a string.
+fn trie_alts(node: &Trie, back: bool, extra: &Set) -> Vec<Node> {
     let mut alts = Vec::new();
-    let mut ends = Set::new();
+    let mut children = Vec::new();
+    let mut ends = extra.clone();
     for (&c, kid) in &node.kids {
         if kid.kids.is_empty() {
             ends.push(c, c);
             continue;
         }
-        let rest = trie_alts(kid, back, false);
+        let rest = trie_alts(kid, back, &Set::new());
         let rest = if rest.len() == 1 {
             rest.into_iter().next().expect("one alternative")
         } else {
             Node::Alt(rest)
         };
         // Matching backward the nodes are emitted in reverse, so the character goes last.
-        alts.push(if back {
+        let alt = if back {
             Node::Seq(vec![rest, Node::Char(c)])
         } else {
             Node::Seq(vec![Node::Char(c), rest])
-        });
+        };
+        children.push((c, alt));
     }
-    if !root {
-        ends.normalize();
-        if !ends.is_empty() {
-            alts.push(Node::Class(ClassData { set: ends, neg: false }));
-        }
-        if node.end {
-            alts.push(Node::Empty);
-        }
+    ends.normalize();
+    let mut tail = Vec::new();
+    if !ends.is_empty() {
+        tail.push(Node::Class(ClassData { set: ends, neg: false }));
     }
+    if node.end {
+        tail.push(Node::Empty);
+    }
+    // Backward the character to look at is the last one of the string, not the first.
+    if !back && children.len() >= DISPATCH_MIN {
+        let fallback = match tail.len() {
+            0 => Node::Class(ClassData {
+                set: Set::new(),
+                neg: false,
+            }),
+            1 => tail.pop().expect("one alternative"),
+            _ => Node::Alt(tail),
+        };
+        return vec![Node::Dispatch(children, Box::new(fallback))];
+    }
+    alts.extend(children.into_iter().map(|(_, n)| n));
+    alts.extend(tail);
     alts
 }

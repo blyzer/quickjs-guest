@@ -24,6 +24,10 @@ pub enum Node {
     /// A `v`-flag class that holds strings: the single code points, and the other strings
     /// (any length but one, the empty string included), sorted and without repeats.
     Strings(Set, Vec<Vec<u32>>),
+    /// Alternatives that each start with a different character, then what to try when none of
+    /// them fits: the compiler picks the one that starts with the next character instead of
+    /// trying them in turn. Built only for the `v` flag's classes of strings.
+    Dispatch(Vec<(u32, Node)>, Box<Node>),
     Seq(Vec<Node>),
     Alt(Vec<Node>),
     /// A capturing group; `0` is never used (that is the whole match).

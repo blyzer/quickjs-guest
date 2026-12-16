@@ -91,6 +91,8 @@ pub enum Error {
 pub struct Program {
     pub(crate) insts: Vec<Inst>,
     pub(crate) sets: Vec<(charset::Set, bool)>,
+    /// The tables of `Inst::Switch`, each sorted by character.
+    pub(crate) switches: Vec<Vec<(u32, u32)>>,
     pub(crate) nregs: u32,
     /// The number of capture groups, not counting the whole match.
     pub ncap: u32,
@@ -104,7 +106,12 @@ impl Program {
     pub fn mem_bytes(&self) -> u64 {
         let ranges: usize = self.sets.iter().map(|(s, _)| s.len_ranges()).sum();
         let names: usize = self.names.iter().map(|(n, _)| n.len() + 16).sum();
-        64 + 16 * self.insts.len() as u64 + 8 * ranges as u64 + 24 * self.sets.len() as u64 + names as u64
+        let switched: usize = self.switches.iter().map(Vec::len).sum();
+        64 + 16 * self.insts.len() as u64
+            + 8 * ranges as u64
+            + 24 * self.sets.len() as u64
+            + 8 * switched as u64
+            + names as u64
     }
 }
 
@@ -114,6 +121,7 @@ pub fn compile(pattern: &[u16], flags: Flags) -> Result<Program, Error> {
     Ok(Program {
         insts: out.insts,
         sets: out.sets,
+        switches: out.switches,
         nregs: out.nregs,
         ncap: parsed.ncap,
         names: parsed.names,
