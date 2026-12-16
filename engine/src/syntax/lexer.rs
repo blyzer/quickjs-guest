@@ -48,9 +48,12 @@ pub fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
+/// ECMAScript `WhiteSpace`: tab, VT, FF, SP, ZWNBSP and any code point whose General_Category is `Zs`
+/// (which includes NBSP). It is not Unicode's `White_Space` property, which also holds U+0085 and the
+/// line terminators.
 fn is_whitespace(c: char) -> bool {
     matches!(c, '\t' | '\u{b}' | '\u{c}' | ' ' | '\u{feff}')
-        || (c as u32 > 0x7f && crate::unicode::is_white_space(c as u32) && !is_line_terminator(c))
+        || (c as u32 > 0x7f && crate::unicode::category_name(c as u32) == "Zs")
 }
 
 /// `$`, `_`, or a code point with the Unicode `ID_Start` property (from the pinned tables).

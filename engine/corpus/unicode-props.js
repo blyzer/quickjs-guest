@@ -54,3 +54,17 @@
 ['\ud800a','a\udc00B','\ud800Σ'].map(function (s) { return s.toLowerCase().length + ':' + s.toUpperCase().length; }).join('|')
 //// astral
 ['𐐨𐐀','𞤢','𐓘'].map(function (s) { return s.toUpperCase() + s.toLowerCase(); }).join('|')
+//// property escapes under ignoreCase
+['a','A','ǅ','ß','K','k','ſ','İ'].map(function (s) { return [/\p{Lu}/iu.test(s), /\P{Lu}/iu.test(s), /[^\p{Lu}]/iu.test(s), /\p{Ll}/iu.test(s), /\P{Ll}/iu.test(s), /[\P{Ll}]/iu.test(s), /\p{Lt}/iu.test(s)].join(''); }).join('|')
+//// negated property inside classes
+[/[\P{L}]/u.test('a'), /[^\P{L}]/u.test('a'), /[\p{L}\d]/u.test('5'), /[^\p{L}\d]/u.test('5'), /^\p{Any}$/u.test('\u{10ffff}'), /^\P{Any}$/u.test('a')].join()
+//// aliases and values
+['\\p{L}','\\p{Letter}','\\p{gc=Lu}','\\p{General_Category=Uppercase_Letter}','\\p{sc=Grek}','\\p{Script=Greek}','\\p{scx=Grek}','\\p{Script_Extensions=Greek}','\\p{Alpha}','\\p{Alphabetic}','\\p{ID_Start}','\\p{IDS}','\\p{Emoji}','\\p{RI}','\\p{Cased_Letter}','\\p{LC}'].map(function (p) { try { return new RegExp('^' + p + '+$', 'u').test('Αβγ'); } catch (e) { return e.name; } }).join()
+//// no u flag: \p is an identity escape
+[/\p{L}/.test('p{L}'), /\p{L}/.test('a'), /[\p]/.test('p')].join()
+//// in a lookbehind and with quantifiers
+'x1y22z'.replace(/(?<=\p{L})\p{Nd}+/gu, '#') + '|' + 'ab𐐀c'.match(/\p{Lu}/u).index + '|' + /^\p{Lu}$/u.test('𐐀') + '|' + /^\p{Lu}$/.test('𐐀')
+//// ID continue edges in the lexer
+var \u{1d4d0} = 1; var a‍ = 2; var ℘ = 3; var x· = 4; var ꙮ = 5; \u{1d4d0} + a‍ + ℘ + x· + ꙮ
+//// whitespace edges 2
+(function () { var out = []; for (var cp of [0x1680, 0x2000, 0x200a, 0x202f, 0x205f, 0x3000, 0xfeff, 0x180e, 0x200b, 0x85]) { try { out.push(Function('return 1' + String.fromCodePoint(cp) + '+1')()); } catch (e) { out.push(e.name); } } return out.join(); })()
