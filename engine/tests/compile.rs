@@ -147,3 +147,30 @@ fn deep_nesting() {
     };
     assert!(refused, "1200 nested functions must be refused, not compiled");
 }
+
+#[test]
+fn a_regexp_literal_is_compiled_once_with_the_script_and_the_op_points_at_it() {
+    // The program is built here, not each time the literal is evaluated: a literal in a loop is one
+    // program and one op, however many times it runs.
+    let m = compile("for (var i = 0; i < 1000; i++) { /a(b)+/g.test('ab'); }").unwrap();
+    let script = &m.codes[0];
+    assert_eq!(script.regexps.len(), 1);
+    let sites: Vec<_> = script
+        .ops
+        .iter()
+        .filter_map(|o| match o {
+            Op::RegExp(site, src) => Some((*site, *src)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sites.len(), 1, "{:?}", script.ops);
+    assert_eq!(sites[0].0, 0);
+    assert_eq!(script.strs[sites[0].1 as usize].to_rust_string(), "a(b)+");
+    assert!(script.regexps[0].flags.global);
+    // Each function keeps its own.
+    let m = compile("function f() { return /x/; } function g() { return /y/i; } /z/").unwrap();
+    assert_eq!(
+        m.codes.iter().map(|c| c.regexps.len()).collect::<Vec<_>>(),
+        vec![1, 1, 1]
+    );
+}

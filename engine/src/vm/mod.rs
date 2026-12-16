@@ -322,7 +322,7 @@ impl GlobalSlot {
 /// What compiled code and source text cost in the memory model. Constants on purpose (see
 /// `exec_module`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
-pub const CODE_BASE_BYTES: u64 = 160;
+pub const CODE_BASE_BYTES: u64 = 192;
 pub const SOURCE_CHAR_BYTES: u64 = 4;
 
 /// Script call depth, and native (re-entrant) depth.
@@ -423,7 +423,10 @@ impl Vm {
             .codes
             .iter()
             .map(|c| {
-                c.ops.len() as u64 * CODE_OP_BYTES + c.strs.iter().map(|s| s.byte_size()).sum::<u64>() + CODE_BASE_BYTES
+                c.ops.len() as u64 * CODE_OP_BYTES
+                    + c.strs.iter().map(|s| s.byte_size()).sum::<u64>()
+                    + c.regexps.iter().map(|p| p.mem_bytes()).sum::<u64>()
+                    + CODE_BASE_BYTES
             })
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
@@ -571,7 +574,11 @@ mod cost_tests {
     #[test]
     fn the_cost_constants_are_not_under_estimates() {
         assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
-        assert!(std::mem::size_of::<code::Code>() as u64 <= CODE_BASE_BYTES);
+        let code = std::mem::size_of::<code::Code>() as u64;
+        assert!(
+            code <= CODE_BASE_BYTES,
+            "Code is {code} bytes, the constant is {CODE_BASE_BYTES}"
+        );
         assert!(std::mem::size_of::<ic::Ic>() as u64 <= ic::IC_BYTES);
         assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);
     }
