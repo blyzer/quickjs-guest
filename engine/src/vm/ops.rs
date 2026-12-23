@@ -43,6 +43,19 @@ pub fn js_pow(base: f64, exp: f64) -> f64 {
     libm::pow(base, exp)
 }
 
+/// The array index a number names: an integer from 0 to 2^32 - 2. A round trip through `u32`
+/// checks "integral and in range" without the software `trunc` call that `fract` makes on a
+/// target with no rounding instruction (`-0` is index 0, as `ToString(-0)` is "0"; NaN is none).
+#[inline(always)]
+pub(super) fn number_index(n: f64) -> Option<u32> {
+    let i = n as u32;
+    if i as f64 == n && i != u32::MAX {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 impl Vm {
     pub fn new_str(&mut self, s: &str) -> R<Value> {
         Ok(Value::String(self.heap.new_str_from(s)?))
@@ -188,7 +201,7 @@ impl Vm {
 
     pub fn to_key(&mut self, v: Value) -> R<Key> {
         match v {
-            Value::Number(n) if (0.0..4294967295.0).contains(&n) && n.fract() == 0.0 => Ok(Key::Index(n as u32)),
+            Value::Number(n) if number_index(n).is_some() => Ok(Key::Index(n as u32)),
             Value::String(s) => {
                 let a = self.heap.atom_of_str(s)?;
                 Ok(self.key_of_atom(a))

@@ -589,6 +589,32 @@ impl Heap {
         }
     }
 
+    /// The dense element `i` of an array, or `Empty` for a hole, an index past the dense part,
+    /// or an object that is not an array: one lookup of the object.
+    #[inline]
+    pub fn array_dense_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),
+            _ => Value::Empty,
+        }
+    }
+
+    /// Overwrite the dense element `i` of an array when it is present (not a hole): one lookup
+    /// of the object. False, and nothing written, for anything else.
+    #[inline]
+    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> bool {
+        match &mut self.obj_mut(h).class {
+            Class::Array { elems, .. } => match elems.get_mut(i) {
+                Some(slot) if !slot.is_empty() => {
+                    *slot = v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
         match &self.obj(h).class {
             Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),

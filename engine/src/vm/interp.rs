@@ -865,7 +865,7 @@ impl Vm {
                 }};
             }
             loop {
-                tri!(self.heap.budget.charge(1).map_err(Ex::from));
+                tri!(self.heap.budget.charge_one().map_err(Ex::from));
                 if self.heap.should_collect() {
                     self.frames.last_mut().expect("a frame").pc = pc;
                     self.collect();
@@ -1044,17 +1044,10 @@ impl Vm {
                         let k = pop!();
                         let base = top!();
                         let v = match (base, k) {
-                            (Value::Object(h), Value::Number(n))
-                                if (0.0..4294967295.0).contains(&n) && n.fract() == 0.0 =>
-                            {
+                            (Value::Object(h), Value::Number(n)) if super::ops::number_index(n).is_some() => {
                                 // A present element of a dense array is an own plain data
                                 // property: read it without a key, a shape or the prototype chain.
-                                let i = n as usize;
-                                let hit = if i < self.heap.array_dense_len(h) {
-                                    self.heap.array_get(h, i)
-                                } else {
-                                    Value::Empty
-                                };
+                                let hit = self.heap.array_dense_get(h, n as usize);
                                 if hit.is_empty() {
                                     tri!(self.get_obj(h, Key::Index(n as u32), base))
                                 } else {
@@ -1081,19 +1074,13 @@ impl Vm {
                         // An existing element of a dense array is a plain writable data property:
                         // store it without building a key or walking the prototype chain.
                         let hit = match (base, k) {
-                            (Value::Object(h), Value::Number(n))
-                                if (0.0..4294967295.0).contains(&n)
-                                    && n.fract() == 0.0
-                                    && (n as usize) < self.heap.array_dense_len(h)
-                                    && !self.heap.array_get(h, n as usize).is_empty() =>
-                            {
-                                Some((h, n as usize))
+                            (Value::Object(h), Value::Number(n)) if super::ops::number_index(n).is_some() => {
+                                self.heap.array_replace_present(h, n as usize, v)
                             }
-                            _ => None,
+                            _ => false,
                         };
-                        if let Some((h, i)) = hit {
+                        if hit {
                             tri!(self.heap.budget.charge(1).map_err(Ex::from));
-                            tri!(self.heap.array_set(h, i, v).map_err(Ex::from));
                         } else if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
                             let key = tri!(self.key_lenient(k));
                             tri!(self.put_value(base, key, v, strict));
