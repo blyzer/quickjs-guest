@@ -1500,3 +1500,66 @@ it, as the specification says; QuickJS reports a `ReferenceError` for `await` th
 part of this stage.
 
 **Next:** `BigInt64Array` and `BigUint64Array`, then `Proxy` and the `Iterator` helpers.
+
+## `Proxy`
+
+A proxy is a `Class::Proxy { target, handler, call, ctor }` object with no properties and no prototype of its own
+(`vm/proxy.rs`). `target` and `handler` become `None` when `Proxy.revocable`'s `revoke` runs; `call` and `ctor` are decided by
+the target when the proxy is made and kept after revocation, so `typeof` does not change. `Proxy.revocable` returns
+`{ proxy, revoke }`, where `revoke` is a bound copy of one native (`realm.proxy_revoke`, a GC root) with `this` set to the proxy.
+
+**All thirteen internal methods go through the traps, with the specification's invariant checks:** `[[GetPrototypeOf]]`,
+`[[SetPrototypeOf]]`, `[[IsExtensible]]`, `[[PreventExtensions]]`, `[[GetOwnProperty]]`, `[[DefineOwnProperty]]`, `[[HasProperty]]`,
+`[[Get]]`, `[[Set]]`, `[[Delete]]`, `[[OwnPropertyKeys]]`, `[[Call]]` and `[[Construct]]`. The routing:
+
+- `get_obj`, `set_obj` and `has_property` walk the prototype chain, and a proxy anywhere on it takes over from there with the
+  receiver kept. Their loops test for a proxy only where a lookup misses and is about to step to the next prototype, never on a
+  hit. `own_prop` is compiled twice (`own_prop_impl::<PROXY>`): the proxy-aware one asks the trap, the ordinary one finds
+  nothing on a proxy.
+- `call_at` has no arm for proxies: they are the default arm's out-of-line `call_proxy`. An arm of its own made every call
+  about 3 instructions slower (callbacks from `Array` methods go through `call_at`).
+- `Object.keys`, `entries`, `values`, `assign`, spread, `for-in` and `JSON` ask `ownKeys` and then each key's descriptor
+  (`proxy_enumerable_keys`), and `Array.isArray` and `Object.prototype.toString` see through a proxy. A revoked proxy is a
+  `TypeError`. A proxy for an array is an array for `IsArray` only.
+- Every trap call roots the target, the handler, the keys and each result it still has to read (`with_proxy`, `root_own`), because
+  a trap may revoke its proxy, allocate until the collector runs, or both. Two tests in `tests/proxy.rs` fail if that rooting is
+  removed, which I checked by removing it.
+- A chain of proxies recurses natively, so it is cut off at `MAX_PROXY_DEPTH` (400 nested operations) with a `RangeError`.
+  Without the cut, 80,000 nested proxies overflowed the native stack and a long enough chain trapped the wasm module
+  (`memory access out of bounds`). QuickJS gives an `InternalError` at its own limit, which is higher than 400 (3,000 nested
+  proxies reach it), so a chain between the two limits differs.
+
+**Where the engine follows the specification and QuickJS does not:**
+
+- `for-in` over a proxy asks `ownKeys`, then each descriptor, then `getPrototypeOf`. QuickJS asks the prototype first.
+- A forwarded `Object.defineProperty(p, 'x', {value: 1, writable: true})` is accepted: after the trap the target property is
+  non-configurable and writable, which does not contradict the request. QuickJS throws "inconsistent defineProperty".
+- `Array.prototype.sort` deletes every index from the sorted count up to the length, as the specification says, instead of only
+  the ones that `HasProperty` finds. `built-ins/Array/prototype/sort/delete-holes.js` runs its `Proxy` part only when `Proxy`
+  exists, so it was the one test that went from pass to fail when this stage first ran; it passes again.
+- `Function.prototype.toString` of a callable proxy is the native-function text without asking the proxy for a name.
+
+**Results.** test262: 35,484 passing (89.41% of 39,686 eligible), 409 more than before, 0 lost; the parse-only ratchet is unchanged.
+`built-ins/Proxy` is 263 of 311 (one test needs `eval`, nine need `with`, 38 need a second realm), `Reflect` 153 of 153. The new
+corpus `corpus/proxy.js` has 81 cases and all agree with QuickJS (3,607 cases in all, 0 mismatches); the two cases where the engine
+differs on purpose (`for-in` order and the forwarded `defineProperty`) are written to avoid the difference there and are pinned in
+`tests/proxy.rs` instead. Native and wasm32 agree on 3,477 programs. `tests/proxy.rs` has 13 tests: those differences, the depth
+cut, memory and fuel limits, a trap that revokes its own proxy, and two collector tests that were checked by mutation.
+
+**Cost and baselines.** The realm grows by a constructor and two natives, so every program costs about 54 more fuel and the
+programs that run out of memory stop a few allocations earlier: `fuel-exact.txt` and both bench baselines were regenerated. The
+instruction gate (`bench/ir-baseline.json`) was refreshed. Against `main` at the start of this stage, I measured +0.5% on
+`array-pipeline` and +0.6% on `binary-trees` (the other workloads only against the old baseline, in the pull request's table). The
+refresh also absorbs the drift of the stages since the baseline was last recorded, which was at the async stage: `binary-trees`
+was already at +0.95% on `main`. The `binary-trees` part is not code. With the realm one object larger the collector runs at
+slightly different points of the program's allocation phases and does about 63,500 more mark operations over 42 collections, and
+which pieces of `Proxy` are installed moves it up and down (installing `Proxy.revocable` without the revoke native made `collect`
+cheaper than not installing `Proxy` at all). Two changes recovered real cost on the way: moving the proxy test in `get_obj`,
+`set_obj` and `has_property` from the top of the loop to the miss path took `array-pipeline` from +1.89% to +1.19% over the old
+baseline, and dropping the proxy arm in `call_at` took it to +0.9%. Placing `Class::Proxy` last in the enum, and boxing its
+payload, made no measurable difference (boxing cost 1.2M instructions on `binary-trees` through `extra_size`, so it was reverted).
+
+**Not built:** a proxy across realms (the test262 tests for it are skipped) and `with` (nine `Proxy` tests report it as
+unsupported).
+
+**Next:** `BigInt64Array` and `BigUint64Array`, the `Iterator` helpers, and indirect `eval`.

@@ -46,6 +46,17 @@ impl Vm {
             exec: heap.intern_permanent("exec")?,
             flags: heap.intern_permanent("flags")?,
             source: heap.intern_permanent("source")?,
+            t_get_prototype_of: heap.intern_permanent("getPrototypeOf")?,
+            t_set_prototype_of: heap.intern_permanent("setPrototypeOf")?,
+            t_is_extensible: heap.intern_permanent("isExtensible")?,
+            t_prevent_extensions: heap.intern_permanent("preventExtensions")?,
+            t_get_own_property_descriptor: heap.intern_permanent("getOwnPropertyDescriptor")?,
+            t_define_property: heap.intern_permanent("defineProperty")?,
+            t_has: heap.intern_permanent("has")?,
+            t_delete_property: heap.intern_permanent("deleteProperty")?,
+            t_own_keys: heap.intern_permanent("ownKeys")?,
+            t_apply: heap.intern_permanent("apply")?,
+            t_construct: heap.intern_permanent("construct")?,
         };
         let well_known = |heap: &mut Heap, name: &str| -> Result<crate::atom::Atom, Trap> {
             let d = crate::chars::Chars::from_text(&format!("Symbol.{name}"));
@@ -128,6 +139,7 @@ impl Vm {
                 default_has_instance: Value::Undefined,
                 thrower: Value::Undefined,
                 array_values: Value::Undefined,
+                proxy_revoke: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -180,6 +192,7 @@ impl Vm {
             rng: Vm::default_rng(),
             now_ms: 0.0,
             native_depth: 0,
+            proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
@@ -289,6 +302,7 @@ impl Vm {
         self.install_json()?;
         self.install_collections()?;
         self.install_reflect()?;
+        self.install_proxy()?;
         self.install_date()?;
         self.install_regexp()?;
         self.install_promises()?;
@@ -411,9 +425,12 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     }
     let o = vm.to_object(this)?;
     vm.with_root(Value::Object(o), |vm| {
+        let is_array = vm.is_array(Value::Object(o))?;
         let builtin = match vm.heap.class(o) {
-            Class::Array { .. } => "Array",
-            Class::Function { .. } | Class::Native(_) | Class::Bound { .. } => "Function",
+            _ if is_array => "Array",
+            Class::Function { .. } | Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => {
+                "Function"
+            }
             Class::Error => "Error",
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
@@ -443,7 +460,7 @@ fn object_is_prototype_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Va
         return Ok(Value::Bool(false));
     };
     let o = vm.to_object(this)?;
-    while let Some(p) = vm.heap.proto_of(v) {
+    while let Some(p) = vm.get_prototype_of(v)? {
         if p == o {
             return Ok(Value::Bool(true));
         }
@@ -454,7 +471,7 @@ fn object_is_prototype_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Va
 
 fn object_get_prototype_of(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    Ok(vm.heap.proto_of(o).map_or(Value::Null, Value::Object))
+    Ok(vm.get_prototype_of(o)?.map_or(Value::Null, Value::Object))
 }
 
 impl Vm {

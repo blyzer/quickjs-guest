@@ -103,8 +103,9 @@ pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))
 }
 
-fn is_array(vm: &Vm, v: Value) -> bool {
-    matches!(v, Value::Object(h) if matches!(vm.heap.class(h), Class::Array { .. }))
+/// `IsArray`, which sees through a proxy.
+fn is_array(vm: &mut Vm, v: Value) -> R<bool> {
+    vm.is_array(v)
 }
 
 fn is_constructor(vm: &Vm, v: Value) -> bool {
@@ -115,6 +116,7 @@ fn is_constructor(vm: &Vm, v: Value) -> bool {
     match vm.heap.class(h) {
         Class::Function { code, .. } => !vm.codes[*code as usize].is_method,
         Class::Native(i) => vm.natives[*i as usize].ctor,
+        Class::Proxy { ctor, .. } => *ctor,
         _ => false,
     }
 }
@@ -132,7 +134,7 @@ fn array_create(vm: &mut Vm, len: f64) -> R<Handle<Obj>> {
 /// `ArraySpeciesCreate(original, len)`: `original.constructor[@@species]` decides the class
 /// of the result. There is one realm, so the cross-realm `%Array%` rule does not arise.
 fn species_create(vm: &mut Vm, o: Handle<Obj>, len: f64) -> R<Handle<Obj>> {
-    if !is_array(vm, Value::Object(o)) {
+    if !is_array(vm, Value::Object(o))? {
         return array_create(vm, len);
     }
     let mut c = vm.get_obj(o, Key::Atom(vm.atoms.constructor), Value::Object(o))?;
@@ -160,7 +162,7 @@ fn is_concat_spreadable(vm: &mut Vm, v: Value) -> R<bool> {
     if !matches!(s, Value::Undefined | Value::Empty) {
         return Ok(vm.to_boolean(s));
     }
-    Ok(is_array(vm, v))
+    is_array(vm, v)
 }
 
 fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -252,7 +254,8 @@ fn array_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value>
 }
 
 fn is_array_fn(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    Ok(Value::Bool(is_array(vm, vm.arg(args, 0))))
+    let v = vm.arg(args, 0);
+    Ok(Value::Bool(is_array(vm, v)?))
 }
 
 /// `new C(len)` when `this` is a constructor, otherwise a plain array.
@@ -1140,10 +1143,9 @@ fn sort(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             set_i(vm, o, j, *v)?;
             j += 1.0;
         }
+        // The holes the sort left out are deleted, each one asked for no matter what is there.
         while j < len {
-            if has_i(vm, o, j)? {
-                del_i(vm, o, j)?;
-            }
+            del_i(vm, o, j)?;
             j += 1.0;
         }
         Ok(Value::Object(o))
@@ -1267,7 +1269,7 @@ fn flatten_into(
             if let Some((f, t)) = cx.mapper {
                 el = call3(vm, f, t, el, si, source)?;
             }
-            if depth > 0.0 && is_array(vm, el) {
+            if depth > 0.0 && is_array(vm, el)? {
                 let Value::Object(eo) = el else { unreachable!() };
                 let keep = vm.temp_roots.len();
                 vm.temp_roots.push(el);

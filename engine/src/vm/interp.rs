@@ -109,13 +109,43 @@ impl Vm {
         let r = r?;
         // A built-in makes its own object: it takes the new target's prototype.
         if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
-            if matches!(self.heap.class(fo), Class::Native(_)) {
+            if matches!(self.heap.class(fo), Class::Native(_)) && !self.is_proxy(o) {
                 if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
                     self.heap.set_proto(o, Some(p));
                 }
             }
         }
         Ok(r)
+    }
+
+    /// Call or construct a proxy: the trap gets the arguments as an array, so they are copied off
+    /// the stack first. Out of line, because `call_at` is on the path of every call.
+    #[inline(never)]
+    fn call_proxy(
+        &mut self,
+        h: Handle<Obj>,
+        callee: Value,
+        f_idx: usize,
+        argc: usize,
+        construct: Option<Value>,
+    ) -> R<Value> {
+        let Class::Proxy { call, ctor, .. } = self.heap.class(h) else {
+            return Err(self.not_callable(callee));
+        };
+        let (call, ctor) = (*call, *ctor);
+        let this = self.stack[f_idx + 1];
+        let args: Vec<Value> = self.stack[f_idx + 2..f_idx + 2 + argc].to_vec();
+        match construct {
+            None if call => self.proxy_call(h, this, &args),
+            Some(_) if ctor => {
+                let nt = match std::mem::replace(&mut self.pending_nt, Value::Undefined) {
+                    Value::Undefined => callee,
+                    t => t,
+                };
+                self.proxy_construct(h, &args, nt)
+            }
+            _ => Err(self.not_callable(callee)),
+        }
     }
 
     /// Run the call whose callee is at `f_idx` to completion.
@@ -174,7 +204,9 @@ impl Vm {
                 }
                 self.call_at(f_idx, argc, construct)
             }
-            _ => Err(self.not_callable(callee)),
+            // Everything else: a proxy, or not callable. This is not an arm of its own, because one
+            // more arm slows every call down.
+            _ => self.call_proxy(h, callee, f_idx, argc, construct),
         }
     }
 
@@ -223,6 +255,8 @@ impl Vm {
                 !c.is_method
             }
             Class::Native(i) => self.natives[*i as usize].ctor,
+            // A proxy makes its own object (or its target does): nothing to prepare.
+            Class::Proxy { ctor: true, .. } => return Ok(Value::Undefined),
             _ => false,
         };
         if !ok {
@@ -258,6 +292,7 @@ impl Vm {
         match self.heap.class(h) {
             Class::Function { code, .. } => !self.codes[*code as usize].is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,
+            Class::Proxy { ctor, .. } => *ctor,
             _ => false,
         }
     }
@@ -589,17 +624,25 @@ impl Vm {
             let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
             while let Some(o) = cur {
+                let proxy = self.is_proxy(o);
                 for (k, enumerable) in self.own_keys(o)? {
                     let a = self.key_atom(k)?;
                     if self.heap.atoms.is_symbol(a) {
                         continue;
                     }
+                    // A proxy's keys come from its trap: whether one is enumerable is its own
+                    // descriptor's answer.
+                    let enumerable = if proxy {
+                        self.own_prop(o, k)?.is_some_and(|p| p.flags.enumerable())
+                    } else {
+                        enumerable
+                    };
                     if seen.insert(a) && enumerable {
                         let c = self.heap.atom_chars(a).clone();
                         elems.push(Value::String(self.heap.new_str(c)?));
                     }
                 }
-                cur = self.heap.proto_of(o);
+                cur = self.get_prototype_of(o)?;
             }
         }
         let it = self.new_array(elems)?;

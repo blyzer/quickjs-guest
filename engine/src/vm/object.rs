@@ -99,6 +99,9 @@ impl Vm {
 
     /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
     pub(super) fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
+        if only_enumerable && self.is_proxy(h) {
+            return self.proxy_enumerable_keys(h, kind);
+        }
         let all = self.own_keys(h)?;
         Ok(all
             .into_iter()
@@ -168,7 +171,9 @@ impl Vm {
 
     /// `SetIntegrityLevel`: `frozen` also makes data properties read-only.
     fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
-        self.heap.set_extensible(o, false);
+        if !self.prevent_extensions_obj(o)? {
+            return Err(self.type_error("Cannot prevent extensions of this object"));
+        }
         for k in self.own_key_list(o, false, KeyKind::All)? {
             let Some(cur) = self.own_prop(o, k)? else { continue };
             let mut d = Desc {
@@ -185,7 +190,7 @@ impl Vm {
 
     /// `TestIntegrityLevel`.
     fn test_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<bool> {
-        if self.heap.is_extensible(o) {
+        if self.is_extensible_obj(o)? {
             return Ok(false);
         }
         for k in self.own_key_list(o, false, KeyKind::All)? {
@@ -202,6 +207,9 @@ impl Vm {
 
     /// `[[SetPrototypeOf]]`: false when the change is refused.
     pub(super) fn set_prototype(&mut self, o: Handle<Obj>, proto: Option<Handle<Obj>>) -> R<bool> {
+        if self.is_proxy(o) {
+            return self.proxy_set_prototype_of(o, proto);
+        }
         if self.heap.proto_of(o) == proto {
             return Ok(true);
         }
@@ -216,6 +224,10 @@ impl Vm {
         while let Some(x) = p {
             if x == o {
                 return Ok(false);
+            }
+            // The walk stops at a proxy, whose prototype is not an ordinary one.
+            if self.is_proxy(x) {
+                break;
             }
             p = self.heap.proto_of(x);
         }
@@ -454,7 +466,7 @@ fn set_prototype_of(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn proto_get(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(this)?;
-    Ok(vm.heap.proto_of(o).map_or(Value::Null, Value::Object))
+    Ok(vm.get_prototype_of(o)?.map_or(Value::Null, Value::Object))
 }
 
 fn proto_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
@@ -477,15 +489,18 @@ fn proto_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn prevent_extensions(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let v = vm.arg(args, 0);
     if let Value::Object(h) = v {
-        vm.heap.set_extensible(h, false);
+        if !vm.prevent_extensions_obj(h)? {
+            return Err(vm.type_error("Cannot prevent extensions of this object"));
+        }
     }
     Ok(v)
 }
 
 fn is_extensible(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    Ok(Value::Bool(
-        matches!(vm.arg(args, 0), Value::Object(h) if vm.heap.is_extensible(h)),
-    ))
+    match vm.arg(args, 0) {
+        Value::Object(h) => Ok(Value::Bool(vm.is_extensible_obj(h)?)),
+        _ => Ok(Value::Bool(false)),
+    }
 }
 
 fn freeze(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

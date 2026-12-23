@@ -311,6 +311,16 @@ impl Vm {
     /// long as the caller's scope lasts.
     fn json_keys(&mut self, h: Handle<Obj>) -> R<Vec<Key>> {
         let mut out = Vec::new();
+        // A proxy's trap lists the keys and each one's descriptor says whether it counts.
+        if self.is_proxy(h) {
+            for k in self.own_key_list(h, true, super::object::KeyKind::Strings)? {
+                if let Key::Atom(a) = k {
+                    self.temp_atoms.push(a);
+                }
+                out.push(k);
+            }
+            return Ok(out);
+        }
         for (k, enumerable) in self.own_keys(h)? {
             if !enumerable {
                 continue;
@@ -336,7 +346,7 @@ impl Vm {
         scope(self, |vm| {
             vm.temp_roots.push(val);
             if let Value::Object(o) = val {
-                let is_array = matches!(vm.heap.class(o), Class::Array { .. });
+                let is_array = vm.is_array(val)?;
                 // Array indices are produced one at a time: the length can be enormous and the
                 // fuel charged per element is what stops a run, not the memory of a key list.
                 let (len, keys): (u64, Vec<Key>) = if is_array {
@@ -413,7 +423,7 @@ fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         if let Value::Object(r) = replacer {
             if vm.is_callable(replacer) {
                 st.replacer = Some(replacer);
-            } else if matches!(vm.heap.class(r), Class::Array { .. }) {
+            } else if vm.is_array(replacer)? {
                 let len = len_of(vm, r)?;
                 let mut names: Vec<Key> = Vec::new();
                 let mut i = 0u64;
@@ -617,7 +627,7 @@ impl Vm {
         st.stack.push(o);
         let stepback = st.indent.clone();
         st.indent.extend_from_slice(&st.gap.clone());
-        let is_array = matches!(self.heap.class(o), Class::Array { .. });
+        let is_array = self.is_array(Value::Object(o))?;
         let (open, close) = if is_array { (0x5b, 0x5d) } else { (0x7b, 0x7d) };
         let (len, keys): (u64, Vec<Key>) = if is_array {
             (len_of(self, o)? as u64, Vec::new())

@@ -81,7 +81,7 @@ impl Vm {
     }
 
     /// `OrdinarySet` with a receiver other than the target.
-    fn set_with_receiver(&mut self, target: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
+    pub(super) fn set_with_receiver(&mut self, target: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         if matches!(receiver, Value::Object(r) if r == target) {
             return self.set_obj(target, key, v);
         }
@@ -102,6 +102,9 @@ impl Vm {
                         return Ok(true);
                     }
                 }
+            }
+            if self.is_proxy(cur) {
+                return self.proxy_set(cur, key, v, receiver);
             }
             match self.own_prop(cur, key)? {
                 Some(p) if p.accessor => {
@@ -236,7 +239,7 @@ fn reflect_get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: boo
 
 fn reflect_get_prototype_of(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.reflect_target(vm.arg(args, 0), "getPrototypeOf")?;
-    Ok(vm.heap.proto_of(o).map_or(Value::Null, Value::Object))
+    Ok(vm.get_prototype_of(o)?.map_or(Value::Null, Value::Object))
 }
 
 fn reflect_has(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -247,7 +250,7 @@ fn reflect_has(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn reflect_is_extensible(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.reflect_target(vm.arg(args, 0), "isExtensible")?;
-    Ok(Value::Bool(vm.heap.is_extensible(o)))
+    Ok(Value::Bool(vm.is_extensible_obj(o)?))
 }
 
 fn reflect_own_keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -258,8 +261,7 @@ fn reflect_own_keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn reflect_prevent_extensions(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.reflect_target(vm.arg(args, 0), "preventExtensions")?;
-    vm.heap.set_extensible(o, false);
-    Ok(Value::Bool(true))
+    Ok(Value::Bool(vm.prevent_extensions_obj(o)?))
 }
 
 fn reflect_set(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

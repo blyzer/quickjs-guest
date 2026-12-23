@@ -110,8 +110,26 @@ impl Vm {
 
     // ---- own properties -------------------------------------------------------
 
+    /// `[[GetOwnProperty]]`: a proxy asks its trap, everything else looks in its own table.
+    #[inline]
     pub(super) fn own_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
+        self.own_prop_impl::<true>(h, key)
+    }
+
+    /// The own property of an object that is not a proxy. A proxy has no table of its own, so
+    /// this finds nothing on one; the lookup loops that use it check for a proxy only when they
+    /// step on to a prototype, which keeps the common hit free of the test.
+    #[inline]
+    pub(super) fn own_prop_ordinary(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
+        self.own_prop_impl::<false>(h, key)
+    }
+
+    /// Both lookups, compiled twice: `PROXY` decides whether a proxy asks its trap or reads as
+    /// an object with nothing in it. The test is one more arm of the match on the class, so it
+    /// costs an ordinary object nothing.
+    fn own_prop_impl<const PROXY: bool>(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
         match self.heap.class(h) {
+            Class::Proxy { .. } if PROXY => return self.proxy_get_own_property(h, key),
             Class::Array {
                 elems,
                 len,
@@ -229,7 +247,7 @@ impl Vm {
                     TaKey::Ordinary => {}
                 }
             }
-            if let Some(p) = self.own_prop(cur, key)? {
+            if let Some(p) = self.own_prop_ordinary(cur, key)? {
                 if !p.accessor {
                     return Ok(p.value);
                 }
@@ -237,6 +255,10 @@ impl Vm {
                     Some(g) => self.call_value(Value::Object(g), receiver, &[]),
                     None => Ok(Value::Undefined),
                 };
+            }
+            // Nothing here. A proxy has no table, so this is where one is told apart.
+            if let Class::Proxy { .. } = self.heap.class(cur) {
+                return self.proxy_get(cur, key, receiver);
             }
             match self.heap.proto_of(cur) {
                 Some(p) => cur = p,
@@ -424,7 +446,7 @@ impl Vm {
                     _ => return Ok(true),
                 }
             }
-            match self.own_prop(cur, key)? {
+            match self.own_prop_ordinary(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
@@ -443,10 +465,16 @@ impl Vm {
                     }
                     break;
                 }
-                None => match self.heap.proto_of(cur) {
-                    Some(p) => cur = p,
-                    None => break,
-                },
+                // Nothing here. A proxy has no table, so this is where one is told apart.
+                None => {
+                    if let Class::Proxy { .. } = self.heap.class(cur) {
+                        return self.proxy_set(cur, key, v, Value::Object(h));
+                    }
+                    match self.heap.proto_of(cur) {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
             }
         }
         if !self.heap.is_extensible(h) {
@@ -539,8 +567,11 @@ impl Vm {
                     TaKey::Ordinary => {}
                 }
             }
-            if self.own_prop(cur, key)?.is_some() {
+            if self.own_prop_ordinary(cur, key)?.is_some() {
                 return Ok(true);
+            }
+            if let Class::Proxy { .. } = self.heap.class(cur) {
+                return self.proxy_has(cur, key);
             }
             match self.heap.proto_of(cur) {
                 Some(p) => cur = p,
@@ -550,6 +581,9 @@ impl Vm {
     }
 
     pub fn delete_property(&mut self, h: Handle<Obj>, key: Key) -> R<bool> {
+        if self.is_proxy(h) {
+            return self.proxy_delete(h, key);
+        }
         if let Class::Typed { .. } = self.heap.class(h) {
             match self.ta_key(h, key) {
                 TaKey::Index(_) => return Ok(false),
@@ -588,6 +622,10 @@ impl Vm {
     /// Own keys in spec order (indices ascending, then names in creation order),
     /// each with whether it is enumerable.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
+        // A proxy answers in its trap's order, and enumerability is asked of the property.
+        if self.is_proxy(h) {
+            return Ok(self.proxy_own_keys(h)?.into_iter().map(|k| (k, true)).collect());
+        }
         let mut out: Vec<(Key, bool)> = Vec::new();
         match self.heap.class(h) {
             Class::Array { elems, .. } => {
