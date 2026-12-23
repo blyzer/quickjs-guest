@@ -73,7 +73,15 @@ impl Vm {
                 } else {
                     out.push('{');
                     let mut first = true;
-                    for (k, enumerable) in self.own_keys(h)? {
+                    let keys: Vec<(Key, bool)> = if self.is_proxy(h) {
+                        let ks = self.own_key_list(h, true, super::object::KeyKind::Strings)?;
+                        // Their atoms only this list holds, and the `get` traps below run script.
+                        self.root_keys(&ks);
+                        ks.into_iter().map(|k| (k, true)).collect()
+                    } else {
+                        self.own_keys(h)?
+                    };
+                    for (k, enumerable) in keys {
                         if !enumerable {
                             continue;
                         }

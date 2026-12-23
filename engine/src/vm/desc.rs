@@ -136,7 +136,7 @@ impl Vm {
         }
     }
 
-    fn handle_of(v: Value) -> Option<Handle<Obj>> {
+    pub(super) fn handle_of(v: Value) -> Option<Handle<Obj>> {
         match v {
             Value::Object(h) => Some(h),
             _ => None,
@@ -145,6 +145,9 @@ impl Vm {
 
     /// `[[DefineOwnProperty]]`: false when the rules refuse the change.
     pub fn define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
+        if self.is_proxy(h) {
+            return self.proxy_define_own_property(h, key, d);
+        }
         if matches!(self.heap.class(h), Class::Arguments { .. }) {
             return self.arguments_define(h, key, d);
         }
@@ -271,7 +274,7 @@ impl Vm {
         Ok(true)
     }
 
-    fn flags_of(writable: bool, enumerable: bool, configurable: bool) -> PropFlags {
+    pub(super) fn flags_of(writable: bool, enumerable: bool, configurable: bool) -> PropFlags {
         let mut f = 0;
         if writable {
             f |= PropFlags::WRITABLE;

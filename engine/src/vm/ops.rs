@@ -49,7 +49,7 @@ impl Vm {
     }
 
     pub fn is_callable(&self, v: Value) -> bool {
-        matches!(v, Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. } | Class::Native(_) | Class::Bound { .. }))
+        matches!(v, Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. } | Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. }))
     }
 
     pub fn to_boolean(&self, v: Value) -> bool {
@@ -389,7 +389,7 @@ impl Vm {
         };
         loop {
             self.heap.budget.charge(1)?;
-            match self.heap.proto_of(o) {
+            match self.get_prototype_of(o)? {
                 Some(p) if p == proto => return Ok(true),
                 Some(p) => o = p,
                 None => return Ok(false),

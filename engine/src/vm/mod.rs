@@ -29,6 +29,7 @@ mod json;
 mod math;
 mod number;
 mod promise;
+mod proxy;
 mod reflect;
 mod regexp;
 mod string;
@@ -129,6 +130,18 @@ pub struct Atoms {
     pub exec: Atom,
     pub flags: Atom,
     pub source: Atom,
+    /// The names of the proxy traps (`get` and `set` are `get` and `set` above).
+    pub t_get_prototype_of: Atom,
+    pub t_set_prototype_of: Atom,
+    pub t_is_extensible: Atom,
+    pub t_prevent_extensions: Atom,
+    pub t_get_own_property_descriptor: Atom,
+    pub t_define_property: Atom,
+    pub t_has: Atom,
+    pub t_delete_property: Atom,
+    pub t_own_keys: Atom,
+    pub t_apply: Atom,
+    pub t_construct: Atom,
 }
 
 /// The well-known symbols, created with the realm and never collected.
@@ -213,6 +226,8 @@ pub struct Realm {
     pub promise_ctor: Value,
     /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
     pub promise_fns: [Value; 24],
+    /// The native `Proxy.revocable`'s revoke functions are bound over.
+    pub proxy_revoke: Value,
 }
 
 pub(crate) struct Handler {
@@ -262,6 +277,8 @@ pub struct Vm {
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
     pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
+    /// How many proxy operations are running inside one another (a chain of proxies recurses).
+    pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
     /// the callee itself.
     pub(crate) pending_nt: Value,
@@ -330,6 +347,8 @@ pub const SOURCE_CHAR_BYTES: u64 = 4;
 /// Script call depth, and native (re-entrant) depth.
 pub const MAX_FRAMES: usize = 1000;
 pub const MAX_NATIVE_DEPTH: u32 = 120;
+/// Proxy operations nested in one another before the engine gives up with a `RangeError`.
+pub const MAX_PROXY_DEPTH: u32 = 400;
 
 impl Vm {
     /// Run `source` as a script under `limits`.
@@ -533,6 +552,7 @@ impl Vm {
         }
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
+        roots.push(self.realm.proxy_revoke);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 

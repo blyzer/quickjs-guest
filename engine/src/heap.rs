@@ -1047,6 +1047,14 @@ impl Heap {
                                             push(&mut work, &r.reject);
                                         }
                                     }
+                                    Class::Proxy { target, handler, .. } => {
+                                        if let Some(t) = target {
+                                            work.push(Edge::Obj(*t));
+                                        }
+                                        if let Some(x) = handler {
+                                            work.push(Edge::Obj(*x));
+                                        }
+                                    }
                                     Class::Bound { target, this, args } => {
                                         work.push(Edge::Obj(*target));
                                         push(&mut work, this);

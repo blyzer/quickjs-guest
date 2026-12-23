@@ -55,7 +55,7 @@ fn bind(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let bound_this = all.first().copied().unwrap_or(Value::Undefined);
     let bound_args: Vec<Value> = all.get(1..).unwrap_or(&[]).to_vec();
     let nbound = bound_args.len() as f64;
-    let proto = vm.heap.proto_of(target);
+    let proto = vm.get_prototype_of(target)?;
     let f = vm.heap.new_object_of(
         proto,
         Class::Bound {
@@ -104,15 +104,22 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
                 _ => None,
             }
         }
-        Class::Native(_) | Class::Bound { .. } => None,
+        Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => None,
         _ => return Err(vm.type_error("Function.prototype.toString requires that 'this' be a Function")),
     };
     let text = match text {
         Some(t) => t,
         None => {
-            let name = match vm.get_obj(h, Key::Atom(vm.atoms.name), this)? {
-                Value::String(s) if !matches!(vm.heap.class(h), Class::Bound { .. }) => vm.heap.to_rust_string(s)?,
-                _ => String::new(),
+            // A proxy has no name of its own, and asking would run its traps.
+            let name = if vm.is_proxy(h) {
+                String::new()
+            } else {
+                match vm.get_obj(h, Key::Atom(vm.atoms.name), this)? {
+                    Value::String(s) if !matches!(vm.heap.class(h), Class::Bound { .. }) => {
+                        vm.heap.to_rust_string(s)?
+                    }
+                    _ => String::new(),
+                }
             };
             format!("function {name}() {{ [native code] }}")
         }

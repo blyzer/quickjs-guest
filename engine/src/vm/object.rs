@@ -99,6 +99,9 @@ impl Vm {
 
     /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
     pub(super) fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
+        if only_enumerable && self.is_proxy(h) {
+            return self.proxy_enumerable_keys(h, kind);
+        }
         let all = self.own_keys(h)?;
         Ok(all
             .into_iter()
@@ -168,40 +171,57 @@ impl Vm {
 
     /// `SetIntegrityLevel`: `frozen` also makes data properties read-only.
     fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
-        self.heap.set_extensible(o, false);
-        for k in self.own_key_list(o, false, KeyKind::All)? {
-            let Some(cur) = self.own_prop(o, k)? else { continue };
-            let mut d = Desc {
-                configurable: Some(false),
-                ..Desc::default()
-            };
-            if frozen && !cur.accessor {
-                d.writable = Some(false);
-            }
-            self.define_or_throw(o, k, &d)?;
+        if !self.prevent_extensions_obj(o)? {
+            return Err(self.type_error("Cannot prevent extensions of this object"));
         }
-        Ok(())
+        let keys = self.own_key_list(o, false, KeyKind::All)?;
+        let atoms = self.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                let Some(cur) = self.own_prop(o, k)? else { continue };
+                let mut d = Desc {
+                    configurable: Some(false),
+                    ..Desc::default()
+                };
+                if frozen && !cur.accessor {
+                    d.writable = Some(false);
+                }
+                self.define_or_throw(o, k, &d)?;
+            }
+            Ok(())
+        })();
+        self.unroot_atoms(atoms);
+        r
     }
 
     /// `TestIntegrityLevel`.
     fn test_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<bool> {
-        if self.heap.is_extensible(o) {
+        if self.is_extensible_obj(o)? {
             return Ok(false);
         }
-        for k in self.own_key_list(o, false, KeyKind::All)? {
-            let Some(cur) = self.own_prop(o, k)? else { continue };
-            if cur.flags.configurable() {
-                return Ok(false);
+        let keys = self.own_key_list(o, false, KeyKind::All)?;
+        let atoms = self.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                let Some(cur) = self.own_prop(o, k)? else { continue };
+                if cur.flags.configurable() {
+                    return Ok(false);
+                }
+                if frozen && !cur.accessor && cur.flags.writable() {
+                    return Ok(false);
+                }
             }
-            if frozen && !cur.accessor && cur.flags.writable() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            Ok(true)
+        })();
+        self.unroot_atoms(atoms);
+        r
     }
 
     /// `[[SetPrototypeOf]]`: false when the change is refused.
     pub(super) fn set_prototype(&mut self, o: Handle<Obj>, proto: Option<Handle<Obj>>) -> R<bool> {
+        if self.is_proxy(o) {
+            return self.proxy_set_prototype_of(o, proto);
+        }
         if self.heap.proto_of(o) == proto {
             return Ok(true);
         }
@@ -216,6 +236,10 @@ impl Vm {
         while let Some(x) = p {
             if x == o {
                 return Ok(false);
+            }
+            // The walk stops at a proxy, whose prototype is not an ordinary one.
+            if self.is_proxy(x) {
+                break;
             }
             p = self.heap.proto_of(x);
         }
@@ -259,13 +283,19 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
     let o = vm.to_object(vm.arg(args, 0))?;
     let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(result), |vm| {
-        for k in vm.own_key_list(o, false, KeyKind::All)? {
-            if let Some(p) = vm.own_prop(o, k)? {
-                let d = vm.descriptor_object(&p)?;
-                vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+        let keys = vm.own_key_list(o, false, KeyKind::All)?;
+        let atoms = vm.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                if let Some(p) = vm.own_prop(o, k)? {
+                    let d = vm.descriptor_object(&p)?;
+                    vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+                }
             }
-        }
-        Ok(Value::Object(result))
+            Ok(Value::Object(result))
+        })();
+        vm.unroot_atoms(atoms);
+        r
     })
 }
 
@@ -278,34 +308,38 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 /// `values` and `entries`: the enumerable own properties, read at the time.
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let out = vm.new_array(Vec::new())?;
+    // The keys first: on a proxy that runs its `ownKeys` trap, and a collection in there would
+    // free an array only this function holds.
     let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     let atoms = vm.root_keys(&keys);
-    let r = vm.with_root(Value::Object(out), |vm| {
-        let mut n = 0;
-        for k in keys {
-            let Some(p) = vm.own_prop(o, k)? else { continue };
-            if !p.flags.enumerable() {
-                continue;
+    let r = (|| {
+        let out = vm.new_array(Vec::new())?;
+        vm.with_root(Value::Object(out), |vm| {
+            let mut n = 0;
+            for k in keys {
+                let Some(p) = vm.own_prop(o, k)? else { continue };
+                if !p.flags.enumerable() {
+                    continue;
+                }
+                let v = vm.get_obj(o, k, Value::Object(o))?;
+                let item = if entries {
+                    let pair = vm.new_array(Vec::new())?;
+                    vm.with_root(Value::Object(pair), |vm| {
+                        let ks = vm.key_value(k)?;
+                        vm.heap.array_set(pair, 0, ks)?;
+                        vm.heap.array_set(pair, 1, v)?;
+                        Ok(())
+                    })?;
+                    Value::Object(pair)
+                } else {
+                    v
+                };
+                vm.heap.array_set(out, n, item)?;
+                n += 1;
             }
-            let v = vm.get_obj(o, k, Value::Object(o))?;
-            let item = if entries {
-                let pair = vm.new_array(Vec::new())?;
-                vm.with_root(Value::Object(pair), |vm| {
-                    let ks = vm.key_value(k)?;
-                    vm.heap.array_set(pair, 0, ks)?;
-                    vm.heap.array_set(pair, 1, v)?;
-                    Ok(())
-                })?;
-                Value::Object(pair)
-            } else {
-                v
-            };
-            vm.heap.array_set(out, n, item)?;
-            n += 1;
-        }
-        Ok(Value::Object(out))
-    });
+            Ok(Value::Object(out))
+        })
+    })();
     vm.unroot_atoms(atoms);
     r
 }
@@ -454,7 +488,7 @@ fn set_prototype_of(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn proto_get(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(this)?;
-    Ok(vm.heap.proto_of(o).map_or(Value::Null, Value::Object))
+    Ok(vm.get_prototype_of(o)?.map_or(Value::Null, Value::Object))
 }
 
 fn proto_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
@@ -477,15 +511,18 @@ fn proto_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn prevent_extensions(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let v = vm.arg(args, 0);
     if let Value::Object(h) = v {
-        vm.heap.set_extensible(h, false);
+        if !vm.prevent_extensions_obj(h)? {
+            return Err(vm.type_error("Cannot prevent extensions of this object"));
+        }
     }
     Ok(v)
 }
 
 fn is_extensible(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    Ok(Value::Bool(
-        matches!(vm.arg(args, 0), Value::Object(h) if vm.heap.is_extensible(h)),
-    ))
+    match vm.arg(args, 0) {
+        Value::Object(h) => Ok(Value::Bool(vm.is_extensible_obj(h)?)),
+        _ => Ok(Value::Bool(false)),
+    }
 }
 
 fn freeze(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

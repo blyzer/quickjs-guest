@@ -154,6 +154,15 @@ pub enum Class {
         kind: u8,
         map: bool,
     },
+    /// A proxy (`vm::proxy`): its target and handler (both `None` once revoked), and whether it
+    /// can be called or constructed, which is decided by its target when it is made and kept
+    /// after revocation.
+    Proxy {
+        target: Option<Handle<Obj>>,
+        handler: Option<Handle<Obj>>,
+        call: bool,
+        ctor: bool,
+    },
 }
 
 /// What a `RegExp` object holds besides its `lastIndex`: the program (shared with nothing, but
