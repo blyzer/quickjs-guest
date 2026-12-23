@@ -319,6 +319,12 @@ impl Heap {
         self.atoms.new_symbol(description, permanent, &mut self.budget)
     }
 
+    /// A fresh private name (`#x`): a symbol that own-key listing never shows.
+    pub fn new_private(&mut self, description: &Chars) -> Result<Atom, Trap> {
+        self.budget.charge(1)?;
+        self.atoms.new_private(description, &mut self.budget)
+    }
+
     /// A symbol's description for messages (empty when it has none).
     pub fn symbol_description_text(&self, a: Atom) -> String {
         self.atoms
@@ -883,7 +889,10 @@ impl Heap {
         let mut symbols: Vec<Atom> = Vec::new();
         for a in keys {
             if self.atoms.is_symbol(a) {
-                symbols.push(a);
+                // A private name is a key of the object, but never one a script can list.
+                if !self.atoms.is_private(a) {
+                    symbols.push(a);
+                }
                 continue;
             }
             match num::array_index(&self.atoms.chars(a).to_units()) {

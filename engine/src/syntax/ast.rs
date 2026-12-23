@@ -275,6 +275,8 @@ pub enum PropKey {
     Num(f64),
     /// `[expr]`
     Computed(Box<Expr>),
+    /// `#name` (the name keeps its `#`): a private class member.
+    Private(Name),
 }
 
 #[derive(Debug)]
@@ -354,6 +356,13 @@ pub enum Expr {
     /// Define an own data property of `this`: a class field. The key is a constant or a hidden
     /// variable holding a computed key already converted to a property key.
     DefineField(Box<Expr>, Option<Box<Expr>>),
+    /// A private name used as a key: `#x` in `o.#x` (kept as `Index(o, PrivKey)`) and `#x in o`.
+    PrivKey(Name),
+    /// `#x in o`: whether `o` has the private member.
+    PrivIn(Box<Expr>, Box<Expr>),
+    /// Define a private member on `this`: the name, then the value (a field's initializer) or the
+    /// method, or the getter and setter of an accessor.
+    PrivDefine(PrivKind, Name, Option<Box<Expr>>, Option<Box<Expr>>),
 }
 
 /// A class declaration or expression.
@@ -371,6 +380,11 @@ pub struct Class {
     pub static_init: Option<Rc<Function>>,
     /// The hidden variables that hold computed field keys, in order.
     pub field_keys: Vec<Name>,
+    /// The private names the class declares (each with its `#`), in order. A class evaluation
+    /// makes a fresh private name for each, kept in a hidden variable of the same text.
+    pub privates: Vec<Name>,
+    /// The hidden variables that hold the functions of private methods and accessors.
+    pub priv_fns: Vec<Name>,
 }
 
 #[derive(Debug)]
@@ -378,6 +392,16 @@ pub struct ClassMember {
     pub is_static: bool,
     pub key: PropKey,
     pub kind: MemberKind,
+    /// For a private method or accessor: the hidden variable that holds its function.
+    pub hidden_fn: Option<Name>,
+}
+
+/// What a private member defines on an object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivKind {
+    Field,
+    Method,
+    Accessor,
 }
 
 #[derive(Debug)]

@@ -29,6 +29,8 @@ struct Entry {
     symbol: bool,
     /// For a symbol: it was given a description (which may be empty).
     has_description: bool,
+    /// A class's private name (`#x`): a symbol no script can name, and never listed as a key.
+    private: bool,
 }
 
 pub struct AtomTable {
@@ -109,6 +111,7 @@ impl AtomTable {
             permanent,
             symbol: false,
             has_description: false,
+            private: false,
         };
         if is_index_text(chars) {
             self.index_atoms += 1;
@@ -143,9 +146,29 @@ impl AtomTable {
             permanent,
             symbol: true,
             has_description: description.is_some(),
+            private: false,
         });
         self.symbols += 1;
         Ok(Atom(index))
+    }
+
+    /// A fresh private name `#x` (`description` is `#x`): a symbol that own-key listing skips.
+    pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
+        budget.reserve(ATOM_BASE + description.byte_size())?;
+        let index = self.place(Entry {
+            chars: Rc::new(description.clone()),
+            marked: false,
+            permanent: false,
+            symbol: true,
+            has_description: true,
+            private: true,
+        });
+        self.symbols += 1;
+        Ok(Atom(index))
+    }
+
+    pub fn is_private(&self, a: Atom) -> bool {
+        matches!(self.entries.get(a.0 as usize), Some(Some(e)) if e.private)
     }
 
     pub fn is_symbol(&self, a: Atom) -> bool {

@@ -319,8 +319,9 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "import('x')",
         "import x from 'y'",
         "export var a = 1",
-        "a.#p",
     ]);
+    // A private name outside a class is an error, whatever follows it.
+    must_reject(&["a.#p", "#p in a", "class A { m() { return this.#p; } }"]);
 }
 
 #[test]
@@ -623,14 +624,16 @@ fn class_syntax() {
         "class A { constructor() { new.target = 1; } }",
         "new.target",
     ]);
-    must_be_unsupported(&[
+    must_parse(&[
         "class A { #p = 1 }",
         "class A { #m() {} }",
         "class A { static #s = 1 }",
-        "class A { m() { return this.#p; } }",
+        "class A { #p; m() { return this.#p; } }",
+        "class A { #p; static has(o) { return #p in o; } }",
         "class A { static { } }",
-        "x = { m() { return super.x; } }",
+        "class A { static { var x; let y; } }",
     ]);
+    must_be_unsupported(&["x = { m() { return super.x; } }"]);
 }
 
 #[test]
