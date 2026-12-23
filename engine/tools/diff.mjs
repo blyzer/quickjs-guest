@@ -10,6 +10,10 @@
 // generated operator-by-operand table. A case the engine reports as unsupported
 // is counted, not failed; a case where they disagree is a mismatch and the exit
 // status is 1.
+//
+// A case where the engine stops on a resource limit (fuel or memory) is a failure too, unless its name ends in
+// `[expect: limit]`: that marks a case the engine is meant to cut off where QuickJS runs on (catastrophic
+// regexp backtracking). Such a case must stop; if it finishes, the marker has gone stale and that fails.
 
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -137,6 +141,7 @@ function engineKey(r) {
 }
 
 // --- cases --------------------------------------------------------------------------------------
+const EXPECT_LIMIT = /\[expect: limit\]\s*$/;
 function readCases(path) {
   const st = statSync(path);
   if (st.isDirectory()) {
@@ -150,7 +155,14 @@ function readCases(path) {
   let name = null;
   let lines = [];
   const flush = () => {
-    if (name !== null) out.push({ name, code: ((c) => (awaits ? toSteps(c) : c))(lines.join("\n").replace(/\n+$/, "")), stateful: true });
+    if (name !== null) {
+      out.push({
+        name,
+        code: ((c) => (awaits ? toSteps(c) : c))(lines.join("\n").replace(/\n+$/, "")),
+        stateful: true,
+        expectLimit: EXPECT_LIMIT.test(name),
+      });
+    }
   };
   for (const line of text.split("\n")) {
     const m = /^\/\/\/\/ (.*)$/.exec(line);
@@ -177,13 +189,19 @@ if (matrix) {
   for (const a of operands) cases.push({ name: `String key ${a}`, code: `var o = {}; o[${a}] = 1; o`, stateful: true });
 }
 
-let agree = 0, unsupported = 0, mismatch = 0, trapped = 0;
+let agree = 0, unsupported = 0, mismatch = 0, trapped = 0, expectedStops = 0;
 const reasons = new Map();
 let shared = await oracleSession();
 for (const c of cases) {
   const session = c.stateful ? await oracleSession() : shared;
   const oracle = session(c.code);
   const mine = engine(c.code);
+  if (mine.status === 2 && c.expectLimit) {
+    // Declared to be cut off, and now not run at all: the marker no longer says what the case does.
+    mismatch++;
+    console.log(`MISMATCH  ${c.name}\n  marked [expect: limit] but the engine reports it unsupported: ${mine.text}`);
+    continue;
+  }
   if (mine.status === 2) {
     unsupported++;
     reasons.set(mine.text, (reasons.get(mine.text) ?? 0) + 1);
@@ -191,8 +209,18 @@ for (const c of cases) {
     continue;
   }
   if (mine.status === 3) {
-    trapped++;
-    console.log(`TRAP  ${c.name}: engine stopped (${mine.text}); oracle: ${oracleKey(oracle).slice(0, 60)}`);
+    if (c.expectLimit) {
+      expectedStops++;
+      if (verbose) console.log(`expected stop ${c.name}: ${mine.text}`);
+    } else {
+      trapped++;
+      console.log(`TRAP  ${c.name}: engine stopped (${mine.text}); oracle: ${oracleKey(oracle).slice(0, 60)}`);
+    }
+    continue;
+  }
+  if (c.expectLimit) {
+    mismatch++;
+    console.log(`MISMATCH  ${c.name}\n  marked [expect: limit] but the engine finished: ${engineKey(mine)}`);
     continue;
   }
   const a = oracleKey(oracle);
@@ -205,7 +233,10 @@ for (const c of cases) {
     console.log(`MISMATCH  ${c.name}\n  program: ${JSON.stringify(c.code).slice(0, 200)}\n  quickjs: ${a.slice(0, Number(process.env.DIFF_WIDTH || 160))}\n  engine : ${b.slice(0, Number(process.env.DIFF_WIDTH || 160))}`);
   }
 }
-console.log(`\n${cases.length} cases: ${agree} agree, ${unsupported} unsupported, ${trapped} stopped by a limit, ${mismatch} mismatch`);
+console.log(
+  `\n${cases.length} cases: ${agree} agree, ${unsupported} unsupported, ${expectedStops} stopped at a limit as marked, ` +
+    `${trapped} stopped by a limit unexpectedly, ${mismatch} mismatch`,
+);
 if (reasons.size) {
   console.log("unsupported by construct: " + [...reasons].sort((x, y) => y[1] - x[1]).slice(0, 8).map(([k, v]) => `${k} (${v})`).join(", "));
 }

@@ -1563,3 +1563,22 @@ payload, made no measurable difference (boxing cost 1.2M instructions on `binary
 unsupported).
 
 **Next:** `BigInt64Array` and `BigUint64Array`, the `Iterator` helpers, and indirect `eval`.
+
+## CI coverage
+
+Until now CI ran the unit tests, determinism (wasm32, wasm64, arm64), the fuel and memory baselines and the instruction gate.
+The checks that need QuickJS or test262 ran only on a developer's machine, and three reviews in a row found crashes the CI
+never exercised. They are two more jobs in `.github/workflows/engine.yml`, and `tools/check.sh` still runs the same things
+locally:
+
+- **`differential`** builds QuickJS into the shipped module (`scripts/build-wasm.sh`, clang from the runner image), builds the
+  engine and the wasm32 probe, then runs `tools/diff.mjs --matrix` (the corpus and the operator matrix, about 11,700 programs)
+  and `tools/casefold.mjs`. On a clean clone the whole job takes about two minutes. A mismatch fails it.
+- **`test262`** checks out test262 at the revision recorded in the first line of both baselines (the job reads it from there and
+  fails if the two baselines disagree), caches it by revision, and runs the two ratchets: no test that passed may stop passing,
+  for the run and for the parse-only layer. A test that newly passes is reported, not failed; re-baseline on purpose with `--save`.
+
+`tools/diff.mjs` used to exit 1 on any case where the engine stops on a resource limit, so `tools/check.sh` was red on the one
+case that is meant to stop (catastrophic regexp backtracking, where QuickJS runs on). A case can now declare that with
+`[expect: limit]` at the end of its name. An unmarked stop still fails, and so does a marked case that finishes, so the marker
+cannot go stale.

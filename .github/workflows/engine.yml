@@ -148,6 +148,99 @@ jobs:
           name: ir-${{ matrix.os }}
           path: engine/ir-*.json
 
+  # What tools/check.sh runs that the jobs above do not, with QuickJS as the oracle. QuickJS is built from
+  # vendor/quickjs into the shipped module (scripts/build-wasm.sh, which needs clang, in the runner image); it
+  # is a development-time oracle only and nothing here ships. The differential corpus catches an answer that
+  # differs from QuickJS's (3,600 programs and the operator matrix), and casefold.mjs the set of characters a
+  # /i or /iu regexp matches. A case the engine reports as unsupported is counted, not failed; a mismatch fails.
+  differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown
+          rustup default stable
+          clang --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            engine/target
+            engine/probe/target
+          key: engine-differential-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock', 'engine/probe/Cargo.lock', 'Cargo.lock') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: QuickJS oracle (the shipped module)
+        run: scripts/build-wasm.sh
+        working-directory: .
+      - name: Engine and wasm32 probe
+        run: |
+          cargo build --release
+          (cd probe && cargo build --release --target wasm32-unknown-unknown)
+      - name: Differential corpus and operator matrix against QuickJS
+        run: node tools/diff.mjs --matrix
+      - name: Case folding against QuickJS
+        run: node tools/casefold.mjs
+
+  # test262 at the revision the baselines record (it is read from their first line, so the two cannot drift
+  # apart). Two ratchets: no test that passed may stop passing, and the same for the parse-only run (the syntax
+  # layer). A test that newly passes is reported, not failed: re-baseline on purpose with --save, as
+  # docs/engine-plan.md says. The checkout is cached by revision.
+  test262:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/target
+          key: engine-test262-${{ runner.os }}-${{ hashFiles('engine/Cargo.lock') }}
+      - name: Revision the baselines record
+        id: rev
+        run: |
+          REV=$(sed -n '1s/.*test262 revision \([0-9a-f]\{40\}\);.*/\1/p' baselines/test262-passing.tsv)
+          PARSE=$(sed -n '1s/.*test262 revision \([0-9a-f]\{40\}\);.*/\1/p' baselines/test262-parse-passing.tsv)
+          test -n "$REV" && test "$REV" = "$PARSE" || { echo "baselines disagree on the test262 revision: '$REV' '$PARSE'"; exit 1; }
+          echo "rev=$REV" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: suite
+        with:
+          path: ~/test262
+          key: test262-${{ steps.rev.outputs.rev }}
+      - name: test262 checkout
+        if: steps.suite.outputs.cache-hit != 'true'
+        run: |
+          git init -q ~/test262
+          cd ~/test262
+          git remote add origin https://github.com/tc39/test262
+          git sparse-checkout set harness test/language test/built-ins
+          git fetch -q --depth 1 --filter=blob:none origin "${{ steps.rev.outputs.rev }}"
+          git checkout -q FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "${{ steps.rev.outputs.rev }}"
+      - run: cargo build --release --bins
+      - name: Ratchet, run
+        run: ./target/release/t262 --jobs "$(nproc)" --baseline baselines/test262-passing.tsv ~/test262
+      - name: Ratchet, parse only
+        run: ./target/release/t262 --jobs "$(nproc)" --parse-only --baseline baselines/test262-parse-passing.tsv ~/test262
+
   # Wall-clock speed on a quiet machine. Runs only when dispatched by hand with bench=true, on a self-hosted runner
   # labelled `bench` (a machine with nothing else running, turbo and power saving off). It builds
   # the QuickJS module, then runs the set six times and prints the spread, as docs/vs-quickjs.md does.
