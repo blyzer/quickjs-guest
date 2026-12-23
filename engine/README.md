@@ -41,6 +41,9 @@ tools/check.sh                  # + determinism, differential corpus and operato
 TEST262=~/test262 tools/check.sh   # + the test262 ratchet
 ```
 
+CI runs the same checks (the `differential` and `test262` jobs in `.github/workflows/engine.yml`), so a pull request fails on a
+mismatch against QuickJS or a test262 regression. `tools/check.sh` is for running them before you push.
+
 `tools/check.sh` needs `../fabric-guest.wasm` as the oracle (`scripts/build-wasm.sh`
 at the repo root) and Node. The probe needs `rustup target add wasm32-unknown-unknown`.
 

@@ -140,7 +140,7 @@ try { 'a'.startsWith(/a/); 'no' } catch (e) { e.name }
 ['abc'.match('b').index, 'a.c'.match('.').index, 'abc'.match().index, 'abc'.match(undefined)[0] === '', 'abc'.search('c'), 'abc'.search()].join()
 //// string match with a symbol method
 var o = {}; o[Symbol.match] = function (s) { return 'M' + s }; 'abc'.match(o)
-//// catastrophic backtracking stops at the budget
+//// catastrophic backtracking stops at the budget [expect: limit]
 /(a+)+$/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!') ? 'matched' : 'no'
 //// large inputs
 var s = 'ab'.repeat(5000); [s.match(/(?:ab)+/)[0].length, s.replace(/a/g, '').length, s.split(/b/).length].join()
