@@ -142,14 +142,18 @@ impl Vm {
                 Value::Null => None,
                 _ => return Err(vm.proxy_invariant("getPrototypeOf trap must return an object or null")),
             };
-            if vm.is_extensible_obj(target)? {
-                return Ok(hp);
-            }
-            let tp = vm.with_root(r, |vm| vm.get_prototype_of(target))?;
-            if hp != tp {
-                return Err(vm.proxy_invariant("getPrototypeOf trap result differs from the target's prototype"));
-            }
-            Ok(hp)
+            // The result may be an object only this local holds, and the target may be a proxy
+            // whose traps run script: keep it alive through both checks.
+            vm.with_root(r, |vm| {
+                if vm.is_extensible_obj(target)? {
+                    return Ok(hp);
+                }
+                let tp = vm.get_prototype_of(target)?;
+                if hp != tp {
+                    return Err(vm.proxy_invariant("getPrototypeOf trap result differs from the target's prototype"));
+                }
+                Ok(hp)
+            })
         })
     }
 

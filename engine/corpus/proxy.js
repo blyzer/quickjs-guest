@@ -160,3 +160,56 @@ var keep = []; var p = new Proxy({}, { get: function (t, k) { var junk = []; for
 var r = Proxy.revocable({}, {}); var o = Object.create(r.proxy); r.revoke(); try { o.x; 'no' } catch (e) { e.name }
 //// Proxy.revocable's functions have no prototype and are not constructors
 var r = Proxy.revocable({}, {}); [r.revoke.hasOwnProperty('prototype'), (function () { try { new r.revoke(); } catch (e) { return e.name; } })()].join()
+//// getPrototypeOf result survives a target that is a proxy with an allocating isExtensible trap
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({}, { isExtensible: function (t) { junk(); junk(); return true; } });
+var outer = new Proxy(inner, { getPrototypeOf: function () { var p = Object.create(null); p.mark = 7; return p; } });
+var out = []; for (var i = 0; i < 40; i++) { var p = Object.getPrototypeOf(outer); out.push(p.mark); } out.join()
+//// get result survives a target that is a proxy with an allocating getOwnPropertyDescriptor trap
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({}, { getOwnPropertyDescriptor: function (t, k) { junk(); junk(); return undefined; } });
+var outer = new Proxy(inner, { get: function () { return {mark: 9}; } });
+var out = []; for (var i = 0; i < 40; i++) { out.push(outer.x.mark); } out.join()
+//// has with a false result and an allocating inner trap
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({a: 1}, { getOwnPropertyDescriptor: function (t, k) { junk(); junk(); return Reflect.getOwnPropertyDescriptor(t, k); }, isExtensible: function (t) { junk(); return true; } });
+var outer = new Proxy(inner, { has: function () { return false; } });
+var out = []; for (var i = 0; i < 40; i++) out.push('a' in outer); out.join()
+//// ownKeys result survives a target that is a proxy with allocating traps
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({}, { ownKeys: function (t) { junk(); junk(); return []; }, isExtensible: function (t) { junk(); return true; }, getOwnPropertyDescriptor: function () { junk(); return undefined; } });
+var outer = new Proxy(inner, { ownKeys: function () { return ['k' + 1, 'k' + 2, Symbol.iterator]; } });
+var out = []; for (var i = 0; i < 40; i++) out.push(Reflect.ownKeys(outer).length); out.join()
+//// defineProperty with a descriptor whose values only the descriptor holds
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({}, { getOwnPropertyDescriptor: function () { junk(); junk(); return undefined; }, isExtensible: function () { junk(); return true; }, defineProperty: function (t, k, d) { junk(); return Reflect.defineProperty(t, k, d); } });
+var outer = new Proxy(inner, {});
+var out = []; for (var i = 0; i < 30; i++) { Object.defineProperty(outer, 'p' + i, {value: {n: i}, configurable: true}); } for (var i = 0; i < 30; i++) out.push(outer['p' + i].n); out.join()
+//// set value survives the target invariant check
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({}, { getOwnPropertyDescriptor: function () { junk(); junk(); return undefined; }, set: function (t, k, v) { t[k] = v; return true; } });
+var outer = new Proxy(inner, { set: function (t, k, v, r) { return Reflect.set(t, k, {made: v}, t); } });
+var out = []; for (var i = 0; i < 30; i++) { outer['q' + i] = i; } for (var i = 0; i < 30; i++) out.push(inner['q' + i] && inner['q' + i].made); out.join()
+//// deleteProperty and isExtensible after allocating traps
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var inner = new Proxy({a: 1}, { isExtensible: function () { junk(); junk(); return true; }, getOwnPropertyDescriptor: function (t, k) { junk(); return Reflect.getOwnPropertyDescriptor(t, k); } });
+var outer = new Proxy(inner, { deleteProperty: function () { return true; } });
+var out = []; for (var i = 0; i < 30; i++) out.push(delete outer.a); out.join()
+//// apply and construct results survive
+var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; };
+var f = new Proxy(function () {}, { apply: function () { junk(); return {r: 1}; }, construct: function () { junk(); return {c: 2}; } });
+var out = []; for (var i = 0; i < 30; i++) { out.push(f().r + new f().c); } out.join()
+//// Object.keys over many fresh key strings while memory is tight
+var n = 3000; var names = []; for (var i = 0; i < n; i++) names.push('key_' + i + '_' + (i * 7919 % 1013));
+var p = new Proxy({}, { ownKeys: function () { var a = []; for (var i = 0; i < n; i++) a.push('key_' + i + '_' + (i * 7919 % 1013)); return a; }, getOwnPropertyDescriptor: function (t, k) { return {value: 1, enumerable: true, configurable: true}; } });
+var ks = Object.keys(p); var bad = 0; for (var i = 0; i < n; i++) if (ks[i] !== names[i]) bad++; bad + ',' + ks.length
+//// Object.entries and for-in over the same
+var n = 3000; var p = new Proxy({}, { ownKeys: function () { var a = []; for (var i = 0; i < n; i++) a.push('e_' + i); return a; }, getOwnPropertyDescriptor: function (t, k) { return {value: 1, enumerable: true, configurable: true}; }, get: function (t, k) { return k + '!'; } });
+var es = Object.entries(p); var bad = 0; for (var i = 0; i < n; i++) if (es[i][0] !== 'e_' + i || es[i][1] !== 'e_' + i + '!') bad++; var c = 0; for (var k in p) { if (k !== 'e_' + c) bad++; c++; } bad + ',' + es.length + ',' + c
+//// Object.assign and spread over the same
+var n = 3000; var p = new Proxy({}, { ownKeys: function () { var a = []; for (var i = 0; i < n; i++) a.push('s_' + i); return a; }, getOwnPropertyDescriptor: function (t, k) { return {value: 1, enumerable: true, configurable: true}; }, get: function (t, k) { return 'v' + k; } });
+var o = Object.assign({}, p); var q = {...p}; var bad = 0; for (var i = 0; i < n; i++) { if (o['s_' + i] !== 'vs_' + i || q['s_' + i] !== 'vs_' + i) bad++; } bad + ',' + Object.keys(o).length
+//// for-in over a proxy whose keys come only from ownKeys
+var p = new Proxy({}, { ownKeys: function () { return ['x', 'y']; }, getOwnPropertyDescriptor: function () { return {value: 1, enumerable: true, configurable: true}; } }); var c = []; for (var k in p) c.push(k); c.join()
+//// for-in over a proxy skips nothing when a key is deleted mid-loop
+var p = new Proxy({a: 1, b: 2}, {}); var c = []; for (var k in p) { c.push(k); delete p.b; } c.join()

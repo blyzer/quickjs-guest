@@ -617,16 +617,33 @@ impl Vm {
 
     #[inline(never)]
     fn for_in_prep(&mut self, v: Value) -> R<Value> {
-        let mut elems: Vec<Value> = vec![Value::Number(0.0), Value::Undefined];
-        if !matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+        let it = self.new_array(vec![Value::Number(0.0), Value::Undefined])?;
+        if matches!(v, Value::Undefined | Value::Null | Value::Empty) {
+            return Ok(Value::Object(it));
+        }
+        // A proxy's traps run script, and a collection in there must not free what this walk
+        // holds: the iterator being filled, the objects on the chain, and the names seen.
+        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        self.temp_roots.push(Value::Object(it));
+        self.temp_roots.push(v);
+        let r: R<()> = (|| {
             let obj = self.to_object(v)?;
-            elems[1] = Value::Object(obj);
+            self.temp_roots.push(Value::Object(obj));
+            self.heap.array_set(it, 1, Value::Object(obj))?;
             let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
             while let Some(o) = cur {
+                self.temp_roots.push(Value::Object(o));
                 let proxy = self.is_proxy(o);
-                for (k, enumerable) in self.own_keys(o)? {
+                let keys = self.own_keys(o)?;
+                for (k, _) in &keys {
+                    if let Key::Atom(a) = k {
+                        self.temp_atoms.push(*a);
+                    }
+                }
+                for (k, enumerable) in keys {
                     let a = self.key_atom(k)?;
+                    self.temp_atoms.push(a);
                     if self.heap.atoms.is_symbol(a) {
                         continue;
                     }
@@ -639,13 +656,18 @@ impl Vm {
                     };
                     if seen.insert(a) && enumerable {
                         let c = self.heap.atom_chars(a).clone();
-                        elems.push(Value::String(self.heap.new_str(c)?));
+                        let s = Value::String(self.heap.new_str(c)?);
+                        let n = self.heap.array_len(it);
+                        self.heap.array_set(it, n, s)?;
                     }
                 }
                 cur = self.get_prototype_of(o)?;
             }
-        }
-        let it = self.new_array(elems)?;
+            Ok(())
+        })();
+        self.temp_roots.truncate(roots);
+        self.temp_atoms.truncate(atoms);
+        r?;
         Ok(Value::Object(it))
     }
 
@@ -661,10 +683,14 @@ impl Vm {
             }
             let key = self.heap.array_get(it, 2 + idx);
             self.heap.array_set(it, 0, Value::Number((idx + 1) as f64))?;
+            // A key a script deleted since the walk is skipped. A proxy's keys come from its own
+            // traps, and asking it `has` would send a key only `ownKeys` lists to the target.
             if let (Value::Object(o), Value::String(_)) = (self.heap.array_get(it, 1), key) {
-                let k = self.to_key(key)?;
-                if !self.has_property(o, k)? {
-                    continue;
+                if !self.is_proxy(o) {
+                    let k = self.to_key(key)?;
+                    if !self.has_property(o, k)? {
+                        continue;
+                    }
                 }
             }
             return Ok(Some(key));

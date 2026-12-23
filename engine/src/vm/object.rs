@@ -174,18 +174,24 @@ impl Vm {
         if !self.prevent_extensions_obj(o)? {
             return Err(self.type_error("Cannot prevent extensions of this object"));
         }
-        for k in self.own_key_list(o, false, KeyKind::All)? {
-            let Some(cur) = self.own_prop(o, k)? else { continue };
-            let mut d = Desc {
-                configurable: Some(false),
-                ..Desc::default()
-            };
-            if frozen && !cur.accessor {
-                d.writable = Some(false);
+        let keys = self.own_key_list(o, false, KeyKind::All)?;
+        let atoms = self.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                let Some(cur) = self.own_prop(o, k)? else { continue };
+                let mut d = Desc {
+                    configurable: Some(false),
+                    ..Desc::default()
+                };
+                if frozen && !cur.accessor {
+                    d.writable = Some(false);
+                }
+                self.define_or_throw(o, k, &d)?;
             }
-            self.define_or_throw(o, k, &d)?;
-        }
-        Ok(())
+            Ok(())
+        })();
+        self.unroot_atoms(atoms);
+        r
     }
 
     /// `TestIntegrityLevel`.
@@ -193,16 +199,22 @@ impl Vm {
         if self.is_extensible_obj(o)? {
             return Ok(false);
         }
-        for k in self.own_key_list(o, false, KeyKind::All)? {
-            let Some(cur) = self.own_prop(o, k)? else { continue };
-            if cur.flags.configurable() {
-                return Ok(false);
+        let keys = self.own_key_list(o, false, KeyKind::All)?;
+        let atoms = self.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                let Some(cur) = self.own_prop(o, k)? else { continue };
+                if cur.flags.configurable() {
+                    return Ok(false);
+                }
+                if frozen && !cur.accessor && cur.flags.writable() {
+                    return Ok(false);
+                }
             }
-            if frozen && !cur.accessor && cur.flags.writable() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+            Ok(true)
+        })();
+        self.unroot_atoms(atoms);
+        r
     }
 
     /// `[[SetPrototypeOf]]`: false when the change is refused.
@@ -271,13 +283,19 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
     let o = vm.to_object(vm.arg(args, 0))?;
     let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(result), |vm| {
-        for k in vm.own_key_list(o, false, KeyKind::All)? {
-            if let Some(p) = vm.own_prop(o, k)? {
-                let d = vm.descriptor_object(&p)?;
-                vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+        let keys = vm.own_key_list(o, false, KeyKind::All)?;
+        let atoms = vm.root_keys(&keys);
+        let r = (|| {
+            for k in keys {
+                if let Some(p) = vm.own_prop(o, k)? {
+                    let d = vm.descriptor_object(&p)?;
+                    vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+                }
             }
-        }
-        Ok(Value::Object(result))
+            Ok(Value::Object(result))
+        })();
+        vm.unroot_atoms(atoms);
+        r
     })
 }
 
@@ -290,34 +308,38 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 /// `values` and `entries`: the enumerable own properties, read at the time.
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let out = vm.new_array(Vec::new())?;
+    // The keys first: on a proxy that runs its `ownKeys` trap, and a collection in there would
+    // free an array only this function holds.
     let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     let atoms = vm.root_keys(&keys);
-    let r = vm.with_root(Value::Object(out), |vm| {
-        let mut n = 0;
-        for k in keys {
-            let Some(p) = vm.own_prop(o, k)? else { continue };
-            if !p.flags.enumerable() {
-                continue;
+    let r = (|| {
+        let out = vm.new_array(Vec::new())?;
+        vm.with_root(Value::Object(out), |vm| {
+            let mut n = 0;
+            for k in keys {
+                let Some(p) = vm.own_prop(o, k)? else { continue };
+                if !p.flags.enumerable() {
+                    continue;
+                }
+                let v = vm.get_obj(o, k, Value::Object(o))?;
+                let item = if entries {
+                    let pair = vm.new_array(Vec::new())?;
+                    vm.with_root(Value::Object(pair), |vm| {
+                        let ks = vm.key_value(k)?;
+                        vm.heap.array_set(pair, 0, ks)?;
+                        vm.heap.array_set(pair, 1, v)?;
+                        Ok(())
+                    })?;
+                    Value::Object(pair)
+                } else {
+                    v
+                };
+                vm.heap.array_set(out, n, item)?;
+                n += 1;
             }
-            let v = vm.get_obj(o, k, Value::Object(o))?;
-            let item = if entries {
-                let pair = vm.new_array(Vec::new())?;
-                vm.with_root(Value::Object(pair), |vm| {
-                    let ks = vm.key_value(k)?;
-                    vm.heap.array_set(pair, 0, ks)?;
-                    vm.heap.array_set(pair, 1, v)?;
-                    Ok(())
-                })?;
-                Value::Object(pair)
-            } else {
-                v
-            };
-            vm.heap.array_set(out, n, item)?;
-            n += 1;
-        }
-        Ok(Value::Object(out))
-    });
+            Ok(Value::Object(out))
+        })
+    })();
     vm.unroot_atoms(atoms);
     r
 }

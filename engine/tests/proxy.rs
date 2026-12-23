@@ -184,3 +184,51 @@ fn the_proxy_constructor_needs_new_and_has_no_prototype() {
     assert_eq!(text("try { Proxy({}, {}); } catch (e) { e.name }"), "TypeError");
     assert_eq!(ok("Proxy.length"), "2");
 }
+
+/// A proxy whose `ownKeys` trap builds thousands of fresh key strings, so collections run while
+/// the native that asked for the keys still holds them (the array it fills, the key atoms).
+const MANY_KEYS: &str = "var n = 3000; var p = new Proxy({}, { \
+    ownKeys: function () { var a = []; for (var i = 0; i < n; i++) a.push('e_' + i); return a; }, \
+    getOwnPropertyDescriptor: function () { return {value: 1, enumerable: true, configurable: true}; }, \
+    get: function (t, k) { return k + '!'; } }); ";
+
+#[test]
+fn values_and_entries_over_a_proxy_survive_collections_in_its_traps() {
+    let check = "var bad = 0; for (var i = 0; i < n; i++) { if (es[i][0] !== 'e_' + i || es[i][1] !== 'e_' + i + '!') bad++; } bad + ',' + es.length";
+    assert_eq!(
+        text(&format!("{MANY_KEYS} var es = Object.entries(p); {check}")),
+        "0,3000"
+    );
+    assert_eq!(text(&format!("{MANY_KEYS} var vs = Object.values(p); var bad = 0; for (var i = 0; i < n; i++) if (vs[i] !== 'e_' + i + '!') bad++; bad + ',' + vs.length")), "0,3000");
+}
+
+#[test]
+fn for_in_over_a_proxy_survives_collections_in_its_traps() {
+    // The names `ownKeys` returns exist only as atoms the walk holds, and only `ownKeys` lists
+    // them: the target has none, so `for-in` must not ask the target whether they are present.
+    let src =
+        format!("{MANY_KEYS} var c = 0, bad = 0; for (var k in p) {{ if (k !== 'e_' + c) bad++; c++; }} bad + ',' + c");
+    assert_eq!(text(&src), "0,3000");
+}
+
+#[test]
+fn json_and_descriptors_over_a_proxy_survive_collections_in_its_traps() {
+    assert_eq!(ok(&format!("{MANY_KEYS} JSON.stringify(p).length")), "54781");
+    assert_eq!(
+        ok(&format!(
+            "{MANY_KEYS} Object.keys(Object.getOwnPropertyDescriptors(p)).length"
+        )),
+        "3000"
+    );
+}
+
+#[test]
+fn a_prototype_trap_result_survives_a_target_that_is_a_proxy() {
+    // `getPrototypeOf` returns an object only the engine's local holds, and the target's own
+    // `isExtensible` trap allocates enough to collect before the result is compared.
+    let src = "var junk = function () { var a = []; for (var i = 0; i < 400; i++) a.push({i: i, s: 'v' + i}); return a.length; }; \
+        var inner = new Proxy({}, { isExtensible: function () { junk(); junk(); return true; } }); \
+        var outer = new Proxy(inner, { getPrototypeOf: function () { var p = Object.create(null); p.mark = 7; return p; } }); \
+        var out = []; for (var i = 0; i < 40; i++) out.push(Object.getPrototypeOf(outer).mark); out.join()";
+    assert_eq!(text(src), vec!["7"; 40].join(","));
+}
