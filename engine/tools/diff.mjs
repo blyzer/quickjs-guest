@@ -196,6 +196,12 @@ for (const c of cases) {
   const session = c.stateful ? await oracleSession() : shared;
   const oracle = session(c.code);
   const mine = engine(c.code);
+  if (mine.status === 2 && c.expectLimit) {
+    // Declared to be cut off, and now not run at all: the marker no longer says what the case does.
+    mismatch++;
+    console.log(`MISMATCH  ${c.name}\n  marked [expect: limit] but the engine reports it unsupported: ${mine.text}`);
+    continue;
+  }
   if (mine.status === 2) {
     unsupported++;
     reasons.set(mine.text, (reasons.get(mine.text) ?? 0) + 1);
