@@ -11,14 +11,12 @@ use crate::atom::{Atom, AtomTable};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
-use crate::num;
 use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
 use crate::value::{
     big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
     COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
-use std::rc::Rc;
 
 /// A shape with this many keys moves to a private "dictionary" shape that is
 /// edited in place, so building a large object is linear, not quadratic.
@@ -157,7 +155,7 @@ impl Heap {
         let len = chars.len() as u32;
         Ok(self.strs.alloc(Str {
             len,
-            repr: StrRepr::Flat(Rc::new(chars)),
+            repr: StrRepr::Flat(chars),
         }))
     }
 
@@ -180,56 +178,68 @@ impl Heap {
     }
 
     /// The flat contents of `h`, flattening a rope in place the first time.
-    pub fn flat(&mut self, h: Handle<Str>) -> Result<Rc<Chars>, Trap> {
+    pub fn flat(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        Ok(self.flat_ref(h)?.clone())
+    }
+
+    /// `flat` without the copy: the contents where they are.
+    #[inline]
+    pub fn flat_ref(&mut self, h: Handle<Str>) -> Result<&Chars, Trap> {
+        match self.strs.get(h) {
+            Some(Str {
+                repr: StrRepr::Flat(_), ..
+            }) => {}
+            Some(_) => self.flatten(h)?,
+            None => panic!("stale string handle {h:?}"),
+        }
+        Ok(self.flat_chars(h).expect("just flattened"))
+    }
+
+    /// The contents of a string that is already flat; `None` for a rope.
+    #[inline]
+    pub fn flat_chars(&self, h: Handle<Str>) -> Option<&Chars> {
         match self.strs.get(h) {
             Some(Str {
                 repr: StrRepr::Flat(c), ..
-            }) => return Ok(c.clone()),
-            Some(_) => {}
-            None => panic!("stale string handle {h:?}"),
+            }) => Some(c),
+            _ => None,
         }
-        // Gather the leaves left to right without recursion.
-        let mut leaves: Vec<Rc<Chars>> = Vec::new();
-        let mut stack = vec![h];
-        let mut wide = false;
-        while let Some(n) = stack.pop() {
-            match &self.strs.get(n).expect("live rope child").repr {
-                StrRepr::Flat(c) => {
-                    if matches!(**c, Chars::Utf16(_)) {
-                        wide = true;
-                    }
-                    leaves.push(c.clone());
-                }
-                StrRepr::Rope { left, right } => {
-                    stack.push(*right);
-                    stack.push(*left);
-                }
-            }
-        }
+    }
+
+    #[inline(never)]
+    fn flatten(&mut self, h: Handle<Str>) -> Result<(), Trap> {
         let total = self.strs.get(h).map_or(0, |s| s.len as usize);
         self.budget.charge(Budget::copy_fuel(total as u64))?;
-        let flat = if wide {
-            let mut v: Vec<u16> = Vec::with_capacity(total);
-            for l in &leaves {
-                v.extend(l.units());
-            }
-            Chars::Utf16(v.into_boxed_slice())
-        } else {
-            let mut v: Vec<u8> = Vec::with_capacity(total);
-            for l in &leaves {
-                if let Chars::Latin1(b) = &**l {
-                    v.extend_from_slice(b);
-                }
-            }
-            Chars::Latin1(v.into_boxed_slice())
+        let flat = match self.gather_leaves(h, total, false) {
+            Some(c) => c,
+            None => self.gather_leaves(h, total, true).expect("a wide copy takes any leaf"),
         };
         let grow = flat.byte_size().saturating_sub(ROPE_NODE);
         self.budget.reserve(grow)?;
-        let rc = Rc::new(flat);
         if let Some(s) = self.strs.get_mut(h) {
-            s.repr = StrRepr::Flat(rc.clone());
+            s.repr = StrRepr::Flat(flat);
         }
-        Ok(rc)
+        Ok(())
+    }
+
+    /// The text of a rope, last leaf first and without recursion; `None` when it is not `wide`
+    /// and a leaf is.
+    fn gather_leaves(&self, h: Handle<Str>, total: usize, wide: bool) -> Option<Chars> {
+        // Most ropes were built by appending, so taking the right side first keeps this short.
+        let mut stack = vec![h];
+        let next = || {
+            let mut n = stack.pop()?;
+            loop {
+                match &self.strs.get(n).expect("live rope child").repr {
+                    StrRepr::Flat(c) => return Some(c),
+                    StrRepr::Rope { left, right } => {
+                        stack.push(*left);
+                        n = *right;
+                    }
+                }
+            }
+        };
+        Chars::join_back(next, total, wide)
     }
 
     pub fn concat(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<Handle<Str>, Trap> {
@@ -246,11 +256,13 @@ impl Heap {
             return Ok(a);
         }
         if total < ROPE_THRESHOLD {
-            // Short results are always flat parents, so these cannot allocate.
-            let ca = self.flat(a)?;
-            let cb = self.flat(b)?;
+            // A result this short always has flat parents.
             self.budget.charge(Budget::copy_fuel(total as u64))?;
-            return self.new_str(Chars::concat(&ca, &cb));
+            let (Some(ca), Some(cb)) = (self.flat_chars(a), self.flat_chars(b)) else {
+                unreachable!("a rope is never this short")
+            };
+            let c = Chars::concat(ca, cb);
+            return self.new_str(c);
         }
         self.alloc_charge(STR_BASE + ROPE_NODE)?;
         Ok(self.strs.alloc(Str {
@@ -266,17 +278,20 @@ impl Heap {
         if self.str_len(a) != self.str_len(b) {
             return Ok(false);
         }
-        let ca = self.flat(a)?;
-        let cb = self.flat(b)?;
-        self.budget.charge(Budget::copy_fuel(ca.len() as u64))?;
-        Ok(*ca == *cb)
+        self.flat_ref(a)?;
+        let n = self.flat_ref(b)?.len();
+        self.budget.charge(Budget::copy_fuel(n as u64))?;
+        Ok(self.flat_chars(a) == self.flat_chars(b))
     }
 
     pub fn str_cmp(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<std::cmp::Ordering, Trap> {
-        let ca = self.flat(a)?;
-        let cb = self.flat(b)?;
-        self.budget.charge(Budget::copy_fuel(ca.len().min(cb.len()) as u64))?;
-        Ok(ca.cmp_units(&cb))
+        let n = self.flat_ref(a)?.len();
+        let n = n.min(self.flat_ref(b)?.len());
+        self.budget.charge(Budget::copy_fuel(n as u64))?;
+        let (Some(ca), Some(cb)) = (self.flat_chars(a), self.flat_chars(b)) else {
+            unreachable!("both are flat now")
+        };
+        Ok(ca.cmp_units(cb))
     }
 
     pub fn to_rust_string(&mut self, h: Handle<Str>) -> Result<String, Trap> {
@@ -930,7 +945,7 @@ impl Heap {
                 }
                 continue;
             }
-            match num::array_index(&self.atoms.chars(a).to_units()) {
+            match self.atoms.chars(a).array_index() {
                 Some(i) => indices.push((i, a)),
                 None => names.push(a),
             }

@@ -4,7 +4,7 @@ use super::bigint::NumOp;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
-use crate::num::{array_index, number_to_string, string_to_number};
+use crate::num::{number_to_string, string_to_number};
 use crate::value::{Class, Obj, Str, Value};
 use std::cmp::Ordering;
 
@@ -225,11 +225,7 @@ impl Vm {
             return Key::Atom(a);
         }
         let c = self.heap.atom_chars(a);
-        // Almost every name starts with a non-digit: answer without copying it.
-        if c.is_empty() || !(b'0' as u16..=b'9' as u16).contains(&c.unit(0)) || c.len() > 10 {
-            return Key::Atom(a);
-        }
-        match array_index(&c.to_units()) {
+        match c.array_index() {
             Some(i) => Key::Index(i),
             None => Key::Atom(a),
         }
