@@ -10,7 +10,7 @@ use crate::arena::{Arena, Handle};
 use crate::atom::{Atom, AtomTable};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
-use crate::chars::{Chars, Fnv};
+use crate::chars::{Chars, DetMap, Fnv};
 use crate::shape::{
     index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
 };
@@ -66,6 +66,26 @@ enum Edge {
     Big(Handle<Big>),
     Obj(Handle<Obj>),
     Shape(Handle<Shape>),
+}
+
+/// Rounds of the ephemeron pass that look at every entry, before `Waiting` is made.
+const PLAIN_ROUNDS: u32 = 3;
+
+/// The values of weak entries whose key was not reached yet, by the slot of the key: what an object that is
+/// reached late keeps alive, without a look at all the other entries.
+#[derive(Default)]
+struct Waiting {
+    /// The last value of a key in `values`.
+    last: DetMap<u32, u32>,
+    /// Each with the value before it of the same key.
+    values: Vec<(Value, Option<u32>)>,
+}
+
+impl Waiting {
+    fn add(&mut self, key: Handle<Obj>, v: Value) {
+        let before = self.last.insert(key.index(), self.values.len() as u32);
+        self.values.push((v, before));
+    }
 }
 
 /// The own keys of an object, each with whether it is enumerable. `Heap::list_keys` makes it.
@@ -1143,6 +1163,11 @@ impl Heap {
         let mut weak_colls: Vec<Handle<Obj>> = Vec::new();
         let mut weak_refs: Vec<Handle<Obj>> = Vec::new();
         let mut fin_regs: Vec<Handle<Obj>> = Vec::new();
+        // The ephemeron pass: its rounds, the weak collections it has looked at, and once it goes on for
+        // long, the entries that wait for their key and the objects reached since.
+        let (mut rounds, mut seen) = (0, 0);
+        let mut waiting: Option<Waiting> = None;
+        let mut reached: Vec<Handle<Obj>> = Vec::new();
         loop {
             while let Some(e) = work.pop() {
                 match e {
@@ -1164,6 +1189,9 @@ impl Heap {
                     }
                     Edge::Obj(h) => {
                         if self.objs.mark(h) {
+                            if waiting.is_some() {
+                                reached.push(h);
+                            }
                             if let Some(o) = self.objs.get(h) {
                                 work.push(Edge::Shape(o.shape));
                                 if let Some(p) = o.proto {
@@ -1290,7 +1318,21 @@ impl Heap {
                     }
                 }
             }
-            if weak_colls.is_empty() || !self.ephemeron_round(&weak_colls, &mut work) {
+            if weak_colls.is_empty() {
+                break;
+            }
+            // A chain of entries, each value the key of the next, can need a round for each of them. So
+            // after a few rounds an entry is looked at once more, and then when its key is reached.
+            if waiting.is_none() && rounds == PLAIN_ROUNDS {
+                waiting = Some(Waiting::default());
+            }
+            rounds += 1;
+            let woken = waiting.as_mut().is_some_and(|w| self.wake(w, &mut reached, &mut work));
+            let found = self.ephemeron_round(&weak_colls[seen..], waiting.as_mut(), &mut work);
+            if waiting.is_some() {
+                seen = weak_colls.len();
+            }
+            if !woken && !found {
                 break;
             }
         }
@@ -1399,10 +1441,15 @@ impl Heap {
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only
     /// while its key is alive. Marking a value can make another key alive, so the collector
     /// repeats this until it adds nothing. Weak collections are rare, so this stays out of the
-    /// marking loop.
+    /// marking loop. Values whose key is not alive yet go to `waiting`.
     #[cold]
     #[inline(never)]
-    fn ephemeron_round(&mut self, weak_colls: &[Handle<Obj>], work: &mut Vec<Edge>) -> bool {
+    fn ephemeron_round(
+        &mut self,
+        weak_colls: &[Handle<Obj>],
+        mut waiting: Option<&mut Waiting>,
+        work: &mut Vec<Edge>,
+    ) -> bool {
         let mut added = false;
         let mut symbols: Vec<Atom> = Vec::new();
         for &wc in weak_colls {
@@ -1421,6 +1468,9 @@ impl Heap {
                         symbols.push(a);
                     }
                     if !alive {
+                        if let (Some(w), Value::Object(k)) = (&mut waiting, e.key) {
+                            w.add(k, e.val);
+                        }
                         continue;
                     }
                     match e.val {
@@ -1446,6 +1496,28 @@ impl Heap {
             self.atoms.mark(a);
         }
         added
+    }
+
+    /// Go on with the values that waited for an object in `reached`.
+    #[cold]
+    #[inline(never)]
+    fn wake(&mut self, waiting: &mut Waiting, reached: &mut Vec<Handle<Obj>>, work: &mut Vec<Edge>) -> bool {
+        let before = work.len();
+        for k in reached.drain(..) {
+            let mut next = waiting.last.remove(&k.index());
+            while let Some(i) = next {
+                let (v, before) = waiting.values[i as usize];
+                match v {
+                    Value::Object(o) => work.push(Edge::Obj(o)),
+                    Value::String(s) => work.push(Edge::Str(s)),
+                    Value::BigInt(b) => work.push(Edge::Big(b)),
+                    Value::Symbol(a) => work.push(Edge::Atom(a)),
+                    _ => {}
+                }
+                next = before;
+            }
+        }
+        work.len() > before
     }
 
     /// The marking is done: a weak reference whose target was not reached loses it, and so does

@@ -111,3 +111,18 @@ fn one_allocation_larger_than_what_is_left_still_stops_the_run() {
     );
     assert_eq!(r.outcome, Outcome::Trap(Trap::OutOfMemory));
 }
+
+#[test]
+fn a_chain_of_weak_entries_takes_one_look_at_each() {
+    // Each value is the key of the entry in front of it. One pass over them all for each link takes minutes.
+    let src = "var n = 20000, ks = []; for (var i = 0; i < n; i++) ks.push({});
+               var w = new WeakMap; for (var i = n - 1; i > 0; i--) w.set(ks[i - 1], ks[i]);
+               var k = ks[0]; ks = 0; for (var i = 0; i < 1e6; i++) [i];
+               for (var i = 1; i < n; i++) k = w.get(k); [typeof k, w.has(k)].join()";
+    let start = std::time::Instant::now();
+    let r = run(&[src], 64 * MB);
+    assert!(ok(&r, "\"object,false\""), "{:?}", r.outcome);
+    assert!(r.collections > 5, "{}", r.collections);
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
