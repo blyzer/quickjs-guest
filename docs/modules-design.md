@@ -1,6 +1,8 @@
 # Modules and `import()` in the engine: design proposal
 
-Status: **proposal, nothing built.** See `eval-design.md` for how counts were made.
+Status: **superseded.** The user accepted a different design, for real modules, in the session that is
+building them. This file is kept for its measurements of the shipped module and its test counts (made as
+`eval-design.md` describes).
 
 ## What exists now
 

@@ -12,12 +12,14 @@ mod async_gen;
 mod bigint;
 mod binops;
 mod buffer;
+mod bytes_text;
 pub mod code;
 mod collection;
 pub mod compile;
 mod date;
 mod desc;
 mod destruct;
+mod error;
 mod free;
 mod from_async;
 mod function;
@@ -35,6 +37,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod string;
+mod sum_precise;
 mod symbol;
 mod text;
 mod typed;
@@ -239,6 +242,7 @@ pub struct Realm {
     pub typed_protos: [Handle<Obj>; buffer::N_KINDS],
     pub typed_ctors: [Value; buffer::N_KINDS],
     pub typed_array_ctor: Value,
+    pub object_ctor: Value,
     pub array_buffer_ctor: Value,
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
@@ -668,6 +672,7 @@ impl Vm {
         roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
         roots.extend(self.realm.typed_ctors);
         roots.push(self.realm.typed_array_ctor);
+        roots.push(self.realm.object_ctor);
         roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.promise_ctor);
         roots.push(self.realm.regexp_ctor);
@@ -695,7 +700,7 @@ impl Vm {
 
     /// The name and message of a thrown value, for the outcome.
     fn describe_thrown(&mut self, v: Value) -> Outcome {
-        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error));
+        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error(_)));
         let (name, message) = if is_error {
             let n = self.with_root(v, |vm| vm.get_text(v, vm.atoms.name));
             let m = self.get_text(v, self.atoms.message);
