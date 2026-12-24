@@ -721,9 +721,7 @@ fn zip_start(vm: &mut Vm, args: Argv, keyed: bool) -> R<Value> {
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(iterables);
     vm.temp_roots.push(options);
-    let atoms = vm.temp_atoms.len();
     let r = zip_build(vm, iterables, options, keyed, name);
-    vm.unroot_atoms(atoms);
     vm.temp_roots.truncate(keep);
     r
 }
@@ -778,9 +776,6 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
             unreachable!("checked")
         };
         let keys: Vec<Key> = vm.own_keys(obj)?.into_iter().map(|(k, _)| k).collect();
-        // A getter can delete a later property: its name must stay alive, or it could become another
-        // name. `zip_start` lets go of them.
-        vm.root_keys(&keys);
         for key in keys {
             let own = match vm.own_prop(obj, key) {
                 Ok(o) => o,

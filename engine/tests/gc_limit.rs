@@ -1,0 +1,113 @@
+//! Collections near the memory limit. Garbage must not stop a run that has room for what it keeps, and
+//! collections that come often because there is little room must be paid for in fuel.
+
+use fabric_engine::budget::Trap;
+use fabric_engine::lang::{Limits, Outcome, Report};
+use fabric_engine::vm::Vm;
+
+const MB: u64 = 1 << 20;
+
+fn run(steps: &[&str], memory: u64) -> Report {
+    let limits = Limits { fuel: 1 << 40, memory };
+    Vm::run_steps(steps, limits)
+}
+
+/// Keep `live` one-element arrays, then make and drop `garbage` more.
+fn churn(live: u32, garbage: u32) -> String {
+    format!(
+        "var k = []; for (var i = 0; i < {live}; i++) k.push([i]); for (var i = 0; i < {garbage}; i++) [i]; k.length"
+    )
+}
+
+fn ok(r: &Report, value: &str) -> bool {
+    r.outcome == Outcome::Ok { value: value.into() }
+}
+
+/// The most arrays that fit, found by trying.
+fn most(memory: u64) -> u32 {
+    let (mut lo, mut hi) = (0, (memory / 32) as u32);
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ok(&run(&[&churn(mid, 0)], memory), &mid.to_string()) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[test]
+fn garbage_does_not_use_up_the_memory() {
+    // 18 MB of live arrays under a limit of 32 MB: the next collection used to be due at the limit itself.
+    let r = run(&[&churn(280_000, 500_000)], 32 * MB);
+    assert!(ok(&r, "280000"), "{:?}", r.outcome);
+    // The same with anything from a tenth to nearly all of the memory in use.
+    let top = most(2 * MB);
+    for per_mille in [100, 300, 340, 450, 490, 500, 510, 600, 800, 900, 990, 999] {
+        let live = (top as u64 * per_mille / 1000) as u32;
+        let r = run(&[&churn(live, 40_000)], 2 * MB);
+        assert!(ok(&r, &live.to_string()), "{per_mille}: {:?}", r.outcome);
+        assert!(r.mem_peak <= 2 * MB);
+    }
+}
+
+#[test]
+fn collections_near_the_limit_are_paid_for() {
+    let top = most(2 * MB);
+    let cost = |live: u32| {
+        let (a, b) = (run(&[&churn(live, 0)], 2 * MB), run(&[&churn(live, 20_000)], 2 * MB));
+        (b.fuel_used - a.fuel_used, (b.collections - a.collections) as u64)
+    };
+    let (plain, _) = cost(top / 10);
+    for per_mille in [900, 990, 999] {
+        let live = (top as u64 * per_mille / 1000) as u32;
+        let (fuel, collections) = cost(live);
+        // Each visits every live array, and all but a small part of each is unpaid.
+        assert!(
+            fuel >= plain + (collections - 1) * live as u64 * 8 / 10,
+            "{per_mille}: {fuel} {collections}"
+        );
+        assert!(collections >= 4 * (per_mille - 800) / 100);
+    }
+    // A run with too little fuel for them stops.
+    let limits = Limits {
+        fuel: 5_000_000,
+        memory: 2 * MB,
+    };
+    let r = Vm::run_steps(&[&churn(top - 20, 100_000)], limits);
+    assert_eq!(r.outcome, Outcome::Trap(Trap::OutOfFuel));
+}
+
+#[test]
+fn a_distant_limit_changes_nothing() {
+    let src = churn(50_000, 200_000);
+    let (a, b) = (run(&[&src], 16 * MB), run(&[&src], 1024 * MB));
+    assert!(a.collections > 4);
+    assert_eq!(
+        (a.fuel_used, a.mem_peak, a.collections),
+        (b.fuel_used, b.mem_peak, b.collections)
+    );
+}
+
+#[test]
+fn code_that_takes_the_room_brings_the_next_collection_forward() {
+    // The second script's text is held outside the heap, after the point of the next collection was set.
+    let first = churn(20_000, 0);
+    let second = format!(
+        "/*{}*/ for (var i = 0; i < 100000; i++) [i]; k.length",
+        "x".repeat(400_000)
+    );
+    let r = run(&[&first, &second], 4 * MB);
+    assert!(ok(&r, "20000"), "{:?}", r.outcome);
+}
+
+#[test]
+fn one_allocation_larger_than_what_is_left_still_stops_the_run() {
+    // No collection can run inside an allocation, so the garbage of the first line does not help.
+    let r = run(
+        &["var a = 'x'.repeat(2500000); a = 0; a = 'y'.repeat(2500000); a.length"],
+        4 * MB,
+    );
+    assert_eq!(r.outcome, Outcome::Trap(Trap::OutOfMemory));
+}

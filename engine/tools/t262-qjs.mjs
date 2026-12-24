@@ -24,8 +24,8 @@ const wasmPath = join(dirname(dirname(here)), "fabric-guest.wasm");
 
 const SKIP_FEATURES = new Set([
   "Atomics", "SharedArrayBuffer", "ShadowRealm", "Temporal", "IsHTMLDDA", "cross-realm", "Intl",
-  "host-gc-required", "resizable-arraybuffer", "iterator-helpers", "set-methods", "decorators",
-  "source-phase-imports", "import-defer", "tail-call-optimization", "explicit-resource-management",
+  "host-gc-required", "set-methods", "decorators",
+  "source-phase-imports", "import-defer", "tail-call-optimization", "explicit-resource-management", "caller",
 ]);
 
 function listItems(v) {
