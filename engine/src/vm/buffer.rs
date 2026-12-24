@@ -8,6 +8,7 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::bigint::Big;
+use crate::float16;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
 use crate::value::{Buf, Class, Obj, Value, LEN_AUTO};
@@ -25,19 +26,19 @@ pub(super) const KINDS: [(&str, usize); N_KINDS] = [
     ("Float64Array", 8),
     ("BigInt64Array", 8),
     ("BigUint64Array", 8),
+    ("Float16Array", 2),
 ];
 /// How many element types there are: the length of every per-kind table.
-pub(super) const N_KINDS: usize = 11;
-/// The first kind whose elements are BigInts (`BigInt64Array` is 9, `BigUint64Array` 10).
-pub(super) const FIRST_BIG: u8 = 9;
+pub(super) const N_KINDS: usize = 12;
 
-/// Whether `kind` stores BigInts: the `[[ContentType]]` of the typed array.
+/// Whether `kind` stores BigInts (`BigInt64Array` is 9, `BigUint64Array` 10): the
+/// `[[ContentType]]` of the typed array.
 pub(super) fn is_big_kind(kind: u8) -> bool {
-    kind >= FIRST_BIG
+    matches!(kind, 9 | 10)
 }
 
 /// One element, as the algorithms that copy, reorder and compare them carry it: a Number for the
-/// nine numeric types, the signed 64-bit value for `BigInt64Array`, the unsigned one for
+/// ten numeric types, the signed 64-bit value for `BigInt64Array`, the unsigned one for
 /// `BigUint64Array`. A BigInt value is only made when script has to see one.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Raw {
@@ -63,6 +64,7 @@ pub(super) fn decode(kind: u8, b: &[u8]) -> f64 {
         5 => f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         6 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         7 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        11 => float16::to_f64(u16::from_le_bytes([b[0], b[1]])),
         _ => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
     }
 }
@@ -83,7 +85,7 @@ pub(super) fn encode_raw(kind: u8, b: &mut [u8], r: Raw) {
     match (kind, r) {
         (9 | 10, Raw::I(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
         (9 | 10, Raw::U(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
-        (0..=8, Raw::N(n)) => encode(kind, b, n),
+        (0..=8 | 11, Raw::N(n)) => encode(kind, b, n),
         _ => b.fill(0),
     }
 }
@@ -100,6 +102,7 @@ pub(super) fn encode(kind: u8, b: &mut [u8], n: f64) {
             let f = if n.is_nan() { f32::NAN } else { n as f32 };
             b[..4].copy_from_slice(&f.to_le_bytes());
         }
+        11 => b[..2].copy_from_slice(&float16::from_f64(n).to_le_bytes()),
         _ => {
             let f = if n.is_nan() { f64::NAN } else { n };
             b[..8].copy_from_slice(&f.to_le_bytes());
@@ -354,6 +357,33 @@ impl Vm {
         }
     }
 
+    /// Copy all of `src` into `dst` from element `at` on; the caller has checked that it fits. Between
+    /// arrays of one element type the bytes move as they are, so a NaN keeps its bits.
+    pub(super) fn ta_copy(&mut self, src: &Ta, dst: &Ta, at: usize) {
+        if src.kind != dst.kind {
+            // Read the source first: it may overlap the target.
+            let values: Vec<Raw> = (0..src.len).map(|i| self.ta_read(src, i)).collect();
+            for (i, r) in values.into_iter().enumerate() {
+                self.ta_write(dst, at + i, r);
+            }
+            return;
+        }
+        let (from, to, n) = (src.offset, dst.offset + at * dst.size(), src.len * src.size());
+        if src.buf == dst.buf {
+            if let Class::ArrayBuffer(b) = self.heap.class_mut(dst.buf) {
+                b.data.copy_within(from..from + n, to);
+            }
+            return;
+        }
+        let bytes = match self.heap.class(src.buf) {
+            Class::ArrayBuffer(b) => b.data[from..from + n].to_vec(),
+            _ => return,
+        };
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(dst.buf) {
+            b.data[to..to + n].copy_from_slice(&bytes);
+        }
+    }
+
     // ---- buffers --------------------------------------------------------------------
 
     /// A new zeroed buffer of `n` bytes.
@@ -471,7 +501,7 @@ impl Vm {
             let k = self.heap.intern_permanent(name)?;
             self.getter(dp, Key::Atom(k), name, f)?;
         }
-        let getters: [(&str, NativeFn); 10] = [
+        let getters: [(&str, NativeFn); 11] = [
             ("getInt8", dv_get_0),
             ("getUint8", dv_get_1),
             ("getInt16", dv_get_3),
@@ -482,8 +512,9 @@ impl Vm {
             ("getFloat64", dv_get_8),
             ("getBigInt64", dv_get_9),
             ("getBigUint64", dv_get_10),
+            ("getFloat16", dv_get_11),
         ];
-        let setters: [(&str, NativeFn); 10] = [
+        let setters: [(&str, NativeFn); 11] = [
             ("setInt8", dv_set_0),
             ("setUint8", dv_set_1),
             ("setInt16", dv_set_3),
@@ -494,6 +525,7 @@ impl Vm {
             ("setFloat64", dv_set_8),
             ("setBigInt64", dv_set_9),
             ("setBigUint64", dv_set_10),
+            ("setFloat16", dv_set_11),
         ];
         for ((g, gf), (s, sf)) in getters.into_iter().zip(setters) {
             self.method(dp, g, 1, gf)?;
@@ -865,4 +897,5 @@ dv_fns! {
     dv_get_8, dv_set_8, 8;
     dv_get_9, dv_set_9, 9;
     dv_get_10, dv_set_10, 10;
+    dv_get_11, dv_set_11, 11;
 }

@@ -1,5 +1,5 @@
-//! Typed arrays: `%TypedArray%` and the nine constructors built on it (`Int8Array` to
-//! `Float64Array`), their prototype methods, and `from`/`of`. The element codec and the
+//! Typed arrays: `%TypedArray%` and the constructors built on it (one per entry of
+//! `buffer::KINDS`), their prototype methods, and `from`/`of`. The element codec and the
 //! integer-indexed property behaviour are in `buffer.rs`; the property hooks are in `props.rs`.
 
 use super::array::{get_i, len_of, to_integer};
@@ -129,7 +129,7 @@ impl Vm {
         self.heap.define(proto, ts, array_to_string, HIDDEN)?;
 
         let ctors: [NativeFn; N_KINDS] = [
-            ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8, ctor_9, ctor_10,
+            ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8, ctor_9, ctor_10, ctor_11,
         ];
         for (k, f) in ctors.into_iter().enumerate() {
             let (name, size) = KINDS[k];
@@ -157,7 +157,7 @@ macro_rules! ctor_fns {
 
 ctor_fns! {
     ctor_0, 0; ctor_1, 1; ctor_2, 2; ctor_3, 3; ctor_4, 4; ctor_5, 5; ctor_6, 6; ctor_7, 7; ctor_8, 8;
-    ctor_9, 9; ctor_10, 10;
+    ctor_9, 9; ctor_10, 10; ctor_11, 11;
 }
 
 fn typed_array_abstract(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
@@ -197,10 +197,7 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
             return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
         }
         let t = vm.make_typed(kind, s.len, Some(proto))?;
-        for i in 0..s.len {
-            let r = vm.ta_read(&s, i);
-            vm.ta_write(&t, i, r);
-        }
+        vm.ta_copy(&s, &t, 0);
         return Ok(Value::Object(t.obj));
     }
     // An ArrayBuffer.
@@ -851,12 +848,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if offset == f64::INFINITY || s.len as f64 + offset > target.len as f64 {
                 return Err(vm.range_error("offset is out of bounds"));
             }
-            let off = offset as usize;
-            // Read the source first: it may overlap the target.
-            let values: Vec<Raw> = (0..s.len).map(|i| vm.ta_read(&s, i)).collect();
-            for (i, n) in values.into_iter().enumerate() {
-                vm.ta_write(&target, off + i, n);
-            }
+            vm.ta_copy(&s, &target, offset as usize);
             return Ok(Value::Undefined);
         }
     }
@@ -910,7 +902,8 @@ fn ta_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                         }
                     }
                 }
-                if a.buf != t.buf {
+                // Nothing is left when an argument shrank the buffer, and `from` may be past its end.
+                if a.buf != t.buf && bytes > 0 {
                     let chunk: Vec<u8> = match vm.heap.class(t.buf) {
                         Class::ArrayBuffer(b) => b.data[from..from + bytes].to_vec(),
                         _ => Vec::new(),

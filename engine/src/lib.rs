@@ -12,6 +12,7 @@ pub mod atom;
 pub mod bigint;
 pub mod budget;
 pub mod chars;
+pub mod float16;
 pub mod heap;
 pub mod lang;
 pub mod num;
