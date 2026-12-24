@@ -140,6 +140,9 @@ impl Vm {
                 thrower: Value::Undefined,
                 array_values: Value::Undefined,
                 proxy_revoke: Value::Undefined,
+                iterator_ctor: Value::Undefined,
+                iterator_helper_proto: Value::Undefined,
+                wrap_iter_proto: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -295,6 +298,7 @@ impl Vm {
         self.install_symbol()?;
         self.install_string()?;
         self.install_iterators()?;
+        self.install_iterator_helpers()?;
         self.install_generators()?;
         self.install_number()?;
         self.install_bigint()?;

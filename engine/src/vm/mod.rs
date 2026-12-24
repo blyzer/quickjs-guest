@@ -25,6 +25,7 @@ mod generator;
 mod ic;
 mod interp;
 mod iter;
+mod iter_helpers;
 mod json;
 mod math;
 mod number;
@@ -228,6 +229,10 @@ pub struct Realm {
     pub promise_fns: [Value; 24],
     /// The native `Proxy.revocable`'s revoke functions are bound over.
     pub proxy_revoke: Value,
+    /// The `Iterator` constructor, `%IteratorHelperPrototype%` and `%WrapForValidIteratorPrototype%`.
+    pub iterator_ctor: Value,
+    pub iterator_helper_proto: Value,
+    pub wrap_iter_proto: Value,
 }
 
 pub(crate) struct Handler {
@@ -553,6 +558,9 @@ impl Vm {
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
         roots.push(self.realm.proxy_revoke);
+        roots.push(self.realm.iterator_ctor);
+        roots.push(self.realm.iterator_helper_proto);
+        roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 
