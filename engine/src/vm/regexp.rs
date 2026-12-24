@@ -80,7 +80,8 @@ impl Vm {
         let f = if flags.is_undefined() {
             self.heap.new_str(Chars::empty())?
         } else {
-            self.to_string(flags)?
+            // This may run a script, and so a collection.
+            self.with_root(Value::String(p), |vm| vm.to_string(flags))?
         };
         let (pc, fc) = (self.heap.flat(p)?, self.heap.flat(f)?);
         // The copies below, one of the pattern as UTF-16 and one for the message of an error.
@@ -361,6 +362,7 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
             (Value::String(src), f)
         } else if pattern_is_regexp {
             let p = vm.get_value(pattern, Key::Atom(vm.atoms.source))?;
+            vm.temp_roots.push(p);
             let f = if flags.is_undefined() {
                 vm.get_value(pattern, Key::Atom(vm.atoms.flags))?
             } else {
