@@ -362,6 +362,14 @@ impl Vm {
     pub(super) fn array_define_element(&mut self, h: Handle<Obj>, i: u32, slot: ElemSlot, flags: PropFlags) -> R<()> {
         if let ElemSlot::Data(v) = slot {
             if flags == PropFlags::DEFAULT {
+                // An element with attributes of its own is a property, and gets the plain ones.
+                if self.heap.array_is_sparse(h) && i as usize >= self.heap.array_len(h) {
+                    let a = self.key_atom(Key::Index(i))?;
+                    if self.heap.find_own(h, a).is_some() {
+                        self.heap.define(h, a, v, flags)?;
+                        return Ok(());
+                    }
+                }
                 return self.array_store(h, i, v);
             }
         }

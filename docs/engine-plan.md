@@ -2185,3 +2185,26 @@ JSON has the source of its last value (no test262 case covers this one).
 
 Not built: `Error.captureStackTrace` and `Error.stackTraceLimit` (not standard; QuickJS has both), and immutable
 ArrayBuffers, which two of the `Uint8Array` tests need.
+
+## Accessor methods of Annex B, and corrections in the library
+
+- **Added:** `__defineGetter__`, `__defineSetter__`, `__lookupGetter__`, `__lookupSetter__`, and
+  `Array.prototype[Symbol.unscopables]`, which `with` will need.
+- **Digits just below a power of ten.** `toPrecision` and `toExponential` gave `1.000000000000000e-21` for
+  `(1e-21).toPrecision(16)`; the double is just under 10^-21, and the nearest 16 digits are
+  `9.999999999999999e-22`. The digit generator now tries the lower exponent when it lands exactly on a power
+  of ten.
+- **Array elements with attributes of their own.** Redefining one as a plain element changed its value but
+  kept the old attributes, both in `Object.defineProperty` and in the array methods that build a result.
+- **`class O extends Object`** ignores the argument of `super(x)`, as specified; it used to return `x`.
+- **`Array.prototype.toString`** without a callable `join` uses the intrinsic `Object.prototype.toString`.
+- **`new` on a proxy** that is revoked while its `prototype` is read is a TypeError.
+- **test262 runner:** a test that must end by throwing `Test262Error` was judged failed when it did, because
+  that class is not an Error and is reported by its text. It is now recognised. This changes the judging
+  of tests that expect that class only.
+
+Checks: `corpus/library-fixes.js` (18 cases against QuickJS, one of them every power of ten at six
+precisions) and `tests/library_fixes.rs`.
+
+Left for later, because it changes the compiler while `eval` and scopes are being built there: closing the
+iterator of an array pattern when a generator is told to return at a `yield` inside the pattern (25 tests).

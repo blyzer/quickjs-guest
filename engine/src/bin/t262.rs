@@ -298,7 +298,9 @@ fn judge(cfg: &Config, fuel: u64, memory: u64, src: &str, meta: &Meta, strict: b
             }
         }
         (Some((phase, ty)), Outcome::Error { name, message }) => {
-            if phase == "runtime" && *ty == name {
+            // The harness's own `Test262Error` is not an Error: it is reported by its text.
+            let own = name == "Uncaught" && ty == "Test262Error" && message.starts_with("Test262Error");
+            if phase == "runtime" && (*ty == name || own) {
                 Verdict {
                     status: Status::Pass,
                     reason: String::new(),

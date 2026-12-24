@@ -291,10 +291,13 @@ impl Vm {
             Value::Object(p) => p,
             // `new.target.prototype` is no object: a built-in falls back to its own prototype
             // (`GetPrototypeFromConstructor`'s intrinsic default).
-            _ => match (self.heap.class(h), self.heap.get_own(h, self.atoms.prototype)) {
-                (Class::Native(_), Some((Value::Object(p), _))) => p,
-                _ => self.realm.object_proto,
-            },
+            _ => {
+                self.check_function_realm(srch)?;
+                match (self.heap.class(h), self.heap.get_own(h, self.atoms.prototype)) {
+                    (Class::Native(_), Some((Value::Object(p), _))) => p,
+                    _ => self.realm.object_proto,
+                }
+            }
         };
         Ok(Value::Object(self.heap.new_object(Some(proto))?))
     }

@@ -46,6 +46,10 @@ impl Vm {
         }
         self.method(op, "propertyIsEnumerable", 1, property_is_enumerable)?;
         self.method(op, "toLocaleString", 0, to_locale_string)?;
+        self.method(op, "__defineGetter__", 2, legacy_define_getter)?;
+        self.method(op, "__defineSetter__", 2, legacy_define_setter)?;
+        self.method(op, "__lookupGetter__", 1, legacy_lookup_getter)?;
+        self.method(op, "__lookupSetter__", 1, legacy_lookup_setter)?;
 
         // `__proto__`: an accessor on Object.prototype.
         let getter = self.native("get __proto__", 0, proto_get, false)?;
@@ -368,6 +372,81 @@ fn property_is_enumerable(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Va
 fn to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let f = vm.get_value(this, Key::Atom(vm.atoms.to_string))?;
     vm.call_value(f, this, &[])
+}
+
+// ---- the accessor methods of Annex B ------------------------------------------------------------
+
+fn legacy_define(vm: &mut Vm, this: Value, args: Argv, name: &str, desc: fn(Value) -> Desc) -> R<Value> {
+    let o = vm.to_object(this)?;
+    let f = vm.arg(args, 1);
+    if !vm.is_callable(f) {
+        return Err(vm.type_error(&format!("Object.prototype.{name}: the accessor is not a function")));
+    }
+    vm.with_root(Value::Object(o), |vm| {
+        let key = vm.to_key(vm.arg(args, 0))?;
+        let mark = vm.root_keys(&[key]);
+        let r = vm.define_or_throw(o, key, &desc(f));
+        vm.unroot_atoms(mark);
+        r.map(|_| Value::Undefined)
+    })
+}
+
+/// `Object.prototype.__defineGetter__(name, getter)`.
+fn legacy_define_getter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_define(vm, this, args, "__defineGetter__", |f| Desc {
+        get: Some(f),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Desc::default()
+    })
+}
+
+/// `Object.prototype.__defineSetter__(name, setter)`.
+fn legacy_define_setter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_define(vm, this, args, "__defineSetter__", |f| Desc {
+        set: Some(f),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Desc::default()
+    })
+}
+
+/// The accessor half of the nearest property of that name, or `undefined` if it is a data property.
+fn legacy_lookup(vm: &mut Vm, this: Value, args: Argv, getter: bool) -> R<Value> {
+    let o = vm.to_object(this)?;
+    vm.with_root(Value::Object(o), |vm| {
+        let key = vm.to_key(vm.arg(args, 0))?;
+        let mark = vm.root_keys(&[key]);
+        let mut cur = o;
+        let r = loop {
+            if let Err(t) = vm.heap.budget.charge(1) {
+                break Err(t.into());
+            }
+            // A proxy's traps can drop the last reference to what they returned.
+            let step = vm.with_root(Value::Object(cur), |vm| match vm.own_prop(cur, key)? {
+                Some(p) => Ok(Err(if getter { p.getter } else { p.setter })),
+                None => vm.get_prototype_of(cur).map(Ok),
+            });
+            match step {
+                Err(e) => break Err(e),
+                Ok(Ok(Some(p))) => cur = p,
+                Ok(Ok(None)) | Ok(Err(None)) => break Ok(Value::Undefined),
+                Ok(Err(Some(f))) => break Ok(Value::Object(f)),
+            }
+        };
+        vm.unroot_atoms(mark);
+        r
+    })
+}
+
+/// `Object.prototype.__lookupGetter__(name)`.
+fn legacy_lookup_getter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_lookup(vm, this, args, true)
+}
+
+/// `Object.prototype.__lookupSetter__(name)`.
+fn legacy_lookup_setter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_lookup(vm, this, args, false)
 }
 
 fn is(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

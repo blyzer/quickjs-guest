@@ -210,6 +210,7 @@ pub struct Realm {
     pub typed_protos: [Handle<Obj>; buffer::N_KINDS],
     pub typed_ctors: [Value; buffer::N_KINDS],
     pub typed_array_ctor: Value,
+    pub object_ctor: Value,
     pub array_buffer_ctor: Value,
     pub set_proto: Handle<Obj>,
     pub map_iter_proto: Handle<Obj>,
@@ -585,6 +586,7 @@ impl Vm {
         roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
         roots.extend(self.realm.typed_ctors);
         roots.push(self.realm.typed_array_ctor);
+        roots.push(self.realm.object_ctor);
         roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.promise_ctor);
         roots.push(self.realm.regexp_ctor);

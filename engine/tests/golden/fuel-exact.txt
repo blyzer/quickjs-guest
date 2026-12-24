@@ -1,15 +1,15 @@
-arithmetic loop	3866ecae9197708f	746	8994
-property reads and writes	fb2d2145db474f71	745	9542
-method on a prototype	cf5030b0a714aaec	745	9069
-recursion	78808033b5d04f43	746	8993
-exceptions	aef84098113c2d42	744	8862
-allocation and collection	b1fba370bcd667f3	750	21838
-out of memory	c0d13c76a91b5709	753	109203
-string building	dbe703f3f99b25a7	747	12903
-shapes change under a cached site	783166817a53db29	746	9731
-locals loop with steps, compares and accumulators	ef750099ec4fbd10	745	9228
-element reads and writes on locals	c8abce0518e5dce4	746	9878
-nested element reads	c76d12219a8938b8	745	8782
-element paths that leave the fast path	54ab881c9c8269db	745	8372
-locals that are not numbers	0fe41616ae119e49	744	8308
+arithmetic loop	73b55a238e21227e	744	9172
+property reads and writes	66e62573ae4d48d7	746	9720
+method on a prototype	6dc7387e817c0c29	745	9247
+recursion	d1f0725bd7bc371b	744	9171
+exceptions	47effdb04e0f93c7	744	9040
+allocation and collection	93208e5087e2b225	749	20739
+out of memory	e1bff350d7be62a2	753	107484
+string building	b8783fd642f7e2cb	747	13081
+shapes change under a cached site	eb4e59f30cd9200e	745	9909
+locals loop with steps, compares and accumulators	7eb91b81e86a493a	746	9406
+element reads and writes on locals	f80d961a152cb2fa	745	10056
+nested element reads	84bbce0f9838a973	745	8960
+element paths that leave the fast path	a338df7aa99bd2fa	743	8551
+locals that are not numbers	882749aa3d6d15e5	744	8486
 collection inside a fused op	97d8ced6581d39c5	3	0

@@ -167,6 +167,7 @@ impl Vm {
                 typed_protos,
                 typed_ctors: [Value::Undefined; super::buffer::N_KINDS],
                 typed_array_ctor: Value::Undefined,
+                object_ctor: Value::Undefined,
                 array_buffer_ctor: Value::Undefined,
                 set_proto,
                 map_iter_proto,
@@ -292,6 +293,8 @@ impl Vm {
         // Object
         let op = self.realm.object_proto;
         let object = self.constructor("Object", 1, object_ctor, op)?;
+        self.mark_lazy(object);
+        self.realm.object_ctor = Value::Object(object);
         self.method(op, "hasOwnProperty", 1, object_has_own)?;
         self.method(op, "toString", 0, object_to_string)?;
         self.method(op, "valueOf", 0, object_value_of)?;
@@ -411,6 +414,15 @@ fn native_noop(_: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
 
 fn object_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
     let v = vm.arg(args, 0);
+    if construct {
+        // From a subclass the argument is ignored.
+        let nt = vm.take_new_target();
+        let own = matches!((nt, vm.realm.object_ctor), (Value::Object(a), Value::Object(b)) if a == b);
+        if !own && !nt.is_undefined() {
+            let proto = vm.proto_from_nt(nt, vm.realm.object_proto)?;
+            return Ok(Value::Object(vm.heap.new_object(Some(proto))?));
+        }
+    }
     match v {
         Value::Undefined | Value::Null => {
             if construct {
@@ -429,7 +441,7 @@ fn object_has_own(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     Ok(Value::Bool(vm.own_prop_exists(o, key)?))
 }
 
-fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     match this {
         Value::Undefined | Value::Empty => return vm.new_str("[object Undefined]"),
         Value::Null => return vm.new_str("[object Null]"),
