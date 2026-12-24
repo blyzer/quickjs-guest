@@ -177,9 +177,8 @@ fn what_is_not_built_is_unsupported_not_guessed() {
     // (`new.target` in an arrow function and `super` in an object literal method were in this list
     // until they were built; corpus/language-gaps.js and corpus/super-props.js check them against
     // QuickJS now.)
-    for src in ["class A extends Object { constructor() { var f = () => super(); f(); } }"] {
-        assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
-    }
+    let src = "class A extends Object { constructor() { var f = () => super(); f(); } }";
+    assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
 }
 
 #[test]
