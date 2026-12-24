@@ -4,7 +4,7 @@ use crate::chars::Chars;
 use std::fmt::Write;
 
 /// The text of a number while it is built: ASCII, at most 25 bytes long.
-struct Text {
+pub(crate) struct Text {
     buf: [u8; 32],
     len: usize,
 }
@@ -34,7 +34,7 @@ impl Text {
         self.push(&digits[at..]);
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 }
@@ -68,23 +68,9 @@ fn number_text(x: f64) -> Text {
         t.push(b"Infinity");
         return t;
     }
-    // `{:e}` prints the shortest digits that round-trip: "d.ddde-n".
-    let mut sci = Text { buf: [0; 32], len: 0 };
-    write!(sci, "{x:e}").expect("a double's shortest digits fit");
-    let sci = sci.as_bytes();
-    let e = sci.iter().position(|&b| b == b'e').expect("an exponent");
-    let mut digits = Text { buf: [0; 32], len: 0 };
-    digits.push(&sci[..1]);
-    if e > 1 {
-        digits.push(&sci[2..e]);
-    }
-    even_of_two(&mut digits.buf[..digits.len], &sci[e..], x);
+    let (digits, exp) = shortest(x);
     let digits = digits.as_bytes();
-    let exp = sci[e + 1..]
-        .iter()
-        .filter(|b| b.is_ascii_digit())
-        .fold(0i32, |v, &b| 10 * v + (b - b'0') as i32);
-    let n = if sci[e + 1] == b'-' { 1 - exp } else { 1 + exp };
+    let n = exp + 1;
     let k = digits.len() as i32;
     if k <= n && n <= 21 {
         t.push(digits);
@@ -109,14 +95,39 @@ fn number_text(x: f64) -> Text {
     t
 }
 
+/// The shortest digits that read back as `x`, which is positive and finite, and the power of ten of the
+/// first one.
+pub(crate) fn shortest(x: f64) -> (Text, i32) {
+    // `{:e}` prints them: "d.ddde-n".
+    let mut sci = Text { buf: [0; 32], len: 0 };
+    write!(sci, "{x:e}").expect("a double's shortest digits fit");
+    let sci = sci.as_bytes();
+    let e = sci.iter().position(|&b| b == b'e').expect("an exponent");
+    let mut digits = Text { buf: [0; 32], len: 0 };
+    digits.push(&sci[..1]);
+    if e > 1 {
+        digits.push(&sci[2..e]);
+    }
+    even_of_two(&mut digits.buf[..digits.len], &sci[e..], x);
+    let exp = sci[e + 1..]
+        .iter()
+        .filter(|b| b.is_ascii_digit())
+        .fold(0i32, |v, &b| 10 * v + (b - b'0') as i32);
+    (digits, if sci[e + 1] == b'-' { -exp } else { exp })
+}
+
 /// `digits` are the shortest that read back as `x`. When `x` is exactly halfway between them and
 /// the ones just below, both are right, and the language recommends the even one; the standard
 /// library gives the upper. `2^-25` is such a number.
 fn even_of_two(digits: &mut [u8], exponent: &[u8], x: f64) {
+    // From 2^53 on no `x` is halfway: it would be 5 * 10^m times an odd number, so 2^m is the largest
+    // power of two that divides it and doubles are at most 2^m apart there, while the text would have
+    // to read back as `x` from 5 * 10^m away.
+    const NO_HALVES: f64 = 9007199254740992.0;
     let last = digits.len() - 1;
     // Halfway means a multiple of 5 in the next decimal place and nothing after it. Below one that
     // place is the 18th at most, so `x` is a multiple of 2^-25: most fractions stop here.
-    if digits[last].is_multiple_of(2) || (x * 33554432.0).fract() != 0.0 {
+    if digits[last].is_multiple_of(2) || x >= NO_HALVES || (x * 33554432.0).fract() != 0.0 {
         return;
     }
     let exact = format!("{x:.60e}");
