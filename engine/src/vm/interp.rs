@@ -267,6 +267,12 @@ impl Vm {
         if !ok {
             return Err(self.type_error("not a constructor"));
         }
+        // No explicit new target: the one a `super(...)` is passing on, if there is one.
+        let nt = if matches!(nt, Value::Undefined) {
+            self.pending_nt
+        } else {
+            nt
+        };
         let (src, srch) = match nt {
             Value::Object(n) => (nt, n),
             _ => (f, h),

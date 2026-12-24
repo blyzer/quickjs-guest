@@ -201,6 +201,33 @@ impl Vm {
         }
     }
 
+    /// `m.call(it, ...args)` where `m` is a method of an iterator: when it is the intrinsic generator
+    /// `next`, `return` or `throw`, resume the generator directly. That skips the call machinery
+    /// (`call_value`, then `call_at`, then the native), which is a third of the native stack each
+    /// nesting of generators would otherwise use. The result is the same, errors included:
+    /// `gen_resume` is what the native runs.
+    pub(crate) fn call_iter_method(&mut self, m: Value, it: Value, args: &[Value]) -> R<Value> {
+        if let Value::Object(h) = m {
+            if let Class::Native(i) = self.heap.class(h) {
+                let f = self.natives[*i as usize].f;
+                let mode = if std::ptr::fn_addr_eq(f, gen_next as NativeFn) {
+                    Some(0)
+                } else if std::ptr::fn_addr_eq(f, gen_throw as NativeFn) {
+                    Some(1)
+                } else if std::ptr::fn_addr_eq(f, gen_return as NativeFn) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(mode) = mode {
+                    let v = args.first().copied().unwrap_or(Value::Undefined);
+                    return self.gen_resume(it, mode, v);
+                }
+            }
+        }
+        self.call_value(m, it, args)
+    }
+
     /// `next` (`mode` 0), `throw` (1) or `return` (2) on a generator.
     pub(super) fn gen_resume(&mut self, this: Value, mode: u8, v: Value) -> R<Value> {
         let g = match this {
@@ -313,7 +340,7 @@ impl Vm {
             _ => 0,
         };
         let result = match mode {
-            0 => self.call_value(next, it, &[received])?,
+            0 => self.call_iter_method(next, it, &[received])?,
             1 => {
                 let m = self.get_value(it, Key::Atom(self.atoms.throw))?;
                 if matches!(m, Value::Undefined | Value::Null) {
@@ -321,7 +348,7 @@ impl Vm {
                     self.iterator_close(it)?;
                     return Err(self.type_error("iterator does not have a throw method"));
                 }
-                self.call_value(m, it, &[received])?
+                self.call_iter_method(m, it, &[received])?
             }
             _ => {
                 let m = self.get_value(it, Key::Atom(self.atoms.ret))?;
@@ -330,7 +357,7 @@ impl Vm {
                     self.stack.push(received);
                     return Ok(YStar::Jump);
                 }
-                self.call_value(m, it, &[received])?
+                self.call_iter_method(m, it, &[received])?
             }
         };
         let Value::Object(ro) = result else {

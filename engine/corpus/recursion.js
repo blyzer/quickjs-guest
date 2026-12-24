@@ -215,3 +215,21 @@ async function f() { mid(); return 'unreached' }
 var n = 0;
 f().then(function () { n = 100 }, function (e) { n = n + 1 });
 Promise.resolve().then(function () {}).then(function () { return n })
+//// generators: a yield* chain 100 deep
+function* d(n) { if (n) yield* d(n - 1); yield n } var c = 0, s = 0; for (var x of d(100)) { c++; s += x } c + ':' + s
+//// generators: a for-of chain 100 deep
+function* d(n) { if (n) { for (var x of d(n - 1)) yield x } yield n } var c = 0, s = 0; for (var x of d(100)) { c++; s += x } c + ':' + s
+//// generators: allocation under a deep chain
+function* d(n) { var junk = []; for (var i = 0; i < 30; i++) junk.push({ a: [i], s: 's' + i }); if (n) yield* d(n - 1); yield junk.length + n } var t = 0, c = 0; for (var x of d(100)) { t += x; c++ } t + ':' + c
+//// generators: a throw at the bottom of a deep chain reaches every level
+var seen = 0; function* d(n) { try { if (n) yield* d(n - 1); else throw new Error('bottom') } catch (e) { seen++; throw e } } var r; try { for (var x of d(100)) {} r = 'none' } catch (e) { r = e.message } r + ':' + seen
+//// generators: return and throw travel down a delegation chain
+var closed = 0; function* d(n) { try { if (n) yield* d(n - 1); yield n } finally { closed++ } } var g = d(60); g.next(); var r1 = g.return(7).value; var h = d(60); h.next(); var r2; try { h.throw(new Error('t')) } catch (e) { r2 = e.message } r1 + ':' + r2 + ':' + closed
+//// generators: a replaced next goes through the call
+function* g() { yield 1; yield 2 } var it = g(); var calls = 0; var real = it.next; it.next = function (v) { calls++; return real.call(this, v) }; var a = []; for (var x of it) a.push(x); a.join() + ':' + calls
+//// generators: the intrinsic next borrowed by something that is not a generator
+function* g() { yield 1 } var fake = { next: Object.getPrototypeOf(g.prototype).next, [Symbol.iterator]() { return this } }; var r; try { for (var y of fake) {} r = 'no' } catch (e) { r = e.name } r
+//// generators: yield* hands the inner result object through untouched
+function* inner() { yield 1; return 9 } function* outer() { var v = yield* inner(); yield v } var g = outer(); var a = g.next(), b = g.next(), c = g.next(); [a.value, a.done, b.value, b.done, c.done].join()
+//// generators: yield* over an iterator whose next is the generator's own, on another generator
+function* a() { yield 'a1'; yield 'a2' } function* b() { var ia = a(); yield* { [Symbol.iterator]() { return ia }, next: ia.next.bind(ia) } } [...b()].join()

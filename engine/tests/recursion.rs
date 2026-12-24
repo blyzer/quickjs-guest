@@ -1,8 +1,10 @@
 //! Deep recursion through `super(...)`, async functions and generators: what the differential
-//! corpus cannot show. These paths run on the interpreter's own frame stack, so their depth is the
-//! frame limit (1000), not the native-stack budget that nested callbacks share (120). Past the
-//! limit the answer is a `RangeError` that can be caught, and the machine goes on working: the
-//! `new.target` and generator stacks are back in step, and nothing leaks into the next call.
+//! corpus cannot show. `super(...)` and async functions run on the interpreter's own frame stack,
+//! so their depth is the frame limit (1000), not the native-stack budget that nested callbacks
+//! share (120). A generator that delegates to another still resumes it on the native stack, one
+//! level of that budget each, so those chains stop at 119 levels. Past a limit the answer is a
+//! `RangeError` that can be caught, and the machine goes on working: the `new.target` and
+//! generator stacks are back in step, and nothing leaks into the next call.
 
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
@@ -140,4 +142,93 @@ fn a_deep_async_chain_that_throws_at_the_bottom_rejects_every_level() {
       async function f(n) { try { if (n) return await f(n - 1); throw new Error('bottom') } finally { seen = seen + 1 } }
       f(700).then(function () { r = 'no' }, function (e) { r = e.message + ':' + seen });";
     assert_eq!(value(&[src, "r"]), "bottom:701");
+}
+
+// ---- generators: `yield*` and `for-of` over a generator resume it directly, one native level a step
+
+/// A chain of `depth` generators, each delegating to the next with `how` (`yield*` or `for-of`),
+/// as a program that defines `chain` (the top generator function).
+fn gen_chain(how: &str) -> &'static str {
+    match how {
+        "star" => "function* d(n) { if (n) yield* d(n - 1); yield n }",
+        _ => "function* d(n) { if (n) { for (var x of d(n - 1)) yield x } yield n }",
+    }
+}
+
+#[test]
+fn generator_chains_run_a_hundred_levels_deep_both_ways() {
+    for how in ["star", "for"] {
+        let src = format!(
+            "{} var c = 0, s = 0; for (var x of d(110)) {{ c++; s += x }} c + ':' + s",
+            gen_chain(how)
+        );
+        assert_eq!(value(&[&src]), "111:6105", "{how}");
+    }
+}
+
+#[test]
+fn a_generator_chain_past_the_budget_is_a_catchable_range_error_and_the_machine_goes_on() {
+    for how in ["star", "for"] {
+        let src = format!(
+            "{} var r = [];
+             for (var k = 0; k < 3; k++) {{
+               try {{ var c = 0; for (var x of d(400)) c++; r.push('no' + c) }} catch (e) {{ r.push(e.name) }}
+             }}
+             // the generator stack and the frame stack are back in step: a short chain still runs
+             var c2 = 0; for (var y of d(20)) c2++; r.push(c2);
+             function* plain() {{ yield 1; yield 2 }} r.push([...plain()].join('')); r.join()",
+            gen_chain(how)
+        );
+        assert_eq!(value(&[&src]), "RangeError,RangeError,RangeError,21,12", "{how}");
+    }
+}
+
+#[test]
+fn a_generator_chain_survives_collections_in_the_middle() {
+    // Every level allocates before and after it delegates; the collector runs under the chain.
+    let src = "function* d(n) {
+         var junk = []; for (var i = 0; i < 30; i++) junk.push({ a: [i], s: 's' + i });
+         if (n) yield* d(n - 1);
+         yield junk.length + n;
+         var more = []; for (var j = 0; j < 30; j++) more.push('m' + j);
+       }
+       var t = 0, c = 0; for (var x of d(100)) { t += x; c++; } t + ':' + c";
+    assert_eq!(value(&[src]), "8080:101");
+}
+
+#[test]
+fn a_throw_at_the_bottom_of_a_deep_generator_chain_reaches_every_level_and_the_top() {
+    let src = "var seen = 0;
+       function* d(n) {
+         try { if (n) yield* d(n - 1); else throw new Error('bottom'); }
+         catch (e) { seen++; throw e }
+       }
+       var r; try { for (var x of d(100)) {} r = 'none' } catch (e) { r = e.message }
+       r + ':' + seen";
+    assert_eq!(value(&[src]), "bottom:101");
+}
+
+#[test]
+fn return_and_throw_through_a_delegation_chain_close_every_level() {
+    // `return` and `throw` on the outermost generator travel down the `yield*` chain.
+    let src = "var closed = 0;
+       function* d(n) { try { if (n) yield* d(n - 1); yield n } finally { closed++ } }
+       var g = d(60); g.next(); var r1 = g.return(7).value;
+       var h = d(60); h.next(); var r2; try { h.throw(new Error('t')) } catch (e) { r2 = e.message }
+       r1 + ':' + r2 + ':' + closed";
+    assert_eq!(value(&[src]), "7:t:122");
+}
+
+#[test]
+fn a_replaced_next_and_a_borrowed_next_still_go_through_the_call() {
+    // The direct resume is only for the intrinsic `next`; anything else is an ordinary call.
+    let src = "function* g() { yield 1; yield 2 }
+       var it = g(); var calls = 0; var real = it.next;
+       it.next = function (v) { calls++; return real.call(this, v) };
+       var a = []; for (var x of it) a.push(x);
+       var r = [a.join(), calls];
+       var fake = { next: Object.getPrototypeOf(g.prototype).next, [Symbol.iterator]() { return this } };
+       try { for (var y of fake) {} r.push('no') } catch (e) { r.push(e.name) }
+       r.join('|')";
+    assert_eq!(value(&[src]), "1,2|3|TypeError");
 }
