@@ -507,7 +507,6 @@ impl Vm {
         let source_chars: Vec<char> = source.chars().collect();
         let source_bytes = source_chars.len() as u64 * SOURCE_CHAR_BYTES;
         self.heap
-            .budget
             .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
         self.sources.push(Rc::new(source_chars));
         for mut c in module.codes {

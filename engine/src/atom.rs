@@ -200,6 +200,11 @@ impl AtomTable {
         }
     }
 
+    /// Every place of the table, those that are free included.
+    pub fn slot_count(&self) -> u64 {
+        self.entries.len() as u64
+    }
+
     pub fn is_live(&self, a: Atom) -> bool {
         matches!(self.entries.get(a.0 as usize), Some(Some(_)))
     }
