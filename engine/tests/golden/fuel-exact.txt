@@ -7,3 +7,9 @@ allocation and collection	e8f393d973a5489f	750	24070
 out of memory	c7483e09ea75018d	753	112650
 string building	9ae8f7cc886387bf	747	12541
 shapes change under a cached site	fd0e8c470d8380ad	745	9365
+locals loop with steps, compares and accumulators	d7811b438970e487	744	8867
+element reads and writes on locals	9e70615e5188b8c6	745	9517
+nested element reads	49c2d07c9b9a0ec7	743	8421
+element paths that leave the fast path	32c497fa7acea471	743	8011
+locals that are not numbers	1910a83c8b4de92a	745	7947
+collection inside a fused op	97d8ced6581d39c5	3	0
