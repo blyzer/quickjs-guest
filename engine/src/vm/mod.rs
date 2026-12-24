@@ -200,8 +200,8 @@ pub struct Realm {
     pub data_view_proto: Handle<Obj>,
     /// `%TypedArray%.prototype`, and the prototype and constructor of each element type.
     pub typed_array_proto: Handle<Obj>,
-    pub typed_protos: [Handle<Obj>; 9],
-    pub typed_ctors: [Value; 9],
+    pub typed_protos: [Handle<Obj>; buffer::N_KINDS],
+    pub typed_ctors: [Value; buffer::N_KINDS],
     pub typed_array_ctor: Value,
     pub array_buffer_ctor: Value,
     pub set_proto: Handle<Obj>,

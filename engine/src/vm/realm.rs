@@ -98,7 +98,7 @@ impl Vm {
         let array_buffer_proto = proto(&mut heap, object_proto)?;
         let data_view_proto = proto(&mut heap, object_proto)?;
         let typed_array_proto = proto(&mut heap, object_proto)?;
-        let mut typed_protos = [typed_array_proto; 9];
+        let mut typed_protos = [typed_array_proto; super::buffer::N_KINDS];
         for p in typed_protos.iter_mut() {
             *p = proto(&mut heap, typed_array_proto)?;
         }
@@ -162,7 +162,7 @@ impl Vm {
                 data_view_proto,
                 typed_array_proto,
                 typed_protos,
-                typed_ctors: [Value::Undefined; 9],
+                typed_ctors: [Value::Undefined; super::buffer::N_KINDS],
                 typed_array_ctor: Value::Undefined,
                 array_buffer_ctor: Value::Undefined,
                 set_proto,
