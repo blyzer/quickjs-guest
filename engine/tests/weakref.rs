@@ -250,3 +250,68 @@ fn the_receiver_and_arguments_of_a_callback_are_as_the_specification_says() {
     let s3 = "info";
     assert_eq!(value(&[&s1, s2, s3]), "true/1");
 }
+
+/// Register `n` cells whose targets are all dead, let the cleanup run, and say how long the whole
+/// run took and how many callbacks ran.
+fn cleanup_of(n: usize) -> (std::time::Duration, String) {
+    let s1 = with_churn(&format!(
+        "var calls = 0; var fr = new FinalizationRegistry(function (h) {{ calls++; }}); \
+         (function () {{ for (var i = 0; i < {n}; i++) fr.register({{i: i}}, i); }})();"
+    ));
+    let limits = Limits {
+        fuel: 4_000_000_000,
+        memory: 512 << 20,
+    };
+    let t = std::time::Instant::now();
+    let r = steps(&[&s1, "churn(); 0", "calls"], limits);
+    let took = t.elapsed();
+    match r.outcome {
+        Outcome::Ok { value } => (took, value.trim_matches('"').to_string()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn cleaning_a_big_registry_takes_time_in_proportion_to_its_size() {
+    // Taking each due cell out of the middle of the list made this quadratic, and fuel never saw
+    // it (one unit per cell): 80,000 cells took 4.5 s and 160,000 about 18 s while the fuel looked
+    // the same. Four times the cells must now take about four times as long, not sixteen. The
+    // best of two runs of each size keeps a busy machine from deciding the answer.
+    let best = |n: usize| {
+        let mut best = None;
+        for _ in 0..2 {
+            let (t, calls) = cleanup_of(n);
+            assert_eq!(calls, n.to_string(), "every callback ran once");
+            best = Some(best.map_or(t, |b: std::time::Duration| b.min(t)));
+        }
+        best.unwrap()
+    };
+    let (small, big) = (best(25_000), best(100_000));
+    let ratio = big.as_secs_f64() / small.as_secs_f64().max(0.01);
+    assert!(
+        ratio < 9.0,
+        "25,000 cells took {small:?} and 100,000 took {big:?}: the ratio {ratio:.1} is that of quadratic work"
+    );
+}
+
+#[test]
+fn a_callback_that_unregisters_a_cell_still_waiting_stops_its_callback() {
+    // The cells are taken one at a time, as the specification says, so a callback can remove one
+    // that is due and has not run yet.
+    let s1 = with_churn(
+        "var log = []; var tb = {}; var fr = new FinalizationRegistry(function (h) { log.push(h); if (h === 'a') { fr.unregister(tb); } }); \
+         (function () { fr.register({}, 'a'); fr.register({}, 'b', tb); fr.register({}, 'c'); fr.register({}, 'd'); })();",
+    );
+    assert_eq!(value(&[&s1, "churn(); 0", "log.join()"]), "a,c,d");
+}
+
+#[test]
+fn a_callback_that_registers_a_cell_does_not_disturb_the_walk() {
+    // The new cell's target dies later, so it is cleaned by a later job, after the three that were due.
+    let s1 = with_churn(
+        "var log = []; var fr = new FinalizationRegistry(function (h) { log.push(h); if (h === 'a') { fr.register({}, 'n'); } }); \
+         (function () { fr.register({}, 'a'); fr.register({}, 'b'); fr.register({}, 'c'); })();",
+    );
+    assert_eq!(value(&[&s1, "churn(); 0", "log.join()"]), "a,b,c");
+    assert_eq!(value(&[&s1, "churn(); 0", "churn(); 0", "log.join()"]), "a,b,c,n");
+}

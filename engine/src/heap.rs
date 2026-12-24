@@ -1267,7 +1267,7 @@ impl Heap {
                 for i in dead_tokens {
                     f.cells[i].token = Value::Empty;
                 }
-                if !f.queued && f.cells.iter().any(|c| c.target.is_empty()) {
+                if !f.queued && f.cells.iter().any(|c| c.is_due()) {
                     f.queued = true;
                     self.dead_registries.push(r);
                 }

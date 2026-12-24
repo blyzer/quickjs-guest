@@ -96,9 +96,18 @@ impl Vm {
         self.temp_roots.push(Value::Object(reg));
         let r = self.cleanup_cells(reg);
         self.temp_roots.truncate(keep);
+        // The cells handed to the callback were only marked spent, so the walk above stays linear
+        // (removing each from the middle of the list would be quadratic work that fuel never saw).
+        // Drop them now, and charge for the pass.
+        let len = match self.heap.class_mut(reg) {
+            Class::FinReg(f) => f.cells.len() as u64,
+            _ => 0,
+        };
+        let compact = self.heap.budget.charge(len);
         let again = match self.heap.class_mut(reg) {
             Class::FinReg(f) => {
-                f.queued = f.cells.iter().any(|c| c.target.is_empty());
+                f.cells.retain(|c| !c.is_spent());
+                f.queued = f.cells.iter().any(|c| c.is_due());
                 f.queued
             }
             _ => false,
@@ -106,24 +115,44 @@ impl Vm {
         if again {
             self.cleanup_queue.push_back(reg);
         }
-        r
+        r.and(compact.map_err(Ex::from))
     }
 
+    /// Hand each due cell to the callback, in registration order. `cursor` is where the walk is: no
+    /// cell before it is due. A callback can `register` (which appends, so the cursor is still
+    /// right) and `unregister` (which removes cells and bumps `epoch`, so the walk starts over).
+    /// Fuel is charged for every cell the cursor passes, so a long list costs what it takes.
     fn cleanup_cells(&mut self, reg: Handle<Obj>) -> R<()> {
+        let (mut cursor, mut epoch) = (0usize, None);
         loop {
             self.heap.budget.charge(1)?;
             let Class::FinReg(f) = self.heap.class_mut(reg) else {
                 return Ok(());
             };
-            let Some(i) = f.cells.iter().position(|c| c.target.is_empty()) else {
-                return Ok(());
-            };
-            let cell = f.cells.remove(i);
+            if epoch != Some(f.epoch) {
+                epoch = Some(f.epoch);
+                cursor = 0;
+            }
+            let start = cursor;
+            while cursor < f.cells.len() && !f.cells[cursor].is_due() {
+                cursor += 1;
+            }
+            let passed = (cursor - start) as u64;
+            if cursor == f.cells.len() {
+                return self.heap.budget.charge(passed).map_err(Ex::from);
+            }
+            let held = f.cells[cursor].held;
             let cleanup = f.cleanup;
+            f.cells[cursor] = FinCell {
+                target: Value::Empty,
+                held: Value::Empty,
+                token: Value::Empty,
+            };
             self.heap.budget.release(FIN_CELL_BYTES);
+            self.heap.budget.charge(passed)?;
             let keep = self.temp_roots.len();
-            self.temp_roots.push(cell.held);
-            let r = self.call_value(cleanup, Value::Undefined, &[cell.held]);
+            self.temp_roots.push(held);
+            let r = self.call_value(cleanup, Value::Undefined, &[held]);
             self.temp_roots.truncate(keep);
             match r {
                 Ok(_) => {}
@@ -192,6 +221,7 @@ fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Valu
             cleanup,
             cells: Vec::new(),
             queued: false,
+            epoch: 0,
         })),
     );
     Ok(this)
@@ -258,6 +288,10 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
         _ => true,
     });
     let removed = (before - f.cells.len()) as u64;
+    if removed > 0 {
+        // A cleanup walking the cells with a cursor starts over.
+        f.epoch = f.epoch.wrapping_add(1);
+    }
     vm.heap.budget.charge(1 + before as u64)?;
     vm.heap.budget.release(FIN_CELL_BYTES * removed);
     Ok(Value::Bool(removed > 0))

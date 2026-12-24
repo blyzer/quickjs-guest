@@ -185,10 +185,26 @@ pub struct FinCell {
 
 /// A `FinalizationRegistry`: the callback it was made with and its cells in registration order.
 /// `queued` is set while the registry waits in the machine's cleanup queue, so it is there once.
+/// `epoch` counts the times `unregister` removed cells, so a cleanup that is walking the cells
+/// (with a cursor) can tell they moved.
 pub struct FinReg {
     pub cleanup: Value,
     pub cells: Vec<FinCell>,
     pub queued: bool,
+    pub epoch: u32,
+}
+
+impl FinCell {
+    /// A cell a cleanup job has already handed to the callback and not yet compacted away: its
+    /// held value is `Empty`, which no registration can have.
+    pub fn is_spent(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// A cell whose target is gone and whose callback has not run yet.
+    pub fn is_due(&self) -> bool {
+        self.target.is_empty() && !self.held.is_empty()
+    }
 }
 
 /// What a `RegExp` object holds besides its `lastIndex`: the program (shared with nothing, but
