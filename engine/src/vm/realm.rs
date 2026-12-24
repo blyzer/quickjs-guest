@@ -196,6 +196,7 @@ impl Vm {
             rng: Vm::default_rng(),
             now_ms: 0.0,
             native_depth: 0,
+            native_stack: 0,
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,

@@ -1278,7 +1278,9 @@ fn flatten_into(
                     target: cx.target,
                     mapper: None,
                 };
-                let r = flatten_into(vm, &inner, eo, elen, target_index, depth - 1.0, level + 1);
+                let r = vm.deeper(crate::stack::FLATTEN, |vm| {
+                    flatten_into(vm, &inner, eo, elen, target_index, depth - 1.0, level + 1)
+                });
                 vm.temp_roots.truncate(keep);
                 target_index = r?;
             } else {

@@ -11,6 +11,7 @@ use crate::chars::Chars;
 use crate::chars::{DetMap, DetSet};
 use crate::heap::Heap;
 use crate::num::number_to_string;
+use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
 use std::collections::BTreeMap;
@@ -39,8 +40,6 @@ fn syntax<T>(msg: String) -> CR<T> {
     Err(CompileError::Syntax(msg))
 }
 
-/// Nesting of the compiler's own recursion.
-const MAX_DEPTH: u32 = 900;
 /// Most captured variables in one scope (an operand is a u16).
 const MAX_ENV: usize = 60_000;
 
@@ -370,9 +369,7 @@ impl Compiler<'_> {
 
     fn enter(&mut self) -> CR<()> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(CompileError::Trap(Trap::TooDeep));
-        }
+        self.meter.check_stack(self.depth * stack::COMPILE)?;
         // Every statement and expression passes here: a limit reached since the last one stops now.
         Ok(self.heap.budget.settle(&self.meter)?)
     }
@@ -2399,7 +2396,10 @@ impl Compiler<'_> {
                 // A literal that cannot compile is an early error of the whole script. One that
                 // can is kept: the program is built here, once, and every evaluation shares it.
                 let before = self.meter.held();
+                let here = self.depth * stack::COMPILE;
+                self.meter.enter(here)?;
                 let compiled = crate::regexp::compile_metered(&units, fl, &self.meter);
+                self.meter.leave(here);
                 self.meter.free(self.meter.held() - before);
                 let prog = match compiled {
                     Ok(p) => p,

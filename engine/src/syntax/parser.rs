@@ -9,13 +9,12 @@ use super::{ErrKind, ParseContext, ParseError};
 use crate::bigint;
 use crate::budget::Meter;
 use crate::chars::{Chars, DetMap, DetSet};
+use crate::stack;
 use std::rc::Rc;
 
 type R<T> = Result<T, ParseError>;
 
-/// Native recursion: each level of nesting costs a few hundred bytes of stack.
-const MAX_RECURSION: u32 = 1500;
-/// Tree height: recursion plus the links of every left-leaning chain, so the
+/// Tree height: recursion (which `stack` limits) plus the links of every left-leaning chain, so the
 /// compiler and `Drop` never recurse deeper than this.
 const MAX_HEIGHT: u32 = 6000;
 
@@ -120,7 +119,6 @@ pub struct Parser {
     prev_end: usize,
     strict: bool,
     ctx: FnCtx,
-    rec: u32,
     height: u32,
     has_regex: bool,
     last_paren_end: usize,
@@ -280,7 +278,6 @@ impl Parser {
             },
             meter: meter.clone(),
             outer_private: outer.private_names,
-            rec: 0,
             has_regex: false,
             height: 0,
             last_paren_end: usize::MAX,
@@ -423,17 +420,17 @@ impl Parser {
         l.next_token()
     }
 
-    fn enter(&mut self) -> R<()> {
-        self.rec += 1;
+    /// Go one level deeper, by a construct that takes `cost` bytes of the native stack (see `stack`).
+    fn enter(&mut self, cost: u32) -> R<()> {
         self.height += 1;
-        if self.rec > MAX_RECURSION || self.height > MAX_HEIGHT {
+        if self.height > MAX_HEIGHT || self.meter.enter(cost).is_err() {
             return Err(self.too_deep());
         }
         Ok(())
     }
 
-    fn leave(&mut self) {
-        self.rec -= 1;
+    fn leave(&mut self, cost: u32) {
+        self.meter.leave(cost);
         self.height -= 1;
     }
 
@@ -605,9 +602,9 @@ impl Parser {
     // ---- statements -------------------------------------------------------------
 
     fn statement_list_item(&mut self) -> R<Stmt> {
-        self.enter()?;
+        self.enter(stack::ITEM)?;
         let r = self.statement_list_item_inner();
-        self.leave();
+        self.leave(stack::ITEM);
         r
     }
 
@@ -692,9 +689,9 @@ impl Parser {
     }
 
     fn statement(&mut self) -> R<Stmt> {
-        self.enter()?;
+        self.enter(stack::STATEMENT)?;
         let r = self.statement_inner();
-        self.leave();
+        self.leave(stack::STATEMENT);
         r
     }
 
@@ -874,9 +871,9 @@ impl Parser {
     }
 
     fn binding_pattern(&mut self, lexical: bool) -> R<Pattern> {
-        self.enter()?;
+        self.enter(stack::PATTERN)?;
         let r = self.binding_pattern_inner(lexical);
-        self.leave();
+        self.leave(stack::PATTERN);
         r
     }
 
@@ -1189,6 +1186,13 @@ impl Parser {
     }
 
     fn for_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::FOR)?;
+        let r = self.for_statement_inner();
+        self.leave(stack::FOR);
+        r
+    }
+
+    fn for_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         let is_await = self.is_word("await");
         if is_await {
@@ -1343,6 +1347,13 @@ impl Parser {
     }
 
     fn try_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::TRY)?;
+        let r = self.try_statement_inner();
+        self.leave(stack::TRY);
+        r
+    }
+
+    fn try_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         self.expect_punct("{")?;
         let block = self.block_rest()?;
@@ -1373,6 +1384,13 @@ impl Parser {
     }
 
     fn switch_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::SWITCH)?;
+        let r = self.switch_statement_inner();
+        self.leave(stack::SWITCH);
+        r
+    }
+
+    fn switch_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         self.expect_punct("(")?;
         let disc = self.expression(true)?;
@@ -1471,6 +1489,21 @@ impl Parser {
 
     /// Parameters and body. `want_params` is `usize::MAX` for any count.
     fn function_rest(
+        &mut self,
+        name: Option<Name>,
+        start: usize,
+        min_params: usize,
+        want_params: usize,
+        method: bool,
+        generator: bool,
+    ) -> R<Rc<Function>> {
+        self.enter(stack::FUNCTION)?;
+        let r = self.function_rest_inner(name, start, min_params, want_params, method, generator);
+        self.leave(stack::FUNCTION);
+        r
+    }
+
+    fn function_rest_inner(
         &mut self,
         name: Option<Name>,
         start: usize,
@@ -1675,8 +1708,7 @@ impl Parser {
         let mut subs: Vec<(usize, usize)> = Vec::new();
         // The `(` whose `)` is the token just read.
         let mut closed: Option<usize> = None;
-        loop {
-            let Ok(t) = lex.next_token() else { break };
+        while let Ok(t) = lex.next_token() {
             if let Some(at) = closed.take() {
                 self.note_arrow(at, matches!(t.tok, Tok::Punct("=>")))?;
                 if stack.is_empty() {
@@ -1796,9 +1828,9 @@ impl Parser {
             if self.is_punct("}") {
                 return Err(self.err("an empty substitution in a template literal"));
             }
-            self.enter()?;
+            self.enter(stack::TEMPLATE)?;
             let e = self.expression(true);
-            self.leave();
+            self.leave(stack::TEMPLATE);
             let e = e?;
             if !self.is_punct("}") {
                 return Err(self.err("expected '}' to end a template substitution"));
@@ -1845,9 +1877,9 @@ impl Parser {
             };
             let default = if self.is_punct("=") {
                 self.advance()?;
-                self.enter()?;
+                self.enter(stack::DEFAULT)?;
                 let e = self.assign(true);
-                self.leave();
+                self.leave(stack::DEFAULT);
                 Some(e?)
             } else {
                 None
@@ -1890,6 +1922,13 @@ impl Parser {
 
     /// `x => body`, `(a, b) => body`, `() => { ... }`.
     fn arrow_function(&mut self, allow_in: bool, async_start: Option<usize>) -> R<Expr> {
+        self.enter(stack::FUNCTION)?;
+        let r = self.arrow_function_inner(allow_in, async_start);
+        self.leave(stack::FUNCTION);
+        r
+    }
+
+    fn arrow_function_inner(&mut self, allow_in: bool, async_start: Option<usize>) -> R<Expr> {
         let is_async = async_start.is_some();
         let start = async_start.unwrap_or(self.cur.start);
         let params = if self.is_punct("(") {
@@ -2007,10 +2046,10 @@ impl Parser {
     }
 
     fn assign(&mut self, allow_in: bool) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::ASSIGN)?;
         let before = self.cover_inits;
         let r = self.assign_inner(allow_in);
-        self.leave();
+        self.leave(stack::ASSIGN);
         let e = r?;
         // A `{a = 1}` that did not become part of a pattern is a syntax error. A bare array or
         // object literal may still be converted by whatever contains it, unless it was parenthesized.
@@ -2200,11 +2239,11 @@ impl Parser {
     /// of the returned tree when it was not parenthesized, so `??` cannot be
     /// mixed with `&&` and `||`.
     fn binary(&mut self, min: u8, allow_in: bool) -> R<(Expr, Option<LogicalOp>)> {
-        self.enter()?;
+        self.enter(stack::BINARY)?;
         let base = self.height;
         let r = self.binary_inner(min, allow_in);
         self.height = base;
-        self.leave();
+        self.leave(stack::BINARY);
         r
     }
 
@@ -2272,9 +2311,9 @@ impl Parser {
     }
 
     fn unary(&mut self) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::UNARY)?;
         let r = self.unary_inner();
-        self.leave();
+        self.leave(stack::UNARY);
         r
     }
 
@@ -2366,6 +2405,13 @@ impl Parser {
     }
 
     fn lhs(&mut self) -> R<Expr> {
+        self.enter(stack::OPERAND)?;
+        let r = self.lhs_inner();
+        self.leave(stack::OPERAND);
+        r
+    }
+
+    fn lhs_inner(&mut self) -> R<Expr> {
         let base = self.height;
         let mut e = if self.is_word("new") {
             self.new_expression()?
@@ -2492,6 +2538,13 @@ impl Parser {
     }
 
     fn class_rest(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
+        self.enter(stack::CLASS)?;
+        let r = self.class_rest_inner(start, declaration);
+        self.leave(stack::CLASS);
+        r
+    }
+
+    fn class_rest_inner(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
         let name = if matches!(&self.cur.tok, Tok::Name { name, .. } if name != "extends") {
             Some(self.binding_ident(true)?)
         } else if declaration {
@@ -2889,9 +2942,9 @@ impl Parser {
     }
 
     fn new_expression(&mut self) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::NEW)?;
         let r = self.new_inner();
-        self.leave();
+        self.leave(stack::NEW);
         r
     }
 
@@ -2962,6 +3015,13 @@ impl Parser {
     }
 
     fn primary(&mut self) -> R<Expr> {
+        self.enter(stack::PRIMARY)?;
+        let r = self.primary_inner();
+        self.leave(stack::PRIMARY);
+        r
+    }
+
+    fn primary_inner(&mut self) -> R<Expr> {
         let t = self.cur.clone();
         match &t.tok {
             Tok::Num { value, legacy_octal } => {
@@ -3057,6 +3117,13 @@ impl Parser {
     }
 
     fn array_literal(&mut self) -> R<Expr> {
+        self.enter(stack::ARRAY)?;
+        let r = self.array_literal_inner();
+        self.leave(stack::ARRAY);
+        r
+    }
+
+    fn array_literal_inner(&mut self) -> R<Expr> {
         self.advance()?;
         let mut items: Vec<Option<Expr>> = Vec::new();
         loop {
@@ -3138,6 +3205,13 @@ impl Parser {
     }
 
     fn object_literal(&mut self) -> R<Expr> {
+        self.enter(stack::OBJECT)?;
+        let r = self.object_literal_inner();
+        self.leave(stack::OBJECT);
+        r
+    }
+
+    fn object_literal_inner(&mut self) -> R<Expr> {
         self.advance()?;
         let mut props: Vec<Prop> = Vec::new();
         while !self.is_punct("}") {

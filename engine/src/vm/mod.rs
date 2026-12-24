@@ -307,6 +307,8 @@ pub struct Vm {
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
     pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
+    /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
+    pub(crate) native_stack: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -388,6 +390,30 @@ pub const MAX_NATIVE_DEPTH: u32 = 120;
 pub const MAX_PROXY_DEPTH: u32 = 400;
 
 impl Vm {
+    /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
+    /// there is no room it is a `RangeError`, like calls nested too deeply.
+    #[inline]
+    pub(super) fn deeper<T>(&mut self, bytes: u32, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+        if self.native_stack + bytes > crate::stack::LIMIT {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.native_stack += bytes;
+        let r = f(self);
+        self.native_stack -= bytes;
+        r
+    }
+
+    /// Whether native code may call a script: both the number of such calls and the stack are limited.
+    #[inline]
+    fn may_call(&self) -> bool {
+        self.native_depth < MAX_NATIVE_DEPTH && self.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
+    }
+
+    /// An allowance for one compilation, which starts at this depth of the native stack.
+    fn open_meter(&self) -> crate::budget::Meter {
+        self.heap.budget.open_meter().at_stack(self.native_stack)
+    }
+
     /// Run `source` as a script under `limits`.
     pub fn run(source: &str, limits: Limits) -> Report {
         Vm::run_steps(&[source], limits)

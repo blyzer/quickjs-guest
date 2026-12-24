@@ -19,6 +19,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
+use crate::stack::JSON_VALUE;
 use crate::value::{Class, Obj, Str, Value, MAX_STRING_LEN};
 
 /// Levels of nesting `parse` and `stringify` accept.
@@ -148,8 +149,8 @@ impl Vm {
         self.heap.budget.charge(VALUE_FUEL)?;
         p.skip_ws();
         match p.peek() {
-            Some(0x7b) => self.json_object(p, depth),
-            Some(0x5b) => self.json_array(p, depth),
+            Some(0x7b) => self.deeper(JSON_VALUE, |vm| vm.json_object(p, depth)),
+            Some(0x5b) => self.deeper(JSON_VALUE, |vm| vm.json_array(p, depth)),
             Some(0x22) => {
                 let units = self.json_string(p)?;
                 Ok(Value::String(self.heap.new_str(Chars::from_vec(units))?))
@@ -401,7 +402,7 @@ impl Vm {
                     } else {
                         keys[i as usize]
                     };
-                    let el = vm.json_internalize(o, k, reviver, depth + 1)?;
+                    let el = vm.deeper(JSON_VALUE, |vm| vm.json_internalize(o, k, reviver, depth + 1))?;
                     if matches!(el, Value::Undefined) {
                         vm.delete_property(o, k)?;
                     } else {
@@ -652,7 +653,7 @@ impl Vm {
             }
             Prep::Object(o) => scope(self, |vm| {
                 vm.temp_roots.push(Value::Object(o));
-                vm.json_emit_object(st, o, depth)
+                vm.deeper(JSON_VALUE, |vm| vm.json_emit_object(st, o, depth))
             }),
         }
     }

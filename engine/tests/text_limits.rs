@@ -95,6 +95,7 @@ fn what_a_refused_text_held_is_given_back() {
         "Function(s + 'class { #a; #a }')",
         "Function(s + 'break;')",
         "Function(s + '({a(){super()}})')",
+        "Function(s + '('.repeat(5000))",
         "Function(s + 'let q; let q')",
         "Function('a = `', s)",
         "RegExp('(' + s)",
@@ -113,6 +114,33 @@ fn what_a_refused_text_held_is_given_back() {
         let all = run(&src, FUEL, one.mem_peak + (5 << 19));
         assert_eq!(value_of(&all, &src), "40", "{attempt}");
     }
+}
+
+#[test]
+fn text_nested_too_deeply_is_a_range_error_the_script_can_catch() {
+    for text in [
+        "'('.repeat(5000)",
+        "'{'.repeat(5000)",
+        "'['.repeat(100000) + ']'.repeat(100000)",
+        "'!'.repeat(100000) + 1",
+        "'a=>'.repeat(20000) + 1",
+        "'`${'.repeat(20000) + 1 + '}`'.repeat(20000)",
+        "'function f(){'.repeat(5000) + '}'.repeat(5000)",
+        "'1' + '+1'.repeat(100000)",
+    ] {
+        assert_eq!(
+            value(&format!(
+                "try {{ Function({text}); 'compiled' }} catch (e) {{ (e instanceof RangeError) + ' ' + e.message }}"
+            )),
+            "\"true Maximum call stack size exceeded\"",
+            "{text}"
+        );
+    }
+    // The machine goes on as before.
+    assert_eq!(
+        value("try { Function('('.repeat(5000)) } catch (e) {} Function('a', 'return a + 1')(1)"),
+        "2"
+    );
 }
 
 /// Four times the text costs about four times the fuel.

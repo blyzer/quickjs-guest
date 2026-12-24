@@ -9,6 +9,7 @@ pub const ALLOC_FUEL_SHIFT: u32 = 6;
 /// Fuel charged for copying or scanning `n` units of text or properties.
 pub const COPY_FUEL_SHIFT: u32 = 4;
 
+use crate::stack;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -258,6 +259,8 @@ struct MeterState {
     stopped: Cell<Option<Trap>>,
     /// Opened from a budget: what it counts goes there. An unlimited meter counts for nobody.
     counted: Cell<bool>,
+    /// Native stack in use (see `stack`), what was in use when the meter was opened included.
+    stack: Cell<u32>,
 }
 
 impl Meter {
@@ -272,7 +275,39 @@ impl Meter {
             peak: Cell::new(0),
             stopped: Cell::new(None),
             counted: Cell::new(false),
+            stack: Cell::new(0),
         }))
+    }
+
+    /// The meter's work starts where `bytes` of the native stack are in use.
+    pub fn at_stack(self, bytes: u32) -> Meter {
+        self.0.stack.set(bytes);
+        self
+    }
+
+    /// Go one level deeper in a recursion that takes `bytes` of the native stack a level, if there is
+    /// room. Unlike the other limits this one does not stop the meter.
+    #[inline]
+    pub fn enter(&self, bytes: u32) -> Result<(), Trap> {
+        self.check_stack(bytes)?;
+        self.0.stack.set(self.0.stack.get() + bytes);
+        Ok(())
+    }
+
+    /// Come back from `enter`.
+    #[inline]
+    pub fn leave(&self, bytes: u32) {
+        self.0.stack.set(self.0.stack.get() - bytes);
+    }
+
+    /// Whether `bytes` more of the native stack are free.
+    #[inline]
+    pub fn check_stack(&self, bytes: u32) -> Result<(), Trap> {
+        if self.0.stack.get().saturating_add(bytes) > stack::LIMIT {
+            Err(Trap::TooDeep)
+        } else {
+            Ok(())
+        }
     }
 
     /// The limit that stopped this meter, if one did.

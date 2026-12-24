@@ -5,6 +5,7 @@ use super::charset::{self, Set, MAX_CP, MAX_UNIT};
 use super::{Error, Flags, NODE_BYTES, RANGE_BYTES};
 use crate::budget::Meter;
 use crate::chars::DetMap;
+use crate::stack;
 
 /// `max` of a quantifier with no upper bound.
 pub const INF: u32 = u32::MAX;
@@ -491,7 +492,9 @@ impl P {
         if self.depth > MAX_DEPTH {
             return syntax("pattern nested too deeply");
         }
+        self.meter.enter(stack::PATTERN_GROUP)?;
         let out = self.group_body();
+        self.meter.leave(stack::PATTERN_GROUP);
         self.depth -= 1;
         out
     }
@@ -1120,8 +1123,10 @@ impl P {
         if self.depth > MAX_DEPTH {
             return syntax("character classes nested too deeply");
         }
+        self.meter.enter(stack::PATTERN_GROUP)?;
         let neg = self.eat('^');
         let v = self.class_contents_v()?;
+        self.meter.leave(stack::PATTERN_GROUP);
         self.meter.step(if neg && self.mods.ic { FOLD_FUEL } else { 0 })?;
         self.depth -= 1;
         if !neg {

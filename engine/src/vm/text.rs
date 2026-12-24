@@ -65,7 +65,7 @@ impl Vm {
         ctx: ParseContext,
         compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
-        let meter = self.heap.budget.open_meter();
+        let meter = self.open_meter();
         let r = self.compile_metered(Rc::new(source), ctx, compile, &meter);
         // A limit reached on the way decides the result, even if the code that met it went on.
         self.heap.budget.close_meter(&meter)?;

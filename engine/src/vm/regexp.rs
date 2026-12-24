@@ -91,7 +91,7 @@ impl Vm {
         let Some(fl) = Flags::parse(&fc.units().collect::<Vec<u16>>()) else {
             return Err(self.syntax_error("Invalid regular expression flags"));
         };
-        let meter = self.heap.budget.open_meter();
+        let meter = self.open_meter();
         let compiled = regexp::compile_metered(&punits, fl, &meter);
         self.heap.budget.close_meter(&meter)?;
         let prog = match compiled {
@@ -101,6 +101,9 @@ impl Vm {
                 return Err(self.syntax_error(&format!("Invalid regular expression: /{src}/: {m}")));
             }
             Err(regexp::Error::Unsupported(w)) => return Err(Ex::Unsupported(w)),
+            Err(regexp::Error::Stopped(Trap::TooDeep)) => {
+                return Err(self.range_error("Maximum call stack size exceeded"))
+            }
             Err(regexp::Error::Stopped(t)) => return Err(Ex::Trap(t)),
         };
         let bytes = prog.mem_bytes();
