@@ -1,5 +1,5 @@
 /*---
-description: module code is out of scope
+description: module code runs
 flags: [module]
 ---*/
 export var x = 1;
