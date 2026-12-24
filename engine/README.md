@@ -112,8 +112,8 @@ as a job after that; `docs/engine-plan.md`).
 Not built yet, and reported as `unsupported` instead of guessed: `with`, direct `eval`, top-level `await`,
 modules and `import()`, `super` inside an object-literal method or an arrow's `super()`, and
 part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
-`JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array` and `BigUint64Array`,
-the `arguments` object, the `Iterator` helpers and the `Error` family exist; `Float16Array` and the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
+`JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,
+the `arguments` object, the `Iterator` helpers and the `Error` family exist; the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
 the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only

@@ -2000,3 +2000,42 @@ the same string; the element-read cost test used a constant index, which has no 
 sums to 6); both are fixed, and `corpus/speed-interplay.js` adds 21 cases written in review: frozen, sealed, non-writable and
 accessor elements through the fused read and write paths, a proxy, typed arrays, a mapped `arguments`, index edge cases, a
 collection while a fused op holds its operands, and steps and compares on non-number locals.
+
+## `Float16Array`, `getFloat16`/`setFloat16` and `Math.f16round`
+
+Element kind 11, two bytes (`KINDS`; `N_KINDS` is 12). It is appended after the two BigInt kinds, so no existing kind changes its
+number, and `is_big_kind` names 9 and 10 instead of testing for "9 and up". This replaces the "not built" notes in the two
+typed-array sections above.
+
+**Conversions** (`src/float16.rs`) are integer operations on the bit patterns, with no float16 support from the compiler or the
+hardware. `from_f64` rounds once, ties to even, straight from the 53-bit significand; through `f32` it would round twice, and
+one neighbour of each of the 31,744 midpoints would come out wrong. 65520 and above is Infinity, 2^-25 is a tie and gives 0, the
+sign of zero is kept, and every NaN is written as `0x7e00`. `to_f64` is exact.
+
+**Two defects in the shared typed-array code**, found by the new cases and fixed for every element type:
+- `set` and the constructor, given a typed array of the same element type, copy the bytes (`ta_copy`), as the specification
+  says. They used to go through a number, so a NaN in a `Float32Array` or `Float64Array` lost its bits.
+- `slice` panicked when one of its arguments shrank the buffer below the start of the copy. test262 has a test for it, but the
+  runner skips the `resizable-arraybuffer` feature.
+
+**Differences from QuickJS, kept on purpose** (pinned in `tests/float16.rs`, left out of the corpus):
+- A NaN is stored as `0x7e00`, the quiet NaN, like the other float kinds; QuickJS stores `0x7c01`.
+- `set` from an overlapping view of another element type reads the whole source first; QuickJS overwrites it as it goes.
+- `filter`, `map` and `subarray` refuse a species of the other content type even when no element would be stored.
+- 2^-24 prints as `5.960464477539063e-8`, the shortest text that reads back; QuickJS prints one digit more.
+
+**Cost.** The realm has one more constructor, prototype and global name and three more functions. A program that declares no
+global pays 102 fuel and 4,576 bytes of peak memory more, plus 24 bytes for each global it declares and one fuel for about every
+two. The global object gets a private shape (`DICT_THRESHOLD`) at the 13th declared global instead of the 14th, which
+saves one shape copy, so with 14 or more the increase is a flat 79 fuel and 3,280 bytes. Peak
+memory of a program that collects also moves with the point where the collector runs. Instructions on the 14 workloads
+move by -0.01% to +0.15%.
+
+**Verification.** `tests/float16.rs` (13 tests) checks all 65,536 patterns in both directions; every midpoint between neighbours and
+every value, with one f64 ulp on each side and both signs; and a million other doubles, against a reference that searches the
+ordered list of values. `corpus/float16.js` (64 cases) agrees with QuickJS and between native and wasm32. test262: 36 newly
+passing, none lost. Of the 58 tests that mention float16, 50 pass, 7 are skipped by feature (`resizable-arraybuffer`,
+`SharedArrayBuffer`, `Atomics`, `ShadowRealm`) and one fails: `setFloat16/immutable-buffer.js` needs `transferToImmutable`.
+
+**Known gap, not new.** `includes`, `indexOf`, `lastIndexOf`, `fill`, `reverse`, `set` from a typed array and `copyWithin` charge no
+fuel per element, for any element type; the methods that make a new array (`slice`, `toReversed`, `with`) charge only for its bytes.
