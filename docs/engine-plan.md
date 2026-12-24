@@ -2039,3 +2039,23 @@ exhausted never steps it again and does not forward `return`.
 Limits: the text `join` builds is held outside the heap, so each step checks it against the budget
 (`tests/iterator_chunking.rs`: an endless `join`, `chunks` and `includes` stop on memory or fuel; the
 same check went into the URI functions). test262: 129 more tests pass, none lost.
+
+## `Array.fromAsync`
+
+The specification writes `Array.fromAsync` as an async closure with eight places that wait, so the
+engine writes it as an async function in script (`src/vm/from_async.rs`): compiled the first time it
+is called, kept in `Realm::promise_fns[24]`, and charged like any other code (the first call carries
+the compile; later calls do not, and every call costs the same on every target). The script reaches
+the language only through eight natives handed to it when it is built (`IsConstructor`,
+`CreateDataPropertyOrThrow`, `Call`, `ToObject`, `ArrayCreate`, `LengthOfArrayLike`,
+`GetIteratorFromMethod` and a `TypeError` thrower), so a program that replaces `Array`, `Promise`,
+`Symbol` or `Reflect` cannot change what it does. This is the first built-in written this way; it
+is worth it where the specification waits several times, and not for anything that does not.
+
+Checks: `corpus/from-async.js` (31 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/from_async.rs`. The test file also pins four places where the engine follows the
+specification and QuickJS does not: an error from `next` does not close the iterator; a throwing
+`return` does not replace the first error; a result that is not an object rejects; and a negative or
+fractional `length`, an arrow function and a native function as `this` are converted and tested as the
+specification says (QuickJS rejects the first two and treats the last two as constructors).
+test262: 95 more tests pass (all of `built-ins/Array/fromAsync`), none lost.

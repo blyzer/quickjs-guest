@@ -19,6 +19,7 @@ mod date;
 mod desc;
 mod destruct;
 mod free;
+mod from_async;
 mod function;
 mod fuse;
 mod generator;
@@ -228,7 +229,7 @@ pub struct Realm {
     /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
     pub promise_ctor: Value,
     /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
-    pub promise_fns: [Value; 24],
+    pub promise_fns: [Value; 25],
     /// The native `Proxy.revocable`'s revoke functions are bound over.
     pub proxy_revoke: Value,
     /// The `Iterator` constructor, `%IteratorHelperPrototype%` and `%WrapForValidIteratorPrototype%`.
