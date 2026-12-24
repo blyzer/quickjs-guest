@@ -7,7 +7,9 @@ use super::code::*;
 use super::desc::Desc;
 use super::generator::YStar;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
-use super::{Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
+use super::{
+    fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, FK_ASYNC_BIT, FK_NEW, MAX_FRAMES, MAX_NATIVE_DEPTH, R,
+};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
@@ -44,7 +46,7 @@ impl Vm {
             this: Value::Object(self.global),
             callee: Value::Undefined,
             handlers: Vec::new(),
-            construct: false,
+            kind: 0,
             #[cfg(feature = "spike")]
             reg,
         });
@@ -169,6 +171,9 @@ impl Vm {
             Class::Native(i) => {
                 let f = self.natives[*i as usize].f;
                 let this = self.stack[f_idx + 1];
+                if construct.is_some() {
+                    self.pending_nt = Value::Undefined;
+                }
                 let r = f(
                     self,
                     this,
@@ -271,7 +276,12 @@ impl Vm {
             self.lazy_nt = src;
             return Ok(Value::Object(self.heap.new_object(Some(self.realm.object_proto))?));
         }
-        let proto = match self.get_obj(srch, Key::Atom(self.atoms.prototype), src)? {
+        // `prototype` can be an accessor on a proxy or an arbitrary `new.target`: the code it runs
+        // must not take the new target a `super(...)` is passing on.
+        let held = std::mem::replace(&mut self.pending_nt, Value::Undefined);
+        let proto = self.get_obj(srch, Key::Atom(self.atoms.prototype), src);
+        self.pending_nt = held;
+        let proto = match proto? {
             Value::Object(p) => p,
             // `new.target.prototype` is no object: a built-in falls back to its own prototype
             // (`GetPrototypeFromConstructor`'s intrinsic default).
@@ -424,7 +434,7 @@ impl Vm {
             this,
             callee,
             handlers: Vec::new(),
-            construct,
+            kind: construct as u8,
             #[cfg(feature = "spike")]
             reg,
         });
@@ -434,8 +444,10 @@ impl Vm {
     // ---- exceptions -------------------------------------------------------------------
 
     /// Find a handler for `ex`, unwinding frames down to (not below) the entry frame.
+    #[inline(never)]
     fn unwind(&mut self, ex: Ex, entry: usize) -> R<()> {
         let Ex::Throw(v) = ex else { return Err(ex) };
+        self.pending_nt = Value::Undefined;
         loop {
             let f = self.frames.last_mut().expect("a frame is running");
             if let Some(h) = f.handlers.pop() {
@@ -456,8 +468,17 @@ impl Vm {
                 return Err(Ex::Throw(v));
             }
             let f = self.frames.pop().expect("a frame");
-            if f.construct {
-                self.nt_stack.pop();
+            if f.kind != 0 {
+                if fk_construct(f.kind) {
+                    self.nt_stack.pop();
+                }
+                if f.kind & FK_ASYNC_BIT != 0 {
+                    // The body threw before its first `await`: the call's value is a rejected
+                    // promise, and the caller goes on from there.
+                    self.stack.truncate(f.ret_sp);
+                    self.async_inline_threw(f.ret_sp, v)?;
+                    return Ok(());
+                }
             }
             self.stack.truncate(f.ret_sp);
         }
@@ -468,8 +489,13 @@ impl Vm {
     pub(super) fn truncate_frames(&mut self, n: usize) {
         while self.frames.len() > n {
             let f = self.frames.pop().expect("a frame");
-            if f.construct {
+            if fk_construct(f.kind) {
                 self.nt_stack.pop();
+            }
+            if f.kind & FK_ASYNC_BIT != 0 {
+                // An inline async frame keeps its promise under its state object.
+                self.gen_stack.pop();
+                self.gen_stack.pop();
             }
         }
     }
@@ -478,7 +504,7 @@ impl Vm {
     /// `undefined` for a plain call.
     fn frame_new_target(&self) -> Value {
         match self.frames.last() {
-            Some(f) if f.construct => self.nt_stack.last().copied().unwrap_or(Value::Undefined),
+            Some(f) if fk_construct(f.kind) => self.nt_stack.last().copied().unwrap_or(Value::Undefined),
             _ => Value::Undefined,
         }
     }
@@ -810,7 +836,7 @@ impl Vm {
             macro_rules! construct_ret {
                 ($f:expr, $v:expr) => {{
                     let (f, v): (&Frame, Value) = ($f, $v);
-                    if !f.construct {
+                    if f.kind & FK_NEW == 0 {
                         v
                     } else {
                         self.nt_stack.pop();
@@ -1137,8 +1163,10 @@ impl Vm {
                     | Op::ProtoOf
                     | Op::SuperGetProp(_)
                     | Op::SuperGetElem
-                    | Op::SuperCall(_)
-                    | Op::SuperCallSpread
+                    | Op::SuperPrep
+                    | Op::SuperNt(_)
+                    | Op::SuperBind
+                    | Op::AsyncDone
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -1232,6 +1260,11 @@ impl Vm {
                     Op::Yield => {
                         let v = pop!();
                         self.frames.last_mut().expect("a frame").pc = pc;
+                        if self.frames.last().expect("a frame").kind & FK_ASYNC_BIT != 0 {
+                            // An inline async function awaits: out of line.
+                            tri!(self.async_inline_await(v));
+                            continue 'frames;
+                        }
                         tri!(self.gen_suspend(false));
                         return Ok(v);
                     }
@@ -1501,6 +1534,7 @@ impl Vm {
                                     self.stack.push(Value::Number(kind as f64));
                                 }
                                 if action.goto == GOTO_RETURN {
+                                    let value = tri!(self.async_before_return(value));
                                     let f = self.frames.pop().expect("a frame");
                                     let v = construct_ret!(&f, value);
                                     self.stack.truncate(f.ret_sp);
@@ -1993,10 +2027,13 @@ impl Vm {
                 self.stack.truncate(n - 3);
                 self.stack.push(r);
             }
-            Op::SuperCall(argc) => self.super_call(argc as usize)?,
-            Op::SuperCallSpread => {
-                let argc = self.spread_onto_stack()?;
-                self.super_call(argc as usize)?;
+            Op::SuperPrep => self.super_prep(),
+            Op::SuperNt(n) => self.super_nt(n as usize)?,
+            Op::SuperBind => self.super_bind()?,
+            Op::AsyncDone => {
+                let v = self.stack.pop().expect("a value");
+                let r = self.async_before_return(v)?;
+                self.stack.push(r);
             }
             Op::NewTarget => {
                 let t = self.frame_new_target();
@@ -2225,38 +2262,45 @@ impl Vm {
         }
     }
 
-    /// `super(a1 .. an)`: the arguments are on the stack. Constructs the parent with this
-    /// frame's `new.target`, binds the result as `this`, and leaves it on the stack.
-    fn super_call(&mut self, argc: usize) -> R<()> {
-        if self.native_depth >= MAX_NATIVE_DEPTH {
-            return Err(self.range_error("Maximum call stack size exceeded"));
-        }
-        let nt = self.frame_new_target();
+    /// `SuperPrep`: the parent constructor, `[[GetPrototypeOf]]` of the active function, pushed
+    /// twice (the lower copy stays under the call so `SuperBind` can read it). Whether it can be
+    /// constructed is checked after the arguments are evaluated, as the specification orders it.
+    #[inline(never)]
+    fn super_prep(&mut self) {
         let callee = self.frames.last().expect("a frame").callee;
         let parent = match callee {
-            Value::Object(c) => self.heap.proto_of(c),
-            _ => None,
+            Value::Object(c) => self.heap.proto_of(c).map_or(Value::Null, Value::Object),
+            _ => Value::Null,
         };
-        let Some(parent) = parent.filter(|p| self.is_constructor(*p)) else {
+        self.stack.push(parent);
+        self.stack.push(parent);
+    }
+
+    /// `SuperNt(n)`: the parent (with `n` values above it) must be a constructor; the `New` that
+    /// follows constructs it with this frame's `new.target`, passed on through `pending_nt`.
+    #[inline(never)]
+    fn super_nt(&mut self, n: usize) -> R<()> {
+        let at = self.stack.len() - n - 1;
+        if !matches!(self.stack[at], Value::Object(h) if self.is_constructor(h)) {
             return Err(self.type_error("Super constructor is not a constructor"));
-        };
-        let pv = Value::Object(parent);
-        let this = self.new_this_for(pv, nt)?;
-        let f_idx = self.stack.len() - argc;
-        self.stack.insert(f_idx, this);
-        self.stack.insert(f_idx, pv);
-        self.pending_nt = nt;
-        self.native_depth += 1;
-        let r = self.call_at(f_idx, argc, Some(this));
-        self.native_depth -= 1;
+        }
+        self.pending_nt = self.frame_new_target();
+        Ok(())
+    }
+
+    /// `SuperBind`: the parent's result becomes this frame's `this`, once.
+    #[inline(never)]
+    fn super_bind(&mut self) -> R<()> {
+        // A parent that did not take it (a built-in) leaves the new target behind.
         self.pending_nt = Value::Undefined;
-        self.stack.truncate(f_idx);
-        let r = r?;
+        let n = self.stack.len();
+        let (parent, r) = (self.stack[n - 2], self.stack[n - 1]);
         // A built-in parent makes its own object: give it the new target's prototype.
-        if let (Value::Object(o), Value::Object(n)) = (r, nt) {
-            if matches!(self.heap.class(parent), Class::Native(_)) {
-                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
-                    self.heap.set_proto(o, Some(p));
+        let nt = self.frame_new_target();
+        if let (Value::Object(o), Value::Object(nto), Value::Object(p)) = (r, nt, parent) {
+            if matches!(self.heap.class(p), Class::Native(_)) {
+                if let Value::Object(proto) = self.get_obj(nto, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(proto));
                 }
             }
         }
@@ -2264,8 +2308,23 @@ impl Vm {
             return Err(self.reference_error("Super constructor may only be called once"));
         }
         self.frames.last_mut().expect("a frame").this = r;
+        self.stack.truncate(n - 2);
         self.stack.push(r);
         Ok(())
+    }
+
+    /// Before a plain async function returns `v`: when it runs inline on its caller's frame stack,
+    /// settle its promise with `v` and return the promise instead, and make the frame an ordinary
+    /// one so that the return that follows is a plain return. A function running on a nested loop
+    /// (called from a native) keeps its value for `gen_run`.
+    #[inline(never)]
+    fn async_before_return(&mut self, v: Value) -> R<Value> {
+        let f = self.frames.last_mut().expect("a frame");
+        if f.kind & FK_ASYNC_BIT == 0 {
+            return Ok(v);
+        }
+        f.kind = 0;
+        self.async_inline_done(v)
     }
 
     /// `base.#x`: the own private member `a` of `base`, or a TypeError if `base` lacks it.

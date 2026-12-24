@@ -69,6 +69,11 @@ impl Vm {
             },
             _ => (false, false),
         };
+        if is_async && !is_gen && self.frames.len() > entry {
+            // Called from a frame of this same loop: the body runs on where it is.
+            self.async_inline_begin()?;
+            return Ok(None);
+        }
         let (v, ret_sp) = if is_async && is_gen {
             // An async generator: a generator object with a queue for its requests.
             let r = self.gen_create()?;
@@ -266,7 +271,7 @@ impl Vm {
                     env,
                 })
                 .collect(),
-            construct: false,
+            kind: 0,
             #[cfg(feature = "spike")]
             reg: None,
         });

@@ -162,10 +162,19 @@ pub enum Op {
     SuperGetProp(Atom),
     /// `proto this key -> value`: `super[key]`.
     SuperGetElem,
-    /// `a1 .. an -> this`: call the parent constructor and bind `this`.
-    SuperCall(u32),
-    /// `array -> this`: the same with the arguments in an array.
-    SuperCallSpread,
+    /// `-> parent parent`: the active function's `[[Prototype]]`, twice. `super(...)` is
+    /// `SuperPrep`, the arguments, `SuperNt`, then `New` (or `NewSpread`) and `SuperBind`, so the
+    /// parent's frame is an ordinary `new` frame and costs no native stack however long the chain.
+    SuperPrep,
+    /// `parent parent a1 .. an -> same`: check that the parent is a constructor (`n` values sit
+    /// above it) and make the running frame's `new.target` the one the next `New` passes on.
+    SuperNt(u32),
+    /// `parent result -> result`: bind the result as `this` (a second `super()` is an error).
+    SuperBind,
+    /// `value -> value`, in a plain async function just before `Return`: when the function runs
+    /// inline on its caller's frame stack, settle its promise with the value and leave the promise
+    /// as the call's result. Otherwise nothing.
+    AsyncDone,
     /// `-> new.target`
     NewTarget,
     /// In a generator, once the parameters are bound: make the generator object around the
