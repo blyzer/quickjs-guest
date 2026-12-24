@@ -4,7 +4,7 @@ use super::bigint::NumOp;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
-use crate::num::{number_to_string, string_to_number};
+use crate::num::{number_to_chars, string_to_number};
 use crate::value::{Class, Obj, Str, Value};
 use std::cmp::Ordering;
 
@@ -165,7 +165,7 @@ impl Vm {
             Value::Undefined | Value::Empty => self.heap.new_str_from("undefined")?,
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
-            Value::Number(n) => self.heap.new_str_from(&number_to_string(n))?,
+            Value::Number(n) => self.heap.new_str(number_to_chars(n))?,
             Value::BigInt(b) => self.big_to_str(b, 10)?,
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::Object(_) => {
