@@ -772,7 +772,8 @@ A key can be an object or a symbol outside the global registry; a symbol key is 
 the language can observe.
 
 **Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
-purpose), `WeakRef` and `FinalizationRegistry`, and `Map`/`Set` fast paths for array arguments.
+purpose), and `Map`/`Set` fast paths for array arguments. (`WeakRef` and `FinalizationRegistry` came later; see
+the section of that name.)
 
 **Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
 iteration while deleting, adding, clearing and compacting, constructors and overridden adders, subclasses,
@@ -1737,4 +1738,107 @@ and each was checked alone; this is the run of the three together on `main` plus
 - The realm grew (two constructors, `Iterator` and its prototypes, the `DataView` accessors), so every program costs a few more
   fuel and its peak memory moves: the fuel golden and both bench baselines were regenerated on purpose.
 
-**Next:** direct and indirect `eval`, and the later iterator proposals (`Iterator.concat`, `zip`, `chunks`).
+## `WeakRef` and `FinalizationRegistry`
+
+**What the specification leaves to the host, and why it matters here.** When a weak reference is cleared, and when a
+cleanup callback runs, are up to the host's collector. A program can see both (`deref` answers `undefined`, a callback
+fires), so on an engine whose point is that native, wasm32, wasm64 and arm64 give the same answers, fuel and memory, they
+have to be a function of the program and nothing else. They are, for one reason: the collector only runs where the
+interpreter checks `Heap::should_collect`, and that test reads the memory counter, which counts bytes in the fixed cost
+model (never `size_of`, an address or a clock). The same program collects at the same instruction on every target, finds
+the same objects unreachable, and so clears the same references and queues the same callbacks. Nothing in this stage needed
+a new source of nondeterminism to be avoided; it needed the existing ones to stay out. `tools/determinism.mjs` now runs 19
+programs (`corpus/determinism/weakref-gc.js`) in which the timing is the result, and requires native and wasm32 to agree on
+the value, the fuel, the peak memory and the number of collections.
+
+**The design.**
+
+- **Weak edges in the collector** (`Heap::collect`). A `Class::WeakRef { target }` and a `Class::FinReg` are met while
+  marking and put on two lists; their targets and tokens are not edges. After the marking and the ephemeron pass that
+  `WeakMap` already had, `clear_dead_targets` runs: a weak reference whose object target is unmarked is set to `Empty`; in a
+  registry, a cell whose target is unmarked gets `Empty` as its target (it is *due*) and a token that is unmarked gets
+  `Empty` (it can no longer be unregistered). The held values and the callback are strong edges for as long as the registry
+  is marked, so they are alive when the callback is called. A registry that was not reached is not looked at: if nothing
+  refers to it, its callback is never called, which the specification allows. Marking order is fixed, so the order in which
+  due registries are found is too.
+- **`KeepDuringJob` and `ClearKeptObjects`** (`vm.kept`). Making a `WeakRef` over an object, and every `deref` that finds one,
+  adds the object to a list that the collector treats as a root. `Vm::run_jobs` clears the list before the first job and after
+  every one, so inside one script, one promise job or one cleanup job a target that was seen cannot vanish, and `deref` answers
+  the same thing twice in a row; the next job may find it gone. The list is a set, each entry charged 24 bytes and given back.
+- **Cleanup as jobs.** The collector never calls back. After `Vm::collect` the machine moves the registries that had a cell
+  become due onto `cleanup_queue` (each at most once, through a `queued` flag), and `run_jobs` runs the next one when no promise
+  job is waiting: promise jobs go first, then cleanups in queue order, and within a registry the due cells in the order they were
+  registered. A queued registry is a root, so it and its callback live until its job has run. A callback that throws ends its job
+  (there is no channel to report an error, as for a promise reaction's capability); the cells it did not reach go back on the
+  queue, and the cell it was called for is already gone, so a callback that always throws still makes progress. A fuel or memory
+  trap ends the run, as anywhere else.
+- **Cost model.** A cell costs 48 bytes while it is in a registry and is given back when it is removed (by `unregister`, by its
+  callback, or with the registry); the keep-alive list is 24 bytes an entry; both are fixed constants (`FIN_CELL_BYTES`,
+  `KEPT_BYTES`). `unregister` is a scan, charged one fuel per cell; each cleanup job costs 8 fuel, one per cell handed to the callback and one per
+  cell its cursor passes, and a pass over the list at the end.
+
+**Spec points that are easy to get wrong, and are pinned by tests.**
+
+- `unregister(token)` removes every cell with that token, including cells whose target is already gone but whose callback has
+  not run yet, and reports `true` for them. QuickJS drops the cell the moment its target dies and reports `false`; the
+  specification says the cell stays until `CleanupFinalizationRegistry` has run it. `corpus/weakref.js` keeps its targets alive so
+  the two agree, and the difference is written in its header.
+- A held value that refers to its target keeps it alive as long as the registry is (`holdings` are strong), so its callback
+  never runs.
+- `register(target, held)` throws if `SameValue(target, held)`, for symbols as well as objects; the token may be `undefined`, an
+  object or a non-registered symbol; a symbol in the global registry (`Symbol.for`) can be neither a target nor a token, and
+  neither can a number, a string, a boolean, a BigInt, `null` or `undefined`.
+- The constructors check their argument before reading `newTarget.prototype`, as the specification orders it.
+
+**A deterministic subset, stated plainly.** A symbol target or token is *held*, never cleared, the same as a symbol key of a
+`WeakMap` (the collector has no weak edge to an atom). The specification allows it, and a program cannot tell a held symbol
+from one the collector has not got to. So a `WeakRef` over a symbol always dereferences, and a registry cell for a symbol
+target never fires. Everything that can be answered the same way on every platform is answered; nothing here is
+`Unsupported`, except for what follows.
+
+**Not built.** `cleanupSome` (a stage 2 proposal; QuickJS and test262 at the pinned revision do not have it), a registry or
+weak reference across realms (the test262 tests are skipped), and cleanup callbacks for symbols (above).
+
+**Where this differs from QuickJS.** QuickJS counts references, so it finds a target dead the moment its last reference goes and
+drops the cell then; this engine finds it in the first collection after that. A program that registers a target, drops it
+and calls `unregister` straight away gets `false` from QuickJS and `true` here. A program that waits for a callback sees it
+earlier in QuickJS (as soon as a job runs) and later here (after the program has allocated enough for a collection to run).
+Neither is observable by a program that does not depend on garbage collection having happened, which is all the
+specification promises. A loop that makes many `WeakRef`s over fresh objects keeps every one of those objects alive until the job ends
+(`KeepDuringJob`), and that counts against the memory limit here, as the specification says; QuickJS frees them as it goes.
+
+**`WeakMap` and `WeakSet`.** Checked while here: they already had ephemeron semantics and symbol keys outside the registry,
+and the 24 `built-ins/WeakMap` tests that were failing were `getOrInsert` and `getOrInsertComputed`, which `Map` had and
+`WeakMap` did not. They are in (the key is checked before the callback), with six cases in `corpus/collections.js` that agree
+with QuickJS. `WeakMap` is 140 of 140 and `WeakSet` 84 of 84.
+
+**Results.** test262: 104 more tests pass than before and none is lost; the parse-only ratchet is unchanged. `built-ins/WeakRef` is 28 of 28 and `FinalizationRegistry` 46 of 46 (the skipped ones are the cross-realm tests). The
+pinned test262 revision has no test that needs a host `gc`, so none of them observes a collection; that is what
+`tests/weakref.rs` is for. It has 20 tests: the kept-for-the-job rules, a cleanup running after and not inside the step that
+found the target dead, an unreachable registry staying silent, `unregister` before and after the target dies, a dead token, a
+held value that refers to its target, symbols, a throwing callback not stopping the others, a callback that allocates until
+the collector runs while it holds its argument, cells charged to the budget and given back, a chain of cleanups that ends in
+the fuel limit, promise jobs ordered before cleanups, and the receiver and arguments of a callback. I checked each rule by
+removing it: not clearing dead targets fails 10 of them, never queueing the registries 9, never letting `ClearKeptObjects` run 1,
+`deref` and `new WeakRef` not keeping 2, and `deref` alone not keeping 1 (a stale stack slot hid that one until the test compared
+the answer at once). `corpus/weakref.js` has 53 cases against QuickJS (shape, descriptors, argument checks and their order,
+subclassing, `Reflect.construct`, every kind of target and token), all agreeing, and the whole differential has 0 mismatches. Native and wasm32 agree on every program,
+including the 19 whose result is the timing of a collection.
+
+**Cost and baselines.** The realm grows by two constructors and five methods, so every program costs about 120 more fuel (117 to 126 on the
+benchmark programs) and its peak memory moves by a few KB, either way, as the collections fall at slightly different points: `fuel-exact.txt`, both bench baselines (their `fuel` and `memPeak` fields only; the wall times were not
+re-measured) and `test262-passing.tsv` were regenerated on purpose. The instruction gate is unchanged (`ir-baseline.json` still
+passes; the geometric mean is 1.81× QuickJS).
+
+**A cost the fuel did not see, found in review and fixed.** The first version took each due cell out of the list with `position` and
+`Vec::remove`, which is quadratic: 80,000 dead cells took 4.5 s and 160,000 about 18 s, while the fuel (one unit per cell) looked
+the same as for a linear walk. A script could have registered a few million cells inside the memory limit and held the machine for
+minutes against a small fuel budget, which is what metering exists to prevent. The walk now keeps a cursor, marks each cell it
+hands to the callback as spent (its held value is `Empty`, which a registration never has) instead of removing it, and drops the
+spent cells in one pass when the job ends. The cursor is charged for the cells it passes. A callback can still `register` (which
+appends) and `unregister` (which removes cells, so it bumps the registry's `epoch` and the walk starts over). That keeps the
+specification's order, in which cells leave the list one at a time: a cell that `unregister` removes before its turn is not called.
+`cleaning_a_big_registry_takes_time_in_proportion_to_its_size` compares 25,000 cells with 100,000 and fails when the ratio is that
+of quadratic work (22.5 on the old loop, about 4 now); two more tests pin the `unregister` and `register` cases.
+
+**Next:** the same collector hook is what a host `gc()` would need, if a harness wants one; `Array.fromAsync` and indirect `eval`.

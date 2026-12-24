@@ -106,11 +106,13 @@ generator methods), `Promise` with a job queue, `async` functions and `await`, a
 BigInt, regular expressions (including the `v` flag and `\p{...}`), and classes (constructors, methods, accessors,
 static members, `extends` and `super`, public and private instance and static fields, private methods and accessors,
 `#x in o`, `static { }` blocks, `new.target`), and `Proxy` (all thirteen traps with their invariants, and
-`Proxy.revocable`), optional chaining and tagged templates, and the `Iterator` global with its helpers.
+`Proxy.revocable`), optional chaining and tagged templates, the `Iterator` global with its helpers, and `WeakRef` and
+`FinalizationRegistry` (deterministic: a target dies in the first collection after it became unreachable, and a callback runs
+as a job after that; `docs/engine-plan.md`).
 Not built yet, and reported as `unsupported` instead of guessed: `with`, direct `eval`, top-level `await`,
 modules and `import()`, `super` inside an object-literal method or an arrow's `super()`, and
 part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
-`JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array` and `BigUint64Array`,
+`JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array` and `BigUint64Array`,
 the `arguments` object, the `Iterator` helpers and the `Error` family exist; `Float16Array` and the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
 the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
