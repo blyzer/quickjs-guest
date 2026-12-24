@@ -26,6 +26,7 @@ wasm export shim, and is not part of the engine.
 | `src/bin/ebench.rs` | Substrate and program benchmarks. |
 | `tools/diff.mjs` | Differential runner against QuickJS. |
 | `tools/determinism.mjs` | Native versus wasm32 determinism check. |
+| `tools/stress-gc.mjs` | The corpus with a collection at every instruction, compared with a normal run. |
 | `tools/check.sh` | All of the above in one command. |
 | `bench/` | Benchmark programs, `bench.mjs`, and the recorded `baseline.json`. |
 | `corpus/cases.js` | Hand-written differential cases. |
