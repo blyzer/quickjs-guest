@@ -28,6 +28,7 @@ const MAX_KEYS: f64 = 16_777_216.0;
 impl Vm {
     pub(super) fn install_proxy(&mut self) -> R<()> {
         let c = self.native("Proxy", 2, proxy_ctor, true)?;
+        self.mark_lazy(c);
         let a = self.heap.intern_permanent("Proxy")?;
         self.heap.define(self.global, a, Value::Object(c), HIDDEN)?;
         self.method(c, "revocable", 2, proxy_revocable)?;
@@ -675,7 +676,10 @@ impl Vm {
             match self.heap.class(h) {
                 Class::Array { .. } => return Ok(true),
                 Class::Proxy { target, .. } => match target {
-                    Some(t) => h = *t,
+                    Some(t) => {
+                        h = *t;
+                        self.heap.budget.charge(1)?;
+                    }
                     None => return Err(self.type_error("Cannot perform 'IsArray' on a proxy that has been revoked")),
                 },
                 _ => return Ok(false),
@@ -704,6 +708,8 @@ impl Desc {
 // ---- the Proxy constructor ---------------------------------------------------------------
 
 fn proxy_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    // A proxy has no prototype of its own, so `new.target.prototype` is never read.
+    vm.take_new_target();
     if !construct {
         return Err(vm.type_error("Constructor Proxy requires 'new'"));
     }
@@ -725,6 +731,7 @@ fn proxy_revocable(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 target: native,
                 this: Value::Object(p),
                 args: Vec::new(),
+                ctor: false,
             },
         )?;
         vm.temp_roots.push(Value::Object(f));

@@ -143,6 +143,8 @@ impl Vm {
                 iterator_ctor: Value::Undefined,
                 iterator_helper_proto: Value::Undefined,
                 wrap_iter_proto: Value::Undefined,
+                weak_ref_proto: Value::Undefined,
+                fin_reg_proto: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -330,6 +332,7 @@ impl Vm {
         let fp = self.realm.function_proto;
         let fa = self.heap.intern_permanent("Function")?;
         let function = self.native("Function", 1, super::function::function_ctor, true)?;
+        self.mark_lazy(function);
         self.heap.define(
             function,
             self.atoms.prototype,
@@ -363,6 +366,7 @@ impl Vm {
             ),
         ] {
             let c = self.native(name, 1, f, true)?;
+            self.mark_lazy(c);
             self.heap.set_proto(c, Some(function));
             self.heap
                 .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
@@ -485,7 +489,9 @@ fn object_is_prototype_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Va
         return Ok(Value::Bool(false));
     };
     let o = vm.to_object(this)?;
+    // Through a proxy the chain can even be a cycle, which the specification walks for ever.
     while let Some(p) = vm.get_prototype_of(v)? {
+        vm.heap.budget.charge(1)?;
         if p == o {
             return Ok(Value::Bool(true));
         }

@@ -272,6 +272,9 @@ pub struct Realm {
     pub iterator_ctor: Value,
     pub iterator_helper_proto: Value,
     pub wrap_iter_proto: Value,
+    /// `%WeakRef.prototype%` and `%FinalizationRegistry.prototype%`.
+    pub weak_ref_proto: Value,
+    pub fin_reg_proto: Value,
 }
 
 pub(crate) struct Handler {
@@ -695,6 +698,8 @@ impl Vm {
         roots.push(self.realm.iterator_ctor);
         roots.push(self.realm.iterator_helper_proto);
         roots.push(self.realm.wrap_iter_proto);
+        roots.push(self.realm.weak_ref_proto);
+        roots.push(self.realm.fin_reg_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list of names; its room is not kept for the next.

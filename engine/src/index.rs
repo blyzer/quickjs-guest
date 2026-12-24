@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 /// How far from its home place an item may be. At a load of at most one half, linear probing
 /// passes this by chance about once in 10^10 items.
-const REACH: usize = 128;
+pub const REACH: usize = 128;
 
 pub struct Index<K> {
     /// Item number + 1, or 0 for an empty place. Empty, or a power of two long and at most half

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::Trap;
+use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
@@ -102,6 +102,7 @@ impl Vm {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
+        let nt = self.unbound_new_target(f, nt)?;
         let this = self.new_this_for(f, nt)?;
         let f_idx = self.stack.len();
         self.stack.push(f);
@@ -115,17 +116,22 @@ impl Vm {
         self.native_stack -= stack::NATIVE_CALL;
         self.pending_nt = Value::Undefined;
         self.stack.truncate(f_idx);
-        let r = r?;
-        // A built-in makes its own object: it takes the new target's prototype.
-        if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
-            if matches!(self.heap.class(fo), Class::Native(_)) && !self.is_proxy(o) {
-                let proto = Key::Atom(self.atoms.prototype);
-                if let Value::Object(p) = self.with_root(r, |vm| vm.get_obj(n, proto, nt))? {
-                    self.heap.set_proto(o, Some(p));
-                }
+        r
+    }
+
+    /// The new target `[[Construct]]` of `f` passes on: a bound function that is its own new target
+    /// stands for the function it is bound to.
+    fn unbound_new_target(&mut self, f: Value, mut nt: Value) -> R<Value> {
+        let Value::Object(mut h) = f else { return Ok(nt) };
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            let target = *target;
+            self.heap.budget.charge(1)?;
+            if matches!(nt, Value::Object(n) if n == h) {
+                nt = Value::Object(target);
             }
+            h = target;
         }
-        Ok(r)
+        Ok(nt)
     }
 
     /// Call or construct a proxy: the trap gets the arguments as an array, so they are copied off
@@ -244,15 +250,17 @@ impl Vm {
             }
             Class::Bound { .. } => {
                 // Peel the chain in a loop: a long chain of bound functions must cost
-                // time, never native stack. Each layer puts its target in the callee
+                // time (and fuel for it, the arguments moved included), never native stack. Each layer puts its target in the callee
                 // slot, its `this` in place (a `new` keeps the object it made), and its
                 // arguments in front of the ones already there.
                 let mut argc = argc;
                 while let Value::Object(h) = self.stack[f_idx] {
-                    let Class::Bound { target, this, args } = self.heap.class(h) else {
+                    let Class::Bound { target, this, args, .. } = self.heap.class(h) else {
                         break;
                     };
                     let (target, this, args) = (*target, *this, args.clone());
+                    let moved = Budget::copy_fuel((argc + args.len()) as u64);
+                    self.heap.budget.charge(1 + moved)?;
                     self.stack[f_idx] = Value::Object(target);
                     if construct.is_none() {
                         self.stack[f_idx + 1] = this;
@@ -313,6 +321,7 @@ impl Vm {
         while let Class::Bound { target, .. } = self.heap.class(h) {
             h = *target;
             f = Value::Object(h);
+            self.heap.budget.charge(1)?;
         }
         let ok = match self.heap.class(h) {
             Class::Function { code, .. } => {
@@ -370,16 +379,20 @@ impl Vm {
         })
     }
 
+    /// `GetPrototypeFromConstructor(nt, default)` for the object `o` that a lazy constructor was
+    /// given as `this`. No script has seen `o` yet, so its prototype can still be set.
+    pub(super) fn proto_from_nt_for(&mut self, o: Handle<Obj>, nt: Value, default: Handle<Obj>) -> R<()> {
+        let proto = self.proto_from_nt(nt, default)?;
+        self.heap.set_proto(o, Some(proto));
+        Ok(())
+    }
+
     /// Whether `h` can be used with `new`.
     pub(super) fn is_constructor(&self, h: Handle<Obj>) -> bool {
-        let mut h = h;
-        while let Class::Bound { target, .. } = self.heap.class(h) {
-            h = *target;
-        }
         match self.heap.class(h) {
             Class::Function { code, .. } => !self.codes[*code as usize].is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,
-            Class::Proxy { ctor, .. } => *ctor,
+            Class::Bound { ctor, .. } | Class::Proxy { ctor, .. } => *ctor,
             _ => false,
         }
     }
@@ -2555,7 +2568,7 @@ impl Vm {
     }
 
     /// `SuperPrep`: the parent constructor, `[[GetPrototypeOf]]` of the active function, pushed
-    /// twice (the lower copy stays under the call so `SuperBind` can read it). Whether it can be
+    /// twice (the lower copy stays under the call and `SuperBind` drops it). Whether it can be
     /// constructed is checked after the arguments are evaluated, as the specification orders it.
     #[inline(never)]
     fn super_prep(&mut self) {
@@ -2576,7 +2589,8 @@ impl Vm {
         if !matches!(self.stack[at], Value::Object(h) if self.is_constructor(h)) {
             return Err(self.type_error("Super constructor is not a constructor"));
         }
-        self.pending_nt = self.frame_new_target();
+        let nt = self.frame_new_target();
+        self.pending_nt = self.unbound_new_target(self.stack[at], nt)?;
         Ok(())
     }
 
@@ -2586,16 +2600,7 @@ impl Vm {
         // A parent that did not take it (a built-in) leaves the new target behind.
         self.pending_nt = Value::Undefined;
         let n = self.stack.len();
-        let (parent, r) = (self.stack[n - 2], self.stack[n - 1]);
-        // A built-in parent makes its own object: give it the new target's prototype.
-        let nt = self.frame_new_target();
-        if let (Value::Object(o), Value::Object(nto), Value::Object(p)) = (r, nt, parent) {
-            if matches!(self.heap.class(p), Class::Native(_)) {
-                if let Value::Object(proto) = self.get_obj(nto, Key::Atom(self.atoms.prototype), nt)? {
-                    self.heap.set_proto(o, Some(proto));
-                }
-            }
-        }
+        let r = self.stack[n - 1];
         if !matches!(self.frames.last().expect("a frame").this, Value::Empty) {
             return Err(self.reference_error("Super constructor may only be called once"));
         }

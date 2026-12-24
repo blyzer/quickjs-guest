@@ -25,6 +25,7 @@ impl Vm {
         let empty = self.heap.new_str_from("")?;
         self.heap.set_class(sp, Class::Primitive(Value::String(empty)));
         let string = self.constructor("String", 1, string_ctor, sp)?;
+        self.mark_lazy(string);
         for (name, len, f) in [
             ("fromCharCode", 1, from_char_code as NativeFn),
             ("fromCodePoint", 1, from_code_point),
@@ -225,6 +226,7 @@ fn substring_value(vm: &mut Vm, c: &Chars, from: usize, to: usize) -> R<Value> {
 // ---- the constructor and statics ---------------------------------------------------------
 
 fn string_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target();
     let s = if args.len == 0 {
         vm.heap.new_str(Chars::empty())?
     } else {
@@ -238,6 +240,9 @@ fn string_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     };
     if construct {
         if let Value::Object(o) = this {
+            vm.with_root(Value::String(s), |vm| {
+                vm.proto_from_nt_for(o, nt, vm.realm.string_proto)
+            })?;
             vm.heap.set_class(o, Class::Primitive(Value::String(s)));
             return Ok(this);
         }

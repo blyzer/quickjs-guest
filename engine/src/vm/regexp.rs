@@ -333,6 +333,7 @@ fn advance(s: &Chars, index: f64, unicode: bool) -> f64 {
 // ---- the constructor -------------------------------------------------------------------
 
 fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target();
     let (pattern, flags) = (vm.arg(args, 0), vm.arg(args, 1));
     let pattern_is_regexp = vm.is_regexp(pattern)?;
     let o = if !construct {
@@ -375,7 +376,12 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
         } else {
             (pattern, flags)
         };
-        rooted(vm, &[p, f], |vm| vm.regexp_initialize(o, p, f))?;
+        rooted(vm, &[p, f], |vm| {
+            if construct {
+                vm.proto_from_nt_for(o, nt, vm.realm.regexp_proto)?;
+            }
+            vm.regexp_initialize(o, p, f)
+        })?;
         Ok(Value::Object(o))
     })
 }
@@ -1050,6 +1056,7 @@ impl Vm {
         let proto = self.realm.regexp_proto;
         let w = self.realm.sym;
         let ctor = self.constructor("RegExp", 2, regexp_ctor, proto)?;
+        self.mark_lazy(ctor);
         self.realm.regexp_ctor = Value::Object(ctor);
         self.getter(ctor, Key::Atom(w.species), "[Symbol.species]", species_getter)?;
         self.method(ctor, "escape", 1, regexp_escape)?;

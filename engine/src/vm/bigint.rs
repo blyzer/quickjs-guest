@@ -443,6 +443,7 @@ impl Vm {
     pub(super) fn install_bigint(&mut self) -> R<()> {
         let bp = self.realm.bigint_proto;
         let ctor = self.constructor("BigInt", 1, bigint_ctor, bp)?;
+        self.mark_lazy(ctor);
         self.method(ctor, "asIntN", 2, bigint_as_int_n)?;
         self.method(ctor, "asUintN", 2, bigint_as_uint_n)?;
         for (name, len, f) in [
@@ -474,6 +475,7 @@ impl Vm {
 }
 
 fn bigint_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Value> {
+    vm.take_new_target();
     if construct {
         return Err(vm.type_error("BigInt is not a constructor"));
     }

@@ -3,7 +3,10 @@
 //! A collection keeps its entries in insertion order in a `Vec`, with an open-addressing index
 //! (`Coll::table`) over them. Hashing and probing use only the key's contents (a string's code
 //! units, a number's bits, an object's arena index), so the layout, the memory charged and the
-//! order of iteration are the same on every platform and in every run.
+//! order of iteration are the same on every platform and in every run. The hash is fixed, so a script
+//! can choose keys that collide; the search is therefore bounded, and an ordered index
+//! (`Coll::ordered`), which no choice of keys slows down, takes over when an entry lands too far from
+//! its place in the table.
 //!
 //! Deleting an entry leaves a tombstone (an `Empty` key) in place; the entries are compacted when
 //! the index fills up. An iterator holds no position into the entries. It holds the sequence
@@ -18,8 +21,12 @@ use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
+use crate::index::REACH;
 use crate::shape::PropFlags;
-use crate::value::{Class, Coll, CollEntry, Obj, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES};
+use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES};
+
+/// How many deleted entries an iterator passes over for one fuel.
+const SKIP: usize = 16;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -53,6 +60,8 @@ impl Vm {
             Value::Symbol(a) => (u64::from(a.id()) << 8) | 5,
             Value::BigInt(b) => {
                 // Equal values hash alike, whatever cell they are in.
+                let limbs = self.heap.big(b).limbs();
+                self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
                 let big = self.heap.big(b);
                 let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(big.is_neg());
                 for l in big.mag_limbs() {
@@ -86,7 +95,7 @@ impl Vm {
                     return Ok(None);
                 };
                 if c.table.is_empty() {
-                    return Ok(None);
+                    return self.coll_find_ordered(h, key);
                 }
                 let i = (hash as usize).wrapping_add(probe) & (c.table.len() - 1);
                 let s = c.table[i];
@@ -100,16 +109,103 @@ impl Vm {
                 return Ok(Some(slot));
             }
             probe += 1;
+            if probe > REACH {
+                return Ok(None);
+            }
         }
+    }
+
+    /// `key` as the ordered index has it.
+    fn ordered_key(&mut self, key: Value) -> R<CollKey> {
+        let k = match key {
+            Value::Empty => CollKey::Word(0, 0),
+            Value::Undefined => CollKey::Word(1, 0),
+            Value::Null => CollKey::Word(2, 0),
+            Value::Bool(b) => CollKey::Word(3, u64::from(b)),
+            Value::Number(n) => CollKey::Word(4, if n.is_nan() { f64::NAN } else { n }.to_bits()),
+            Value::Symbol(a) => CollKey::Word(5, u64::from(a.id())),
+            // The handles of two live objects differ in the index, and a dead key has no entry.
+            Value::Object(h) => CollKey::Word(6, u64::from(h.index())),
+            Value::String(s) => CollKey::Text(self.heap.flat(s)?),
+            Value::BigInt(b) => {
+                let limbs = self.heap.big(b).limbs();
+                self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
+                let big = self.heap.big(b);
+                CollKey::Big(big.is_neg(), big.mag_limbs().to_vec())
+            }
+        };
+        self.heap.budget.charge(k.fuel())?;
+        Ok(k)
+    }
+
+    /// `coll_find` in a collection without a table: an empty one, or one whose keys collide.
+    #[cold]
+    #[inline(never)]
+    fn coll_find_ordered(&mut self, h: Handle<Obj>, key: Value) -> R<Option<usize>> {
+        if !matches!(self.heap.class(h), Class::Collection(c) if c.ordered.is_some()) {
+            return Ok(None);
+        }
+        let k = self.ordered_key(key)?;
+        let Class::Collection(c) = self.heap.class(h) else {
+            return Ok(None);
+        };
+        let at = c.ordered.as_ref().and_then(|o| o.map.get(&k)).map(|&i| i as usize);
+        // The collector empties entries without a word to the index.
+        Ok(at.filter(|&i| !c.entries[i].key.is_empty()))
+    }
+
+    /// Put the entry at position `i` into the ordered index.
+    fn coll_order_entry(&mut self, h: Handle<Obj>, key: Value, i: usize) -> R<()> {
+        let k = self.ordered_key(key)?;
+        self.heap.alloc_charge(k.bytes())?;
+        let bytes = k.bytes();
+        let mut again = 0;
+        if let Class::Collection(c) = self.heap.class_mut(h) {
+            let o = c.ordered.get_or_insert_default();
+            // The index of a dead object is given to a new one, which takes its place here too.
+            match o.map.insert(k, i as u32) {
+                Some(_) => again = bytes,
+                None => o.bytes += bytes,
+            }
+        }
+        self.heap.budget.release(again);
+        Ok(())
+    }
+
+    /// Give up the table: an entry does not fit in it.
+    #[cold]
+    #[inline(never)]
+    fn coll_order(&mut self, h: Handle<Obj>) -> R<()> {
+        let Class::Collection(c) = self.heap.class_mut(h) else {
+            return Ok(());
+        };
+        let slots = std::mem::take(&mut c.table).len() as u64;
+        let entries = c.entries.len();
+        self.heap.budget.release(COLL_SLOT_BYTES * slots);
+        for i in 0..entries {
+            let key = match self.heap.class(h) {
+                Class::Collection(c) => c.entries[i].key,
+                _ => Value::Empty,
+            };
+            if !key.is_empty() {
+                self.coll_order_entry(h, key, i)?;
+            }
+        }
+        Ok(())
     }
 
     /// Add a new entry (the key is known to be absent), making room first.
     fn coll_insert(&mut self, h: Handle<Obj>, key: Value, val: Value, hash: u32) -> R<()> {
-        let (elen, tlen, live) = {
+        let (elen, tlen, live, before) = {
             let Class::Collection(c) = self.heap.class(h) else {
                 return Ok(());
             };
-            (c.entries.len(), c.table.len(), c.live as usize)
+            let (elen, live) = (c.entries.len(), c.live as usize);
+            // The ordered index never fills up; it goes when half the entries are deleted ones.
+            if c.ordered.is_some() && elen < 2 * live + 8 {
+                return self.coll_insert_ordered(h, key, val, hash);
+            }
+            (elen, c.table.len(), live, c.bytes())
         };
         let rebuild = (elen + 1) * 2 > tlen;
         let (new_elen, new_tlen) = if rebuild {
@@ -117,7 +213,6 @@ impl Vm {
         } else {
             (elen, tlen)
         };
-        let before = COLL_ENTRY_BYTES * elen as u64 + COLL_SLOT_BYTES * tlen as u64;
         let after = COLL_ENTRY_BYTES * (new_elen as u64 + 1) + COLL_SLOT_BYTES * new_tlen as u64;
         if rebuild {
             self.heap.budget.charge(Budget::copy_fuel(elen as u64))?;
@@ -130,34 +225,48 @@ impl Vm {
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return Ok(());
         };
+        let mut fits = true;
         if rebuild {
             let had_tombstones = c.entries.len() != c.live as usize;
             c.entries.retain(|e| !e.key.is_empty());
             if had_tombstones {
                 c.epoch = c.epoch.wrapping_add(1);
             }
-            c.table.clear();
-            c.table.resize(new_tlen, COLL_EMPTY);
-            let mask = new_tlen - 1;
-            for (i, e) in c.entries.iter().enumerate() {
-                let mut at = e.hash as usize & mask;
-                while c.table[at] != COLL_EMPTY {
-                    at = (at + 1) & mask;
+            c.ordered = None;
+            match Coll::table_for(c.entries.iter().map(|e| e.hash), new_tlen) {
+                Some(table) => c.table = table,
+                // Of the size that is counted, until `coll_order` drops it.
+                None => {
+                    fits = false;
+                    c.table = vec![COLL_EMPTY; new_tlen];
                 }
-                c.table[at] = i as u32;
             }
         }
-        let mask = c.table.len() - 1;
-        let mut at = hash as usize & mask;
-        while c.table[at] != COLL_EMPTY {
-            at = (at + 1) & mask;
-        }
-        c.table[at] = c.entries.len() as u32;
+        fits = fits && Coll::place(&mut c.table, hash, c.entries.len() as u32);
         let seq = c.next_seq;
         c.next_seq += 1;
         c.entries.push(CollEntry { key, val, hash, seq });
         c.live += 1;
-        Ok(())
+        if fits {
+            Ok(())
+        } else {
+            self.coll_order(h)
+        }
+    }
+
+    /// `coll_insert` in a collection with an ordered index.
+    #[cold]
+    #[inline(never)]
+    fn coll_insert_ordered(&mut self, h: Handle<Obj>, key: Value, val: Value, hash: u32) -> R<()> {
+        self.heap.alloc_charge(COLL_ENTRY_BYTES)?;
+        let Class::Collection(c) = self.heap.class_mut(h) else {
+            return Ok(());
+        };
+        let (seq, i) = (c.next_seq, c.entries.len());
+        c.next_seq += 1;
+        c.entries.push(CollEntry { key, val, hash, seq });
+        c.live += 1;
+        self.coll_order_entry(h, key, i)
     }
 
     /// `Map.prototype.set` / `Set.prototype.add` on a checked receiver.
@@ -194,44 +303,80 @@ impl Vm {
         let Some(i) = self.coll_find(h, key, hash)? else {
             return Ok(false);
         };
+        let mut ordered = false;
         if let Class::Collection(c) = self.heap.class_mut(h) {
             c.entries[i].key = Value::Empty;
             c.entries[i].val = Value::Empty;
             c.live -= 1;
+            ordered = c.ordered.is_some();
+        }
+        if ordered {
+            self.coll_unorder(h, key)?;
         }
         Ok(true)
+    }
+
+    /// Take a deleted key out of the ordered index, which would keep its text alive.
+    #[cold]
+    #[inline(never)]
+    fn coll_unorder(&mut self, h: Handle<Obj>, key: Value) -> R<()> {
+        let k = self.ordered_key(key)?;
+        if let Class::Collection(c) = self.heap.class_mut(h) {
+            if let Some(o) = &mut c.ordered {
+                if o.map.remove(&k).is_some() {
+                    o.bytes -= k.bytes();
+                    self.heap.budget.release(k.bytes());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn coll_clear(&mut self, h: Handle<Obj>) {
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return;
         };
-        let bytes = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
+        let bytes = c.bytes();
         c.entries = Vec::new();
         c.table = Vec::new();
+        c.ordered = None;
         c.live = 0;
         c.epoch = c.epoch.wrapping_add(1);
         self.heap.budget.release(bytes);
     }
 
     /// The first live entry not older than `next_seq`: its position, key, value and sequence number.
-    fn coll_next(&self, h: Handle<Obj>, next_seq: u64, hint: u32, epoch: u32) -> Option<(usize, Value, Value, u64)> {
-        let Class::Collection(c) = self.heap.class(h) else {
-            return None;
-        };
-        let mut i = if c.epoch == epoch {
-            hint as usize
-        } else {
-            c.entries.partition_point(|e| e.seq < next_seq)
-        };
-        while i < c.entries.len() {
-            let e = &c.entries[i];
-            if !e.key.is_empty() && e.seq >= next_seq {
-                return Some((i, e.key, e.val, e.seq));
+    fn coll_next(
+        &mut self,
+        h: Handle<Obj>,
+        next_seq: u64,
+        hint: u32,
+        epoch: u32,
+    ) -> R<Option<(usize, Value, Value, u64)>> {
+        let mut i = None;
+        loop {
+            let Class::Collection(c) = self.heap.class(h) else {
+                return Ok(None);
+            };
+            let from = i.unwrap_or_else(|| {
+                if c.epoch == epoch {
+                    hint as usize
+                } else {
+                    c.entries.partition_point(|e| e.seq < next_seq)
+                }
+            });
+            // Deleted entries stay in place, as many as there are live ones or more.
+            for (at, e) in c.entries.iter().enumerate().skip(from).take(SKIP) {
+                if !e.key.is_empty() && e.seq >= next_seq {
+                    return Ok(Some((at, e.key, e.val, e.seq)));
+                }
             }
-            i += 1;
+            if from + SKIP >= c.entries.len() {
+                return Ok(None);
+            }
+            self.heap.budget.charge(1)?;
+            i = Some(from + SKIP);
         }
-        None
     }
 
     fn coll_epoch(&self, h: Handle<Obj>) -> u32 {
@@ -571,7 +716,7 @@ fn coll_for_each(vm: &mut Vm, this: Value, args: Argv, map: bool, name: &str) ->
     let (mut next_seq, mut hint, mut epoch) = (0u64, 0u32, vm.coll_epoch(h));
     loop {
         vm.heap.budget.charge(1)?;
-        let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch) else {
+        let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch)? else {
             return Ok(Value::Undefined);
         };
         epoch = vm.coll_epoch(h);
@@ -670,7 +815,7 @@ fn coll_iter_next(vm: &mut Vm, this: Value, map: bool) -> R<Value> {
         return vm.iter_result(Value::Undefined, true);
     };
     vm.heap.budget.charge(1)?;
-    let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch) else {
+    let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch)? else {
         if let Class::CollIter { target, .. } = vm.heap.class_mut(it) {
             *target = Value::Undefined;
         }
@@ -830,4 +975,155 @@ fn weak_set_delete(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Ok(Value::Bool(false));
     }
     Ok(Value::Bool(vm.coll_delete(h, key)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm() -> Vm {
+        Vm::new(Budget::new(u64::MAX, 1 << 30)).unwrap_or_else(|_| panic!("a machine"))
+    }
+
+    fn unwrap<T>(r: R<T>) -> T {
+        r.unwrap_or_else(|_| panic!("no limit is near"))
+    }
+
+    fn coll(vm: &mut Vm, weak: bool) -> Handle<Obj> {
+        let h = vm
+            .heap
+            .new_object_of(None, Class::Collection(Box::new(Coll::with(true, weak))));
+        h.expect("a collection")
+    }
+
+    fn state(vm: &Vm, h: Handle<Obj>) -> &Coll {
+        match vm.heap.class(h) {
+            Class::Collection(c) => c,
+            _ => panic!("a collection"),
+        }
+    }
+
+    /// `n` keys with one home place in every table of up to 512 places, which has room for 256.
+    fn colliding(vm: &mut Vm, n: usize, make: impl Fn(&mut Vm, u32) -> Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        for i in 0.. {
+            let v = make(vm, i);
+            if unwrap(vm.hash_key(v)) & 511 == 7 {
+                out.push(v);
+                if out.len() == n {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn number(_: &mut Vm, i: u32) -> Value {
+        Value::Number(f64::from(i) + 0.5)
+    }
+
+    fn text(vm: &mut Vm, i: u32) -> Value {
+        unwrap(vm.new_str(&format!("a key of some length {i}")))
+    }
+
+    fn big(vm: &mut Vm, i: u32) -> Value {
+        let b = crate::bigint::Big::from_f64(f64::from(i) * 2f64.powi(100)).expect("an integer");
+        unwrap(vm.make_big(b))
+    }
+
+    fn object(vm: &mut Vm, _: u32) -> Value {
+        Value::Object(vm.heap.new_object(None).expect("an object"))
+    }
+
+    fn check(vm: &mut Vm, h: Handle<Obj>, model: &[(Value, f64)], absent: &[Value]) {
+        assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used());
+        assert_eq!(state(vm, h).live as usize, model.len());
+        let (mut seq, mut at) = (0, 0);
+        while let Some((_, k, v, s)) = unwrap(vm.coll_next(h, seq, 0, 0)) {
+            assert!(unwrap(vm.strict_equals(k, model[at].0)), "the order of insertion");
+            assert!(matches!(v, Value::Number(n) if n == model[at].1));
+            (seq, at) = (s + 1, at + 1);
+        }
+        assert_eq!(at, model.len());
+        for &(k, n) in model {
+            assert!(matches!(unwrap(vm.coll_get(h, k)), Some(Value::Number(m)) if m == n));
+        }
+        for &k in absent {
+            assert!(unwrap(vm.coll_get(h, k)).is_none());
+        }
+    }
+
+    #[test]
+    fn keys_that_collide_behave_like_any_others() {
+        for make in [number, text, big, object] {
+            let vm = &mut vm();
+            let keys = colliding(vm, 200, make);
+            let h = coll(vm, false);
+            let mut model: Vec<(Value, f64)> = Vec::new();
+            for (i, &k) in keys.iter().enumerate() {
+                unwrap(vm.coll_put(h, k, Value::Number(i as f64)));
+                model.push((k, i as f64));
+                // The table does while every key is in reach.
+                assert_eq!(state(vm, h).ordered.is_some(), i > REACH);
+            }
+            check(vm, h, &model, &[Value::Number(0.25), Value::Undefined]);
+            // Every other key goes, and comes back with another value.
+            for i in (0..200).step_by(2) {
+                assert!(unwrap(vm.coll_delete(h, keys[i])));
+                assert!(!unwrap(vm.coll_delete(h, keys[i])));
+            }
+            let gone: Vec<Value> = keys.iter().step_by(2).copied().collect();
+            model.retain(|(_, n)| *n as usize % 2 == 1);
+            check(vm, h, &model, &gone);
+            for &k in &gone {
+                unwrap(vm.coll_put(h, k, Value::Number(-1.0)));
+                model.push((k, -1.0));
+            }
+            check(vm, h, &model, &[]);
+            // Few enough left, and a new key: the table is back.
+            for (k, _) in model.drain(40..) {
+                assert!(unwrap(vm.coll_delete(h, k)));
+            }
+            unwrap(vm.coll_put(h, Value::Null, Value::Number(5.0)));
+            model.push((Value::Null, 5.0));
+            assert!(state(vm, h).ordered.is_none());
+            check(vm, h, &model, &keys[..1]);
+            vm.coll_clear(h);
+            check(vm, h, &[], &keys);
+        }
+    }
+
+    #[test]
+    fn a_weak_map_whose_keys_collide_drops_the_dead_ones() {
+        let vm = &mut vm();
+        let keys = colliding(vm, 200, object);
+        let h = coll(vm, true);
+        for &k in &keys {
+            unwrap(vm.coll_put(h, k, Value::Number(1.0)));
+        }
+        assert!(state(vm, h).ordered.is_some());
+        vm.temp_roots.push(Value::Object(h));
+        vm.temp_roots.extend_from_slice(&keys[..50]);
+        vm.collect();
+        assert_eq!(state(vm, h).live, 50);
+        assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used());
+        for (i, &k) in keys.iter().enumerate().take(50) {
+            assert!(unwrap(vm.coll_get(h, k)).is_some(), "key {i}");
+        }
+        // The new objects get the places of the dead ones.
+        let fresh: Vec<Value> = (0..5000).map(|i| object(vm, i)).collect();
+        assert!(fresh.iter().all(|&k| unwrap(vm.coll_get(h, k)).is_none()));
+        for &k in &fresh {
+            unwrap(vm.coll_put(h, k, Value::Number(2.0)));
+        }
+        assert_eq!(state(vm, h).live, 5050);
+        assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used());
+        for (k, n) in keys[..50]
+            .iter()
+            .map(|k| (k, 1.0))
+            .chain(fresh.iter().map(|k| (k, 2.0)))
+        {
+            assert!(matches!(unwrap(vm.coll_get(h, *k)), Some(Value::Number(m)) if m == n));
+        }
+    }
 }

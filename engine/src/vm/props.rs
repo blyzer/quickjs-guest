@@ -220,10 +220,17 @@ impl Vm {
 
     /// True when nothing on `h`'s prototype chain can intercept an index write: every prototype
     /// is a dense array (its elements are plain writable data) or an ordinary object while no
-    /// atom spells an index.
+    /// atom spells an index. A chain longer than a class hierarchy ever is gives false: the general
+    /// path walks it, and is charged for it.
     pub(super) fn protos_inert_for_index(&self, h: Handle<Obj>) -> bool {
+        const LONG: usize = 32;
         let mut cur = h;
+        let mut hops = 0;
         while let Some(p) = self.heap.proto_of(cur) {
+            hops += 1;
+            if hops > LONG {
+                return false;
+            }
             match self.heap.class(p) {
                 Class::Array { sparse: false, .. } => {}
                 Class::Ordinary | Class::Function { .. } | Class::Native(_) if !self.heap.atoms.has_index_atoms() => {}

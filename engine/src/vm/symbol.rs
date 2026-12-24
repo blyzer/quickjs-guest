@@ -15,6 +15,7 @@ impl Vm {
     pub(super) fn install_symbol(&mut self) -> R<()> {
         let sp = self.realm.symbol_proto;
         let symbol = self.constructor("Symbol", 0, symbol_ctor, sp)?;
+        self.mark_lazy(symbol);
         self.method(symbol, "for", 1, symbol_for)?;
         self.method(symbol, "keyFor", 1, symbol_key_for)?;
 
@@ -93,6 +94,7 @@ impl Vm {
 }
 
 fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Value> {
+    vm.take_new_target();
     if construct {
         return Err(vm.type_error("Symbol is not a constructor"));
     }

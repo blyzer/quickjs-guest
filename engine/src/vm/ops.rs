@@ -250,7 +250,12 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
             (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
-            (Value::BigInt(x), Value::BigInt(y)) => x == y || self.heap.big(x) == self.heap.big(y),
+            (Value::BigInt(x), Value::BigInt(y)) if x != y => {
+                let limbs = self.heap.big(x).limbs();
+                self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
+                self.heap.big(x) == self.heap.big(y)
+            }
+            (Value::BigInt(_), Value::BigInt(_)) => true,
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             _ => false,
@@ -402,6 +407,7 @@ impl Vm {
         let (mut c, mut ctor) = (c, ctor);
         while let Class::Bound { target, .. } = self.heap.class(c) {
             c = *target;
+            self.heap.budget.charge(1)?;
             ctor = Value::Object(c);
         }
         let Value::Object(mut o) = v else { return Ok(false) };

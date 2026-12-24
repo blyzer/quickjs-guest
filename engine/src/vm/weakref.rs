@@ -41,13 +41,17 @@ impl Vm {
         let op = self.realm.object_proto;
 
         let wp = self.heap.new_object(Some(op))?;
-        self.constructor("WeakRef", 1, weak_ref_ctor, wp)?;
+        let weak_ref = self.constructor("WeakRef", 1, weak_ref_ctor, wp)?;
+        self.mark_lazy(weak_ref);
+        self.realm.weak_ref_proto = Value::Object(wp);
         self.method(wp, "deref", 0, weak_ref_deref)?;
         let t = self.new_str("WeakRef")?;
         self.heap.define(wp, tag, t, CONFIG)?;
 
         let fp = self.heap.new_object(Some(op))?;
-        self.constructor("FinalizationRegistry", 1, fin_reg_ctor, fp)?;
+        let fin_reg = self.constructor("FinalizationRegistry", 1, fin_reg_ctor, fp)?;
+        self.mark_lazy(fin_reg);
+        self.realm.fin_reg_proto = Value::Object(fp);
         for (name, len, f) in [
             ("register", 2, fin_reg_register as NativeFn),
             ("unregister", 1, fin_reg_unregister),
@@ -165,6 +169,7 @@ impl Vm {
 }
 
 fn weak_ref_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target();
     let (true, Value::Object(o)) = (construct, this) else {
         return Err(vm.type_error("Constructor WeakRef requires 'new'"));
     };
@@ -172,6 +177,9 @@ fn weak_ref_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Val
     if !vm.held_weakly(target) {
         let what = vm.describe(target);
         return Err(vm.type_error(&format!("WeakRef: invalid target {what}")));
+    }
+    if let Value::Object(default) = vm.realm.weak_ref_proto {
+        vm.proto_from_nt_for(o, nt, default)?;
     }
     if let Value::Object(t) = target {
         vm.keep_during_job(t)?;
@@ -207,6 +215,7 @@ fn weak_ref_deref(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target();
     let (true, Value::Object(o)) = (construct, this) else {
         return Err(vm.type_error("Constructor FinalizationRegistry requires 'new'"));
     };
@@ -214,6 +223,9 @@ fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Valu
     if !vm.is_callable(cleanup) {
         let what = vm.describe(cleanup);
         return Err(vm.type_error(&format!("FinalizationRegistry: {what} is not a function")));
+    }
+    if let Value::Object(default) = vm.realm.fin_reg_proto {
+        vm.proto_from_nt_for(o, nt, default)?;
     }
     vm.heap.set_class(
         o,

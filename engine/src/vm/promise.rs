@@ -322,9 +322,15 @@ impl Vm {
             unreachable!("installed")
         };
         let proto = self.realm.function_proto;
-        let f = self
-            .heap
-            .new_object_of(Some(proto), Class::Bound { target, this, args })?;
+        let f = self.heap.new_object_of(
+            Some(proto),
+            Class::Bound {
+                target,
+                this,
+                args,
+                ctor: false,
+            },
+        )?;
         if visible {
             self.heap
                 .define(f, self.atoms.length, Value::Number(len as f64), CONFIG)?;
