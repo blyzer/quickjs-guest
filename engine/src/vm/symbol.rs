@@ -101,7 +101,7 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
         None
     } else {
         let s = vm.to_string(d)?;
-        Some((*vm.heap.flat(s)?).clone())
+        Some(vm.heap.flat(s)?)
     };
     let a = vm.heap.new_symbol(desc.as_ref(), false)?;
     Ok(Value::Symbol(a))
@@ -109,7 +109,7 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
 
 fn symbol_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let k = vm.to_string(vm.arg(args, 0))?;
-    let key: Chars = (*vm.heap.flat(k)?).clone();
+    let key: Chars = vm.heap.flat(k)?;
     vm.heap.budget.charge(1 + vm.symbol_registry.len() as u64)?;
     for &a in &vm.symbol_registry {
         if vm.heap.atoms.symbol_description(a) == Some(&key) {

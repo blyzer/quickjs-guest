@@ -6,6 +6,7 @@ use super::desc::Desc;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
+use crate::budget::Budget;
 use crate::heap::SetResult;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
@@ -653,6 +654,14 @@ impl Vm {
             }
             return Ok(keys.into_iter().map(|k| (k, true)).collect());
         }
+        // The named keys are charged for in `Heap::own_keys`; the elements are listed here.
+        let elements = match self.heap.class(h) {
+            Class::Array { elems, .. } => elems.len(),
+            Class::Primitive(Value::String(s)) => self.heap.str_len(*s) as usize,
+            Class::Typed { .. } => self.ta_of(h).map_or(0, |t| t.len),
+            _ => 0,
+        };
+        self.heap.budget.charge(Budget::copy_fuel(elements as u64))?;
         let mut out: Vec<(Key, bool)> = Vec::new();
         match self.heap.class(h) {
             Class::Array { elems, .. } => {

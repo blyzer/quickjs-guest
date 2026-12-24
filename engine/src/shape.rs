@@ -5,9 +5,10 @@
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::chars::DetMap;
+use crate::index::Index;
+use crate::value::{Value, SLOT_BYTES};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PropFlags(pub u8);
 
 impl PropFlags {
@@ -43,14 +44,63 @@ pub const SHAPE_KEY: u64 = 8;
 pub const SHAPE_TRANSITION: u64 = 24;
 pub const SHAPE_INDEX_ENTRY: u64 = 16;
 
+/// Where each key of a shape is in its key list.
+pub type KeyIndex = Index<Atom>;
+
+/// The hash and atom of a key, for the index.
+#[inline]
+pub(crate) fn key_of<'a>(keys: &'a [(Atom, PropFlags)]) -> impl Fn(u32) -> (u32, &'a Atom) + Copy + 'a {
+    move |i| {
+        let a = &keys[i as usize].0;
+        (atom_hash(*a), a)
+    }
+}
+
+/// Atoms are numbered in the order they are made; this spreads runs with a common stride.
+#[inline]
+fn atom_hash(a: Atom) -> u32 {
+    let h = a.id().wrapping_mul(0x9e37_79b9);
+    h ^ (h >> 16)
+}
+
+pub(crate) fn index_keys(keys: &[(Atom, PropFlags)]) -> KeyIndex {
+    let mut m = Index::new();
+    m.rebuild(0..keys.len() as u32, 0, key_of(keys));
+    m
+}
+
+/// The key a child shape adds, and the child.
+pub type Transition = ((Atom, PropFlags), Handle<Shape>);
+
+/// The hash and key of a transition, for the index.
+#[inline]
+fn transition_of<'a>(ts: &'a [Transition]) -> impl Fn(u32) -> (u32, &'a (Atom, PropFlags)) + Copy + 'a {
+    move |i| {
+        let k = &ts[i as usize].0;
+        (transition_hash(k), k)
+    }
+}
+
+#[inline]
+fn transition_hash(k: &(Atom, PropFlags)) -> u32 {
+    atom_hash(k.0) ^ ((k.1 .0 as u32) << 8)
+}
+
 pub struct Shape {
+    /// In the order they were added. In a private shape with an index a deleted key leaves
+    /// `Atom::NONE` here, and `Undefined` in the object's slot, so that the later keys stay where
+    /// they are; `dead` counts these and `compact` takes them out.
     pub keys: Vec<(Atom, PropFlags)>,
+    dead: usize,
     /// The shape this one was a transition from. Held strongly so a live shape
     /// keeps its whole chain, and an identical key sequence built later finds
     /// the same transitions instead of creating a duplicate.
     pub parent: Option<Handle<Shape>>,
-    pub transitions: Vec<(Atom, PropFlags, Handle<Shape>)>,
-    pub index: Option<DetMap<Atom, u32>>,
+    pub transitions: Vec<Transition>,
+    /// Where each transition is, once there are more than `INDEX_THRESHOLD` (one-key objects with
+    /// a key each do that to the empty shape).
+    wide: Option<Box<Index<(Atom, PropFlags)>>>,
+    pub index: Option<KeyIndex>,
     /// False for the private shape of an object that deleted a property
     /// ("dictionary mode"): it is not reachable from any transition table.
     pub shared: bool,
@@ -60,27 +110,23 @@ impl Shape {
     pub fn empty() -> Shape {
         Shape {
             keys: Vec::new(),
+            dead: 0,
             parent: None,
             transitions: Vec::new(),
+            wide: None,
             index: None,
             shared: true,
         }
     }
 
     pub fn with_keys(keys: Vec<(Atom, PropFlags)>, parent: Option<Handle<Shape>>, shared: bool) -> Shape {
-        let index = if keys.len() > INDEX_THRESHOLD {
-            let mut m: DetMap<Atom, u32> = DetMap::default();
-            for (i, (a, _)) in keys.iter().enumerate() {
-                m.insert(*a, i as u32);
-            }
-            Some(m)
-        } else {
-            None
-        };
+        let index = (keys.len() > INDEX_THRESHOLD).then(|| index_keys(&keys));
         Shape {
             keys,
+            dead: 0,
             parent,
             transitions: Vec::new(),
+            wide: None,
             index,
             shared,
         }
@@ -88,24 +134,105 @@ impl Shape {
 
     pub fn find(&self, atom: Atom) -> Option<usize> {
         if let Some(index) = &self.index {
-            index.get(&atom).map(|&i| i as usize)
+            index
+                .find(atom_hash(atom), &atom, key_of(&self.keys))
+                .map(|i| i as usize)
         } else {
             self.keys.iter().position(|(a, _)| *a == atom)
         }
     }
 
     pub fn find_transition(&self, atom: Atom, flags: PropFlags) -> Option<Handle<Shape>> {
-        self.transitions
-            .iter()
-            .find(|(a, f, _)| *a == atom && *f == flags)
-            .map(|(_, _, h)| *h)
+        let key = (atom, flags);
+        if let Some(wide) = &self.wide {
+            let at = wide.find(transition_hash(&key), &key, transition_of(&self.transitions))?;
+            return Some(self.transitions[at as usize].1);
+        }
+        self.transitions.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
     }
 
-    /// Bytes in the deterministic cost model.
+    /// Remember a transition that is not there yet.
+    pub(crate) fn add_transition(&mut self, atom: Atom, flags: PropFlags, child: Handle<Shape>) {
+        let at = self.transitions.len() as u32;
+        self.transitions.push(((atom, flags), child));
+        match &mut self.wide {
+            Some(wide) => wide.insert(at, transition_of(&self.transitions)),
+            None => self.index_transitions(),
+        }
+    }
+
+    /// Put `keep`, some of the transitions, in the place of all.
+    pub(crate) fn keep_transitions(&mut self, keep: Vec<Transition>) {
+        if keep.len() < self.transitions.len() {
+            self.transitions = keep;
+            self.wide = None;
+            self.index_transitions();
+        }
+    }
+
+    fn index_transitions(&mut self) {
+        if self.transitions.len() > INDEX_THRESHOLD {
+            let mut wide = Index::new();
+            wide.rebuild(0..self.transitions.len() as u32, 0, transition_of(&self.transitions));
+            self.wide = Some(Box::new(wide));
+        }
+    }
+
+    /// The number of keys, deleted ones not counted.
+    pub fn len(&self) -> usize {
+        self.keys.len() - self.dead
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The keys in the order they were added, without the deleted ones.
+    pub fn live_keys(&self) -> impl Iterator<Item = Atom> + '_ {
+        self.keys.iter().map(|(a, _)| *a).filter(|a| *a != Atom::NONE)
+    }
+
+    /// Delete the key at `at` of a private shape. True when the caller must `compact` now: the
+    /// index goes, or more keys are deleted than left. Each compaction is thus paid for by as many
+    /// deletions as it moves keys, and `dead` never exceeds `len`.
+    pub(crate) fn delete_key(&mut self, at: usize) -> bool {
+        self.keys[at] = (Atom::NONE, PropFlags(0));
+        self.dead += 1;
+        self.len() <= INDEX_THRESHOLD || self.dead > self.len()
+    }
+
+    /// Whether adding a key has to `compact` first: the index would grow, and deleted keys fill it.
+    pub(crate) fn must_compact_to_grow(&self) -> bool {
+        self.dead > 0 && self.index.as_ref().is_some_and(|m| m.is_full())
+    }
+
+    /// Take the deleted keys out, and their slots out of `slots`. The new index has room for half
+    /// as many keys again, so that adding and deleting in turn does not compact every time.
+    pub(crate) fn compact(&mut self, slots: &mut Vec<Value>) {
+        let mut i = 0;
+        slots.retain(|_| {
+            i += 1;
+            self.keys[i - 1].0 != Atom::NONE
+        });
+        self.keys.retain(|(a, _)| *a != Atom::NONE);
+        self.dead = 0;
+        self.index = None;
+        if self.keys.len() > INDEX_THRESHOLD {
+            let mut m = Index::new();
+            m.rebuild(0..self.keys.len() as u32, self.keys.len() / 2, key_of(&self.keys));
+            self.index = Some(m);
+        }
+    }
+
+    /// Bytes in the deterministic cost model. A deleted key costs nothing, like the spare room of a
+    /// list; its slot is still counted in the object's own size and taken off here, where the count
+    /// is. There are never more deleted keys than others, so the sum stays positive.
     pub fn size(&self) -> u64 {
+        let len = self.len() as u64;
         SHAPE_BASE
-            + SHAPE_KEY * self.keys.len() as u64
+            + SHAPE_KEY * len
             + SHAPE_TRANSITION * self.transitions.len() as u64
-            + SHAPE_INDEX_ENTRY * self.index.as_ref().map_or(0, |m| m.len() as u64)
+            + SHAPE_INDEX_ENTRY * if self.index.is_some() { len } else { 0 }
+            - SLOT_BYTES * self.dead as u64
     }
 }

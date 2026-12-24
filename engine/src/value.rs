@@ -41,7 +41,7 @@ pub fn big_size(b: &Big) -> u64 {
 }
 
 pub enum StrRepr {
-    Flat(Rc<Chars>),
+    Flat(Chars),
     Rope { left: Handle<Str>, right: Handle<Str> },
 }
 

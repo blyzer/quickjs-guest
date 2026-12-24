@@ -1,50 +1,161 @@
 //! Number to string and string to number, as the language defines them.
 
-/// `Number::toString(x)` with radix 10.
-pub fn number_to_string(x: f64) -> String {
+use crate::chars::Chars;
+use std::fmt::Write;
+
+/// The text of a number while it is built: ASCII, at most 25 bytes long.
+pub(crate) struct Text {
+    buf: [u8; 32],
+    len: usize,
+}
+
+impl Text {
+    fn push(&mut self, b: &[u8]) {
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+    }
+
+    fn zeros(&mut self, n: usize) {
+        self.push(&[b'0'; 21][..n]);
+    }
+
+    /// The decimal digits of `n`.
+    fn integer(&mut self, mut n: u64) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        self.push(&digits[at..]);
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::fmt::Write for Text {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// Up to here every integer is a double of its own, so its digits are its shortest text.
+const MAX_EXACT: u64 = 1 << 53;
+
+fn number_text(x: f64) -> Text {
+    let mut t = Text { buf: [0; 32], len: 0 };
     if x.is_nan() {
-        return "NaN".into();
-    }
-    if x == 0.0 {
-        return "0".into();
-    }
-    if x.is_infinite() {
-        return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        t.push(b"NaN");
+        return t;
     }
     if x < 0.0 {
-        return format!("-{}", number_to_string(-x));
+        t.push(b"-");
     }
-    // `{:e}` prints the shortest digits that round-trip: "d.ddde-n".
-    let sci = format!("{:e}", x);
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let k = digits.len() as i32;
+    let x = x.abs();
+    let int = x as u64;
+    if int as f64 == x && int <= MAX_EXACT {
+        t.integer(int);
+        return t;
+    }
+    if x.is_infinite() {
+        t.push(b"Infinity");
+        return t;
+    }
+    let (digits, exp) = shortest(x);
+    let digits = digits.as_bytes();
     let n = exp + 1;
+    let k = digits.len() as i32;
     if k <= n && n <= 21 {
-        let mut s = digits;
-        for _ in 0..(n - k) {
-            s.push('0');
-        }
-        s
+        t.push(digits);
+        t.zeros((n - k) as usize);
     } else if 0 < n && n <= 21 {
-        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+        t.push(&digits[..n as usize]);
+        t.push(b".");
+        t.push(&digits[n as usize..]);
     } else if -6 < n && n <= 0 {
-        let mut s = String::from("0.");
-        for _ in 0..(-n) {
-            s.push('0');
-        }
-        s.push_str(&digits);
-        s
+        t.push(b"0.");
+        t.zeros(-n as usize);
+        t.push(digits);
     } else {
-        let e = n - 1;
-        let sign = if e < 0 { '-' } else { '+' };
-        if k == 1 {
-            format!("{}e{}{}", digits, sign, e.abs())
-        } else {
-            format!("{}.{}e{}{}", &digits[..1], &digits[1..], sign, e.abs())
+        t.push(&digits[..1]);
+        if k > 1 {
+            t.push(b".");
+            t.push(&digits[1..]);
+        }
+        t.push(if n > 0 { b"e+" } else { b"e-" });
+        t.integer((n - 1).unsigned_abs() as u64);
+    }
+    t
+}
+
+/// The shortest digits that read back as `x`, which is positive and finite, and the power of ten of the
+/// first one.
+pub(crate) fn shortest(x: f64) -> (Text, i32) {
+    // `{:e}` prints them: "d.ddde-n".
+    let mut sci = Text { buf: [0; 32], len: 0 };
+    write!(sci, "{x:e}").expect("a double's shortest digits fit");
+    let sci = sci.as_bytes();
+    let e = sci.iter().position(|&b| b == b'e').expect("an exponent");
+    let mut digits = Text { buf: [0; 32], len: 0 };
+    digits.push(&sci[..1]);
+    if e > 1 {
+        digits.push(&sci[2..e]);
+    }
+    even_of_two(&mut digits.buf[..digits.len], &sci[e..], x);
+    let exp = sci[e + 1..]
+        .iter()
+        .filter(|b| b.is_ascii_digit())
+        .fold(0i32, |v, &b| 10 * v + (b - b'0') as i32);
+    (digits, if sci[e + 1] == b'-' { -exp } else { exp })
+}
+
+/// `digits` are the shortest that read back as `x`. When `x` is exactly halfway between them and
+/// the ones just below, both are right, and the language recommends the even one; the standard
+/// library gives the upper. `2^-25` is such a number.
+fn even_of_two(digits: &mut [u8], exponent: &[u8], x: f64) {
+    // From 2^53 on no `x` is halfway: it would be 5 * 10^m times an odd number, so 2^m is the largest
+    // power of two that divides it and doubles are at most 2^m apart there, while the text would have
+    // to read back as `x` from 5 * 10^m away.
+    const NO_HALVES: f64 = 9007199254740992.0;
+    let last = digits.len() - 1;
+    // Halfway means a multiple of 5 in the next decimal place and nothing after it. Below one that
+    // place is the 18th at most, so `x` is a multiple of 2^-25: most fractions stop here.
+    if digits[last].is_multiple_of(2) || x >= NO_HALVES || (x * 33554432.0).fract() != 0.0 {
+        return;
+    }
+    let exact = format!("{x:.60e}");
+    let after: Vec<u8> = exact
+        .bytes()
+        .filter(|&b| b != b'.')
+        .take_while(|&b| b != b'e')
+        .skip(last)
+        .collect();
+    if after[0] == digits[last] - 1 && after[1] == b'5' && after[2..].iter().all(|&b| b == b'0') {
+        digits[last] -= 1;
+        // The one below must still read back as `x` (it does not just above some powers of two).
+        let text = [&digits[..1], b".", &digits[1..], exponent].concat();
+        let back = String::from_utf8_lossy(&text).parse::<f64>();
+        if back != Ok(x) {
+            digits[last] += 1;
         }
     }
+}
+
+/// `Number::toString(x)` with radix 10.
+pub fn number_to_string(x: f64) -> String {
+    number_text(x).as_bytes().iter().map(|&b| b as char).collect()
+}
+
+/// `number_to_string` as the contents of a string.
+pub fn number_to_chars(x: f64) -> Chars {
+    Chars::from_latin1(number_text(x).as_bytes())
 }
 
 pub fn is_js_space(u: u16) -> bool {
@@ -200,6 +311,89 @@ mod tests {
         ];
         for (x, want) in cases {
             assert_eq!(number_to_string(*x), *want, "{x:?}");
+        }
+    }
+
+    #[test]
+    fn of_two_equally_near_texts_the_even_one() {
+        // Checked against the exact expansions: 2^-25 is 2.98023223876953125e-8.
+        for (x, want) in [
+            (2f64.powi(-25), "2.9802322387695312e-8"),
+            (-(2f64.powi(-25)), "-2.9802322387695312e-8"),
+            (2f64.powi(-24), "5.960464477539063e-8"),
+            (5.0 + 2f64.powi(-25), "5.000000029802322"),
+            (0.5, "0.5"),
+            (1.5, "1.5"),
+            (5e-324, "5e-324"),
+        ] {
+            assert_eq!(number_to_string(x), want);
+        }
+    }
+
+    /// The slow and obvious way, from the digits `{:e}` prints: what `number_text` must equal.
+    fn plain(x: f64) -> String {
+        if x < 0.0 {
+            return format!("-{}", plain(-x));
+        }
+        if x == 0.0 {
+            return "0".into();
+        }
+        let sci = format!("{x:e}");
+        let (mantissa, exp) = sci.split_once('e').unwrap();
+        let digits = mantissa.replace('.', "");
+        let n = exp.parse::<i32>().unwrap() + 1;
+        let k = digits.len() as i32;
+        if k <= n && n <= 21 {
+            digits + &"0".repeat((n - k) as usize)
+        } else if 0 < n && n <= 21 {
+            format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+        } else if -6 < n && n <= 0 {
+            format!("0.{}{digits}", "0".repeat(-n as usize))
+        } else {
+            let e = if n > 0 {
+                format!("+{}", n - 1)
+            } else {
+                format!("{}", n - 1)
+            };
+            if k == 1 {
+                format!("{digits}e{e}")
+            } else {
+                format!("{}.{}e{e}", &digits[..1], &digits[1..])
+            }
+        }
+    }
+
+    #[test]
+    fn number_text_agrees_with_the_plain_way() {
+        let check = |x: f64| {
+            let (got, want) = (number_to_string(x), plain(x));
+            assert_eq!(number_to_chars(x).to_rust_string(), got);
+            // Of two equally near texts the plain way takes the upper one and the language the even.
+            let last = |s: &str| s.split('e').next().unwrap().bytes().next_back().unwrap();
+            let tie = got.parse() == Ok(x) && last(&got) % 2 == 0 && last(&got) + 1 == last(&want);
+            assert!(got == want || (tie && got.len() == want.len()), "{x:?}: {got} {want}");
+        };
+        // Around every power of two and of ten, where integers stop being exact and forms change.
+        for x in (-1074..1024)
+            .map(|e| 2f64.powi(e))
+            .chain((-323..=308).map(|e| 10f64.powi(e)))
+        {
+            for x in [x, x.next_up(), x.next_down(), x + 1.0, x - 1.0, x * 1.5, 3.0 * x / 7.0] {
+                if x.is_finite() {
+                    check(x);
+                    check(-x);
+                }
+            }
+        }
+        let mut bits = 1u64;
+        for i in 0..20000 {
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let x = f64::from_bits(bits);
+            if x.is_finite() {
+                check(x);
+            }
+            check((bits >> (i % 53)) as f64);
+            check((bits >> 40) as f64 / 64.0);
         }
     }
 

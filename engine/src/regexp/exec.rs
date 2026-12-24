@@ -9,7 +9,7 @@ use super::charset;
 use super::compile::Inst;
 use super::Program;
 use crate::budget::{Budget, Trap};
-use crate::chars::Chars;
+use crate::chars::{Chars, Units};
 
 /// A capture slot that holds no position.
 pub const UNSET: u32 = u32::MAX;
@@ -91,9 +91,9 @@ pub fn find(
     sticky: bool,
     budget: &mut Budget,
 ) -> Result<Option<Vec<u32>>, Trap> {
-    match input {
-        Chars::Latin1(b) => run(prog, b, from, sticky, budget),
-        Chars::Utf16(u) => run(prog, u, from, sticky, budget),
+    match input.view() {
+        Units::Latin1(b) => run(prog, b, from, sticky, budget),
+        Units::Utf16(u) => run(prog, u, from, sticky, budget),
     }
 }
 

@@ -11,14 +11,14 @@ use crate::atom::{Atom, AtomTable};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
-use crate::num;
-use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
+use crate::shape::{
+    index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
+};
 use crate::value::{
     big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
     COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
-use std::rc::Rc;
 
 /// A shape with this many keys moves to a private "dictionary" shape that is
 /// edited in place, so building a large object is linear, not quadratic.
@@ -42,6 +42,9 @@ pub struct GcStats {
     pub freed_shapes: u64,
     pub freed_atoms: u64,
     pub freed_bytes: u64,
+    /// Keys looked at or moved to delete a key or to make room for one, which no fuel is charged
+    /// for: in proportion to the calls, whatever the size of the object. For tests.
+    pub keys_moved: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +87,9 @@ pub struct Heap {
     due_early: bool,
     /// Collect at every point where a collection may run (`stress_gc`).
     stress: bool,
+    /// The last string used as a property key and its atom: forgotten by every collection, which
+    /// is the only thing that frees either.
+    last_key: Option<(Handle<Str>, Atom)>,
     /// Registries a collection found a dead cell in (see `take_dead_registries`).
     dead_registries: Vec<Handle<Obj>>,
 }
@@ -112,6 +118,7 @@ impl Heap {
             live: 0,
             due_early: false,
             stress: false,
+            last_key: None,
             dead_registries: Vec::new(),
         }
     }
@@ -170,7 +177,7 @@ impl Heap {
         let len = chars.len() as u32;
         Ok(self.strs.alloc(Str {
             len,
-            repr: StrRepr::Flat(Rc::new(chars)),
+            repr: StrRepr::Flat(chars),
         }))
     }
 
@@ -196,56 +203,68 @@ impl Heap {
     }
 
     /// The flat contents of `h`, flattening a rope in place the first time.
-    pub fn flat(&mut self, h: Handle<Str>) -> Result<Rc<Chars>, Trap> {
+    pub fn flat(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        Ok(self.flat_ref(h)?.clone())
+    }
+
+    /// `flat` without the copy: the contents where they are.
+    #[inline]
+    pub fn flat_ref(&mut self, h: Handle<Str>) -> Result<&Chars, Trap> {
+        match self.strs.get(h) {
+            Some(Str {
+                repr: StrRepr::Flat(_), ..
+            }) => {}
+            Some(_) => self.flatten(h)?,
+            None => panic!("stale string handle {h:?}"),
+        }
+        Ok(self.flat_chars(h).expect("just flattened"))
+    }
+
+    /// The contents of a string that is already flat; `None` for a rope.
+    #[inline]
+    pub fn flat_chars(&self, h: Handle<Str>) -> Option<&Chars> {
         match self.strs.get(h) {
             Some(Str {
                 repr: StrRepr::Flat(c), ..
-            }) => return Ok(c.clone()),
-            Some(_) => {}
-            None => panic!("stale string handle {h:?}"),
+            }) => Some(c),
+            _ => None,
         }
-        // Gather the leaves left to right without recursion.
-        let mut leaves: Vec<Rc<Chars>> = Vec::new();
-        let mut stack = vec![h];
-        let mut wide = false;
-        while let Some(n) = stack.pop() {
-            match &self.strs.get(n).expect("live rope child").repr {
-                StrRepr::Flat(c) => {
-                    if matches!(**c, Chars::Utf16(_)) {
-                        wide = true;
-                    }
-                    leaves.push(c.clone());
-                }
-                StrRepr::Rope { left, right } => {
-                    stack.push(*right);
-                    stack.push(*left);
-                }
-            }
-        }
+    }
+
+    #[inline(never)]
+    fn flatten(&mut self, h: Handle<Str>) -> Result<(), Trap> {
         let total = self.strs.get(h).map_or(0, |s| s.len as usize);
         self.budget.charge(Budget::copy_fuel(total as u64))?;
-        let flat = if wide {
-            let mut v: Vec<u16> = Vec::with_capacity(total);
-            for l in &leaves {
-                v.extend(l.units());
-            }
-            Chars::Utf16(v.into_boxed_slice())
-        } else {
-            let mut v: Vec<u8> = Vec::with_capacity(total);
-            for l in &leaves {
-                if let Chars::Latin1(b) = &**l {
-                    v.extend_from_slice(b);
-                }
-            }
-            Chars::Latin1(v.into_boxed_slice())
+        let flat = match self.gather_leaves(h, total, false) {
+            Some(c) => c,
+            None => self.gather_leaves(h, total, true).expect("a wide copy takes any leaf"),
         };
         let grow = flat.byte_size().saturating_sub(ROPE_NODE);
         self.budget.reserve(grow)?;
-        let rc = Rc::new(flat);
         if let Some(s) = self.strs.get_mut(h) {
-            s.repr = StrRepr::Flat(rc.clone());
+            s.repr = StrRepr::Flat(flat);
         }
-        Ok(rc)
+        Ok(())
+    }
+
+    /// The text of a rope, last leaf first and without recursion; `None` when it is not `wide`
+    /// and a leaf is.
+    fn gather_leaves(&self, h: Handle<Str>, total: usize, wide: bool) -> Option<Chars> {
+        // Most ropes were built by appending, so taking the right side first keeps this short.
+        let mut stack = vec![h];
+        let next = || {
+            let mut n = stack.pop()?;
+            loop {
+                match &self.strs.get(n).expect("live rope child").repr {
+                    StrRepr::Flat(c) => return Some(c),
+                    StrRepr::Rope { left, right } => {
+                        stack.push(*left);
+                        n = *right;
+                    }
+                }
+            }
+        };
+        Chars::join_back(next, total, wide)
     }
 
     pub fn concat(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<Handle<Str>, Trap> {
@@ -262,11 +281,13 @@ impl Heap {
             return Ok(a);
         }
         if total < ROPE_THRESHOLD {
-            // Short results are always flat parents, so these cannot allocate.
-            let ca = self.flat(a)?;
-            let cb = self.flat(b)?;
+            // A result this short always has flat parents.
             self.budget.charge(Budget::copy_fuel(total as u64))?;
-            return self.new_str(Chars::concat(&ca, &cb));
+            let (Some(ca), Some(cb)) = (self.flat_chars(a), self.flat_chars(b)) else {
+                unreachable!("a rope is never this short")
+            };
+            let c = Chars::concat(ca, cb);
+            return self.new_str(c);
         }
         self.alloc_charge(STR_BASE + ROPE_NODE)?;
         Ok(self.strs.alloc(Str {
@@ -282,17 +303,20 @@ impl Heap {
         if self.str_len(a) != self.str_len(b) {
             return Ok(false);
         }
-        let ca = self.flat(a)?;
-        let cb = self.flat(b)?;
-        self.budget.charge(Budget::copy_fuel(ca.len() as u64))?;
-        Ok(*ca == *cb)
+        self.flat_ref(a)?;
+        let n = self.flat_ref(b)?.len();
+        self.budget.charge(Budget::copy_fuel(n as u64))?;
+        Ok(self.flat_chars(a) == self.flat_chars(b))
     }
 
     pub fn str_cmp(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<std::cmp::Ordering, Trap> {
-        let ca = self.flat(a)?;
-        let cb = self.flat(b)?;
-        self.budget.charge(Budget::copy_fuel(ca.len().min(cb.len()) as u64))?;
-        Ok(ca.cmp_units(&cb))
+        let n = self.flat_ref(a)?.len();
+        let n = n.min(self.flat_ref(b)?.len());
+        self.budget.charge(Budget::copy_fuel(n as u64))?;
+        let (Some(ca), Some(cb)) = (self.flat_chars(a), self.flat_chars(b)) else {
+            unreachable!("both are flat now")
+        };
+        Ok(ca.cmp_units(cb))
     }
 
     pub fn to_rust_string(&mut self, h: Handle<Str>) -> Result<String, Trap> {
@@ -324,8 +348,26 @@ impl Heap {
     }
 
     pub fn atom_of_str(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
-        let c = self.flat(h)?;
-        self.intern_chars(&c)
+        // The same string is often a key several times in a row (`if (k in o) o[k] = o[k] + 1`).
+        if let Some((s, a)) = self.last_key {
+            if s == h {
+                let n = self.str_len(h);
+                self.budget.charge(1 + Budget::copy_fuel(n as u64))?;
+                return Ok(a);
+            }
+        }
+        let n = self.flat_ref(h)?.len();
+        self.budget.charge(1 + Budget::copy_fuel(n as u64))?;
+        // Not through `flat_chars`, so the text can be read while the table changes.
+        let Some(Str {
+            repr: StrRepr::Flat(c), ..
+        }) = self.strs.get(h)
+        else {
+            unreachable!("just flattened")
+        };
+        let a = self.atoms.intern(c, false, &mut self.budget)?;
+        self.last_key = Some((h, a));
+        Ok(a)
     }
 
     pub fn atom_chars(&self, a: Atom) -> &Chars {
@@ -748,7 +790,7 @@ impl Heap {
     /// True when the object has no own properties at all.
     #[inline]
     pub fn has_no_own(&self, h: Handle<Obj>) -> bool {
-        self.shape(self.obj(h).shape).keys.is_empty()
+        self.shape(self.obj(h).shape).is_empty()
     }
 
     pub fn get_own(&self, h: Handle<Obj>, a: Atom) -> Option<(Value, PropFlags)> {
@@ -837,7 +879,7 @@ impl Heap {
         self.touch_layout(h);
         let sid = self.obj(h).shape;
         let shared = self.shape(sid).shared;
-        let nkeys = self.shape(sid).keys.len();
+        let nkeys = self.shape(sid).len();
         if shared && nkeys >= DICT_THRESHOLD {
             self.make_private(h)?;
             return self.add_property(h, a, v, flags);
@@ -853,19 +895,20 @@ impl Heap {
             self.budget.charge(1)?;
             self.budget.reserve(need)?;
             let sh = self.shapes.get_mut(sid).expect("live");
+            let slots = &mut self.objs.get_mut(h).expect("live").slots;
+            if sh.must_compact_to_grow() {
+                self.stats.keys_moved += sh.keys.len() as u64;
+                sh.compact(slots);
+            }
+            let at = sh.keys.len() as u32;
             sh.keys.push((a, flags));
             if indexed_after {
-                if sh.index.is_none() {
-                    let mut m = crate::chars::DetMap::default();
-                    for (i, (k, _)) in sh.keys.iter().enumerate() {
-                        m.insert(*k, i as u32);
-                    }
-                    sh.index = Some(m);
-                } else if let Some(m) = sh.index.as_mut() {
-                    m.insert(a, nkeys as u32);
+                match sh.index.as_mut() {
+                    Some(m) => m.insert(at, key_of(&sh.keys)),
+                    None => sh.index = Some(index_keys(&sh.keys)),
                 }
             }
-            self.objs.get_mut(h).expect("live").slots.push(v);
+            slots.push(v);
             return Ok(());
         }
         let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
@@ -879,11 +922,7 @@ impl Heap {
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
             self.alloc_charge(size + SHAPE_TRANSITION + SLOT_BYTES)?;
             let cid = self.shapes.alloc(fresh);
-            self.shapes
-                .get_mut(sid)
-                .expect("live")
-                .transitions
-                .push((a, flags, cid));
+            self.shapes.get_mut(sid).expect("live").add_transition(a, flags, cid);
             cid
         };
         let o = self.objs.get_mut(h).expect("live");
@@ -892,7 +931,9 @@ impl Heap {
         Ok(())
     }
 
-    /// `delete`: false when the property is not configurable.
+    /// `delete`: false when the property is not configurable. In a large object the key only leaves
+    /// a mark behind, and `Shape::compact` takes the marks out when there are enough of them to pay
+    /// for it, so a call costs the same whatever the size.
     pub fn delete(&mut self, h: Handle<Obj>, a: Atom) -> Result<bool, Trap> {
         self.budget.charge(1)?;
         let Some((_, flags)) = self.get_own(h, a) else {
@@ -906,34 +947,28 @@ impl Heap {
         let sid = self.obj(h).shape;
         let idx = self.shape(sid).find(a).expect("own key");
         let sh = self.shapes.get_mut(sid).expect("live");
-        sh.keys.remove(idx);
-        let freed_index = sh.index.take().map_or(0, |m| m.len() as u64);
-        if sh.keys.len() > INDEX_THRESHOLD {
-            let mut m = crate::chars::DetMap::default();
-            for (i, (k, _)) in sh.keys.iter().enumerate() {
-                m.insert(*k, i as u32);
-            }
-            let n = m.len() as u64;
-            sh.index = Some(m);
-            self.budget
-                .release((SHAPE_KEY + SLOT_BYTES).min(self.budget.mem_used()));
-            if n > freed_index {
-                self.budget.reserve(SHAPE_INDEX_ENTRY * (n - freed_index)).ok();
-            } else {
-                self.budget.release(SHAPE_INDEX_ENTRY * (freed_index - n));
+        let slots = &mut self.objs.get_mut(h).expect("live").slots;
+        let before = sh.size() + SLOT_BYTES * slots.len() as u64;
+        if sh.index.is_some() {
+            slots[idx] = Value::Undefined;
+            if sh.delete_key(idx) {
+                self.stats.keys_moved += sh.keys.len() as u64;
+                sh.compact(slots);
             }
         } else {
-            self.budget
-                .release(SHAPE_KEY + SLOT_BYTES + SHAPE_INDEX_ENTRY * freed_index);
+            self.stats.keys_moved += sh.keys.len() as u64;
+            sh.keys.remove(idx);
+            slots.remove(idx);
         }
-        self.objs.get_mut(h).expect("live").slots.remove(idx);
+        let after = sh.size() + SLOT_BYTES * slots.len() as u64;
+        self.budget.release(before - after);
         Ok(true)
     }
 
     /// Own keys in language order: array indices ascending, then the rest in
     /// insertion order.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> Result<Vec<Atom>, Trap> {
-        let keys: Vec<Atom> = self.shape(self.obj(h).shape).keys.iter().map(|(a, _)| *a).collect();
+        let keys: Vec<Atom> = self.shape(self.obj(h).shape).live_keys().collect();
         self.budget.charge(1 + Budget::copy_fuel(keys.len() as u64))?;
         let mut indices: Vec<(u32, Atom)> = Vec::new();
         let mut names: Vec<Atom> = Vec::new();
@@ -946,7 +981,7 @@ impl Heap {
                 }
                 continue;
             }
-            match num::array_index(&self.atoms.chars(a).to_units()) {
+            match self.atoms.chars(a).array_index() {
                 Some(i) => indices.push((i, a)),
                 None => names.push(a),
             }
@@ -997,6 +1032,7 @@ impl Heap {
             // Out of fuel: the next instruction stops the run.
             return;
         }
+        self.last_key = None;
         let mut work: Vec<Edge> = Vec::new();
         // Called from every arm of the marking loop; a call per edge costs real time.
         #[inline(always)]
@@ -1160,8 +1196,8 @@ impl Heap {
                     Edge::Shape(h) => {
                         if self.shapes.mark(h) {
                             if let Some(sh) = self.shapes.get(h) {
-                                for (a, _) in &sh.keys {
-                                    self.atoms.mark(*a);
+                                for a in sh.live_keys() {
+                                    self.atoms.mark(a);
                                 }
                                 if let Some(p) = sh.parent {
                                     work.push(Edge::Shape(p));
@@ -1191,14 +1227,14 @@ impl Heap {
                 Some(sh) => sh
                     .transitions
                     .iter()
-                    .filter(|(_, _, c)| self.shapes.is_marked(*c))
-                    .cloned()
+                    .filter(|(_, c)| self.shapes.is_marked(*c))
+                    .copied()
                     .collect(),
                 None => continue,
             };
             if let Some(sh) = self.shapes.get_mut(h) {
                 pruned += (sh.transitions.len() - keep.len()) as u64;
-                sh.transitions = keep;
+                sh.keep_transitions(keep);
             }
         }
         let (fs, bs) = self.strs.sweep(|s| s.size());
@@ -1551,12 +1587,15 @@ impl Heap {
             }
         }
         for (hd, sh) in self.shapes.iter() {
-            for (a, _) in &sh.keys {
-                if !self.atoms.is_live(*a) {
+            if sh.live_keys().count() != sh.len() {
+                return Err(format!("shape {hd:?} miscounts its deleted keys"));
+            }
+            for a in sh.live_keys() {
+                if !self.atoms.is_live(a) {
                     return Err(format!("shape {hd:?} names a dead atom"));
                 }
             }
-            for (_, _, c) in &sh.transitions {
+            for (_, c) in &sh.transitions {
                 if self.shapes.get(*c).is_none() {
                     return Err(format!("shape {hd:?} has a dead transition"));
                 }

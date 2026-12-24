@@ -136,3 +136,58 @@ fn string_results_are_deterministic() {
     assert_eq!(a.fuel_used, b.fuel_used);
     assert_eq!(a.mem_peak, b.mem_peak);
 }
+
+fn fuel(src: &str) -> u64 {
+    let r = run_with(src, Limits::default());
+    assert!(matches!(r.outcome, Outcome::Ok { .. }), "{src:?}: {:?}", r.outcome);
+    r.fuel_used
+}
+
+#[test]
+fn sorting_long_equal_text_is_paid_for() {
+    // Different strings with one long start: each comparison reads all of it.
+    let src = |n: u32| {
+        format!(
+            "var p = 'x'.repeat({n}), a = []; for (var i = 0; i < 64; i++) a.push(p + (i * 37 % 64)); a.join().length; \
+             var before = a.length; a.sort(); a[0].length"
+        )
+    };
+    let (short, long) = (fuel(&src(1000)), fuel(&src(161_000)));
+    // At least 160 comparisons (64 strings need more), 1 fuel for every 16 units each.
+    assert!(long - short > 160 * 160_000 / 16, "{short} {long}");
+    // One string many times over costs nothing to compare.
+    let same = "var p = 'x'.repeat(100000), a = []; for (var i = 0; i < 64; i++) a.push(p); a.sort(); a.length";
+    assert!(fuel(same) < 50_000);
+}
+
+#[test]
+fn sorting_by_text_survives_a_collection_in_a_conversion() {
+    // Each `toString` makes enough garbage to collect; the texts already made must live on.
+    let src = "var a = []; for (var i = 0; i < 40; i++) a.push({i: i, toString: function () { \
+        var g = []; for (var j = 0; j < 400; j++) g.push('garbage ' + j); return 'text number ' + (this.i * 7 % 40 + 100); }}); \
+        a.sort(); a.map(function (o) { return o.i * 7 % 40; }).join()";
+    let r = run_with(src, Limits::default());
+    assert!(r.collections > 0);
+    let want: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+    assert_eq!(ok(src), format!("{:?}", want.join(",")));
+}
+
+#[test]
+fn a_key_string_remembered_across_collections_is_never_stale() {
+    // The one string kept as a key while its atom dies: its property is deleted and a collection
+    // runs, then other names take the atom's place before the same string is used again.
+    let src = "var k = 'key' + 1, o = {}, bad = 0; for (var r = 0; r < 30; r++) { o[k] = r; if (o[k] !== r) bad++; delete o[k]; \
+        for (var i = 0; i < 3000; i++) { var t = {}; t['n' + r + '-' + i] = i; } \
+        if (k in o || o[k] !== undefined) bad++; o[k] = 'again'; if (o.key1 !== 'again') bad++; delete o[k]; } bad";
+    let r = run_with(src, Limits::default());
+    assert!(r.collections > 5);
+    assert_eq!(ok(src), "0");
+}
+
+#[test]
+fn a_string_used_twice_as_a_key_costs_the_same_as_two_strings() {
+    // Remembering the last key saves time, not fuel.
+    let one = fuel("var o = {}, k = 'abc' + 1, l = 'abc' + 1; o[k] = 1; o[k] = 2; l; 0");
+    let two = fuel("var o = {}, k = 'abc' + 1, l = 'abc' + 1; o[k] = 1; o[l] = 2; l; 0");
+    assert_eq!(one, two);
+}

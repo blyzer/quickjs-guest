@@ -13,7 +13,7 @@ use super::props::DENSE_GAP;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Str, Value};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -299,6 +299,8 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         // Anything else is an array-like: `new C(len)`.
         let method = vm.get_value(items, Key::Atom(vm.realm.sym.iterator))?;
         if !matches!(method, Value::Undefined | Value::Null) {
+            // A getter can have made the method just now, and the constructor can run anything.
+            vm.temp_roots.push(method);
             // The result object is made before the iterator is requested.
             let a = if is_constructor(vm, this) {
                 match vm.construct_value(this, &[])? {
@@ -609,11 +611,15 @@ fn filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let (f, t) = callback(vm, args)?;
         let a = species_create(vm, o, 0.0)?;
         vm.temp_roots.push(Value::Object(a));
+        // The callback can drop the last other reference to the element, which is still stored after.
+        let slot = vm.temp_roots.len();
+        vm.temp_roots.push(Value::Undefined);
         let mut k = 0.0;
         let mut to = 0.0;
         while k < len {
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
+                vm.temp_roots[slot] = v;
                 let r = call3(vm, f, t, v, k, o)?;
                 if vm.to_boolean(r) {
                     create_i(vm, a, to, v)?;
@@ -669,10 +675,14 @@ fn find_generic(vm: &mut Vm, this: Value, args: Argv, from_end: bool, want_index
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         let (f, t) = callback(vm, args)?;
+        // The callback can drop the last other reference to the element, which is still returned.
+        let slot = vm.temp_roots.len();
+        vm.temp_roots.push(Value::Undefined);
         let mut n = 0.0;
         while n < len {
             let k = if from_end { len - 1.0 - n } else { n };
             let v = get_i(vm, o, k)?;
+            vm.temp_roots[slot] = v;
             let r = call3(vm, f, t, v, k, o)?;
             if vm.to_boolean(r) {
                 return Ok(if want_index { Value::Number(k) } else { v });
@@ -1028,28 +1038,40 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 // ---- sort -----------------------------------------------------------------------------------
 
-/// The order two values sort in: `true` when `a` may stay before `b`. Stable merge sort needs
-/// only "is `b` strictly smaller", so the comparator's sign is all that is asked.
-fn sort_compare(vm: &mut Vm, cmp: Value, a: (Value, Value), b: (Value, Value)) -> R<f64> {
-    vm.heap.budget.charge(1)?;
-    if !cmp.is_undefined() {
-        let r = vm.call_value(cmp, Value::Undefined, &[a.0, b.0])?;
-        let n = vm.to_number(r)?;
-        return Ok(if n.is_nan() { 0.0 } else { n });
-    }
-    let (Value::String(x), Value::String(y)) = (a.1, b.1) else {
-        unreachable!("keys are strings")
-    };
-    let (x, y) = (vm.heap.flat(x)?, vm.heap.flat(y)?);
-    Ok(match x.units().cmp(y.units()) {
-        std::cmp::Ordering::Less => -1.0,
-        std::cmp::Ordering::Equal => 0.0,
-        std::cmp::Ordering::Greater => 1.0,
-    })
+/// Whether a script's comparator puts `b` strictly before `a`: all a stable merge sort asks.
+fn comes_first(vm: &mut Vm, cmp: Value, b: Value, a: Value) -> R<bool> {
+    let r = vm.call_value(cmp, Value::Undefined, &[a, b])?;
+    Ok(vm.to_number(r)? > 0.0)
 }
 
-/// A stable merge sort of `(value, key)` pairs with a comparator that can throw.
-fn merge_sort(vm: &mut Vm, cmp: Value, items: &mut Vec<(Value, Value)>) -> R<()> {
+/// Sort by text, in the order of UTF-16 code units. The start of each text is compared as one
+/// number, and only a tie reads the strings, so the fuel for a tie grows with what it reads.
+fn sort_by_text(vm: &mut Vm, items: Vec<(Value, Handle<Str>)>) -> R<Vec<Value>> {
+    if items.len() < 2 {
+        return Ok(items.into_iter().map(|p| p.0).collect());
+    }
+    // Every key is compared at least once, so flattening them all first costs nothing extra.
+    let mut narrow = true;
+    for (_, k) in &items {
+        narrow &= !vm.heap.flat_ref(*k)?.is_wide();
+    }
+    let mut order: Vec<(u64, u32)> = Vec::with_capacity(items.len());
+    for (i, (_, k)) in items.iter().enumerate() {
+        order.push((vm.heap.flat_ref(*k)?.sort_prefix(narrow), i as u32));
+    }
+    merge_sort(vm, &mut order, |vm, b, a| {
+        if a.0 != b.0 {
+            return Ok(b.0 < a.0);
+        }
+        let (x, y) = (items[a.1 as usize].1, items[b.1 as usize].1);
+        Ok(x != y && vm.heap.str_cmp(x, y)? == std::cmp::Ordering::Greater)
+    })?;
+    Ok(order.into_iter().map(|(_, i)| items[i as usize].0).collect())
+}
+
+/// A stable merge sort. `first(b, a)` says that `b`, which came later, goes strictly before `a`;
+/// it can throw, and run anything.
+fn merge_sort<T: Copy>(vm: &mut Vm, items: &mut Vec<T>, mut first: impl FnMut(&mut Vm, T, T) -> R<bool>) -> R<()> {
     let n = items.len();
     let mut buf = items.clone();
     let mut width = 1;
@@ -1060,8 +1082,8 @@ fn merge_sort(vm: &mut Vm, cmp: Value, items: &mut Vec<(Value, Value)>) -> R<()>
             let hi = (i + 2 * width).min(n);
             let (mut l, mut r, mut o) = (i, mid, i);
             while l < mid && r < hi {
-                // Take the right element only when it is strictly smaller.
-                if sort_compare(vm, cmp, items[l], items[r])? > 0.0 {
+                vm.heap.budget.charge(1)?;
+                if first(vm, items[r], items[l])? {
                     buf[o] = items[r];
                     r += 1;
                 } else {
@@ -1101,24 +1123,21 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
         }
         k += 1.0;
     }
-    let mut pairs: Vec<(Value, Value)> = Vec::new();
-    let mut undefined = 0usize;
-    for v in &items {
-        if v.is_undefined() {
-            undefined += 1;
-            continue;
+    let found = items.len();
+    items.retain(|v| !v.is_undefined());
+    let undefined = found - items.len();
+    let mut out = if cmp.is_undefined() {
+        let mut pairs = Vec::with_capacity(items.len());
+        for v in items {
+            let s = vm.to_string(v)?;
+            vm.temp_roots.push(Value::String(s));
+            pairs.push((v, s));
         }
-        let key = if cmp.is_undefined() {
-            let s = Value::String(vm.to_string(*v)?);
-            vm.temp_roots.push(s);
-            s
-        } else {
-            Value::Undefined
-        };
-        pairs.push((*v, key));
-    }
-    merge_sort(vm, cmp, &mut pairs)?;
-    let mut out: Vec<Value> = pairs.into_iter().map(|p| p.0).collect();
+        sort_by_text(vm, pairs)?
+    } else {
+        merge_sort(vm, &mut items, |vm, b, a| comes_first(vm, cmp, b, a))?;
+        items
+    };
     out.extend(std::iter::repeat_n(Value::Undefined, undefined));
     Ok(out)
 }

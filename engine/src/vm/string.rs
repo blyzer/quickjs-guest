@@ -14,9 +14,9 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::num::is_js_space;
 use crate::value::{Class, Str, Value, MAX_STRING_LEN};
-use std::rc::Rc;
 
-type Cs = Rc<Chars>;
+/// The contents of a string: cheap to copy, and safe to hold while the heap changes.
+type Cs = Chars;
 
 impl Vm {
     pub(super) fn install_string(&mut self) -> R<()> {
@@ -285,12 +285,12 @@ fn raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             let h = vm.to_string(seg)?;
             let c = vm.heap.flat(h)?;
             vm.guard_units(out.len() + c.len())?;
-            out.extend(c.units());
+            c.append_to(&mut out, 0, c.len());
             if i + 1.0 < len && (i as usize) + 1 < args.len {
                 let h = vm.to_string(vm.arg(args, i as usize + 1))?;
                 let c = vm.heap.flat(h)?;
                 vm.guard_units(out.len() + c.len())?;
-                out.extend(c.units());
+                c.append_to(&mut out, 0, c.len());
             }
             i += 1.0;
         }
@@ -336,6 +336,14 @@ fn char_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn char_code_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    // A string and a number: nothing to convert, so nothing can run while the text is borrowed.
+    if let (Value::String(h), Value::Number(n)) = (this, vm.arg(args, 0)) {
+        let c = vm.heap.flat_ref(h)?;
+        let i = n as u32;
+        if i as f64 == n && (i as usize) < c.len() {
+            return Ok(Value::Number(c.unit(i as usize) as f64));
+        }
+    }
     let c = this_chars(vm, this)?;
     let pos = arg_int(vm, args, 0)?;
     if pos < 0.0 || pos >= c.len() as f64 {
@@ -360,7 +368,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     // Through the rope-aware concatenation, so a long chain stays cheap.
     let mut acc = vm.to_string(this)?;
     for i in 0..args.len {
-        let next = vm.to_string(vm.arg(args, i))?;
+        let next = vm.with_root(Value::String(acc), |vm| vm.to_string(vm.arg(args, i)))?;
         acc = vm.heap.concat(acc, next)?;
     }
     Ok(Value::String(acc))
@@ -449,7 +457,8 @@ fn normalize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let form = if vm.arg(args, 0).is_undefined() {
         "NFC".to_string()
     } else {
-        arg_chars(vm, args, 0)?.to_rust_string()
+        vm.with_root(Value::String(h), |vm| arg_chars(vm, args, 0))?
+            .to_rust_string()
     };
     if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
         return Err(vm.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD."));
@@ -515,13 +524,17 @@ fn substr(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn pad(vm: &mut Vm, this: Value, args: Argv, at_start: bool) -> R<Value> {
     let (h, c) = this_str(vm, this)?;
+    vm.with_root(Value::String(h), |vm| pad_text(vm, h, c, args, at_start))
+}
+
+fn pad_text(vm: &mut Vm, h: Handle<Str>, c: Cs, args: Argv, at_start: bool) -> R<Value> {
     let max_v = vm.arg(args, 0);
     let max = to_length(vm, max_v)?;
     if max <= c.len() as f64 {
         return Ok(Value::String(h));
     }
     let filler: Cs = if vm.arg(args, 1).is_undefined() {
-        Rc::new(Chars::from_text(" "))
+        Chars::from_text(" ")
     } else {
         arg_chars(vm, args, 1)?
     };
@@ -543,9 +556,9 @@ fn pad(vm: &mut Vm, this: Value, args: Argv, at_start: bool) -> R<Value> {
     let mut out: Vec<u16> = Vec::with_capacity(max);
     if at_start {
         out.extend(fill);
-        out.extend(c.units());
+        c.append_to(&mut out, 0, c.len());
     } else {
-        out.extend(c.units());
+        c.append_to(&mut out, 0, c.len());
         out.extend(fill);
     }
     vm.units_value(out)
@@ -561,7 +574,7 @@ fn pad_end(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (h, c) = this_str(vm, this)?;
-    let n = arg_int(vm, args, 0)?;
+    let n = vm.with_root(Value::String(h), |vm| arg_int(vm, args, 0))?;
     if n < 0.0 || n == f64::INFINITY {
         return Err(vm.range_error("Invalid count value"));
     }
@@ -579,7 +592,7 @@ fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.guard_units(total)?;
     let mut out: Vec<u16> = Vec::with_capacity(total);
     for _ in 0..n as usize {
-        out.extend(c.units());
+        c.append_to(&mut out, 0, c.len());
     }
     vm.units_value(out)
 }
@@ -639,36 +652,17 @@ fn final_sigma(cps: &[u32], i: usize) -> bool {
 
 fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
     let (h, c) = this_str(vm, this)?;
-    // ASCII with nothing to change keeps the same string.
-    if c.units().all(|u| u < 128) {
-        let changed = c.units().any(|u| {
-            let b = u as u8;
-            if upper {
-                b.is_ascii_lowercase()
-            } else {
-                b.is_ascii_uppercase()
-            }
-        });
-        if !changed {
-            return Ok(Value::String(h));
+    let mapped = if c.is_ascii() {
+        // One unit maps to one unit, with no special cases; nothing to change keeps the string.
+        match c.ascii_case(upper) {
+            Some(m) => m,
+            None => return Ok(Value::String(h)),
         }
-    }
-    vm.guard_units(c.len().saturating_mul(3))?;
-    // ASCII maps one unit to one unit, with no special cases.
-    let out = if c.units().all(|u| u < 128) {
-        c.units()
-            .map(|u| {
-                if upper {
-                    u16::from((u as u8).to_ascii_uppercase())
-                } else {
-                    u16::from((u as u8).to_ascii_lowercase())
-                }
-            })
-            .collect()
     } else {
-        case_map(&c, upper)
+        vm.guard_units(c.len().saturating_mul(3))?;
+        Chars::from_units(&case_map(&c, upper))
     };
-    vm.units_value(out)
+    vm.chars_value(mapped)
 }
 
 fn to_lower(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -764,12 +758,12 @@ fn split(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Ok(Value::Object(vm.new_array(Vec::new())?));
     }
     if sep.is_undefined() {
-        let v = vm.chars_value((*s).clone())?;
+        let v = vm.chars_value(s.clone())?;
         return Ok(Value::Object(vm.new_array(vec![v])?));
     }
     if s.is_empty() {
         if !r.is_empty() {
-            let v = vm.chars_value((*s).clone())?;
+            let v = vm.chars_value(s.clone())?;
             return Ok(Value::Object(vm.new_array(vec![v])?));
         }
         return Ok(Value::Object(vm.new_array(Vec::new())?));
@@ -810,18 +804,18 @@ fn substitution(matched: &Chars, s: &Chars, pos: usize, template: &Chars) -> Vec
                     continue;
                 }
                 '&' if template.unit(i + 1) < 128 => {
-                    out.extend(matched.units());
+                    matched.append_to(&mut out, 0, matched.len());
                     i += 2;
                     continue;
                 }
                 '`' if template.unit(i + 1) < 128 => {
-                    out.extend((0..pos).map(|j| s.unit(j)));
+                    s.append_to(&mut out, 0, pos);
                     i += 2;
                     continue;
                 }
                 '\'' if template.unit(i + 1) < 128 => {
                     let tail = (pos + matched.len()).min(s.len());
-                    out.extend((tail..s.len()).map(|j| s.unit(j)));
+                    s.append_to(&mut out, tail, s.len());
                     i += 2;
                     continue;
                 }
@@ -857,6 +851,13 @@ fn replace_impl(vm: &mut Vm, this: Value, args: Argv, all: bool) -> R<Value> {
         }
     }
     let (h, s) = this_str(vm, this)?;
+    vm.with_root(Value::String(h), |vm| replace_text(vm, h, s, args, all))
+}
+
+/// `replace` and `replaceAll` with a string pattern in the text `s` of `h`, which the caller roots:
+/// the arguments' conversions and the replacer can run anything.
+fn replace_text(vm: &mut Vm, h: Handle<Str>, s: Cs, args: Argv, all: bool) -> R<Value> {
+    let replace_v = vm.arg(args, 1);
     let pat = arg_chars(vm, args, 0)?;
     let functional = vm.is_callable(replace_v);
     let template: Option<Cs> = if functional {
@@ -882,11 +883,11 @@ fn replace_impl(vm: &mut Vm, this: Value, args: Argv, all: bool) -> R<Value> {
     let mut out: Vec<u16> = Vec::new();
     let mut end_of_last = 0;
     for p in positions {
-        out.extend((end_of_last..p).map(|j| s.unit(j)));
+        s.append_to(&mut out, end_of_last, p);
         match &template {
             Some(t) => out.extend(substitution(&pat, &s, p, t)),
             None => {
-                let pat_v = vm.chars_value((*pat).clone())?;
+                let pat_v = vm.chars_value(pat.clone())?;
                 let r = vm.call_value(
                     replace_v,
                     Value::Undefined,
@@ -894,13 +895,13 @@ fn replace_impl(vm: &mut Vm, this: Value, args: Argv, all: bool) -> R<Value> {
                 )?;
                 let rh = vm.to_string(r)?;
                 let rc = vm.heap.flat(rh)?;
-                out.extend(rc.units());
+                rc.append_to(&mut out, 0, rc.len());
             }
         }
         vm.guard_units(out.len())?;
         end_of_last = p + pat.len();
     }
-    out.extend((end_of_last.min(s.len())..s.len()).map(|j| s.unit(j)));
+    s.append_to(&mut out, end_of_last.min(s.len()), s.len());
     vm.guard_units(out.len())?;
     vm.units_value(out)
 }
@@ -971,7 +972,7 @@ fn create_html(vm: &mut Vm, this: Value, args: Argv, tag: &str, attr: Option<&st
     }
     out.push(b'>' as u16);
     vm.guard_units(out.len() + c.len() + tag.len() + 3)?;
-    out.extend(c.units());
+    c.append_to(&mut out, 0, c.len());
     out.extend(format!("</{tag}>").encode_utf16());
     vm.units_value(out)
 }

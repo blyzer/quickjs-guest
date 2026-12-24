@@ -263,8 +263,13 @@ impl Vm {
         if !self.heap.is_extensible(o) {
             return Ok(false);
         }
-        let mut p = proto;
+        let (mut p, mut hops) = (proto, 0);
         while let Some(x) = p {
+            // The chain can be as long as the script makes it.
+            hops += 1;
+            if hops % 16 == 0 {
+                self.heap.budget.charge(1)?;
+            }
             if x == o {
                 return Ok(false);
             }

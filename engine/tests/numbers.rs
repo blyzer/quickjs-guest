@@ -141,3 +141,23 @@ fn number_prototype_has_a_constructor_and_array_from_does_not_build_a_wrapper() 
     );
     assert_eq!(ok("Array.from.call(Object, []) instanceof Number"), "false");
 }
+
+/// Of two shortest texts that are equally near, the one with an even last digit, everywhere.
+#[test]
+fn a_tie_between_shortest_digits_goes_to_the_even_one() {
+    for (x, plain, exponential) in [
+        ("2 ** -25", "2.9802322387695312e-8", "2.9802322387695312e-8"),
+        ("1000000000000000.2", "1000000000000000.2", "1.0000000000000002e+15"),
+        ("547727.9711914062", "547727.9711914062", "5.477279711914062e+5"),
+        // No ties from 2^53 on; these end in an odd digit.
+        ("9007199254740993e1", "90071992547409940", "9.007199254740994e+16"),
+        (
+            "1.2345678901234567e200",
+            "1.2345678901234567e+200",
+            "1.2345678901234567e+200",
+        ),
+    ] {
+        assert_eq!(ok(&format!("String({x})")), format!("\"{plain}\""));
+        assert_eq!(ok(&format!("({x}).toExponential()")), format!("\"{exponential}\""));
+    }
+}
