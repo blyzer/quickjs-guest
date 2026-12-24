@@ -2000,3 +2000,56 @@ the same string; the element-read cost test used a constant index, which has no 
 sums to 6); both are fixed, and `corpus/speed-interplay.js` adds 21 cases written in review: frozen, sealed, non-writable and
 accessor elements through the fused read and write paths, a proxy, typed arrays, a mapped `arguments`, index edge cases, a
 collection while a fused op holds its operands, and steps and compares on non-number locals.
+
+## Speed: strings, sorting, number text and property keys
+
+`string-sort`, `text-processing` and `word-count` were the three workloads still above 2x QuickJS in instructions retired. They are
+now at 1.13x, 1.57x and 1.13x, and nothing else got slower. What changed:
+
+- **Short text lives in the string value** (`src/chars.rs`). Up to 22 Latin-1 units are stored inline; longer text is shared by
+  reference count. A flat string is read by value, so it stays readable while the heap changes, and case conversion of ASCII text
+  works on bytes. The cost model is computed from lengths and is the same as before.
+- **Search is linear.** `indexOf` and `lastIndexOf` start with a plain search and hand over to a two-way search when too many
+  comparisons are wasted. Before, 200,000 units searched for 100,000 took 7.7 seconds for 49,943 fuel; now it takes under 0.01
+  seconds for the same fuel.
+- **Atoms and shape keys use one bounded table** (`src/index.rs`). It is open-addressed and at most half full, and it becomes an
+  ordered map when keys collide, so chosen keys cannot make a lookup quadratic. The heap also remembers the last string used as a
+  key; a hit charges what a lookup charges, and a collection clears it.
+- **Number text is written into a stack buffer**, with a direct path for integers up to 2^53. A number exactly halfway between two
+  shortest candidates now prints the even digit, as QuickJS does: `2 ** -25` was `...313e-8` and is `...312e-8`.
+- **The default sort compares a packed prefix** and reads the text only on a tie.
+- **`global_get` raises its own ReferenceError**, so the interpreter loop keeps its registers. No arm was added to the loop.
+
+**Instructions against QuickJS** (`node tools/irbench.mjs`, x86-64; the ratios use the total, `malloc` included):
+
+| program | before (engine own) | after | change | ratio before | ratio after |
+|---|---|---|---|---|---|
+| `array-pipeline` | 387.5 M | 374.2 M | -3.4% | 1.45x | 1.40x |
+| `binary-trees` | 1,193.9 M | 1,178.6 M | -1.3% | 1.33x | 1.31x |
+| `closures` | 595.3 M | 573.4 M | -3.7% | 1.52x | 1.44x |
+| `interpreter` | 1,047.0 M | 1,007.5 M | -3.8% | 1.50x | 1.44x |
+| `matmul` | 220.6 M | 215.0 M | -2.5% | 1.58x | 1.53x |
+| `nbody` | 1,748.9 M | 1,703.2 M | -2.6% | 1.53x | 1.49x |
+| `objects-oop` | 781.3 M | 728.5 M | -6.8% | 1.53x | 1.42x |
+| `quicksort` | 528.1 M | 491.5 M | -6.9% | 1.22x | 1.13x |
+| `sieve` | 948.4 M | 938.3 M | -1.1% | 1.54x | 1.52x |
+| `string-scan` | 200.2 M | 179.0 M | -10.6% | 1.70x | 1.02x |
+| `string-sort` | 158.7 M | 97.9 M | -38.3% | 2.17x | 1.13x |
+| `text-processing` | 341.6 M | 314.4 M | -8.0% | 2.05x | 1.57x |
+| `tokenizer` | 538.7 M | 462.5 M | -14.2% | 1.64x | 1.27x |
+| `word-count` | 453.4 M | 315.9 M | -30.3% | 2.02x | 1.13x |
+| `dynamic-keys` | 222.7 M | 138.0 M | -38.1% | 3.36x | 1.36x |
+
+Geometric mean over the 14 workloads: **1.61x to 1.33x** (`dynamic-keys` is in `bench/programs` and is not counted).
+
+**Fuel and memory.** Fuel and peak memory are identical on the 14 workloads and the seven programs. One charge
+moves on purpose: when two strings tie on the prefix, a sort charges `copy_fuel` of the shorter length, where it charged one unit
+per comparison whatever the length. That is zero below 16 units.
+
+**Rooting.** `concat`, `normalize`, `padStart`, `padEnd`, `repeat`, `replace`, `replaceAll` and the `RegExp` constructor kept a
+string handle while a later argument was converted, and `filter`, `find`, `findLast` and `Array.from` kept a value while user code
+ran. A collection there was a stale-handle panic or, for `concat`, a wrong result. All are rooted now, and
+`corpus/strings-rooting.js` collects inside each such conversion of the string and array built-ins (13 of its cases failed before).
+
+**Not covered.** `Heap::delete` rebuilds the key index of a large object on every call and does not charge for it: deleting 20,000
+keys one by one costs quadratic work for linear fuel. It was so before this stage and still is.
