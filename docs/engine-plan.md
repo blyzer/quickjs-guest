@@ -2019,3 +2019,23 @@ The spike's `reg_diff` check was failing on the branch tip before this stage (fi
 programs used 1 to 10 more fuel in register mode than the stack machine). The cause was that a
 register swap took three moves where the stack machine's `Swap` is one instruction; the register
 lowering now emits one `Swap` for two registers trading places, and the check passes again.
+
+## Iterator chunking: `includes`, `join`, `chunks`, `windows`
+
+Four more `Iterator.prototype` methods, in `src/vm/iter_helpers.rs`. `includes(value, skipped)` and
+`join(separator)` are eager consumers; `chunks(size)` and `windows(size, undersized)` are lazy
+helpers of the existing kind, with the buffer in a heap array held by the helper's state so the
+collector sees it while the underlying iterator runs script.
+
+What the tests pin, and the differential corpus (`corpus/iterator-chunking.js`, 37 cases against
+QuickJS) checks: the receiver must be an object (no closing); every argument error closes the
+iterator and is raised before `next` is read (size: a finite integral Number, `TypeError` if not,
+`RangeError` outside 1 to 2^32 - 1; `skipped`: a Number, `NaN` and non-integers are `TypeError`,
+negative or above 2^53 - 1 is `RangeError`, `Infinity` skips everything; `undersized`: `undefined`,
+`'only-full'` or `'allow-partial'`). `join` converts the separator before reading `next` and closes
+the iterator when a conversion throws. A `chunks` or `windows` helper that finds its iterator
+exhausted never steps it again and does not forward `return`.
+
+Limits: the text `join` builds is held outside the heap, so each step checks it against the budget
+(`tests/iterator_chunking.rs`: an endless `join`, `chunks` and `includes` stop on memory or fuel; the
+same check went into the URI functions). test262: 129 more tests pass, none lost.

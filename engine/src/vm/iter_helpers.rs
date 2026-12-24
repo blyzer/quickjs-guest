@@ -36,13 +36,16 @@ const S_COUNT: usize = 5;
 const S_REMAIN: usize = 6;
 const S_INNER: usize = 7;
 const S_INNER_NEXT: usize = 8;
-const S_LEN: usize = 9;
+const S_BUF: usize = 9;
+const S_LEN: usize = 10;
 
 const MAP: u8 = 0;
 const FILTER: u8 = 1;
 const TAKE: u8 = 2;
 const DROP: u8 = 3;
 const FLAT_MAP: u8 = 4;
+const CHUNKS: u8 = 5;
+const WINDOWS: u8 = 6;
 
 const START: f64 = 0.0;
 const YIELDED: f64 = 1.0;
@@ -413,8 +416,156 @@ fn step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             }
             vm.iterator_step(it, next)
         }
+        CHUNKS => chunks_step(vm, s, it, next),
+        WINDOWS => windows_step(vm, s, it, next),
         _ => flat_map_step(vm, s, it, next, f),
     }
+}
+
+/// `chunks(size)`: arrays of `size` values, the last one possibly shorter. `S_BUF` holds the chunk
+/// being filled (a heap array, so the collector sees it while the iterator runs script), and
+/// `S_COUNT` is 1 once the underlying iterator has finished: it is never stepped again, and a
+/// `return` is not forwarded to it.
+fn chunks_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<Value>> {
+    if snum(vm, s, S_COUNT) == 1.0 {
+        return Ok(None);
+    }
+    let size = snum(vm, s, S_REMAIN) as usize;
+    loop {
+        let buf = match sget(vm, s, S_BUF) {
+            Value::Object(b) => b,
+            _ => {
+                let b = vm.new_array(Vec::new())?;
+                sset(vm, s, S_BUF, Value::Object(b))?;
+                b
+            }
+        };
+        match vm.iterator_step(it, next)? {
+            Some(v) => {
+                let len = vm.heap.array_len(buf);
+                vm.heap.array_set(buf, len, v)?;
+                if len + 1 == size {
+                    let fresh = vm.new_array(Vec::new())?;
+                    sset(vm, s, S_BUF, Value::Object(fresh))?;
+                    return Ok(Some(Value::Object(buf)));
+                }
+            }
+            None => {
+                sset(vm, s, S_COUNT, Value::Number(1.0))?;
+                sset(vm, s, S_BUF, Value::Undefined)?;
+                return Ok((vm.heap.array_len(buf) > 0).then_some(Value::Object(buf)));
+            }
+        }
+    }
+}
+
+/// `windows(size)`: arrays of the last `size` values, one new value at a time; nothing when the
+/// iterator ends before the first window is full. Each window is a new array.
+fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<Value>> {
+    if snum(vm, s, S_COUNT) == 1.0 {
+        return Ok(None);
+    }
+    let size = snum(vm, s, S_REMAIN) as usize;
+    let buf = match sget(vm, s, S_BUF) {
+        Value::Object(b) => b,
+        _ => {
+            let b = vm.new_array(Vec::new())?;
+            sset(vm, s, S_BUF, Value::Object(b))?;
+            b
+        }
+    };
+    let mut len = vm.heap.array_len(buf);
+    // The first window is filled; after that one value is taken in and the oldest dropped.
+    let slide = len == size;
+    let need = if slide { 1 } else { size - len };
+    for _ in 0..need {
+        let Some(v) = vm.iterator_step(it, next)? else {
+            sset(vm, s, S_COUNT, Value::Number(1.0))?;
+            sset(vm, s, S_BUF, Value::Undefined)?;
+            // `allow-partial`: a short iterator still gives one window of what it had.
+            if !slide && len > 0 && matches!(sget(vm, s, S_FN), Value::Bool(true)) {
+                let part: Vec<Value> = (0..len).map(|i| vm.heap.array_get(buf, i)).collect();
+                return Ok(Some(Value::Object(vm.new_array(part)?)));
+            }
+            return Ok(None);
+        };
+        if slide {
+            let mut vals: Vec<Value> = (1..len).map(|i| vm.heap.array_get(buf, i)).collect();
+            vals.push(v);
+            let nb = vm.with_root(v, |vm| vm.new_array(vals))?;
+            sset(vm, s, S_BUF, Value::Object(nb))?;
+            len = size;
+        } else {
+            vm.heap.array_set(buf, len, v)?;
+            len += 1;
+        }
+    }
+    let buf = match sget(vm, s, S_BUF) {
+        Value::Object(b) => b,
+        _ => unreachable!("set above"),
+    };
+    let copy: Vec<Value> = (0..size).map(|i| vm.heap.array_get(buf, i)).collect();
+    let w = vm.new_array(copy)?;
+    Ok(Some(Value::Object(w)))
+}
+
+/// The size of `chunks` and `windows`: a finite integral Number (`TypeError` otherwise) from 1 to
+/// 2^32 - 1 (`RangeError` otherwise); the receiver is closed on either error.
+fn size_arg(vm: &mut Vm, o: Value, v: Value, name: &str) -> R<f64> {
+    let bad = |vm: &mut Vm, range: bool, msg: &str| {
+        let e = if range { vm.range_error(msg) } else { vm.type_error(msg) };
+        close_err(vm, o, e)
+    };
+    let Value::Number(n) = v else {
+        return bad(vm, false, &format!("{name} size must be a number"));
+    };
+    if !n.is_finite() || n.trunc() != n {
+        return bad(vm, false, &format!("{name} size must be an integer"));
+    }
+    if !(1.0..=4_294_967_295.0).contains(&n) {
+        return bad(vm, true, &format!("{name} size is out of range"));
+    }
+    Ok(n)
+}
+
+fn sized_like(vm: &mut Vm, this: Value, args: Argv, kind: u8, name: &str) -> R<Value> {
+    let o = receiver(vm, this, name)?;
+    let size = size_arg(vm, o, vm.arg(args, 0), name)?;
+    let next = next_of(vm, o)?;
+    make_helper(vm, kind, o, next, Value::Undefined, size)
+}
+
+fn iter_chunks(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    sized_like(vm, this, args, CHUNKS, "chunks")
+}
+
+/// `windows(size, undersized)`: `undersized` is `undefined`, `'only-full'` or `'allow-partial'`,
+/// checked after the size and before `next` is read; anything else is a `TypeError` that closes
+/// the receiver.
+fn iter_windows(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let o = receiver(vm, this, "windows")?;
+    let size = size_arg(vm, o, vm.arg(args, 0), "windows")?;
+    let allow_partial = match vm.arg(args, 1) {
+        Value::Undefined => false,
+        Value::String(h) => {
+            let c = vm.heap.flat(h)?;
+            match c.to_rust_string().as_str() {
+                "only-full" => false,
+                "allow-partial" => true,
+                _ => {
+                    let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
+                    return close_err(vm, o, e);
+                }
+            }
+        }
+        _ => {
+            let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
+            return close_err(vm, o, e);
+        }
+    };
+    let next = next_of(vm, o)?;
+    let flag = if allow_partial { Value::Bool(true) } else { Value::Undefined };
+    make_helper(vm, WINDOWS, o, next, flag, size)
 }
 
 /// `flatMap`: values of the inner iterator until it ends, then the next outer value is mapped.
@@ -490,6 +641,11 @@ fn helper_return(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         return vm.iter_result(Value::Undefined, true);
     }
     let it = sget(vm, s, S_ITER);
+    if matches!(snum(vm, s, S_KIND) as u8, CHUNKS | WINDOWS) && snum(vm, s, S_COUNT) == 1.0 {
+        // The underlying iterator has finished; there is nothing left to close.
+        sset(vm, s, S_STATE, Value::Number(DONE))?;
+        return vm.iter_result(Value::Undefined, true);
+    }
     // Suspended at the start or at a yield, a return completion goes into the loop, which closes
     // the iterators it holds. It is `executing` while their `return` methods run.
     sset(vm, s, S_STATE, Value::Number(RUNNING))?;
@@ -649,6 +805,118 @@ fn iter_find(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     )
 }
 
+/// `includes(value, skippedElements)`: whether the iterator produces `value` (SameValueZero)
+/// after the first `skippedElements` values. Closes the iterator on a match.
+fn iter_includes(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let o = receiver(vm, this, "includes")?;
+    let target = vm.arg(args, 0);
+    let skip = vm.arg(args, 1);
+    let mut skipped = match skip {
+        Value::Undefined => 0.0,
+        Value::Number(n) if n.is_nan() => {
+            let e = vm.type_error("includes: skippedElements must not be NaN");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n == f64::INFINITY => n,
+        Value::Number(n) if n == f64::NEG_INFINITY => {
+            let e = vm.range_error("includes: skippedElements must not be negative");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n.trunc() != n => {
+            let e = vm.type_error("includes: skippedElements must be an integer");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n < 0.0 || n > 9_007_199_254_740_991.0 => {
+            let e = vm.range_error("includes: skippedElements is out of range");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) => n,
+        _ => {
+            let e = vm.type_error("includes: skippedElements must be a number");
+            return close_err(vm, o, e);
+        }
+    };
+    let next = next_of(vm, o)?;
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(o);
+    vm.temp_roots.push(next);
+    vm.temp_roots.push(target);
+    let r = (|| {
+        while skipped > 0.0 {
+            if skipped != f64::INFINITY {
+                skipped -= 1.0;
+            }
+            if !step_not_done(vm, o, next)? {
+                return Ok(Value::Bool(false));
+            }
+        }
+        loop {
+            let Some(value) = vm.iterator_step(o, next)? else {
+                return Ok(Value::Bool(false));
+            };
+            if super::array::same_value_zero(vm, value, target)? {
+                vm.iterator_close(o)?;
+                return Ok(Value::Bool(true));
+            }
+        }
+    })();
+    vm.temp_roots.truncate(keep);
+    r
+}
+
+/// `join(separator)`: the values as text, `undefined` and `null` as nothing, joined by the
+/// separator (a comma when it is `undefined`). The separator is converted before `next` is read;
+/// a conversion that throws closes the iterator.
+fn iter_join(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    use crate::budget::Budget;
+    let o = receiver(vm, this, "join")?;
+    let sep_arg = vm.arg(args, 0);
+    let sep: Vec<u16> = if matches!(sep_arg, Value::Undefined) {
+        vec![b',' as u16]
+    } else {
+        match vm.to_string(sep_arg) {
+            Ok(h) => {
+                let c = vm.heap.flat(h)?;
+                c.to_units()
+            }
+            Err(e) => return close_err(vm, o, e),
+        }
+    };
+    let next = next_of(vm, o)?;
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(o);
+    vm.temp_roots.push(next);
+    let r = (|| {
+        let mut out: Vec<u16> = Vec::new();
+        let mut first = true;
+        while let Some(value) = vm.iterator_step(o, next)? {
+            if !first {
+                out.extend_from_slice(&sep);
+            }
+            first = false;
+            if !matches!(value, Value::Undefined | Value::Null) {
+                let h = match vm.with_root(value, |vm| vm.to_string(value)) {
+                    Ok(h) => h,
+                    Err(e) => return close_err(vm, o, e),
+                };
+                let c = vm.heap.flat(h)?;
+                vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+                out.extend_from_slice(&c.to_units());
+            }
+            if out.len() > crate::value::MAX_STRING_LEN {
+                let e = vm.range_error("Invalid string length");
+                return close_err(vm, o, e);
+            }
+            // The text built so far is held outside the heap: it must still fit the budget.
+            vm.heap.budget.check_fits(2 * out.len() as u64)?;
+        }
+        let h = vm.heap.new_str(crate::chars::Chars::from_vec(out))?;
+        Ok(Value::String(h))
+    })();
+    vm.temp_roots.truncate(keep);
+    r
+}
+
 // ---- installation --------------------------------------------------------------------------
 
 impl Vm {
@@ -692,6 +960,10 @@ impl Vm {
             ("take", 1, iter_take),
             ("drop", 1, iter_drop),
             ("flatMap", 1, iter_flat_map),
+            ("includes", 1, iter_includes),
+            ("join", 1, iter_join),
+            ("chunks", 1, iter_chunks),
+            ("windows", 1, iter_windows),
         ] {
             self.method(ip, name, len, f)?;
         }

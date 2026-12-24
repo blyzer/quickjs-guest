@@ -98,6 +98,7 @@ fn encode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {
         if out.len() > MAX_STRING_LEN {
             return Err(vm.range_error("Invalid string length"));
         }
+        vm.heap.budget.check_fits(2 * out.len() as u64)?;
     }
     let r = vm.heap.new_str(Chars::from_vec(out))?;
     Ok(Value::String(r))
