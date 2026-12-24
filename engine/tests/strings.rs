@@ -144,6 +144,35 @@ fn fuel(src: &str) -> u64 {
 }
 
 #[test]
+fn sorting_long_equal_text_is_paid_for() {
+    // Different strings with one long start: each comparison reads all of it.
+    let src = |n: u32| {
+        format!(
+            "var p = 'x'.repeat({n}), a = []; for (var i = 0; i < 64; i++) a.push(p + (i * 37 % 64)); a.join().length; \
+             var before = a.length; a.sort(); a[0].length"
+        )
+    };
+    let (short, long) = (fuel(&src(1000)), fuel(&src(161_000)));
+    // At least 160 comparisons (64 strings need more), 1 fuel for every 16 units each.
+    assert!(long - short > 160 * 160_000 / 16, "{short} {long}");
+    // One string many times over costs nothing to compare.
+    let same = "var p = 'x'.repeat(100000), a = []; for (var i = 0; i < 64; i++) a.push(p); a.sort(); a.length";
+    assert!(fuel(same) < 50_000);
+}
+
+#[test]
+fn sorting_by_text_survives_a_collection_in_a_conversion() {
+    // Each `toString` makes enough garbage to collect; the texts already made must live on.
+    let src = "var a = []; for (var i = 0; i < 40; i++) a.push({i: i, toString: function () { \
+        var g = []; for (var j = 0; j < 400; j++) g.push('garbage ' + j); return 'text number ' + (this.i * 7 % 40 + 100); }}); \
+        a.sort(); a.map(function (o) { return o.i * 7 % 40; }).join()";
+    let r = run_with(src, Limits::default());
+    assert!(r.collections > 0);
+    let want: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+    assert_eq!(ok(src), format!("{:?}", want.join(",")));
+}
+
+#[test]
 fn a_key_string_remembered_across_collections_is_never_stale() {
     // The one string kept as a key while its atom dies: its property is deleted and a collection
     // runs, then other names take the atom's place before the same string is used again.

@@ -333,6 +333,25 @@ impl Chars {
         }
     }
 
+    /// The first units packed so that comparing two of these numbers agrees with
+    /// [`Chars::cmp_units`] whenever they differ (a missing unit counts as 0, so equal numbers
+    /// decide nothing). Eight units when `narrow`, which says all the strings compared are
+    /// Latin-1; else four.
+    #[inline]
+    pub fn sort_prefix(&self, narrow: bool) -> u64 {
+        match self.view() {
+            Units::Latin1(b) if narrow => {
+                let mut w = [0u8; 8];
+                w.iter_mut().zip(b).for_each(|(w, &b)| *w = b);
+                u64::from_be_bytes(w)
+            }
+            _ => {
+                let mut units = self.units();
+                (0..4).fold(0, |p, _| p << 16 | units.next().unwrap_or(0) as u64)
+            }
+        }
+    }
+
     /// Bytes this text occupies in the deterministic cost model.
     pub fn byte_size(&self) -> u64 {
         match &self.0 {
@@ -640,13 +659,17 @@ mod tests {
     }
 
     #[test]
-    fn order_is_by_code_unit() {
+    fn order_is_by_code_unit_and_the_prefix_agrees() {
         let all = texts();
         for a in &all {
             for b in &all {
                 let (x, y) = (Chars::from_units(a), Chars::from_units(b));
                 assert_eq!(x.cmp_units(&y), a.cmp(b));
                 assert_eq!(x == y, a == b);
+                for narrow in [false, !x.is_wide() && !y.is_wide()] {
+                    let (p, q) = (x.sort_prefix(narrow), y.sort_prefix(narrow));
+                    assert!(p == q || p.cmp(&q) == a.cmp(b), "{a:?} {b:?}");
+                }
             }
         }
     }
