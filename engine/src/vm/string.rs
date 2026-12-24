@@ -360,7 +360,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     // Through the rope-aware concatenation, so a long chain stays cheap.
     let mut acc = vm.to_string(this)?;
     for i in 0..args.len {
-        let next = vm.to_string(vm.arg(args, i))?;
+        let next = vm.with_root(Value::String(acc), |vm| vm.to_string(vm.arg(args, i)))?;
         acc = vm.heap.concat(acc, next)?;
     }
     Ok(Value::String(acc))
@@ -449,7 +449,8 @@ fn normalize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let form = if vm.arg(args, 0).is_undefined() {
         "NFC".to_string()
     } else {
-        arg_chars(vm, args, 0)?.to_rust_string()
+        vm.with_root(Value::String(h), |vm| arg_chars(vm, args, 0))?
+            .to_rust_string()
     };
     if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
         return Err(vm.range_error("The normalization form should be one of NFC, NFD, NFKC, NFKD."));
@@ -515,6 +516,10 @@ fn substr(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn pad(vm: &mut Vm, this: Value, args: Argv, at_start: bool) -> R<Value> {
     let (h, c) = this_str(vm, this)?;
+    vm.with_root(Value::String(h), |vm| pad_text(vm, h, c, args, at_start))
+}
+
+fn pad_text(vm: &mut Vm, h: Handle<Str>, c: Cs, args: Argv, at_start: bool) -> R<Value> {
     let max_v = vm.arg(args, 0);
     let max = to_length(vm, max_v)?;
     if max <= c.len() as f64 {
@@ -561,7 +566,7 @@ fn pad_end(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (h, c) = this_str(vm, this)?;
-    let n = arg_int(vm, args, 0)?;
+    let n = vm.with_root(Value::String(h), |vm| arg_int(vm, args, 0))?;
     if n < 0.0 || n == f64::INFINITY {
         return Err(vm.range_error("Invalid count value"));
     }
@@ -857,6 +862,13 @@ fn replace_impl(vm: &mut Vm, this: Value, args: Argv, all: bool) -> R<Value> {
         }
     }
     let (h, s) = this_str(vm, this)?;
+    vm.with_root(Value::String(h), |vm| replace_text(vm, h, s, args, all))
+}
+
+/// `replace` and `replaceAll` with a string pattern in the text `s` of `h`, which the caller roots:
+/// the arguments' conversions and the replacer can run anything.
+fn replace_text(vm: &mut Vm, h: Handle<Str>, s: Cs, args: Argv, all: bool) -> R<Value> {
+    let replace_v = vm.arg(args, 1);
     let pat = arg_chars(vm, args, 0)?;
     let functional = vm.is_callable(replace_v);
     let template: Option<Cs> = if functional {

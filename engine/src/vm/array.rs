@@ -299,6 +299,8 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         // Anything else is an array-like: `new C(len)`.
         let method = vm.get_value(items, Key::Atom(vm.realm.sym.iterator))?;
         if !matches!(method, Value::Undefined | Value::Null) {
+            // A getter can have made the method just now, and the constructor can run anything.
+            vm.temp_roots.push(method);
             // The result object is made before the iterator is requested.
             let a = if is_constructor(vm, this) {
                 match vm.construct_value(this, &[])? {
@@ -611,11 +613,15 @@ fn filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let (f, t) = callback(vm, args)?;
         let a = species_create(vm, o, 0.0)?;
         vm.temp_roots.push(Value::Object(a));
+        // The callback can drop the last other reference to the element, which is still stored after.
+        let slot = vm.temp_roots.len();
+        vm.temp_roots.push(Value::Undefined);
         let mut k = 0.0;
         let mut to = 0.0;
         while k < len {
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
+                vm.temp_roots[slot] = v;
                 let r = call3(vm, f, t, v, k, o)?;
                 if vm.to_boolean(r) {
                     create_i(vm, a, to, v)?;
@@ -671,10 +677,14 @@ fn find_generic(vm: &mut Vm, this: Value, args: Argv, from_end: bool, want_index
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
         let (f, t) = callback(vm, args)?;
+        // The callback can drop the last other reference to the element, which is still returned.
+        let slot = vm.temp_roots.len();
+        vm.temp_roots.push(Value::Undefined);
         let mut n = 0.0;
         while n < len {
             let k = if from_end { len - 1.0 - n } else { n };
             let v = get_i(vm, o, k)?;
+            vm.temp_roots[slot] = v;
             let r = call3(vm, f, t, v, k, o)?;
             if vm.to_boolean(r) {
                 return Ok(if want_index { Value::Number(k) } else { v });

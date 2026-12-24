@@ -80,7 +80,8 @@ impl Vm {
         let f = if flags.is_undefined() {
             self.heap.new_str(Chars::empty())?
         } else {
-            self.to_string(flags)?
+            // The pattern's text can be new, and converting the flags can run anything.
+            rooted(self, &[Value::String(p)], |vm| vm.to_string(flags))?
         };
         let (pc, fc) = (self.heap.flat(p)?, self.heap.flat(f)?);
         // Compiling is work on the pattern's text.
