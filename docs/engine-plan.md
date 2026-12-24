@@ -2518,6 +2518,7 @@ now at 1.13x, 1.57x and 1.13x, and nothing else got slower. What changed:
 | `dynamic-keys` | 222.7 M | 138.0 M | -38.1% | 3.36x | 1.36x |
 
 Geometric mean over the 14 workloads: **1.61x to 1.33x** (`dynamic-keys` is in `bench/programs` and is not counted).
+Merged with the later built-ins and built with Rust 1.101 it is 1.35x, which is what `bench/ir-baseline.json` now records.
 
 **Fuel and memory.** Fuel and peak memory are identical on the 14 workloads and the seven programs. One charge
 moves on purpose: when two strings tie on the prefix, a sort charges `copy_fuel` of the shorter length, where it charged one unit
