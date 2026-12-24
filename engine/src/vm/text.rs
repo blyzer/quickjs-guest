@@ -9,7 +9,7 @@ use crate::budget::{Budget, Meter, Trap};
 use crate::chars::Units;
 use crate::heap::Heap;
 use crate::syntax::ast::Program;
-use crate::syntax::{parse_text, ErrKind, ParseContext};
+use crate::syntax::{parse_text, ErrKind, ParseContext, ParseError};
 use crate::value::Str;
 use std::rc::Rc;
 
@@ -65,22 +65,32 @@ impl Vm {
         ctx: ParseContext,
         compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
+        self.compile_tree(source, |s, m| parse_text(s, ctx, m), compile)
+    }
+
+    /// `compile_source` with any parser.
+    fn compile_tree<P, T>(
+        &mut self,
+        source: Vec<char>,
+        parse: impl FnOnce(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        compile: impl FnOnce(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> Result<(Compiled, T), CompileError> {
         let meter = self.open_meter();
-        let r = self.compile_metered(Rc::new(source), ctx, compile, &meter);
+        let r = self.compile_metered(Rc::new(source), parse, compile, &meter);
         // A limit reached on the way decides the result, even if the code that met it went on.
         self.heap.budget.close_meter(&meter)?;
         r
     }
 
-    fn compile_metered<T>(
+    fn compile_metered<P, T>(
         &mut self,
         source: Rc<Vec<char>>,
-        ctx: ParseContext,
-        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+        parse: impl FnOnce(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        compile: impl FnOnce(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
         meter: &Meter,
     ) -> Result<(Compiled, T), CompileError> {
         meter.hold(source.len() as u64 * SOURCE_CHAR_BYTES)?;
-        let program = parse_text(source.clone(), ctx, meter).map_err(|e| match e.kind {
+        let program = parse(source.clone(), meter).map_err(|e| match e.kind {
             ErrKind::Syntax => CompileError::Syntax(e.msg),
             ErrKind::TooDeep => CompileError::Trap(Trap::TooDeep),
             ErrKind::Stopped(t) => CompileError::Trap(t),
@@ -101,7 +111,18 @@ impl Vm {
         what: &'static str,
         compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> R<(Compiled, T)> {
-        self.compile_source(source, ctx, compile).map_err(|e| match e {
+        self.compile_parsed(source, |s, m| parse_text(s, ctx, m), what, compile)
+    }
+
+    /// `compile_text` with any parser.
+    pub(super) fn compile_parsed<P, T>(
+        &mut self,
+        source: Vec<char>,
+        parse: impl FnOnce(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        what: &'static str,
+        compile: impl FnOnce(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> R<(Compiled, T)> {
+        self.compile_tree(source, parse, compile).map_err(|e| match e {
             CompileError::Syntax(m) => self.syntax_error(&m),
             CompileError::Unsupported(_) => Ex::Unsupported(what),
             CompileError::Trap(Trap::TooDeep) => self.range_error("Maximum call stack size exceeded"),

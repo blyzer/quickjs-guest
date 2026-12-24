@@ -838,7 +838,7 @@ impl Vm {
             let mut cur = Some(obj);
             while let Some(o) = cur {
                 self.temp_roots.push(Value::Object(o));
-                let proxy = self.is_proxy(o);
+                let ask = self.keys_need_asking(o);
                 let keys = self.own_keys(o)?;
                 for (k, enumerable) in keys {
                     let a = self.key_atom(k)?;
@@ -850,7 +850,7 @@ impl Vm {
                     }
                     // A proxy's keys come from its trap: whether one is enumerable is its own
                     // descriptor's answer.
-                    let enumerable = if proxy {
+                    let enumerable = if ask {
                         self.own_prop(o, k)?.is_some_and(|p| p.flags.enumerable())
                     } else {
                         enumerable
@@ -1311,6 +1311,7 @@ impl Vm {
                     | Op::InitGlobalLex(..)
                     | Op::MakeArguments(..)
                     | Op::ConstAssign(..)
+                    | Op::GetImport(..)
                     | Op::SuperDelete
                     | Op::SuperGetKeep
                     | Op::SuperSet(..)
@@ -2333,6 +2334,14 @@ impl Vm {
                 self.stack.push(o);
             }
 
+            Op::GetImport(h, i, a) => {
+                let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                let Some(v) = self.import_value(env, i as usize) else {
+                    let n = self.atom_text(a);
+                    return Err(self.reference_error(&format!("{n} is not initialized")));
+                };
+                self.stack.push(v);
+            }
             Op::ConstAssign(_) => {
                 let e = self.type_error("Assignment to constant variable.");
                 return Err(e);

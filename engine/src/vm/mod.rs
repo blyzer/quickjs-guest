@@ -32,11 +32,13 @@ mod iter;
 mod iter_helpers;
 mod json;
 mod math;
+pub mod module;
 mod number;
 mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
+pub mod steps;
 mod string;
 mod sum_precise;
 mod symbol;
@@ -406,6 +408,8 @@ pub struct Vm {
     pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
     /// The place of each direct call of `eval` in the loaded code (`vm::eval`).
     pub(crate) eval_sites: Vec<Rc<compile::eval::EvalSite>>,
+    /// The host's modules, and those that were loaded (`vm::module`).
+    pub(crate) modules: module::Modules,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
@@ -481,6 +485,11 @@ impl Vm {
     /// `run_steps`; with `stress` a collection runs wherever one may (`Heap::stress_gc`), which must
     /// change nothing but the fuel, the memory and the number of collections.
     pub fn run_steps_with(sources: &[&str], limits: Limits, stress: bool) -> Report {
+        Vm::run_program(steps::Program::scripts(sources), limits, stress)
+    }
+
+    /// Run the steps of a program, as `run_steps_with` does for scripts, on a machine with its modules.
+    pub fn run_program(program: steps::Program, limits: Limits, stress: bool) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -498,8 +507,18 @@ impl Vm {
             vm.heap.stress_gc();
         }
         let mut outcome = Outcome::Ok { value: String::new() };
-        for source in sources {
-            outcome = vm.run_source(source);
+        let mut steps = program.steps;
+        if let Err(e) = vm.set_modules(program.modules) {
+            let message = format!("{e:?}");
+            let name = "ModuleConfigError".to_string();
+            outcome = Outcome::Error { name, message };
+            steps.clear();
+        }
+        for step in &steps {
+            outcome = match step {
+                steps::Step::Script(source) => vm.run_source(source),
+                steps::Step::Module(key) => vm.run_module(key),
+            };
             if stress {
                 // Nothing that survived may point at something that was freed.
                 vm.heap.verify().expect("a consistent heap");
@@ -541,6 +560,11 @@ impl Vm {
             self.temp_roots.truncate(keep);
             r
         });
+        self.finish_run(result)
+    }
+
+    /// Run the jobs a script or module queued, and give the outcome of its own `result`.
+    fn finish_run(&mut self, result: R<String>) -> Outcome {
         // The host runs the jobs the script queued once the script is done, as a host does. Its
         // result is already captured, so a job that throws changes nothing; one that runs out
         // of fuel or memory ends the run. A value the script threw is reported after the jobs.
@@ -693,6 +717,7 @@ impl Vm {
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
+        self.modules.roots(&mut roots);
         roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         roots.push(self.realm.thrower);

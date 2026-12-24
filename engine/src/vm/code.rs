@@ -59,6 +59,9 @@ pub enum Op {
     ClearLocal(u32),
     GetEnv(u16, u16),
     GetEnvChk(u16, u16, Atom),
+    /// Read an imported name: the slot, in a module's scope, leads to the variable of the module that
+    /// exports it. A ReferenceError while that is uninitialized.
+    GetImport(u16, u16, Atom),
     SetEnv(u16, u16),
     SetEnvChk(u16, u16, Atom),
     InitEnv(u16, u16),

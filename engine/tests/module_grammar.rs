@@ -97,8 +97,7 @@ fn a_default_export_has_a_hidden_name_unless_it_declares_one() {
 fn an_export_of_an_import_is_an_export_of_the_other_module() {
     assert_eq!(tables("export {a as b}; import {c as a} from 'x'"), "c:a<x b=c<x");
     assert_eq!(tables("import a from 'x'; export {a}"), "default:a<x a=default<x");
-    // A namespace is a value of its own.
-    assert_eq!(tables("import * as n from 'x'; export {n}"), "*:n<x n=n");
+    assert_eq!(tables("import * as n from 'x'; export {n}"), "*:n<x n=*<x");
 }
 
 #[test]

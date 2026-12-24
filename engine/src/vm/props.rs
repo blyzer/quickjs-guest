@@ -21,7 +21,7 @@ pub(super) struct OwnProp {
 }
 
 impl OwnProp {
-    fn data(value: Value, flags: PropFlags) -> OwnProp {
+    pub(super) fn data(value: Value, flags: PropFlags) -> OwnProp {
         OwnProp {
             value,
             getter: None,
@@ -164,6 +164,11 @@ impl Vm {
                 TaKey::Invalid => return Ok(None),
                 TaKey::Ordinary => {}
             },
+            Class::Namespace(m) => {
+                if let Some(p) = self.ns_own_prop(*m, key)? {
+                    return Ok(Some(p));
+                }
+            }
             Class::Primitive(Value::String(s)) => {
                 let s = *s;
                 match key {
@@ -460,6 +465,8 @@ impl Vm {
                     TaKey::Index(_) => {}
                     TaKey::Invalid => return Ok(true),
                 }
+            } else if let Class::Namespace(_) = self.heap.class(cur) {
+                return Ok(false);
             }
             match self.own_prop_ordinary(cur, key)? {
                 Some(p) if p.accessor => {
@@ -589,6 +596,11 @@ impl Vm {
                     TaKey::Invalid => return Ok(false),
                     TaKey::Ordinary => {}
                 }
+            } else if let Class::Namespace(m) = self.heap.class(cur) {
+                // Also of a variable that is not initialized yet, which has no descriptor.
+                if self.ns_has(*m, key) {
+                    return Ok(true);
+                }
             }
             if self.own_prop_ordinary(cur, key)?.is_some() {
                 return Ok(true);
@@ -625,6 +637,7 @@ impl Vm {
                 }
             }
             (Class::Array { .. }, Key::Atom(a)) if a == self.atoms.length => return Ok(false),
+            (Class::Namespace(m), _) if self.ns_has(*m, key) => return Ok(false),
             (Class::Primitive(Value::String(_)), _) => {
                 if let Some(p) = self.own_prop(h, key)? {
                     if !p.flags.configurable() {
@@ -653,6 +666,12 @@ impl Vm {
                 self.keep_key(*k)?;
             }
             return Ok(keys.into_iter().map(|k| (k, true)).collect());
+        }
+        if let Class::Namespace(m) = self.heap.class(h) {
+            // By name, whether it spells an index or not, and then the symbols. The names are permanent.
+            let exports = self.ns_keys(*m)?.into_iter().map(|k| (k, true));
+            let symbols = self.heap.own_keys(h)?.into_iter();
+            return Ok(exports.chain(symbols.map(|a| (Key::Atom(a), false))).collect());
         }
         // The named keys are charged for in `Heap::own_keys`; the elements are listed here.
         let elements = match self.heap.class(h) {

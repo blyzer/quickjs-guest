@@ -350,12 +350,12 @@ impl Parser {
         for e in exports {
             let e = match e {
                 ExportEntry::Local { name, local } => match imported.get(&local) {
-                    Some(i) if i.name != ImportName::Namespace => ExportEntry::Indirect {
+                    Some(i) => ExportEntry::Indirect {
                         name,
                         request: i.request,
                         from: i.name.clone(),
                     },
-                    _ => ExportEntry::Local { name, local },
+                    None => ExportEntry::Local { name, local },
                 },
                 e => e,
             };

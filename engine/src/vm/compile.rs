@@ -20,6 +20,8 @@ use std::rc::Rc;
 
 #[path = "compile_eval.rs"]
 pub mod eval;
+#[path = "compile_module.rs"]
+pub mod module;
 
 #[derive(Debug)]
 pub enum CompileError {
@@ -56,6 +58,8 @@ enum BKind {
     Func,
     /// A function expression's own name: read-only, and silently so in sloppy code.
     FnName,
+    /// An imported name: read-only, and its slot says where the variable is (`Op::GetImport`).
+    Import,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -621,6 +625,10 @@ impl Compiler<'_> {
                     self.emit(Op::GetLocal(s));
                 }
             }
+            Res::Env(h, i, BKind::Import) => {
+                let a = self.atom(name)?;
+                self.emit(Op::GetImport(h, i, a));
+            }
             Res::Env(h, i, k) => {
                 if matches!(k, BKind::Let | BKind::Const) {
                     let a = self.atom(name)?;
@@ -677,6 +685,7 @@ impl Compiler<'_> {
                 BKind::FnName if strict => self.emit(Op::ConstAssign(a)),
                 BKind::FnName => {}
                 BKind::Let => self.emit(Op::SetEnvChk(h, i, a)),
+                BKind::Import => self.emit(Op::ConstAssign(a)),
                 _ => self.emit(Op::SetEnv(h, i)),
             },
             Res::Global => self.emit(Op::SetGlobal(a, strict)),
@@ -2001,6 +2010,8 @@ impl Compiler<'_> {
     }
 
     fn name_hint(&mut self, n: &Name) -> CR<Option<Atom>> {
+        // The variable of `export default` gives its value the name of the export.
+        let n = if &**n == DEFAULT { "default" } else { n };
         Ok(Some(self.atom(n)?))
     }
 

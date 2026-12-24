@@ -200,6 +200,7 @@ impl Vm {
             native_depth: 0,
             native_stack: 0,
             eval_sites: Vec::new(),
+            modules: Default::default(),
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,

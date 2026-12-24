@@ -104,6 +104,9 @@ impl Vm {
             if self.is_proxy(cur) {
                 return self.proxy_set(cur, key, v, receiver);
             }
+            if let Class::Namespace(_) = self.heap.class(cur) {
+                return Ok(false);
+            }
             match self.own_prop(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {

@@ -19,12 +19,14 @@
 //!   fail         it ran and did the wrong thing, or hit a resource limit
 //!   unsupported  it uses something the engine does not implement yet (the
 //!                fall-through rate: this is the number M1..M4 drive to zero)
-//!   skip         out of scope (module code, features that are skipped on purpose)
+//!   skip         out of scope (features that are skipped on purpose)
 //!   crash        the engine panicked
 
 use fabric_engine::budget::Meter;
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::{parse_module, parse_script, ErrKind};
+use fabric_engine::vm::module::{join, module_requests, ModuleConfig, ModuleEntry};
+use fabric_engine::vm::steps::{Program, Step};
 use fabric_engine::vm::Vm;
 use std::collections::BTreeMap;
 use std::fs;
@@ -258,7 +260,15 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
 const HOST_262: &str =
     "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 
-fn judge(cfg: &Config, fuel: u64, memory: u64, src: &str, meta: &Meta, strict: bool, harness: &str) -> Verdict {
+fn judge(
+    cfg: &Config,
+    (fuel, memory): (u64, u64),
+    src: &str,
+    meta: &Meta,
+    strict: bool,
+    harness: &str,
+    modules: &ModuleConfig,
+) -> Verdict {
     // Raw tests are run byte for byte: a hashbang must be the first characters.
     let mut source = String::new();
     if strict {
@@ -268,18 +278,31 @@ fn judge(cfg: &Config, fuel: u64, memory: u64, src: &str, meta: &Meta, strict: b
         source.push_str(harness);
         source.push('\n');
     }
-    source.push_str(src);
-    if cfg.parse_only {
-        return judge_parse(&source, meta, strict);
+    let mut program = Program {
+        modules: modules.clone(),
+        steps: Vec::new(),
+    };
+    if meta.is_module() {
+        // The harness is a script that runs first.
+        if cfg.parse_only {
+            return judge_parse(src, meta, strict);
+        }
+        program.steps.push(Step::Script(source));
+        program.steps.push(Step::Module(modules.entries[0].key.clone()));
+    } else {
+        source.push_str(src);
+        if cfg.parse_only {
+            return judge_parse(&source, meta, strict);
+        }
+        program.steps.push(Step::Script(source));
     }
     let limits = Limits { fuel, memory };
     let is_async = meta.flags.iter().any(|f| f == "async");
     let outcome = match catch_unwind(AssertUnwindSafe(|| {
         if is_async {
-            Vm::run_steps_with(&[&source, "__out"], limits, cfg.stress)
-        } else {
-            Vm::run_steps_with(&[&source], limits, cfg.stress)
+            program.steps.push(Step::Script("__out".into()));
         }
+        Vm::run_program(program, limits, cfg.stress)
     })) {
         Ok(r) => r.outcome,
         Err(_) => {
@@ -400,6 +423,34 @@ fn memory_for(path: &Path) -> u64 {
     }
 }
 
+/// The modules a test can import: itself first, and every file reached from it by static imports. A key
+/// is a path below the root.
+fn modules_for(root: &Path, path: &Path, src: &str) -> ModuleConfig {
+    let key = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
+    let mut entries = vec![ModuleEntry {
+        key,
+        source: src.to_string(),
+    }];
+    let mut at = 0;
+    while at < entries.len() {
+        for request in module_requests(&entries[at].source).unwrap_or_default() {
+            let Some(key) = join(&entries[at].key, &request) else {
+                continue;
+            };
+            if entries.iter().all(|e| e.key != key) {
+                if let Ok(source) = fs::read_to_string(root.join(&key)) {
+                    entries.push(ModuleEntry { key, source });
+                }
+            }
+        }
+        at += 1;
+    }
+    ModuleConfig {
+        entries,
+        aliases: Vec::new(),
+    }
+}
+
 fn run_test(cfg: &Config, path: &Path) -> Verdict {
     let src = match fs::read_to_string(path) {
         Ok(s) => s,
@@ -417,17 +468,11 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
             reason: format!("feature {f}"),
         };
     }
-    if meta.is_module() {
-        // Only the grammar of modules is there yet.
-        let v = judge_parse(&src, &meta, true);
-        return match v.status {
-            Status::Pass if !cfg.parse_only && meta.negative.as_ref().is_none_or(|(p, _)| p != "parse") => Verdict {
-                status: Status::Unsupported,
-                reason: "module code".into(),
-            },
-            _ => v,
-        };
-    }
+    let modules = if meta.is_module() {
+        modules_for(&cfg.root, path, &src)
+    } else {
+        ModuleConfig::default()
+    };
     let raw = meta.flags.iter().any(|f| f == "raw");
     let mut harness = String::new();
     if !raw {
@@ -453,7 +498,9 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
     }
     let only_strict = meta.flags.iter().any(|f| f == "onlyStrict");
     let no_strict = meta.flags.iter().any(|f| f == "noStrict") || raw;
-    let variants: &[bool] = if only_strict {
+    let variants: &[bool] = if meta.is_module() {
+        &[false]
+    } else if only_strict {
         &[true]
     } else if no_strict {
         &[false]
@@ -464,12 +511,12 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
     for &strict in variants {
         let v = judge(
             cfg,
-            fuel_for(cfg, path),
-            memory_for(path),
+            (fuel_for(cfg, path), memory_for(path)),
             &src,
             &meta,
             strict,
             &harness,
+            &modules,
         );
         result = Some(match result {
             None => v,

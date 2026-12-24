@@ -1,0 +1,268 @@
+//! Modules: what the comparison with Node (`tools/diff-modules.mjs`, `corpus/modules`) cannot say. The host's
+//! map, the text of errors, cost, long graphs, and the places where V8 leaves the specification.
+
+use fabric_engine::budget::Budget;
+use fabric_engine::lang::{Limits, Outcome, Report};
+use fabric_engine::vm::module::{module_requests, ModuleConfig, ModuleConfigError, ModuleEntry};
+use fabric_engine::vm::steps::Program;
+use fabric_engine::vm::Vm;
+
+const LIMITS: Limits = Limits {
+    fuel: 500_000_000,
+    memory: 64 << 20,
+};
+
+fn report(program: Program, limits: Limits, stress: bool) -> Report {
+    let run = move || Vm::run_program(program, limits, stress);
+    let t = std::thread::Builder::new().stack_size(64 << 20).spawn(run).unwrap();
+    t.join().expect("no panic")
+}
+
+fn text(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Ok { value } => value,
+        Outcome::Error { name, message } => format!("{name}: {message}"),
+        Outcome::SyntaxError { message } => format!("early {message}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The result of a program in the text form of `vm::steps`, the same with a collection everywhere.
+fn run(program: &str) -> String {
+    let program = Program::parse(program).unwrap();
+    let plain = text(report(program.clone(), LIMITS, false).outcome);
+    let limits = Limits {
+        fuel: u64::MAX,
+        ..LIMITS
+    };
+    assert_eq!(text(report(program, limits, true).outcome), plain, "under stress");
+    plain
+}
+
+fn entry(key: impl Into<String>, source: impl Into<String>) -> ModuleEntry {
+    ModuleEntry {
+        key: key.into(),
+        source: source.into(),
+    }
+}
+
+fn config(entries: Vec<ModuleEntry>) -> ModuleConfig {
+    ModuleConfig {
+        entries,
+        aliases: Vec::new(),
+    }
+}
+
+/// Modules `m0` … that run in the order `source` makes them ask for each other.
+fn graph(n: usize, source: impl Fn(usize) -> String, check: &str) -> Program {
+    let mut p = Program::parse(&format!("var count = 0;\n//@@ run m0\n//@@\n{check}")).unwrap();
+    p.modules = config((0..n).map(|i| entry(format!("m{i}"), source(i))).collect());
+    p
+}
+
+#[test]
+fn errors_name_what_the_script_wrote() {
+    for (program, message) in [
+        ("//@@ module a/m\nimport './x.js'\n//@@ run a/m", "TypeError: Cannot find module './x.js'"),
+        ("//@@ module a/m\nimport '../../x'\n//@@ run a/m", "TypeError: Cannot find module '../../x'"),
+        ("//@@ run nothing", "TypeError: Cannot find module 'nothing'"),
+        (
+            "//@@ module secret/key\nexport {}\n//@@ alias lib secret/key\n//@@ module m\nimport { x } from 'lib'\n//@@ run m",
+            "early The requested module 'lib' does not provide an export named 'x'",
+        ),
+        (
+            "//@@ module a\nexport * from 'b'; export * from 'c'\n//@@ module b\nexport let x\n//@@ module c\nexport let x\n//@@ module m\nimport { x } from 'a'\n//@@ run m",
+            "early The requested module 'a' contains conflicting star exports for name 'x'",
+        ),
+        ("//@@ module m\nexport { x }\n//@@ run m", "early Export 'x' is not defined in module"),
+        (
+            "//@@ module m\nimport { x } from 'm'; x; export let x2 = 1; export { x2 as x }\n//@@ run m",
+            "ReferenceError: x is not initialized",
+        ),
+        (
+            "//@@ module m\nimport * as n from 'm'; n.x; export let x\n//@@ run m",
+            "ReferenceError: x is not initialized",
+        ),
+        (
+            "//@@ module m\nimport { x } from 'm'; x = 1; export { x as y }; let z; export { z as x }\n//@@ run m",
+            "TypeError: Assignment to constant variable",
+        ),
+        ("//@@ module m\nimport 'm' with { kind: 'x' }\n//@@ run m", "early Import attribute 'kind' is not supported"),
+    ] {
+        let got = run(program);
+        assert!(got.starts_with(message), "{program}\n  {got}");
+    }
+}
+
+#[test]
+fn a_namespace_follows_the_specification_where_v8_does_not() {
+    let program = "var log = [];
+//@@ module a
+export const a = 1; export { a as '10', a as '9', a as '' };
+//@@ module m
+import * as ns from 'a'; const o = Object.create(ns);
+log.push(Reflect.ownKeys(ns).slice(0, 4).join('|'), Reflect.set(o, 'a', 1), Reflect.set(o, 'zz', 1), Reflect.set(ns, 'q', 1, {}));
+const h = Object.create({ set q(v) { log.push('setter') } }); Object.setPrototypeOf(h, ns); try { h.q = 1 } catch (e) { log.push(e.name) }
+for (const k in ns) log.push(k);
+//@@ run m
+//@@
+log.join()";
+    assert_eq!(run(program), "\"|10|9|a,false,false,false,TypeError,,10,9,a\"");
+}
+
+#[test]
+fn a_failure_is_kept_and_a_missing_module_is_not() {
+    let mut vm = Vm::new(Budget::new(LIMITS.fuel, LIMITS.memory)).unwrap();
+    vm.set_modules(config(vec![
+        entry(
+            "throws",
+            "globalThis.n = (globalThis.n ?? 0) + 1; throw globalThis.e = new Error('no')",
+        ),
+        entry("a", "import 'throws'"),
+        entry("b", "import 'later'; globalThis.b = 1"),
+        entry("bad", "let let"),
+    ]))
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(text(vm.run_module("throws")), "Error: no");
+        assert_eq!(text(vm.run_module("a")), "Error: no");
+        assert_eq!(text(vm.run_module("b")), "TypeError: Cannot find module 'later'");
+        assert!(text(vm.run_module("bad")).starts_with("early "));
+    }
+    assert_eq!(text(vm.run_source("n")), "1");
+    // The host can still add what was missing, but not change what was used.
+    vm.set_modules(config(vec![entry("later", "")])).unwrap();
+    assert_eq!(text(vm.run_module("b")), "");
+    assert_eq!(text(vm.run_source("b")), "1");
+    let again = vm.set_modules(config(vec![entry("later", "1")]));
+    assert_eq!(again, Err(ModuleConfigError::Duplicate("later".into())));
+}
+
+#[test]
+fn the_map_has_limits() {
+    let mut vm = Vm::new(Budget::new(LIMITS.fuel, LIMITS.memory)).unwrap();
+    let big = config(vec![entry("big", " ".repeat((1 << 20) + 1))]);
+    assert_eq!(vm.set_modules(big), Err(ModuleConfigError::TooLarge("big".into())));
+    let twice = config(vec![entry("a", ""), entry("a", "")]);
+    assert_eq!(vm.set_modules(twice), Err(ModuleConfigError::Duplicate("a".into())));
+    let many = |n: usize| config((0..n).map(|i| entry(format!("{i}"), "")).collect());
+    assert_eq!(vm.set_modules(many(1001)), Err(ModuleConfigError::TooMany));
+    assert_eq!(vm.set_modules(many(1000)), Ok(()));
+    // The same names again are no more modules.
+    assert_eq!(vm.set_modules(many(1000)), Ok(()));
+    assert_eq!(
+        vm.set_modules(config(vec![entry("x", "")])),
+        Err(ModuleConfigError::TooMany)
+    );
+}
+
+#[test]
+fn requests_are_listed_for_the_host() {
+    let got = module_requests("import a from 'x'; export * from './y'; import 'x'; import('z')").unwrap();
+    assert_eq!(got, ["x", "./y"]);
+    assert!(module_requests("import from").is_err());
+}
+
+#[test]
+fn a_chain_and_a_cycle_of_every_module_there_can_be() {
+    let n = 1000;
+    let chain = |i: usize| match i + 1 {
+        j if j < n => format!("import {{ v as w }} from 'm{j}'; export {{ v }} from 'm{j}'; count += w"),
+        _ => "export const v = 1; count += v".into(),
+    };
+    let ring = |i: usize| {
+        format!(
+            "import * as w from 'm{}'; export const v = 1; count++; export {{ w }}",
+            (i + 1) % n
+        )
+    };
+    let stars = |i: usize| format!("export * from 'm{}'; export const v{i} = {i}; count++", (i + 1) % n);
+    let all = "import * as all from 'm0'";
+    let programs = [
+        (graph(n, chain, "count"), "1000"),
+        (graph(n, ring, "count"), "1000"),
+        (graph(n, stars, "count"), "1000"),
+    ];
+    for (p, value) in programs {
+        assert_eq!(text(report(p, LIMITS, false).outcome), value);
+    }
+    let last = |i: usize| match i {
+        0 => format!("{all}1; count = Object.keys(all).length"),
+        _ => stars(i),
+    };
+    let last = move |i: usize| last(i).replace("from 'm0'1", "from 'm1'").replace("'m0'", "'m1'");
+    assert_eq!(text(report(graph(n, last, "count"), LIMITS, false).outcome), "999");
+}
+
+/// Two `export *` in every module: the paths double with each, the work must not.
+#[test]
+fn a_ladder_of_diamonds_is_cheap() {
+    let source = |i: usize| match i {
+        0 => "import { v } from 'm1'; import * as n from 'm1'; count = v + Object.keys(n).length".to_string(),
+        199 => "export const v = 1".to_string(),
+        i => format!("export * from 'm{0}'; export * from 'm{0}'", i + 1),
+    };
+    let r = report(graph(200, source, "count"), LIMITS, false);
+    assert_eq!(text(r.outcome), "2");
+    assert!(r.fuel_used < 1_000_000, "{}", r.fuel_used);
+}
+
+#[test]
+fn a_graph_is_paid_for() {
+    // Many names through many stars: each import looks through all of them.
+    let source = |i: usize| match i {
+        0 => format!(
+            "import {{ {} }} from 'm1'",
+            (0..5000).map(|k| format!("v{k}")).collect::<Vec<_>>().join(",")
+        ),
+        1 => (2..900).map(|k| format!("export * from 'm{k}';")).collect(),
+        899 => (0..5000).map(|k| format!("export let v{k} = 0;")).collect(),
+        _ => "export {}".into(),
+    };
+    let start = std::time::Instant::now();
+    let r = report(graph(900, source, "count"), LIMITS, false);
+    let (outcome, fuel) = (text(r.outcome), r.fuel_used);
+    assert_eq!(outcome, "0");
+    assert!(fuel > 4_000_000, "{fuel} fuel in {:?}", start.elapsed());
+
+    let few = Limits { fuel: 60_000, ..LIMITS };
+    let chain = |i: usize| format!("import 'm{}'; count++", (i + 1) % 500);
+    let r = report(graph(500, chain, "count"), few, false);
+    assert!(matches!(r.outcome, Outcome::Trap(_)), "{:?}", r.outcome);
+
+    // Sources and records are the machine's memory once they are loaded.
+    let small = Limits {
+        memory: 8 << 20,
+        ..LIMITS
+    };
+    let wide = |i: usize| match i {
+        0 => (1..200).map(|k| format!("import 'm{k}';")).collect(),
+        _ => format!("/*{}*/", "x".repeat(200_000)),
+    };
+    let r = report(graph(200, wide, "count"), small, false);
+    assert!(matches!(r.outcome, Outcome::Trap(_)), "{:?}", r.outcome);
+}
+
+#[test]
+fn a_cycle_that_throws_fails_whole() {
+    let program = "var log = [];
+//@@ module a
+import 'b'; log.push('a');
+//@@ module b
+import 'c'; import 'a'; log.push('b'); throw 'b failed';
+//@@ module c
+log.push('c');
+//@@ module m
+import 'c'; log.push('m');
+//@@ run m
+//@@
+log.join()";
+    assert_eq!(run(program), "\"c,m\"");
+    let mut vm = Vm::new(Budget::new(LIMITS.fuel, LIMITS.memory)).unwrap();
+    vm.set_modules(Program::parse(program).unwrap().modules).unwrap();
+    vm.run_source("var log = []");
+    for key in ["a", "b", "a", "c", "m"] {
+        vm.run_module(key);
+    }
+    assert_eq!(text(vm.run_source("log.join()")), "\"c,b,m\"");
+}
