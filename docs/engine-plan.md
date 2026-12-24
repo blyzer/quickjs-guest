@@ -2644,3 +2644,45 @@ added; an assignment decides which variable it writes before its right side runs
 a `catch (e)` writes the parameter and declares the function's `e`; class heritage and computed keys are strict; a write to a
 `const` in its dead zone is a ReferenceError; the body of a function with default values shares the parameters; the name of a
 function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError.
+
+## Modules
+
+Built in `syntax/module.rs`, `vm/compile_module.rs`, `vm/module.rs` and `vm/import_call.rs`: `import` and `export`, `import()`,
+`import.meta`, top-level `await` and JSON modules. The engine is for third-party code, so the first question was what an import
+can reach.
+
+**What a script can reach.** A machine without modules rejects every `import()` with a TypeError. Otherwise the host gives a fixed
+map from keys to sources before anything runs (`Vm::set_modules`, at most 1,000 entries of 1 MiB), and nothing else can be
+imported: no callback runs in the host, and no name reaches it. An entry costs a script nothing until it is imported. Fuel and
+memory are the machine's own, however many modules it loads; modules isolate nothing from each other or from scripts.
+
+**Names.** One rule in the engine: a specifier that starts with `./` or `../` is joined to the directory of the importing module's
+key, and climbing above the root fails. Anything else is looked up in the host's aliases and then used as it is. There is no
+percent-decoding, case folding or guessing of extensions. Errors repeat the specifier as the script wrote it and never a key.
+An `import()` belongs to the module whose text it is in, also inside `Function` and `eval` text made there.
+
+**What the host decides.** `dynamic_import: false` makes `import()` reject, so that only what the first module needs can run. An
+entry is JavaScript or JSON; `with { type: 'json' }` must match it both ways, so that who writes a data file cannot have it run.
+Any other attribute or type fails. `import.meta` is an empty object without a prototype, with a `url` only if the host wrote one.
+A module that still waits when no job is left ends as `Outcome::Pending`.
+
+**How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
+graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
+modules needs no native stack; each step costs fuel. The names of a module that a function inside it, another module or an `eval`
+can see are in one scope object, which the linker makes; the body is a function over it, asynchronous if it has an `await`. An
+imported name is a slot with a reference to the exporter's scope and slot, read by its own op (`Op::GetImport`) that checks the
+dead zone every time. A module's error, from its syntax or from running it, is kept, and every later import gets the same value.
+The steps that the specification attaches to promises are one native made at the first use, so a program without modules
+costs what it did.
+
+**Cost.** Reading an imported name takes about 95 instructions more than reading a captured variable, since its op runs out of
+line: a loop that only calls an imported function with an imported argument executes 21% more instructions.
+
+**Results.** `corpus/modules/` has 78 programs, written as steps (`vm/steps.rs`), that agree with Node 22
+(`tools/diff-modules.mjs`; the QuickJS build here has no module loader); `tests/modules.rs` has what Node cannot say. In test262
+every test of `module-code` that is not skipped passes. `import-text` and `import-bytes` are skipped, as only JSON can be imported.
+One `import()` test fails for good: it waits for the clock to move, and the engine's clock does not.
+
+**Differences from V8, where the specification is clear:** a namespace lists its names by code unit, integers included; an
+assignment through an object that inherits from a namespace fails; the failure of a module reaches those who wait for that module
+before those who wait for its importers. QuickJS as shipped rejects `import('x')` with a ReferenceError, not a TypeError.

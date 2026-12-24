@@ -371,3 +371,25 @@ fn a_deeply_nested_module_is_an_error_the_script_can_catch() {
     p.modules = config(vec![entry("deep", "(".repeat(100_000))]);
     assert_eq!(text(report(p, LIMITS, false).outcome), "\"RangeError\"");
 }
+
+/// An import from the bottom of a recursion has no stack left to parse with. That is the importer's
+/// problem: the module is there for the next one.
+#[test]
+fn an_import_without_stack_does_not_spoil_the_module() {
+    let mut p = Program::parse(
+        "var log = [];
+//@@
+const how = (e) => { const k = e instanceof Error ? e.name : 'ok'; if (!log.includes(k)) log.push(k) };
+// Every level goes through a native callback, which takes stack. The deepest one asks first.
+const down = () => { try { [1].forEach(down) } catch (e) { } import('nested').then(how, how) };
+down();
+//@@
+import('nested').then((m) => log.push(m.default));
+//@@
+log.join()",
+    )
+    .unwrap();
+    let nested = format!("export default {}7{}", "(".repeat(200), ")".repeat(200));
+    p.modules = config(vec![entry("nested", nested)]);
+    assert_eq!(text(report(p, LIMITS, false).outcome), "\"RangeError,ok,7\"");
+}

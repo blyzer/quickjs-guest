@@ -347,7 +347,8 @@ impl Vm {
     }
 
     /// The record of `key`, parsed and compiled the first time. A source with a SyntaxError gives the same
-    /// error every time.
+    /// error every time. Any other error is not the source's: whoever imports it with little native stack
+    /// left gets a RangeError, and the next one the module.
     fn load_module(&mut self, key: &Rc<str>) -> R<u32> {
         if let Some(r) = self.modules.by_key.get(key) {
             return r.map_err(Ex::Throw);
@@ -357,12 +358,17 @@ impl Vm {
             Ok(m) => {
                 self.modules.by_key.insert(key.clone(), Ok(m));
             }
-            Err(Ex::Throw(e)) => {
+            Err(Ex::Throw(e)) if self.is_syntax_error(e) => {
                 self.modules.by_key.insert(key.clone(), Err(e));
             }
             Err(_) => {}
         }
         r
+    }
+
+    /// Whether an error the engine has just made is a SyntaxError.
+    fn is_syntax_error(&self, e: Value) -> bool {
+        matches!(e, Value::Object(o) if self.heap.proto_of(o) == Some(self.realm.syntax_error_proto))
     }
 
     fn compile_key(&mut self, key: &Rc<str>) -> R<u32> {
@@ -388,10 +394,11 @@ impl Vm {
             let source = self.source_text(&[Piece::Text(&text)])?;
             let what = "a construct in a module";
             let (compiled, code) = self.compile_parsed(source, crate::syntax::parse_module, what, compile_module)?;
+            first = Some(self.load(compiled)?);
+            let source_id = self.sources.len() as u32 - 1;
             self.modules
                 .origins
-                .insert(self.sources.len() as u32, self.modules.records.len() as u32);
-            first = Some(self.load(compiled)?);
+                .insert(source_id, self.modules.records.len() as u32);
             code
         };
         self.heap

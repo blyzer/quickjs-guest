@@ -25,6 +25,7 @@ wasm export shim, and is not part of the engine.
 | `src/bin/t262.rs` | test262 runner with a baseline ratchet. |
 | `src/bin/ebench.rs` | Substrate and program benchmarks. |
 | `tools/diff.mjs` | Differential runner against QuickJS. |
+| `tools/diff-modules.mjs` | The same for modules (`corpus/modules/`), against Node. |
 | `tools/determinism.mjs` | Native versus wasm32 determinism check. |
 | `tools/stress-gc.mjs` | The corpus with a collection at every instruction, compared with a normal run. |
 | `tools/check.sh` | All of the above in one command. |
@@ -65,7 +66,7 @@ cargo build --release
 
 A test is `pass`, `fail` (ran and was wrong, or hit a limit), `unsupported` (uses
 something not implemented: this is the fall-through rate, and the report lists the
-constructs by count), `skip` (module code, or a feature that is out of scope on
+constructs by count), `skip` (a feature that is out of scope on
 purpose, listed in `t262.rs`), or `crash`. Timeouts are fuel, not wall clock, so a
 run is reproducible. The ratchet exits 1 if a test that passed in the baseline
 does not pass now; re-baseline deliberately when tests are added.
@@ -110,8 +111,7 @@ static members, `extends` and `super`, public and private instance and static fi
 `Proxy.revocable`), optional chaining and tagged templates, the `Iterator` global with its helpers, and `WeakRef` and
 `FinalizationRegistry` (deterministic: a target dies in the first collection after it became unreachable, and a callback runs
 as a job after that; `docs/engine-plan.md`).
-Not built yet, and reported as `unsupported` instead of guessed: `with`, direct `eval`, top-level `await`,
-modules and `import()`, `super` inside an object-literal method or an arrow's `super()`, and
+Not built yet, and reported as `unsupported` instead of guessed: `with` and
 part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
 `JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,
 the `arguments` object, the `Iterator` helpers and the `Error` family exist; the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
