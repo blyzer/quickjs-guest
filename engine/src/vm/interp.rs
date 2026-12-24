@@ -1599,6 +1599,43 @@ impl Vm {
         }
     }
 
+    /// The template object of a tagged template site: the frozen array of the cooked pieces with a
+    /// frozen `raw` array of the raw ones. It is made on the first evaluation and the same object
+    /// every time after, for each site of each module, per machine (the one realm).
+    #[inline(never)]
+    fn template_object(&mut self, code: &Rc<Code>, site: u32, first: usize) -> R<Value> {
+        if let Some(&h) = self.template_cache.get(&(code.base, site)) {
+            return Ok(Value::Object(h));
+        }
+        let flags = code.strs[first].clone();
+        let n = flags.len();
+        let mut cooked = Vec::with_capacity(n);
+        let mut raw = Vec::with_capacity(n);
+        for i in 0..n {
+            let undefined = flags.unit(i) == u16::from(b'1');
+            cooked.push(if undefined {
+                Value::Undefined
+            } else {
+                Value::String(self.heap.new_str(code.strs[first + 1 + i].clone())?)
+            });
+            raw.push(Value::String(self.heap.new_str(code.strs[first + 1 + n + i].clone())?));
+        }
+        // No script runs from here to the end, so nothing can collect what the locals hold.
+        let raw = self.new_array(raw)?;
+        let template = self.new_array(cooked)?;
+        self.set_integrity(raw, true)?;
+        let raw_key = self.heap.intern_permanent("raw")?;
+        self.define_data(
+            template,
+            Key::Atom(raw_key),
+            Value::Object(raw),
+            crate::shape::PropFlags::FROZEN_HIDDEN,
+        )?;
+        self.set_integrity(template, true)?;
+        self.template_cache.insert((code.base, site), template);
+        Ok(Value::Object(template))
+    }
+
     /// The ops that are not worth inline space in `run_loop`. Returns a jump target.
     #[inline(never)]
     fn rare_op(&mut self, op: Op) -> R<Option<u32>> {
@@ -1612,6 +1649,11 @@ impl Vm {
             Op::RegExp(site, super::code::BIGINT_SITE) => {
                 let code = self.frames.last().expect("a frame").code.clone();
                 let v = self.big_literal(&code.strs[site as usize])?;
+                self.stack.push(v);
+            }
+            Op::RegExp(site, p) if p & super::code::TEMPLATE_SITE_BIT != 0 => {
+                let code = self.frames.last().expect("a frame").code.clone();
+                let v = self.template_object(&code, site, (p & !super::code::TEMPLATE_SITE_BIT) as usize)?;
                 self.stack.push(v);
             }
             Op::RegExp(site, p) => {

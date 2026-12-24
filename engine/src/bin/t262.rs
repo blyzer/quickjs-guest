@@ -44,7 +44,6 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "Intl",
     "host-gc-required",
     "resizable-arraybuffer",
-    "iterator-helpers",
     "set-methods",
     "decorators",
     "source-phase-imports",

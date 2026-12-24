@@ -25,6 +25,7 @@ mod generator;
 mod ic;
 mod interp;
 mod iter;
+mod iter_helpers;
 mod json;
 mod math;
 mod number;
@@ -200,8 +201,8 @@ pub struct Realm {
     pub data_view_proto: Handle<Obj>,
     /// `%TypedArray%.prototype`, and the prototype and constructor of each element type.
     pub typed_array_proto: Handle<Obj>,
-    pub typed_protos: [Handle<Obj>; 9],
-    pub typed_ctors: [Value; 9],
+    pub typed_protos: [Handle<Obj>; buffer::N_KINDS],
+    pub typed_ctors: [Value; buffer::N_KINDS],
     pub typed_array_ctor: Value,
     pub array_buffer_ctor: Value,
     pub set_proto: Handle<Obj>,
@@ -228,6 +229,10 @@ pub struct Realm {
     pub promise_fns: [Value; 24],
     /// The native `Proxy.revocable`'s revoke functions are bound over.
     pub proxy_revoke: Value,
+    /// The `Iterator` constructor, `%IteratorHelperPrototype%` and `%WrapForValidIteratorPrototype%`.
+    pub iterator_ctor: Value,
+    pub iterator_helper_proto: Value,
+    pub wrap_iter_proto: Value,
 }
 
 pub(crate) struct Handler {
@@ -270,6 +275,9 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// The template object of each tagged-template site that has run, by the module's base and the
+    /// site's number: one object per site, whatever is called.
+    pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
     /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
     pub(crate) symbol_registry: Vec<Atom>,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
@@ -545,6 +553,7 @@ impl Vm {
         roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.promise_ctor);
         roots.push(self.realm.regexp_ctor);
+        roots.extend(self.template_cache.values().map(|&h| Value::Object(h)));
         roots.push(self.realm.regexp_exec);
         roots.extend(self.realm.promise_fns);
         for j in &self.jobs {
@@ -553,6 +562,9 @@ impl Vm {
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
         roots.push(self.realm.proxy_revoke);
+        roots.push(self.realm.iterator_ctor);
+        roots.push(self.realm.iterator_helper_proto);
+        roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
     }
 

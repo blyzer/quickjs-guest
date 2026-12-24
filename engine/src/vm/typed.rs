@@ -3,7 +3,7 @@
 //! integer-indexed property behaviour are in `buffer.rs`; the property hooks are in `props.rs`.
 
 use super::array::{get_i, len_of, to_integer};
-use super::buffer::{relative, to_index, Ta, KINDS, MAX_BUFFER};
+use super::buffer::{is_big_kind, relative, to_index, Raw, Ta, KINDS, MAX_BUFFER, N_KINDS};
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
@@ -128,7 +128,9 @@ impl Vm {
         let array_to_string = self.get_obj(ap, Key::Atom(ts), Value::Object(ap))?;
         self.heap.define(proto, ts, array_to_string, HIDDEN)?;
 
-        let ctors: [NativeFn; 9] = [ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8];
+        let ctors: [NativeFn; N_KINDS] = [
+            ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8, ctor_9, ctor_10,
+        ];
         for (k, f) in ctors.into_iter().enumerate() {
             let (name, size) = KINDS[k];
             let p = self.realm.typed_protos[k];
@@ -155,6 +157,7 @@ macro_rules! ctor_fns {
 
 ctor_fns! {
     ctor_0, 0; ctor_1, 1; ctor_2, 2; ctor_3, 3; ctor_4, 4; ctor_5, 5; ctor_6, 6; ctor_7, 7; ctor_8, 8;
+    ctor_9, 9; ctor_10, 10;
 }
 
 fn typed_array_abstract(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
@@ -190,10 +193,13 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
         if s.oob {
             return Err(vm.type_error("the source typed array is detached or out of bounds"));
         }
+        if is_big_kind(s.kind) != is_big_kind(kind) {
+            return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
+        }
         let t = vm.make_typed(kind, s.len, Some(proto))?;
         for i in 0..s.len {
-            let n = vm.ta_read(&s, i);
-            vm.ta_write(&t, i, n);
+            let r = vm.ta_read(&s, i);
+            vm.ta_write(&t, i, r);
         }
         return Ok(Value::Object(t.obj));
     }
@@ -302,7 +308,11 @@ fn create_from(vm: &mut Vm, ctor: Value, args: &[Value]) -> R<Ta> {
 fn species_create(vm: &mut Vm, o: &Ta, args: &[Value]) -> R<Ta> {
     let default = vm.realm.typed_ctors[o.kind as usize];
     let ctor = vm.species_constructor(o.obj, default)?;
-    vm.with_root(ctor, |vm| create_from(vm, ctor, args))
+    let made = vm.with_root(ctor, |vm| create_from(vm, ctor, args))?;
+    if is_big_kind(made.kind) != is_big_kind(o.kind) {
+        return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
+    }
+    Ok(made)
 }
 
 fn is_ctor(vm: &Vm, v: Value) -> bool {
@@ -451,14 +461,14 @@ fn callback(vm: &mut Vm, this: Value, args: Argv) -> R<(Ta, Value, Value)> {
     Ok((t, f, vm.arg(args, 1)))
 }
 
-fn element(vm: &mut Vm, t: &Ta, k: usize) -> Value {
+fn element(vm: &mut Vm, t: &Ta, k: usize) -> R<Value> {
     vm.ta_element(t.obj, k)
 }
 
 fn ta_for_each(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (t, f, th) = callback(vm, this, args)?;
     for k in 0..t.len {
-        let v = element(vm, &t, k);
+        let v = element(vm, &t, k)?;
         vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
     }
     Ok(Value::Undefined)
@@ -467,7 +477,7 @@ fn ta_for_each(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn ta_every(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (t, f, th) = callback(vm, this, args)?;
     for k in 0..t.len {
-        let v = element(vm, &t, k);
+        let v = element(vm, &t, k)?;
         let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
         if !vm.to_boolean(r) {
             return Ok(Value::Bool(false));
@@ -479,7 +489,7 @@ fn ta_every(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn ta_some(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (t, f, th) = callback(vm, this, args)?;
     for k in 0..t.len {
-        let v = element(vm, &t, k);
+        let v = element(vm, &t, k)?;
         let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
         if vm.to_boolean(r) {
             return Ok(Value::Bool(true));
@@ -498,7 +508,7 @@ fn find_impl(vm: &mut Vm, this: Value, args: Argv, last: bool, want_index: bool)
     };
     for n in 0..t.len {
         let k = if last { t.len - 1 - n } else { n };
-        let v = element(vm, &t, k);
+        let v = element(vm, &t, k)?;
         let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
         if vm.to_boolean(r) {
             return Ok(if want_index { Value::Number(k as f64) } else { v });
@@ -536,12 +546,12 @@ fn reduce_impl(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value> {
         }
         n = 1;
         let k = if right { t.len - 1 } else { 0 };
-        element(vm, &t, k)
+        element(vm, &t, k)?
     };
     scoped(vm, |vm| {
         while n < t.len {
             let k = if right { t.len - 1 - n } else { n };
-            let v = element(vm, &t, k);
+            let v = element(vm, &t, k)?;
             vm.temp_roots.push(acc);
             acc = vm.call_value(f, Value::Undefined, &[acc, v, Value::Number(k as f64), this])?;
             vm.temp_roots.pop();
@@ -564,7 +574,7 @@ fn ta_map(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let a = species_create(vm, &t, &[Value::Number(t.len as f64)])?;
         vm.temp_roots.push(Value::Object(a.obj));
         for k in 0..t.len {
-            let v = element(vm, &t, k);
+            let v = element(vm, &t, k)?;
             let m = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
             vm.temp_roots.push(m);
             vm.put_value(Value::Object(a.obj), Key::Index(k as u32), m, true)?;
@@ -579,9 +589,10 @@ fn ta_filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     scoped(vm, |vm| {
         let mut kept: Vec<Value> = Vec::new();
         for k in 0..t.len {
-            let v = element(vm, &t, k);
+            let v = element(vm, &t, k)?;
             let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
             if vm.to_boolean(r) {
+                vm.temp_roots.push(v);
                 kept.push(v);
             }
         }
@@ -603,7 +614,7 @@ fn ta_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if k < 0.0 || k >= t.len as f64 {
         return Ok(Value::Undefined);
     }
-    Ok(element(vm, &t, k as usize))
+    element(vm, &t, k as usize)
 }
 
 /// `fromIndex` for the searches: where to start, or None if there is nothing to search.
@@ -631,6 +642,15 @@ fn search_start(vm: &mut Vm, t: &Ta, args: Argv, last: bool) -> R<Option<f64>> {
     Ok(Some(if n >= 0.0 { n.min(len - 1.0) } else { len + n }))
 }
 
+/// `===` for the two kinds of element: a Number against a Number, a BigInt against a BigInt.
+fn strictly_equal(vm: &mut Vm, v: Value, target: Value) -> R<bool> {
+    match (v, target) {
+        (Value::Number(a), Value::Number(b)) => Ok(a == b),
+        (Value::BigInt(_), Value::BigInt(_)) => vm.strict_equals(v, target),
+        _ => Ok(false),
+    }
+}
+
 fn ta_includes(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
     let Some(from) = search_start(vm, &t, args, false)? else {
@@ -639,10 +659,11 @@ fn ta_includes(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let target = vm.arg(args, 0);
     let mut k = from as usize;
     while k < t.len {
-        let v = element(vm, &t, k);
+        let v = element(vm, &t, k)?;
         let hit = match (v, target) {
             (Value::Number(a), Value::Number(b)) => a == b || (a.is_nan() && b.is_nan()),
             (Value::Undefined, Value::Undefined) => true,
+            (Value::BigInt(_), Value::BigInt(_)) => vm.strict_equals(v, target)?,
             _ => false,
         };
         if hit {
@@ -658,16 +679,16 @@ fn ta_index_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let Some(from) = search_start(vm, &t, args, false)? else {
         return Ok(Value::Number(-1.0));
     };
-    let Value::Number(target) = vm.arg(args, 0) else {
+    let target = vm.arg(args, 0);
+    if !matches!(target, Value::Number(_) | Value::BigInt(_)) {
         return Ok(Value::Number(-1.0));
-    };
+    }
     let mut k = from as usize;
     // Elements past the current end (the buffer may have been detached) are not there.
     while k < t.len {
-        if let Value::Number(v) = element(vm, &t, k) {
-            if v == target {
-                return Ok(Value::Number(k as f64));
-            }
+        let v = element(vm, &t, k)?;
+        if strictly_equal(vm, v, target)? {
+            return Ok(Value::Number(k as f64));
         }
         k += 1;
     }
@@ -679,18 +700,18 @@ fn ta_last_index_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let Some(from) = search_start(vm, &t, args, true)? else {
         return Ok(Value::Number(-1.0));
     };
-    let Value::Number(target) = vm.arg(args, 0) else {
+    let target = vm.arg(args, 0);
+    if !matches!(target, Value::Number(_) | Value::BigInt(_)) {
         return Ok(Value::Number(-1.0));
-    };
+    }
     if from < 0.0 {
         return Ok(Value::Number(-1.0));
     }
     let mut k = from as i64;
     while k >= 0 {
-        if let Value::Number(v) = element(vm, &t, k as usize) {
-            if v == target {
-                return Ok(Value::Number(k as f64));
-            }
+        let v = element(vm, &t, k as usize)?;
+        if strictly_equal(vm, v, target)? {
+            return Ok(Value::Number(k as f64));
         }
         k -= 1;
     }
@@ -711,8 +732,13 @@ fn ta_join(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         if k > 0 {
             out.push_str(&sep);
         }
-        if let Value::Number(n) = element(vm, &t, k) {
-            out.push_str(&number_to_string(n));
+        match element(vm, &t, k)? {
+            Value::Number(n) => out.push_str(&number_to_string(n)),
+            v @ Value::BigInt(_) => {
+                let text = vm.to_string(v)?;
+                out.push_str(&vm.heap.to_rust_string(text)?);
+            }
+            _ => {}
         }
     }
     vm.new_str(&out)
@@ -727,7 +753,7 @@ fn ta_to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             if k > 0 {
                 out.push(',');
             }
-            let v = element(vm, &t, k);
+            let v = element(vm, &t, k)?;
             if matches!(v, Value::Undefined | Value::Null) {
                 continue;
             }
@@ -744,7 +770,7 @@ fn ta_to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 
 fn ta_fill(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
-    let n = vm.to_number(vm.arg(args, 0))?;
+    let n = vm.coerce_element(t.kind, vm.arg(args, 0))?;
     let len = t.len as f64;
     let start = relative(vm, vm.arg(args, 1), len, 0.0)?;
     let end = relative(vm, vm.arg(args, 2), len, len)?;
@@ -819,12 +845,15 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if s.oob {
                 return Err(vm.type_error("the source typed array is detached or out of bounds"));
             }
+            if is_big_kind(s.kind) != is_big_kind(target.kind) {
+                return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
+            }
             if offset == f64::INFINITY || s.len as f64 + offset > target.len as f64 {
                 return Err(vm.range_error("offset is out of bounds"));
             }
             let off = offset as usize;
             // Read the source first: it may overlap the target.
-            let values: Vec<f64> = (0..s.len).map(|i| vm.ta_read(&s, i)).collect();
+            let values: Vec<Raw> = (0..s.len).map(|i| vm.ta_read(&s, i)).collect();
             for (i, n) in values.into_iter().enumerate() {
                 vm.ta_write(&target, off + i, n);
             }
@@ -894,7 +923,7 @@ fn ta_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 }
             } else {
                 while (k as f64) < end {
-                    let v = element(vm, &t, k);
+                    let v = element(vm, &t, k)?;
                     vm.put_value(Value::Object(a.obj), Key::Index(n as u32), v, true)?;
                     k += 1;
                     n += 1;
@@ -943,7 +972,7 @@ fn ta_with(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
     let rel = to_integer(vm, vm.arg(args, 0))?;
     let idx = if rel >= 0.0 { rel } else { t.len as f64 + rel };
-    let n = vm.to_number(vm.arg(args, 1))?;
+    let n = vm.coerce_element(t.kind, vm.arg(args, 1))?;
     let live = vm.ta_of(t.obj).map_or(0, |x| x.len);
     if idx < 0.0 || idx >= live as f64 {
         return Err(vm.range_error("Invalid typed array index"));
@@ -953,7 +982,7 @@ fn ta_with(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let n = if i == idx as usize {
             n
         } else {
-            vm.ta_element_number(&t, i)
+            vm.ta_element_raw(&t, i)?
         };
         vm.ta_write(&a, i, n);
     }
@@ -961,16 +990,28 @@ fn ta_with(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 impl Vm {
-    /// Element `i` as a number; 0 when the array has shrunk or been detached since.
-    fn ta_element_number(&self, t: &Ta, i: usize) -> f64 {
+    /// Element `i`; once the array has shrunk or been detached it reads as `undefined`, which a
+    /// numeric array stores as NaN (0 in an integer one) and a BigInt array refuses.
+    fn ta_element_raw(&mut self, t: &Ta, i: usize) -> R<Raw> {
         match self.ta_of(t.obj) {
-            Some(now) if i < now.len => self.ta_read(&now, i),
-            _ => 0.0,
+            Some(now) if i < now.len => Ok(self.ta_read(&now, i)),
+            _ if is_big_kind(t.kind) => Err(self.type_error("Cannot convert undefined to a BigInt")),
+            _ => Ok(Raw::N(f64::NAN)),
         }
     }
 }
 
 // ---- sorting ----------------------------------------------------------------------------------------
+
+/// The order `sort` without a comparator gives: numbers as `default_order`, BigInts by value.
+fn raw_order(a: Raw, b: Raw) -> Ordering {
+    match (a, b) {
+        (Raw::N(x), Raw::N(y)) => default_order(x, y),
+        (Raw::I(x), Raw::I(y)) => x.cmp(&y),
+        (Raw::U(x), Raw::U(y)) => x.cmp(&y),
+        _ => Ordering::Equal,
+    }
+}
 
 fn default_order(a: f64, b: f64) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
@@ -993,9 +1034,9 @@ fn default_order(a: f64, b: f64) -> Ordering {
 }
 
 /// A stable merge sort with a comparator that can throw.
-fn sort_numbers(vm: &mut Vm, cmp: Value, items: &mut Vec<f64>) -> R<()> {
+fn sort_numbers(vm: &mut Vm, cmp: Value, items: &mut Vec<Raw>) -> R<()> {
     if cmp.is_undefined() {
-        items.sort_by(|a, b| default_order(*a, *b));
+        items.sort_by(|a, b| raw_order(*a, *b));
         vm.heap.budget.charge(items.len() as u64)?;
         return Ok(());
     }
@@ -1010,11 +1051,10 @@ fn sort_numbers(vm: &mut Vm, cmp: Value, items: &mut Vec<f64>) -> R<()> {
             let (mut l, mut r, mut o) = (i, mid, i);
             while l < mid && r < hi {
                 vm.heap.budget.charge(1)?;
-                let c = vm.call_value(
-                    cmp,
-                    Value::Undefined,
-                    &[Value::Number(items[l]), Value::Number(items[r])],
-                )?;
+                // Making a value never collects, and the call roots its arguments.
+                let x = vm.raw_value(items[l])?;
+                let y = vm.raw_value(items[r])?;
+                let c = vm.call_value(cmp, Value::Undefined, &[x, y])?;
                 let c = vm.to_number(c)?;
                 if c > 0.0 {
                     buf[o] = items[r];
@@ -1054,7 +1094,7 @@ fn sort_comparator(vm: &mut Vm, args: Argv) -> R<Value> {
 fn ta_sort(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let cmp = sort_comparator(vm, args)?;
     let t = vm.validate_ta(this)?;
-    let mut items: Vec<f64> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
+    let mut items: Vec<Raw> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
     sort_numbers(vm, cmp, &mut items)?;
     // The comparator may have shrunk or detached the array: write what still fits.
     if let Some(now) = vm.ta_of(t.obj) {
@@ -1070,7 +1110,7 @@ fn ta_to_sorted(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
     let a = vm.make_typed(t.kind, t.len, None)?;
     vm.temp_roots.push(Value::Object(a.obj));
-    let mut items: Vec<f64> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
+    let mut items: Vec<Raw> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
     let r = sort_numbers(vm, cmp, &mut items);
     vm.temp_roots.pop();
     r?;

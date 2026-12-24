@@ -316,6 +316,21 @@ pub enum Expr {
         quasis: Vec<Chars>,
         exprs: Vec<Expr>,
     },
+    /// A tagged template, `tag\`a${x}b\``: `cooked` has one entry per string piece (`None` where an
+    /// escape is not valid, which a tagged template allows) and `raw` the text as written;
+    /// `exprs.len() + 1` of each.
+    Tagged {
+        tag: Box<Expr>,
+        cooked: Vec<Option<Chars>>,
+        raw: Vec<Chars>,
+        exprs: Vec<Expr>,
+    },
+    /// A whole optional chain, `a?.b.c(d)`: when an `OptBase` inside it finds undefined or null, the
+    /// evaluation of the whole chain stops and its value is `undefined`. A parenthesized chain is
+    /// a chain of its own, so `(a?.b).c` does not stop at the `?.`.
+    OptChain(Box<Expr>),
+    /// What comes before a `?.` in an `OptChain`: the base that is tested.
+    OptBase(Box<Expr>),
     Unary(UnaryOp, Box<Expr>),
     Update {
         increment: bool,

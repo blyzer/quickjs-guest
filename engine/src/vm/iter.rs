@@ -12,6 +12,10 @@ pub(super) const KEYS: u8 = 0;
 pub(super) const VALUES: u8 = 1;
 pub(super) const ENTRIES: u8 = 2;
 pub(super) const STRING: u8 = 3;
+/// Iterator helper objects (`map`, `take`, ...) and the wrapper `Iterator.from` makes. Their
+/// `target` is a state array (`iter_helpers.rs`), not an iterated object.
+pub(super) const HELPER: u8 = 4;
+pub(super) const WRAP: u8 = 5;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -204,7 +208,7 @@ fn string_iterator(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 fn iter_state(vm: &mut Vm, this: Value, string: bool) -> R<(Handle<Obj>, Value, u32, u8)> {
     if let Value::Object(h) = this {
         if let Class::Iter { target, pos, kind } = vm.heap.class(h) {
-            if (*kind == STRING) == string {
+            if (*kind == STRING) == string && *kind <= STRING {
                 return Ok((h, *target, *pos, *kind));
             }
         }

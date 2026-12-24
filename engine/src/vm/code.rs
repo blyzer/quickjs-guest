@@ -349,6 +349,11 @@ pub enum Bk {
 /// The second operand of `Op::RegExp` that makes it a `BigInt` literal: the first operand then
 /// indexes the literal's source text in the code's strings.
 pub const BIGINT_SITE: u32 = u32::MAX;
+/// Set in the second operand of `Op::RegExp` when the op makes the template object of a tagged template: the
+/// first operand is the site's number in its module, the rest of the second the index of its description
+/// among the code's strings (a string of one `0` or `1` per piece, `1` where the cooked text is undefined,
+/// then the cooked pieces, then the raw ones).
+pub const TEMPLATE_SITE_BIT: u32 = 0x8000_0000;
 
 /// Completion kinds of a `finally` record. Kinds from [`KIND_FIRST_JUMP`] up are
 /// registered per `break`, `continue` or `return` that crosses a `finally`.

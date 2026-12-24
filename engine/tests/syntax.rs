@@ -301,8 +301,18 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "async function f() { for await (var x of y) ; for await (const [a, b] of y) ; }",
         "({async *m() {}})",
         "(async function* () { yield* x; await 1; })",
+        "tag`template`",
+        "a?.b",
+        "a?.[b]?.(c).d",
+        "tag`a${b}`.c`d`",
+        "tag`\\unicode and \\u{55}`",
     ]);
     must_reject(&[
+        "a?.b = 1",
+        "new a?.b()",
+        "a?.`x`",
+        "a?.b`x`",
+        "`\\unicode`",
         "for await (x of y) ;",
         "function f() { for await (x of y) ; }",
         "async function f() { for await (x in y) ; }",
@@ -313,13 +323,7 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "async (await) => 1",
         "async await => 1",
     ]);
-    must_be_unsupported(&[
-        "tag`template`",
-        "a?.b",
-        "import('x')",
-        "import x from 'y'",
-        "export var a = 1",
-    ]);
+    must_be_unsupported(&["import('x')", "import x from 'y'", "export var a = 1"]);
     // A private name outside a class is an error, whatever follows it.
     must_reject(&["a.#p", "#p in a", "class A { m() { return this.#p; } }"]);
 }

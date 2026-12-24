@@ -156,7 +156,7 @@ impl Vm {
             },
             Class::Typed { .. } => match self.ta_key(h, key) {
                 TaKey::Index(i) => {
-                    let v = self.ta_element(h, i);
+                    let v = self.ta_element(h, i)?;
                     return Ok(Some(OwnProp::data(v, PropFlags::DEFAULT)));
                 }
                 TaKey::Invalid => return Ok(None),
@@ -242,7 +242,7 @@ impl Vm {
             // A typed array answers every numeric key itself, and never asks its prototypes.
             if let Class::Typed { .. } = self.heap.class(cur) {
                 match self.ta_key(cur, key) {
-                    TaKey::Index(i) => return Ok(self.ta_element(cur, i)),
+                    TaKey::Index(i) => return self.ta_element(cur, i),
                     TaKey::Invalid => return Ok(Value::Undefined),
                     TaKey::Ordinary => {}
                 }

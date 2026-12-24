@@ -484,6 +484,11 @@ impl Walker<'_> {
             Expr::This => self.reference(&Name::from("%this")),
             Expr::Ident(n) | Expr::PrivKey(n) => self.reference(n),
             Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
+            Expr::Tagged { tag, exprs, .. } => {
+                self.expr(tag);
+                exprs.iter().for_each(|e| self.expr(e));
+            }
+            Expr::OptChain(e) | Expr::OptBase(e) => self.expr(e),
             Expr::Yield(a, _) => a.iter().for_each(|e| self.expr(e)),
             Expr::Await(a) => self.expr(a),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),

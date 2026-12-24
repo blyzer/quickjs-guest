@@ -1650,20 +1650,34 @@ impl Parser {
     /// An untagged template literal. The lexer leaves the backtick unconsumed; the pieces between
     /// substitutions are scanned on demand, and each substitution is an ordinary expression.
     fn template_literal(&mut self) -> R<Expr> {
+        let (cooked, _, exprs) = self.template_parts(false)?;
+        let quasis = cooked
+            .into_iter()
+            .map(|c| c.expect("untagged pieces are valid"))
+            .collect();
+        Ok(Expr::Template { quasis, exprs })
+    }
+
+    /// The pieces of a template literal and its substitutions, from the backtick on. In an untagged
+    /// template an invalid escape is a syntax error; in a tagged one the cooked piece is `None`.
+    #[allow(clippy::type_complexity)]
+    fn template_parts(&mut self, tagged: bool) -> R<(Vec<Option<Chars>>, Vec<Chars>, Vec<Expr>)> {
         let open = self.cur.start;
         let mut from = open + 1;
-        let mut quasis: Vec<Chars> = Vec::new();
+        let mut quasis: Vec<Option<Chars>> = Vec::new();
+        let mut raws: Vec<Chars> = Vec::new();
         let mut exprs: Vec<Expr> = Vec::new();
         loop {
             let chunk = self.lex.template_chunk(from)?;
-            let Some(cooked) = chunk.cooked else {
+            if chunk.cooked.is_none() && !tagged {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
                     msg: "invalid escape sequence in a template literal".into(),
                     pos: open,
                 });
-            };
-            quasis.push(Chars::from_vec(cooked));
+            }
+            quasis.push(chunk.cooked.map(Chars::from_vec));
+            raws.push(Chars::from_vec(chunk.raw));
             if chunk.tail {
                 break;
             }
@@ -1685,7 +1699,7 @@ impl Parser {
         }
         self.prev_end = self.lex.pos;
         self.cur = self.lex.next_token()?;
-        Ok(Expr::Template { quasis, exprs })
+        Ok((quasis, raws, exprs))
     }
 
     /// A parameter list, from just after the `(` through the `)`: names or patterns, `= default`
@@ -2247,6 +2261,9 @@ impl Parser {
         } else {
             self.primary()?
         };
+        // Set once a `?.` has been read: the rest of the chain short-circuits with it, and a
+        // tagged template may not continue it.
+        let mut chain = false;
         loop {
             if self.is_punct(".") {
                 self.advance()?;
@@ -2272,21 +2289,49 @@ impl Parser {
                 self.link()?;
                 e = Expr::Call(Box::new(e), args);
             } else if self.is_punct("?.") {
-                return Err(self.unsupported("optional chaining"));
-            } else if matches!(self.cur.tok, Tok::Template) {
-                // A tagged template. Not built yet, but a template that never ends is a syntax
-                // error whatever it follows.
-                let mut l = self.lex.clone();
-                return Err(if skip_template(&mut l) {
-                    self.unsupported("tagged template")
+                self.advance()?;
+                chain = true;
+                let b = Box::new(Expr::OptBase(Box::new(e)));
+                self.link()?;
+                if self.is_punct("(") {
+                    let args = self.arguments()?;
+                    e = Expr::Call(b, args);
+                } else if self.is_punct("[") {
+                    self.advance()?;
+                    let index = self.expression(true)?;
+                    self.expect_punct("]")?;
+                    e = Expr::Index(b, Box::new(index));
+                } else if self.is_punct("#") {
+                    let at = self.cur.start;
+                    let n = self.private_name()?;
+                    self.private_ref(&n, at)?;
+                    e = Expr::Index(b, Box::new(Expr::PrivKey(n)));
+                } else if matches!(self.cur.tok, Tok::Template) {
+                    return Err(self.err("a template literal cannot follow '?.'"));
                 } else {
-                    self.err("unterminated template literal")
-                });
+                    let n = self.property_name()?;
+                    e = Expr::Member(b, n);
+                }
+            } else if matches!(self.cur.tok, Tok::Template) {
+                if chain {
+                    return Err(self.err("a tagged template cannot be part of an optional chain"));
+                }
+                let (cooked, raw, exprs) = self.template_parts(true)?;
+                self.link()?;
+                e = Expr::Tagged {
+                    tag: Box::new(e),
+                    cooked,
+                    raw,
+                    exprs,
+                };
             } else {
                 break;
             }
         }
         self.height = base;
+        if chain {
+            e = Expr::OptChain(Box::new(e));
+        }
         Ok(e)
     }
 
@@ -2759,6 +2804,17 @@ impl Parser {
                 self.expect_punct("]")?;
                 self.link()?;
                 callee = Expr::Index(Box::new(callee), Box::new(index));
+            } else if matches!(self.cur.tok, Tok::Template) {
+                let (cooked, raw, exprs) = self.template_parts(true)?;
+                self.link()?;
+                callee = Expr::Tagged {
+                    tag: Box::new(callee),
+                    cooked,
+                    raw,
+                    exprs,
+                };
+            } else if self.is_punct("?.") {
+                return Err(self.err("an optional chain cannot be the callee of 'new'"));
             } else {
                 break;
             }

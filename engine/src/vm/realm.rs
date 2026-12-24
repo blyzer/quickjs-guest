@@ -98,7 +98,7 @@ impl Vm {
         let array_buffer_proto = proto(&mut heap, object_proto)?;
         let data_view_proto = proto(&mut heap, object_proto)?;
         let typed_array_proto = proto(&mut heap, object_proto)?;
-        let mut typed_protos = [typed_array_proto; 9];
+        let mut typed_protos = [typed_array_proto; super::buffer::N_KINDS];
         for p in typed_protos.iter_mut() {
             *p = proto(&mut heap, typed_array_proto)?;
         }
@@ -140,6 +140,9 @@ impl Vm {
                 thrower: Value::Undefined,
                 array_values: Value::Undefined,
                 proxy_revoke: Value::Undefined,
+                iterator_ctor: Value::Undefined,
+                iterator_helper_proto: Value::Undefined,
+                wrap_iter_proto: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -162,7 +165,7 @@ impl Vm {
                 data_view_proto,
                 typed_array_proto,
                 typed_protos,
-                typed_ctors: [Value::Undefined; 9],
+                typed_ctors: [Value::Undefined; super::buffer::N_KINDS],
                 typed_array_ctor: Value::Undefined,
                 array_buffer_ctor: Value::Undefined,
                 set_proto,
@@ -188,6 +191,7 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
+            template_cache: Default::default(),
             symbol_registry: Vec::new(),
             rng: Vm::default_rng(),
             now_ms: 0.0,
@@ -295,6 +299,7 @@ impl Vm {
         self.install_symbol()?;
         self.install_string()?;
         self.install_iterators()?;
+        self.install_iterator_helpers()?;
         self.install_generators()?;
         self.install_number()?;
         self.install_bigint()?;

@@ -7,12 +7,13 @@ use super::ops::{to_int32, to_uint32};
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
+use crate::bigint::Big;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
 use crate::value::{Buf, Class, Obj, Value, LEN_AUTO};
 
 /// The element types, in the order `Class::Typed::kind` numbers them: name and bytes per element.
-pub(super) const KINDS: [(&str, usize); 9] = [
+pub(super) const KINDS: [(&str, usize); N_KINDS] = [
     ("Int8Array", 1),
     ("Uint8Array", 1),
     ("Uint8ClampedArray", 1),
@@ -22,7 +23,28 @@ pub(super) const KINDS: [(&str, usize); 9] = [
     ("Uint32Array", 4),
     ("Float32Array", 4),
     ("Float64Array", 8),
+    ("BigInt64Array", 8),
+    ("BigUint64Array", 8),
 ];
+/// How many element types there are: the length of every per-kind table.
+pub(super) const N_KINDS: usize = 11;
+/// The first kind whose elements are BigInts (`BigInt64Array` is 9, `BigUint64Array` 10).
+pub(super) const FIRST_BIG: u8 = 9;
+
+/// Whether `kind` stores BigInts: the `[[ContentType]]` of the typed array.
+pub(super) fn is_big_kind(kind: u8) -> bool {
+    kind >= FIRST_BIG
+}
+
+/// One element, as the algorithms that copy, reorder and compare them carry it: a Number for the
+/// nine numeric types, the signed 64-bit value for `BigInt64Array`, the unsigned one for
+/// `BigUint64Array`. A BigInt value is only made when script has to see one.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Raw {
+    N(f64),
+    I(i64),
+    U(u64),
+}
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// The most bytes one buffer may hold. A request beyond it is a `RangeError`; one within it is
 /// charged against the memory limit like any other allocation.
@@ -42,6 +64,27 @@ pub(super) fn decode(kind: u8, b: &[u8]) -> f64 {
         6 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         7 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         _ => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+    }
+}
+
+/// The element in `b` (exactly one element long) of any type.
+pub(super) fn decode_raw(kind: u8, b: &[u8]) -> Raw {
+    match kind {
+        9 => Raw::I(i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])),
+        10 => Raw::U(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])),
+        _ => Raw::N(decode(kind, b)),
+    }
+}
+
+/// Store `r` into `b` as an element of `kind`. A 64-bit integer keeps its low 64 bits whichever of
+/// the two BigInt types it came from. A Number stored in a BigInt array, or a 64-bit integer in a
+/// numeric one, cannot happen (the callers check the content type first); they store zero.
+pub(super) fn encode_raw(kind: u8, b: &mut [u8], r: Raw) {
+    match (kind, r) {
+        (9 | 10, Raw::I(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
+        (9 | 10, Raw::U(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
+        (0..=8, Raw::N(n)) => encode(kind, b, n),
+        _ => b.fill(0),
     }
 }
 
@@ -194,30 +237,60 @@ impl Vm {
         })
     }
 
-    pub(super) fn ta_read(&self, t: &Ta, i: usize) -> f64 {
+    pub(super) fn ta_read(&self, t: &Ta, i: usize) -> Raw {
         let s = t.size();
         let at = t.offset + i * s;
         match self.heap.class(t.buf) {
-            Class::ArrayBuffer(b) => decode(t.kind, &b.data[at..at + s]),
-            _ => f64::NAN,
+            Class::ArrayBuffer(b) => decode_raw(t.kind, &b.data[at..at + s]),
+            _ => Raw::N(f64::NAN),
         }
     }
 
     /// Store into element `i`, which the caller has checked is in range.
-    pub(super) fn ta_write(&mut self, t: &Ta, i: usize, n: f64) {
+    pub(super) fn ta_write(&mut self, t: &Ta, i: usize, r: Raw) {
         let s = t.size();
         let at = t.offset + i * s;
         if let Class::ArrayBuffer(b) = self.heap.class_mut(t.buf) {
-            encode(t.kind, &mut b.data[at..at + s], n);
+            encode_raw(t.kind, &mut b.data[at..at + s], r);
+        }
+    }
+
+    /// The script value of an element: a Number, or a new BigInt.
+    pub(super) fn raw_value(&mut self, r: Raw) -> R<Value> {
+        match r {
+            Raw::N(n) => Ok(Value::Number(n)),
+            Raw::I(x) => self.make_big(Big::from_i64(x)),
+            Raw::U(x) => self.make_big(Big::from_u64(x)),
+        }
+    }
+
+    /// What storing `v` into an array of `kind` keeps: `ToNumber` for the numeric types, `ToBigInt`
+    /// (then the low 64 bits) for the BigInt ones. A Number in a BigInt array is a `TypeError`, and a
+    /// BigInt in a numeric one too, as `ToNumber` says.
+    pub(super) fn coerce_element(&mut self, kind: u8, v: Value) -> R<Raw> {
+        match kind {
+            9 => {
+                let h = self.to_bigint(v)?;
+                Ok(Raw::I(self.heap.big(h).to_i64_wrapping()))
+            }
+            10 => {
+                let h = self.to_bigint(v)?;
+                Ok(Raw::U(self.heap.big(h).to_u64_wrapping()))
+            }
+            _ => Ok(Raw::N(self.to_number(v)?)),
         }
     }
 
     /// `TypedArraySetElement`: coerce first, then store if the index is still valid.
     pub(super) fn ta_set_element(&mut self, h: Handle<Obj>, index: Option<usize>, v: Value) -> R<()> {
-        let n = self.to_number(v)?;
+        let kind = match self.ta_of(h) {
+            Some(t) => t.kind,
+            None => return Ok(()),
+        };
+        let r = self.coerce_element(kind, v)?;
         if let (Some(i), Some(t)) = (index, self.ta_of(h)) {
             if i < t.len {
-                self.ta_write(&t, i, n);
+                self.ta_write(&t, i, r);
             }
         }
         Ok(())
@@ -271,10 +344,13 @@ impl Vm {
     }
 
     /// `[[GetOwnProperty]]` of a valid element.
-    pub(super) fn ta_element(&mut self, h: Handle<Obj>, i: usize) -> Value {
+    pub(super) fn ta_element(&mut self, h: Handle<Obj>, i: usize) -> R<Value> {
         match self.ta_of(h) {
-            Some(t) if i < t.len => Value::Number(self.ta_read(&t, i)),
-            _ => Value::Undefined,
+            Some(t) if i < t.len => {
+                let r = self.ta_read(&t, i);
+                self.raw_value(r)
+            }
+            _ => Ok(Value::Undefined),
         }
     }
 
@@ -395,7 +471,7 @@ impl Vm {
             let k = self.heap.intern_permanent(name)?;
             self.getter(dp, Key::Atom(k), name, f)?;
         }
-        let getters: [(&str, NativeFn); 8] = [
+        let getters: [(&str, NativeFn); 10] = [
             ("getInt8", dv_get_0),
             ("getUint8", dv_get_1),
             ("getInt16", dv_get_3),
@@ -404,8 +480,10 @@ impl Vm {
             ("getUint32", dv_get_6),
             ("getFloat32", dv_get_7),
             ("getFloat64", dv_get_8),
+            ("getBigInt64", dv_get_9),
+            ("getBigUint64", dv_get_10),
         ];
-        let setters: [(&str, NativeFn); 8] = [
+        let setters: [(&str, NativeFn); 10] = [
             ("setInt8", dv_set_0),
             ("setUint8", dv_set_1),
             ("setInt16", dv_set_3),
@@ -414,6 +492,8 @@ impl Vm {
             ("setUint32", dv_set_6),
             ("setFloat32", dv_set_7),
             ("setFloat64", dv_set_8),
+            ("setBigInt64", dv_set_9),
+            ("setBigUint64", dv_set_10),
         ];
         for ((g, gf), (s, sf)) in getters.into_iter().zip(setters) {
             self.method(dp, g, 1, gf)?;
@@ -735,13 +815,13 @@ fn dv_get(vm: &mut Vm, this: Value, args: Argv, kind: u8) -> R<Value> {
     if !little {
         bytes[..size].reverse();
     }
-    Ok(Value::Number(decode(kind, &bytes[..size])))
+    vm.raw_value(decode_raw(kind, &bytes[..size]))
 }
 
 fn dv_set(vm: &mut Vm, this: Value, args: Argv, kind: u8) -> R<Value> {
     let (buf, _, _, _) = this_view(vm, this)?;
     let idx = to_index(vm, vm.arg(args, 0))?;
-    let n = vm.to_number(vm.arg(args, 1))?;
+    let raw = vm.coerce_element(kind, vm.arg(args, 1))?;
     let little = vm.to_boolean(vm.arg(args, 2));
     let (_, offset, len, oob) = this_view(vm, this)?;
     if oob {
@@ -753,7 +833,7 @@ fn dv_set(vm: &mut Vm, this: Value, args: Argv, kind: u8) -> R<Value> {
     }
     let at = offset + idx as usize;
     let mut bytes = [0u8; 8];
-    encode(kind, &mut bytes[..size], n);
+    encode_raw(kind, &mut bytes[..size], raw);
     if !little {
         bytes[..size].reverse();
     }
@@ -783,4 +863,6 @@ dv_fns! {
     dv_get_6, dv_set_6, 6;
     dv_get_7, dv_set_7, 7;
     dv_get_8, dv_set_8, 8;
+    dv_get_9, dv_set_9, 9;
+    dv_get_10, dv_set_10, 10;
 }
