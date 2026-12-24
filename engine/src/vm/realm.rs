@@ -537,7 +537,7 @@ fn make_error_object(vm: &mut Vm, this: Value, args: Argv, construct: bool, prot
     };
     let msg = vm.arg(args, 0);
     if !msg.is_undefined() {
-        let s = vm.to_string(msg)?;
+        let s = vm.with_root(Value::Object(o), |vm| vm.to_string(msg))?;
         vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
     }
     Ok(Value::Object(o))

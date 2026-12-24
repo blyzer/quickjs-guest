@@ -623,7 +623,7 @@ impl Vm {
     fn describe_thrown(&mut self, v: Value) -> Outcome {
         let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error));
         let (name, message) = if is_error {
-            let n = self.get_text(v, self.atoms.name);
+            let n = self.with_root(v, |vm| vm.get_text(v, vm.atoms.name));
             let m = self.get_text(v, self.atoms.message);
             match (n, m) {
                 (Ok(n), Ok(m)) => (n, m),

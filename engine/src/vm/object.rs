@@ -298,7 +298,7 @@ fn get_own_property_symbols(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Val
 
 fn get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let key = vm.to_key(vm.arg(args, 1))?;
+    let key = vm.with_root(Value::Object(o), |vm| vm.to_key(vm.arg(args, 1)))?;
     match vm.own_prop(o, key)? {
         Some(p) => vm.descriptor_object(&p),
         None => Ok(Value::Undefined),
@@ -369,7 +369,7 @@ fn entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn has_own(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let key = vm.to_key(vm.arg(args, 1))?;
+    let key = vm.with_root(Value::Object(o), |vm| vm.to_key(vm.arg(args, 1)))?;
     Ok(Value::Bool(vm.own_prop(o, key)?.is_some()))
 }
 

@@ -523,7 +523,8 @@ fn find_impl(vm: &mut Vm, this: Value, args: Argv, last: bool, want_index: bool)
     for n in 0..t.len {
         let k = if last { t.len - 1 - n } else { n };
         let v = element(vm, &t, k)?;
-        let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
+        // The callback may drop its argument, and `v` is still the result.
+        let r = vm.with_root(v, |vm| vm.call_value(f, th, &[v, Value::Number(k as f64), this]))?;
         if vm.to_boolean(r) {
             return Ok(if want_index { Value::Number(k as f64) } else { v });
         }
@@ -604,7 +605,7 @@ fn ta_filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut kept: Vec<Value> = Vec::new();
         for k in 0..t.len {
             let v = element(vm, &t, k)?;
-            let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
+            let r = vm.with_root(v, |vm| vm.call_value(f, th, &[v, Value::Number(k as f64), this]))?;
             if vm.to_boolean(r) {
                 keep_value(vm, &mut kept, v)?;
             }

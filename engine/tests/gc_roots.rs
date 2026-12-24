@@ -100,10 +100,110 @@ fn natives_keep_what_they_read_while_later_reads_run_script() {
         ("Object.create({}, { a: { get value() { return [1] } }, ['b' + 1]: { get get() { return () => [7] } } }).b1", "[7]"),
         ("JSON.stringify({ get a() { return { toJSON(k) { return [k + 1] } } }, get b() { return [2] } })", "\"{\\\"a\\\":[\\\"a1\\\"],\\\"b\\\":[2]}\""),
         ("Object.fromEntries([{ get 0() { return { toString() { [1]; return 'a' + 1 } } }, get 1() { [1]; return [2] } }]).a1", "[2]"),
+        ("String(new BigInt64Array([42n, 43n]).find(function () { [1]; return true }))", "\"42\""),
+        ("String(new BigInt64Array([42n, 43n]).filter(function () { [1]; return true }))", "\"42,43\""),
+        ("var P = new Proxy(new Function(), { get(t, p) { return p === 'prototype' ? { p: [1] } : t[p] } }); Reflect.construct(TypeError, ['a'], P).p", "[1]"),
+        ("function C(f) { f(v => { C.v = v }, () => 0) } C.resolve = v => v; Promise.all.call(C, [{ then(f) { C.f = f } }, { then(f) { f(2) } }]); C.f([1]); C.v", "[[1],2]"),
         ("parseInt({ toString() { return '' + 77 } }, { valueOf() { [1]; return 8 } })", "63"),
         ("Error.prototype.toString.call({ get name() { return 'N' + [1] }, get message() { return 'm' + [1] } })", "\"N1: m1\""),
         ("[3, 1, 2].map(x => ({ toString() { return 's' + x } })).sort().join()", "\"s1,s2,s3\""),
     ]);
+}
+
+#[test]
+fn a_typed_array_keeps_the_values_it_is_made_from() {
+    let g = "function* g() { yield 1n; yield 2n; yield 3n } function* n() { yield 1.5; yield { valueOf() { [1]; return 2.5 } }; yield { valueOf() { return 3 } } }";
+    for (src, value) in [
+        ("new BigInt64Array(g())", "1,2,3"),
+        ("BigInt64Array.from(g())", "1,2,3"),
+        ("BigUint64Array.from(g(), x => x + 1n)", "2,3,4"),
+        (
+            "BigInt64Array.of(1n + 1n, { valueOf() { [1]; return 5n } }, 3n * 2n)",
+            "2,5,6",
+        ),
+        (
+            "BigInt64Array.from({ length: 2, get 0() { [1]; return 4n }, get 1() { return 5n } }, x => x * 2n)",
+            "8,10",
+        ),
+        ("new Float64Array(n())", "1.5,2.5,3"),
+        ("Float32Array.from(n())", "1.5,2.5,3"),
+        (
+            "Float32Array.from([1, 2].values(), x => ({ valueOf() { [1]; return x * 2 } }))",
+            "2,4",
+        ),
+        (
+            "Float64Array.of({ valueOf() { [1]; return 5 } }, { valueOf() { [1]; return 6 } })",
+            "5,6",
+        ),
+        (
+            "new Float64Array({ length: 2, get 0() { return { valueOf() { [1]; return 4 } } }, get 1() { return 5 } })",
+            "4,5",
+        ),
+    ] {
+        check(&[(&format!("{g} String({src})"), &format!("\"{value}\""))]);
+    }
+}
+
+#[test]
+fn an_error_is_kept_while_its_message_is_made_and_read() {
+    let m = "{ toString() { [1]; return 'm' + [1] } }";
+    let c = "{ get cause() { [1]; return 'c' + [1] } }";
+    for name in [
+        "Error",
+        "EvalError",
+        "RangeError",
+        "ReferenceError",
+        "SyntaxError",
+        "TypeError",
+        "URIError",
+    ] {
+        for new in ["", "new "] {
+            check(&[(
+                &format!("var e = {new}{name}({m}, {c}); e.message + e.name"),
+                &format!("\"m1{name}\""),
+            )]);
+        }
+    }
+    for new in ["", "new "] {
+        let g = "function* g() { yield 'a' + [1]; [1]; yield 'b' + [2] }";
+        check(&[(
+            &format!("{g} var e = {new}AggregateError(g(), {m}, {c}); e.message + e.cause + e.errors"),
+            "\"m1c1a1,b2\"",
+        )]);
+    }
+}
+
+#[test]
+fn a_wrapped_primitive_is_kept_while_a_key_is_converted() {
+    check(&[
+        ("Object.hasOwn('abc', { toString() { [1]; return '' + [1] } })", "true"),
+        ("Object.hasOwn(7, { toString() { [1]; return '' + [1] } })", "false"),
+        (
+            "Object.getOwnPropertyDescriptor('abc', { toString() { [1]; return '' + [1] } }).value",
+            "\"b\"",
+        ),
+    ]);
+}
+
+#[test]
+fn a_thrown_value_is_kept_while_it_is_described() {
+    let get = |k: &str| format!("{k}: {{ get() {{ [1]; return {{ toString() {{ [1]; return '{k}' + [1] }} }} }} }}");
+    let error = format!(
+        "throw Object.defineProperties(new Error('x'), {{ {}, {} }})",
+        get("name"),
+        get("message")
+    );
+    for (src, text) in [
+        (error.as_str(), r#"Error { name: "name1", message: "message1" }"#),
+        (
+            "throw { toString() { [1]; return {} }, valueOf() { [1]; return 'v' + [1] } }",
+            r#"Error { name: "Uncaught", message: "v1" }"#,
+        ),
+    ] {
+        for stress in [false, true] {
+            assert_eq!(eval(src, stress), text, "stress {stress}: {src}");
+        }
+    }
 }
 
 #[test]

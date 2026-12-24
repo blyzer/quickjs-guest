@@ -848,14 +848,12 @@ fn finish_one(vm: &mut Vm, record: Value, kind: Combinator) -> R<()> {
     let arg = if kind == Combinator::Any {
         let e = vm.make_error(vm.realm.aggregate_error_proto, "")?;
         let Value::Object(eo) = e else { return Ok(()) };
-        vm.temp_roots.push(e);
         vm.heap.define(eo, vm.atoms.errors, values, HIDDEN)?;
         e
     } else {
         values
     };
-    vm.temp_roots.push(arg);
-    vm.call_value(finish, Value::Undefined, &[arg])?;
+    vm.with_root(arg, |vm| vm.call_value(finish, Value::Undefined, &[arg]))?;
     Ok(())
 }
 

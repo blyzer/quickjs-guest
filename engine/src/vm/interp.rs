@@ -112,7 +112,8 @@ impl Vm {
         // A built-in makes its own object: it takes the new target's prototype.
         if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
             if matches!(self.heap.class(fo), Class::Native(_)) && !self.is_proxy(o) {
-                if let Value::Object(p) = self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
+                let proto = Key::Atom(self.atoms.prototype);
+                if let Value::Object(p) = self.with_root(r, |vm| vm.get_obj(n, proto, nt))? {
                     self.heap.set_proto(o, Some(p));
                 }
             }
