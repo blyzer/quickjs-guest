@@ -74,17 +74,29 @@ impl Vm {
     }
 
     /// Run queued jobs until there are none. A trap (out of fuel or memory) stops the run.
+    ///
+    /// Promise jobs go first, oldest first. When none is waiting, the next finalization registry
+    /// with a dead cell runs its callbacks as one job (`vm::weakref`). The objects a `WeakRef`
+    /// kept alive are let go before the first job and after every one: that is
+    /// `ClearKeptObjects`, and it is why a target seen during one job can be gone in the next.
     pub fn run_jobs(&mut self) -> R<()> {
-        while let Some(job) = self.jobs.pop_front() {
-            self.heap.budget.release(JOB_BYTES);
-            self.heap.budget.charge(JOB_FUEL)?;
-            let keep = self.temp_roots.len();
-            self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
-            let r = self.run_job(&job);
-            self.temp_roots.truncate(keep);
-            r?;
+        self.clear_kept();
+        loop {
+            if let Some(job) = self.jobs.pop_front() {
+                self.heap.budget.release(JOB_BYTES);
+                self.heap.budget.charge(JOB_FUEL)?;
+                let keep = self.temp_roots.len();
+                self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
+                let r = self.run_job(&job);
+                self.temp_roots.truncate(keep);
+                r?;
+            } else if let Some(reg) = self.cleanup_queue.pop_front() {
+                self.run_cleanup(reg)?;
+            } else {
+                return Ok(());
+            }
+            self.clear_kept();
         }
-        Ok(())
     }
 
     fn run_job(&mut self, job: &Job) -> R<()> {

@@ -719,7 +719,7 @@ fn weak_set_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Val
 
 impl Vm {
     /// `CanBeHeldWeakly`: an object, or a symbol that is not in the global registry.
-    fn held_weakly(&self, v: Value) -> bool {
+    pub(super) fn held_weakly(&self, v: Value) -> bool {
         match v {
             Value::Object(_) => true,
             Value::Symbol(a) => !self.symbol_registry.contains(&a),

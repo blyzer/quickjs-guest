@@ -74,6 +74,8 @@ pub struct Heap {
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
     soft_limit: u64,
+    /// Registries a collection found a dead cell in (see `take_dead_registries`).
+    dead_registries: Vec<Handle<Obj>>,
 }
 
 impl Heap {
@@ -97,6 +99,7 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            dead_registries: Vec::new(),
         }
     }
 
@@ -955,8 +958,11 @@ impl Heap {
         for a in atom_roots {
             self.atoms.mark(*a);
         }
-        // Weak maps and sets met so far: their entries are not edges (see the pass below).
+        // Weak maps and sets met so far: their entries are not edges (see the pass below). The same
+        // for the weak references and finalization registries, whose targets are not edges.
         let mut weak_colls: Vec<Handle<Obj>> = Vec::new();
+        let mut weak_refs: Vec<Handle<Obj>> = Vec::new();
+        let mut fin_regs: Vec<Handle<Obj>> = Vec::new();
         loop {
             while let Some(e) = work.pop() {
                 match e {
@@ -1060,6 +1066,27 @@ impl Heap {
                                         push(&mut work, this);
                                         args.iter().for_each(|v| push(&mut work, v));
                                     }
+                                    Class::WeakRef { target } => {
+                                        // An object target is not an edge. A symbol is held (like a
+                                        // symbol key of a `WeakMap`), so it is never cleared.
+                                        if let Value::Symbol(a) = target {
+                                            work.push(Edge::Atom(*a));
+                                        }
+                                        weak_refs.push(h);
+                                    }
+                                    Class::FinReg(f) => {
+                                        push(&mut work, &f.cleanup);
+                                        for c in &f.cells {
+                                            push(&mut work, &c.held);
+                                            // Symbols are held, as above. Objects are the weak edges.
+                                            for v in [&c.target, &c.token] {
+                                                if let Value::Symbol(a) = v {
+                                                    work.push(Edge::Atom(*a));
+                                                }
+                                            }
+                                        }
+                                        fin_regs.push(h);
+                                    }
                                 }
                             }
                         }
@@ -1084,6 +1111,9 @@ impl Heap {
         }
         if !weak_colls.is_empty() {
             self.clear_dead_weak_entries(&weak_colls);
+        }
+        if !weak_refs.is_empty() || !fin_regs.is_empty() {
+            self.clear_dead_targets(&weak_refs, &fin_regs);
         }
         // Transitions are weak: forget the ones whose child did not survive.
         let mut pruned = 0u64;
@@ -1175,6 +1205,81 @@ impl Heap {
             self.atoms.mark(a);
         }
         added
+    }
+
+    /// The marking is done: a weak reference whose target was not reached loses it, and so does
+    /// a registry cell (which is then due for cleanup, and its registry goes on `dead_registries`
+    /// for the machine to queue). A token that was not reached is forgotten. Nothing is freed
+    /// here; a held value was marked through its registry, so it outlives the target.
+    #[cold]
+    #[inline(never)]
+    fn clear_dead_targets(&mut self, weak_refs: &[Handle<Obj>], fin_regs: &[Handle<Obj>]) {
+        for &w in weak_refs {
+            let dead = matches!(
+                self.objs.get(w),
+                Some(Obj { class: Class::WeakRef { target: Value::Object(t) }, .. }) if !self.objs.is_marked(*t)
+            );
+            if dead {
+                if let Some(Obj {
+                    class: Class::WeakRef { target },
+                    ..
+                }) = self.objs.get_mut(w)
+                {
+                    *target = Value::Empty;
+                }
+            }
+        }
+        for &r in fin_regs {
+            let (dead_targets, dead_tokens): (Vec<usize>, Vec<usize>) = match self.objs.get(r) {
+                Some(Obj {
+                    class: Class::FinReg(f),
+                    ..
+                }) => {
+                    let gone = |v: &Value| matches!(v, Value::Object(o) if !self.objs.is_marked(*o));
+                    (
+                        f.cells
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| gone(&c.target))
+                            .map(|(i, _)| i)
+                            .collect(),
+                        f.cells
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| gone(&c.token))
+                            .map(|(i, _)| i)
+                            .collect(),
+                    )
+                }
+                _ => continue,
+            };
+            if dead_targets.is_empty() && dead_tokens.is_empty() {
+                continue;
+            }
+            if let Some(Obj {
+                class: Class::FinReg(f),
+                ..
+            }) = self.objs.get_mut(r)
+            {
+                for i in dead_targets {
+                    f.cells[i].target = Value::Empty;
+                }
+                for i in dead_tokens {
+                    f.cells[i].token = Value::Empty;
+                }
+                if !f.queued && f.cells.iter().any(|c| c.target.is_empty()) {
+                    f.queued = true;
+                    self.dead_registries.push(r);
+                }
+            }
+        }
+    }
+
+    /// The registries that had a cell die in the last collection and are not yet queued for
+    /// cleanup, in the order the collector met them. The machine takes them right after the
+    /// collection, before it allocates.
+    pub fn take_dead_registries(&mut self) -> Vec<Handle<Obj>> {
+        std::mem::take(&mut self.dead_registries)
     }
 
     /// Entries whose key died are gone with it (their values and handles must not outlive it).

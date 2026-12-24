@@ -202,6 +202,9 @@ impl Vm {
             nt_stack: Vec::new(),
             gen_stack: Vec::new(),
             jobs: std::collections::VecDeque::new(),
+            kept: Vec::new(),
+            kept_set: Default::default(),
+            cleanup_queue: std::collections::VecDeque::new(),
             gen_yielded: None,
             ag_yield: false,
             gcache: Vec::new(),
@@ -306,6 +309,7 @@ impl Vm {
         self.install_math()?;
         self.install_json()?;
         self.install_collections()?;
+        self.install_weakref()?;
         self.install_reflect()?;
         self.install_proxy()?;
         self.install_date()?;

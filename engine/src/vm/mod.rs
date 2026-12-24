@@ -36,6 +36,7 @@ mod regexp;
 mod string;
 mod symbol;
 mod typed;
+mod weakref;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;
@@ -300,6 +301,12 @@ pub struct Vm {
     pub(crate) gen_stack: Vec<Handle<Obj>>,
     /// Promise jobs waiting to run, oldest first (`vm::promise`).
     pub(crate) jobs: std::collections::VecDeque<promise::Job>,
+    /// Objects a `WeakRef` was made over or dereferenced since the last `ClearKeptObjects`, in the
+    /// order they were first seen, and the same as a set (`vm::weakref`).
+    pub(crate) kept: Vec<Handle<Obj>>,
+    pub(crate) kept_set: crate::chars::DetSet<Handle<Obj>>,
+    /// Finalization registries with a dead cell, waiting to run their callbacks (`vm::weakref`).
+    pub(crate) cleanup_queue: std::collections::VecDeque<Handle<Obj>>,
     /// Set by a `yield`: the run of a generator body stopped to yield (and whether the value is
     /// already an iterator result), not to return.
     pub(crate) gen_yielded: Option<bool>,
@@ -559,6 +566,8 @@ impl Vm {
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
+        roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
+        roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
         roots.push(self.realm.proxy_revoke);
@@ -566,6 +575,7 @@ impl Vm {
         roots.push(self.realm.iterator_helper_proto);
         roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
+        self.queue_dead_registries();
     }
 
     /// The name and message of a thrown value, for the outcome.
