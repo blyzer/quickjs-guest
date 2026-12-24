@@ -1,7 +1,4 @@
-//! Recursive-descent parser for ECMAScript 5 plus `let`/`const`, `**`, `??` and
-//! the logical assignments. Constructs that belong to later milestones (classes,
-//! arrow functions, generators, async, destructuring, spread, templates, ...) are
-//! reported as *unsupported*, never mis-parsed.
+//! Recursive-descent parser for scripts and modules (`module.rs` has the grammar of modules).
 
 use super::ast::*;
 use super::lexer::{stopped, Lexer, Tok, Token};
@@ -13,6 +10,10 @@ use crate::stack;
 use std::rc::Rc;
 
 type R<T> = Result<T, ParseError>;
+
+#[path = "module.rs"]
+mod module;
+pub use module::parse_module;
 
 const KEYWORDS: &[&str] = &[
     "break",
@@ -95,6 +96,8 @@ struct FnCtx {
     in_async: bool,
     /// An async function's parameter list: `await` may not be used at all.
     in_async_params: bool,
+    /// The top level of a module, outside any function: `await` is an operator.
+    module_top: bool,
     labels: Vec<Label>,
     pending_labels: usize,
     iteration: u32,
@@ -120,6 +123,10 @@ pub struct Parser {
     last_unary_end: usize,
     /// `{a = 1}` shorthands seen in object literals and not yet turned into a pattern.
     cover_inits: usize,
+    /// The text is a module: `await` is reserved everywhere in it.
+    module: bool,
+    /// `await` was used at the top level of the module.
+    has_await: bool,
     /// The private names each enclosing class body declares and the ones it uses.
     priv_scopes: Vec<PrivScope>,
     /// The private names of the classes around the whole text.
@@ -234,7 +241,7 @@ pub fn parse_text(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<
 }
 
 fn parse_metered(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<Program> {
-    let mut p = Parser::new(source, ctx, meter)?;
+    let mut p = Parser::new(source, ctx, false, meter)?;
     let (body, strict) = p.body(true)?;
     if !matches!(p.cur.tok, Tok::Eof) {
         return Err(p.err("unexpected token"));
@@ -306,8 +313,9 @@ fn is_reserved_word(name: &str, strict: bool) -> bool {
 }
 
 impl Parser {
-    fn new(source: Rc<Vec<char>>, outer: ParseContext, meter: &Meter) -> R<Parser> {
+    fn new(source: Rc<Vec<char>>, outer: ParseContext, module: bool, meter: &Meter) -> R<Parser> {
         let mut lex = Lexer::new(source.clone(), meter.clone());
+        lex.module = module;
         let first = lex.next_token()?;
         let p = Parser {
             lex,
@@ -324,6 +332,8 @@ impl Parser {
                 super_prop: outer.super_prop,
                 super_call: outer.super_call,
                 in_field: outer.in_field,
+                in_async: module,
+                module_top: module,
                 ..FnCtx::default()
             },
             meter: meter.clone(),
@@ -332,6 +342,8 @@ impl Parser {
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
             cover_inits: 0,
+            module,
+            has_await: false,
             priv_scopes: Vec::new(),
         };
         p.pay_token(&p.cur)?;
@@ -344,14 +356,6 @@ impl Parser {
         ParseError {
             kind: ErrKind::Syntax,
             msg: msg.into(),
-            pos: self.cur.start,
-        }
-    }
-
-    fn unsupported(&self, what: &str) -> ParseError {
-        ParseError {
-            kind: ErrKind::Unsupported,
-            msg: what.into(),
             pos: self.cur.start,
         }
     }
@@ -543,7 +547,11 @@ impl Parser {
     fn reserved(&self, name: &str) -> bool {
         is_reserved_word(name, self.strict)
             || (name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params))
-            || (name == "await" && (self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block))
+            || (name == "await" && self.await_reserved())
+    }
+
+    fn await_reserved(&self) -> bool {
+        self.module || self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block
     }
 
     /// An identifier used as a binding or reference.
@@ -670,13 +678,6 @@ impl Parser {
             let decls = self.declarators(kind, true)?;
             self.semicolon()?;
             return Ok(Stmt::Var(kind, decls));
-        }
-        if self.is_word("import") || self.is_word("export") {
-            let next = self.peek()?;
-            let is_call = matches!(next.tok, Tok::Punct("(") | Tok::Punct("."));
-            if !is_call || self.is_word("export") {
-                return Err(self.unsupported("module syntax"));
-            }
         }
         self.statement()
     }
@@ -1285,6 +1286,7 @@ impl Parser {
             if !self.ctx.in_async {
                 return Err(self.err("'for await' is only valid in an async function"));
             }
+            self.has_await |= self.ctx.module_top;
             self.advance()?;
         }
         let at = self.cur.start;
@@ -1550,11 +1552,12 @@ impl Parser {
                     if name == "yield" && in_gen {
                         return Err(self.err("'yield' is reserved here"));
                     }
-                    let in_async = if is_decl {
-                        self.ctx.in_async || self.ctx.in_async_params
-                    } else {
-                        is_async
-                    };
+                    let in_async = self.module
+                        || if is_decl {
+                            self.ctx.in_async || self.ctx.in_async_params
+                        } else {
+                            is_async
+                        };
                     if name == "await" && in_async {
                         return Err(self.err("'await' is reserved here"));
                     }
@@ -2022,7 +2025,7 @@ impl Parser {
                 if name == "yield" && (self.ctx.in_generator || self.ctx.in_gen_params) {
                     return Err(self.err("'yield' is reserved here"));
                 }
-                if name == "await" && (self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block) {
+                if name == "await" && self.await_reserved() {
                     return Err(self.err("'await' is reserved here"));
                 }
                 self.advance()?;
@@ -2108,10 +2111,12 @@ impl Parser {
             let was_gen = std::mem::replace(&mut self.ctx.in_generator, false);
             let was_async = std::mem::replace(&mut self.ctx.in_async, is_async);
             let was_block = std::mem::replace(&mut self.ctx.static_block, false);
+            let was_top = std::mem::replace(&mut self.ctx.module_top, false);
             let e = self.assign(allow_in);
             self.ctx.in_generator = was_gen;
             self.ctx.in_async = was_async;
             self.ctx.static_block = was_block;
+            self.ctx.module_top = was_top;
             let e = e?;
             end = self.prev_end;
             self.meter.hold(cost::STMT)?;
@@ -2491,6 +2496,7 @@ impl Parser {
                 return Err(self.err("'await' is not allowed in an async function's parameters"));
             }
             if self.ctx.in_async {
+                self.has_await |= self.ctx.module_top;
                 self.advance()?;
                 let operand = self.unary()?;
                 // `await x ** y` is an error like `-x ** y`: the base of `**` cannot be a unary
@@ -3089,6 +3095,9 @@ impl Parser {
         } else {
             self.primary()?
         };
+        if matches!(callee, Expr::ImportCall(..)) && self.last_paren_end != self.prev_end {
+            return Err(self.err("'import()' cannot be the callee of 'new'"));
+        }
         loop {
             if self.is_punct(".") {
                 self.advance()?;
@@ -3215,7 +3224,7 @@ impl Parser {
                 }
                 "super" if !escaped => self.super_expr(),
                 "class" if !escaped => Ok(Expr::Class(self.class(false)?)),
-                "import" if !escaped => Err(self.unsupported("import")),
+                "import" if !escaped => self.import_expr(),
                 _ => {
                     let n = self.identifier()?;
                     if self.ctx.in_field && &*n == "arguments" {

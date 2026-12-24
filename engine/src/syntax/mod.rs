@@ -4,7 +4,7 @@ pub mod ast;
 mod lexer;
 mod parser;
 
-pub use parser::{parse_script, parse_text};
+pub use parser::{parse_module, parse_script, parse_text};
 
 use crate::budget::Trap;
 use crate::chars::DetSet;
@@ -13,8 +13,6 @@ use crate::chars::DetSet;
 pub enum ErrKind {
     /// The program is not valid ECMAScript.
     Syntax,
-    /// The program uses a construct a later milestone implements.
-    Unsupported,
     /// Nesting beyond the parser's limits.
     TooDeep,
     /// The meter ran out of fuel or memory.
@@ -23,7 +21,7 @@ pub enum ErrKind {
 
 /// What surrounds a source text. The default is a plain script; direct `eval` describes the code that
 /// calls it. The flags seed the outermost context only: a function in the text has its own.
-/// `return`, `yield` and `await` are never operators at the top level of a text.
+/// `return` and `yield` are never operators at the top level of a text, and `await` only in a module's.
 #[derive(Clone, Debug, Default)]
 pub struct ParseContext {
     /// Start in strict mode.

@@ -2927,6 +2927,8 @@ impl Compiler<'_> {
             Expr::Null => self.emit(Op::Null),
             Expr::This => self.emit_this()?,
             Expr::Class(c) => self.class(c, hint)?,
+            Expr::ImportMeta => return unsupported("import.meta"),
+            Expr::ImportCall(..) => return unsupported("import()"),
             Expr::NewTarget => {
                 if self.f().arrow {
                     self.load_name(&Name::from("%nt"))?;

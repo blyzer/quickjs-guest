@@ -82,7 +82,6 @@ impl Vm {
         meter.hold(source.len() as u64 * SOURCE_CHAR_BYTES)?;
         let program = parse_text(source.clone(), ctx, meter).map_err(|e| match e.kind {
             ErrKind::Syntax => CompileError::Syntax(e.msg),
-            ErrKind::Unsupported => CompileError::Unsupported(e.msg),
             ErrKind::TooDeep => CompileError::Trap(Trap::TooDeep),
             ErrKind::Stopped(t) => CompileError::Trap(t),
         })?;

@@ -22,13 +22,15 @@
 //!   skip         out of scope (module code, features that are skipped on purpose)
 //!   crash        the engine panicked
 
+use fabric_engine::budget::Meter;
 use fabric_engine::lang::{Limits, Outcome};
-use fabric_engine::syntax::{parse_script, ErrKind};
+use fabric_engine::syntax::{parse_module, parse_script, ErrKind};
 use fabric_engine::vm::Vm;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -62,6 +64,12 @@ struct Meta {
     flags: Vec<String>,
     features: Vec<String>,
     negative: Option<(String, String)>,
+}
+
+impl Meta {
+    fn is_module(&self) -> bool {
+        self.flags.iter().any(|f| f == "module")
+    }
 }
 
 fn list_items(value: &str) -> Vec<String> {
@@ -199,13 +207,20 @@ fn read_harness(root: &Path, name: &str) -> String {
 }
 
 /// Parse-only verdict: a negative parse/early test must be rejected, anything
-/// else must be accepted. `Unsupported` is a construct a later milestone owns.
+/// else must be accepted.
 fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
     let expects_syntax_error = matches!(
         &meta.negative,
-        Some((phase, ty)) if ty == "SyntaxError" && (phase == "parse" || phase == "early" || phase == "resolution")
+        Some((phase, ty)) if ty == "SyntaxError" && (phase == "parse" || phase == "early")
     );
-    let parsed = catch_unwind(AssertUnwindSafe(|| parse_script(source, false).map(|p| p.has_regex)));
+    let parsed = catch_unwind(AssertUnwindSafe(|| {
+        if meta.is_module() {
+            let text = Rc::new(source.chars().collect());
+            parse_module(text, &Meter::unlimited()).map(|m| m.program.has_regex)
+        } else {
+            parse_script(source, false).map(|p| p.has_regex)
+        }
+    }));
     let pass = || Verdict {
         status: Status::Pass,
         reason: String::new(),
@@ -226,10 +241,6 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
         },
         Ok(Ok(_)) => pass(),
         Ok(Err(e)) => match e.kind {
-            ErrKind::Unsupported => Verdict {
-                status: Status::Unsupported,
-                reason: e.msg,
-            },
             ErrKind::Syntax if expects_syntax_error => pass(),
             ErrKind::Syntax => Verdict {
                 status: Status::Fail,
@@ -400,16 +411,21 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
         }
     };
     let meta = parse_meta(&src);
-    if meta.flags.iter().any(|f| f == "module") {
-        return Verdict {
-            status: Status::Skip,
-            reason: "module code".into(),
-        };
-    }
     if let Some(f) = meta.features.iter().find(|f| cfg.skip_features.contains(f)) {
         return Verdict {
             status: Status::Skip,
             reason: format!("feature {f}"),
+        };
+    }
+    if meta.is_module() {
+        // Only the grammar of modules is there yet.
+        let v = judge_parse(&src, &meta, true);
+        return match v.status {
+            Status::Pass if !cfg.parse_only && meta.negative.as_ref().is_none_or(|(p, _)| p != "parse") => Verdict {
+                status: Status::Unsupported,
+                reason: "module code".into(),
+            },
+            _ => v,
         };
     }
     let raw = meta.flags.iter().any(|f| f == "raw");

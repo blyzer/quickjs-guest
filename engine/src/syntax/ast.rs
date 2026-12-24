@@ -32,6 +32,8 @@ pub mod cost {
     pub const CLASS: u64 = 1024;
     /// A name made by the parser (`%pf0`), or an entry of a set or map of names.
     pub const HIDDEN: u64 = 64;
+    /// A request, an import or an export of a module.
+    pub const MODULE_ENTRY: u64 = 80;
 }
 
 #[derive(Debug)]
@@ -42,6 +44,59 @@ pub struct Program {
     /// validated by the parser (that is the regexp engine's job), so a program
     /// with one cannot be declared free of early errors.
     pub has_regex: bool,
+}
+
+/// A module: its statements, with the imports and exports taken out of them. An `export` in front of a
+/// declaration leaves the declaration, and `export default e` a `const` with the name `DEFAULT`.
+#[derive(Debug)]
+pub struct ModuleText {
+    pub program: Program,
+    /// Every `from 'x'` and `import 'x'`, in source order.
+    pub requests: Vec<ModuleRequest>,
+    pub imports: Vec<ImportEntry>,
+    pub exports: Vec<ExportEntry>,
+    /// `export default function () {}`: a declaration without a name, made when the module starts.
+    pub default_fn: Option<Rc<Function>>,
+    /// `await` or `for await` is used outside any function.
+    pub has_await: bool,
+}
+
+/// The variable that holds the value of `export default e`.
+pub const DEFAULT: &str = "*default*";
+
+#[derive(Debug)]
+pub struct ModuleRequest {
+    pub specifier: Chars,
+    /// `with { key: 'value' }`, each key once.
+    pub attributes: Vec<(Chars, Chars)>,
+    /// Character offset of the specifier.
+    pub pos: u32,
+}
+
+/// What an import or a re-export takes from the other module.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportName {
+    Name(Name),
+    /// `* as x`: the namespace object.
+    Namespace,
+}
+
+#[derive(Debug)]
+pub struct ImportEntry {
+    /// Index in `ModuleText::requests`.
+    pub request: u32,
+    pub name: ImportName,
+    pub local: Name,
+}
+
+#[derive(Debug)]
+pub enum ExportEntry {
+    /// A variable of this module.
+    Local { name: Name, local: Name },
+    /// What another module exports.
+    Indirect { name: Name, request: u32, from: ImportName },
+    /// `export * from 'x'`
+    Star { request: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,6 +486,10 @@ pub enum Expr {
     SuperIndex(Box<Expr>),
     /// `new.target`
     NewTarget,
+    /// `import.meta`
+    ImportMeta,
+    /// `import(specifier)` and `import(specifier, options)`
+    ImportCall(Box<Expr>, Option<Box<Expr>>),
     /// Define an own data property of `this`: a class field. The key is a constant or a hidden
     /// variable holding a computed key already converted to a property key.
     DefineField(Box<Expr>, Option<Box<Expr>>),
@@ -561,6 +620,9 @@ mod tests {
             ("Expr", size_of::<Option<Expr>>(), cost::EXPR),
             ("Expr in a box", size_of::<Expr>() + 16, cost::TOKEN),
             ("Name", size_of::<Name>(), cost::NAME),
+            ("ModuleRequest", size_of::<ModuleRequest>(), cost::MODULE_ENTRY),
+            ("ImportEntry", size_of::<ImportEntry>(), cost::MODULE_ENTRY),
+            ("ExportEntry", size_of::<ExportEntry>(), cost::MODULE_ENTRY),
             ("Chars", size_of::<Option<Chars>>(), cost::CHARS),
             ("Stmt", size_of::<Stmt>(), cost::STMT),
             ("PatElem", size_of::<Option<PatElem>>(), cost::PATTERN_ELEM),

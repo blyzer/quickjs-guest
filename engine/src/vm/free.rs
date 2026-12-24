@@ -922,6 +922,13 @@ impl Walker<'_> {
                 self.expr(e);
             }
             Expr::NewTarget => self.reference(&Name::from("%nt")),
+            Expr::ImportMeta => {}
+            Expr::ImportCall(specifier, options) => {
+                self.expr(specifier);
+                if let Some(o) = options {
+                    self.expr(o);
+                }
+            }
             Expr::DefineField(k, v) => {
                 self.expr(k);
                 if let Some(v) = v {
