@@ -270,7 +270,7 @@ fn string(chars: &[char], start: usize) -> Result<(Tok, usize), Fail> {
             'f' => out.push(12),
             'v' => out.push(11),
             '0' if !chars.get(i).is_some_and(|d| d.is_ascii_digit()) => out.push(0),
-            '1'..='9' | '0' => return Err(Fail::unsupported("octal escape")),
+            '0'..='9' => return Err(Fail::unsupported("octal escape")),
             '\r' => {
                 if chars.get(i) == Some(&'\n') {
                     i += 1;
