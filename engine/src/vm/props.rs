@@ -329,6 +329,11 @@ impl Vm {
     /// Store a plain element (writable, enumerable, configurable), which exists already or
     /// may be created. The caller has checked `length` is writable if `i` is past it.
     pub(super) fn array_store(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
+        self.array_store_as::<false>(h, i, v)
+    }
+
+    /// `array_store`; with `REDEFINE`, an element that has attributes of its own gets the plain ones.
+    fn array_store_as<const REDEFINE: bool>(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
         let iu = i as usize;
         let dense = self.heap.array_len(h);
         if iu < dense {
@@ -339,7 +344,11 @@ impl Vm {
         if sparse {
             let a = self.key_atom(Key::Index(i))?;
             if self.heap.find_own(h, a).is_some() {
-                self.heap.set(h, a, v)?;
+                if REDEFINE {
+                    self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+                } else {
+                    self.heap.set(h, a, v)?;
+                }
                 return Ok(());
             }
         }
@@ -362,15 +371,7 @@ impl Vm {
     pub(super) fn array_define_element(&mut self, h: Handle<Obj>, i: u32, slot: ElemSlot, flags: PropFlags) -> R<()> {
         if let ElemSlot::Data(v) = slot {
             if flags == PropFlags::DEFAULT {
-                // An element with attributes of its own is a property, and gets the plain ones.
-                if self.heap.array_is_sparse(h) && i as usize >= self.heap.array_len(h) {
-                    let a = self.key_atom(Key::Index(i))?;
-                    if self.heap.find_own(h, a).is_some() {
-                        self.heap.define(h, a, v, flags)?;
-                        return Ok(());
-                    }
-                }
-                return self.array_store(h, i, v);
+                return self.array_store_as::<true>(h, i, v);
             }
         }
         let iu = i as usize;
