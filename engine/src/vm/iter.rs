@@ -56,7 +56,19 @@ impl Vm {
 
     /// `IteratorStep` + `IteratorValue`: the next value, or None when the iterator is done.
     pub(crate) fn iterator_step(&mut self, it: Value, next: Value) -> R<Option<Value>> {
-        let r = self.call_iter_method(next, it, &[])?;
+        let r = self.call_iter_method(next, it, &[], false)?;
+        self.iter_result_value(r)
+    }
+
+    /// `iterator_step` for an op of the interpreter loop: a generator is resumed on the frame
+    /// stack (`Ex::Switch`), and its result comes back through `gen_deliver`.
+    pub(super) fn iterator_step_inline(&mut self, it: Value, next: Value) -> R<Option<Value>> {
+        let r = self.call_iter_method(next, it, &[], true)?;
+        self.iter_result_value(r)
+    }
+
+    /// What the iterator result `r` holds: its value, or None when it says the iterator is done.
+    pub(super) fn iter_result_value(&mut self, r: Value) -> R<Option<Value>> {
         let Value::Object(ro) = r else {
             let what = self.describe(r);
             return Err(self.type_error(&format!("iterator result {what} is not an object")));
@@ -72,6 +84,13 @@ impl Vm {
 
     /// `IteratorClose` after a normal completion: call `return`, which must give an object.
     pub(crate) fn iterator_close(&mut self, it: Value) -> R<()> {
+        self.iterator_close_in(it, false)
+    }
+
+    /// `iterator_close`. `inline` says an op of the interpreter loop runs it with nothing left to
+    /// do after it, so a generator's `return` can run on the frame stack (`Ex::Switch`): it always
+    /// gives an object.
+    pub(super) fn iterator_close_in(&mut self, it: Value, inline: bool) -> R<()> {
         let ret = self.with_root(it, |vm| vm.get_value(it, Key::Atom(vm.atoms.ret)))?;
         if matches!(ret, Value::Undefined | Value::Null) {
             return Ok(());
@@ -80,7 +99,7 @@ impl Vm {
             let what = self.describe(ret);
             return Err(self.type_error(&format!("{what} is not a function")));
         }
-        let r = self.with_root(it, |vm| vm.call_value(ret, it, &[]))?;
+        let r = self.with_root(it, |vm| vm.call_iter_method(ret, it, &[], inline))?;
         if !matches!(r, Value::Object(_)) {
             return Err(self.type_error("iterator return result is not an object"));
         }
@@ -89,6 +108,12 @@ impl Vm {
 
     /// `IteratorClose` while an exception is propagating: errors from `return` are dropped.
     pub(crate) fn iterator_close_throw(&mut self, it: Value, exc: Value) -> R<()> {
+        self.iterator_close_throw_in(it, exc, false)
+    }
+
+    /// `iterator_close_throw`, with `inline` as in `iterator_close_in`. The op that asks keeps
+    /// `exc` on its stack.
+    pub(super) fn iterator_close_throw_in(&mut self, it: Value, exc: Value, inline: bool) -> R<()> {
         let keep = self.temp_roots.len();
         self.temp_roots.push(exc);
         let r = (|| {
@@ -96,12 +121,14 @@ impl Vm {
             if matches!(ret, Value::Undefined | Value::Null) {
                 return Ok(());
             }
-            self.with_root(it, |vm| vm.call_value(ret, it, &[])).map(|_| ())
+            self.with_root(it, |vm| vm.call_iter_method(ret, it, &[], inline))
+                .map(|_| ())
         })();
         self.temp_roots.truncate(keep);
         match r {
             // Only a trap (fuel, memory, depth) or an unsupported feature outranks the exception.
-            Err(e @ (Ex::Trap(_) | Ex::Unsupported(_))) => Err(e),
+            // A switch is no error: the close goes on in the generator's frame.
+            Err(e @ (Ex::Trap(_) | Ex::Unsupported(_) | Ex::Switch)) => Err(e),
             _ => Ok(()),
         }
     }

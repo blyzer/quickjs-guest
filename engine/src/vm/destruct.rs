@@ -33,36 +33,73 @@ impl Vm {
         }
         self.set_slot(dn, Value::Bool(true));
         let (iter, next) = (self.slot(it), self.slot(nx));
-        match self.iterator_step(iter, next)? {
+        let v = self.iterator_step_inline(iter, next)?;
+        Ok(self.d_stepped(dn, v))
+    }
+
+    /// The end of a `DStep`: what the iterator gave, with the done flag set to match.
+    pub(super) fn d_stepped(&mut self, dn: u32, v: Option<Value>) -> Value {
+        match v {
             Some(v) => {
                 self.set_slot(dn, Value::Bool(false));
-                Ok(v)
+                v
             }
-            None => Ok(Value::Undefined),
+            None => Value::Undefined,
         }
     }
 
-    /// A new array of everything the iterator has left.
-    pub(super) fn d_rest(&mut self, it: u32, nx: u32, dn: u32) -> R<Value> {
-        let arr = self.new_array(Vec::new())?;
-        let av = Value::Object(arr);
-        // The array is not on any stack yet: keep it alive while `next` runs script.
-        self.with_root(av, |vm| {
-            while !vm.is_done(dn) {
-                vm.set_slot(dn, Value::Bool(true));
-                let (iter, next) = (vm.slot(it), vm.slot(nx));
-                match vm.iterator_step(iter, next)? {
-                    Some(v) => {
-                        vm.set_slot(dn, Value::Bool(false));
-                        let n = vm.heap.array_len(arr);
-                        vm.heap.array_set(arr, n, v).map_err(Ex::from)?;
-                    }
-                    None => break,
-                }
+    /// Append everything the iterator has left to the array on top of the stack. The op runs again
+    /// after every value a generator gives (`gen_deliver`), and goes on from there.
+    pub(super) fn d_rest(&mut self, it: u32, nx: u32, dn: u32) -> R<()> {
+        while !self.is_done(dn) {
+            self.set_slot(dn, Value::Bool(true));
+            let (iter, next) = (self.slot(it), self.slot(nx));
+            let v = self.iterator_step_inline(iter, next)?;
+            self.d_rest_stepped(dn, v)?;
+        }
+        Ok(())
+    }
+
+    /// One value of a `DRest`, or the end of the iterator.
+    pub(super) fn d_rest_stepped(&mut self, dn: u32, v: Option<Value>) -> R<()> {
+        if let Some(v) = v {
+            self.set_slot(dn, Value::Bool(false));
+            self.append_at(0, v)?;
+        }
+        Ok(())
+    }
+
+    /// Append `v` to the array that has `above` values above it on the stack.
+    pub(super) fn append_at(&mut self, above: usize, v: Value) -> R<()> {
+        let Value::Object(arr) = self.stack[self.stack.len() - 1 - above] else {
+            unreachable!("an array")
+        };
+        let n = self.heap.array_len(arr);
+        self.heap.array_set(arr, n, v).map_err(Ex::from)
+    }
+
+    /// The `ArraySpread` op, `array iterator next -> array`: append everything the iterator yields.
+    /// Like `d_rest`, it runs again after every value a generator gives.
+    pub(super) fn array_spread(&mut self) -> R<()> {
+        loop {
+            let n = self.stack.len();
+            let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
+            let v = self.iterator_step_inline(it, next)?;
+            if !self.array_spread_stepped(v)? {
+                return Ok(());
             }
-            Ok(())
-        })?;
-        Ok(av)
+        }
+    }
+
+    /// One value of an `ArraySpread`, or its end; true when there may be more.
+    pub(super) fn array_spread_stepped(&mut self, v: Option<Value>) -> R<bool> {
+        match v {
+            Some(v) => self.append_at(2, v).map(|()| true),
+            None => {
+                self.stack.truncate(self.stack.len() - 2);
+                Ok(false)
+            }
+        }
     }
 
     /// Close the iterator after a normal end of the pattern, unless it ran out.
@@ -73,7 +110,7 @@ impl Vm {
         }
         self.set_slot(dn, Value::Bool(true));
         let iter = self.slot(it);
-        self.iterator_close(iter)
+        self.iterator_close_in(iter, true)
     }
 
     /// An exception is passing through the pattern: close the iterator unless it ran out.
@@ -84,7 +121,7 @@ impl Vm {
         }
         self.set_slot(dn, Value::Bool(true));
         let iter = self.slot(it);
-        self.iterator_close_throw(iter, exc)
+        self.iterator_close_throw_in(iter, exc, true)
     }
 
     /// `{...rest}` of an object pattern: the own enumerable properties of `from` that the

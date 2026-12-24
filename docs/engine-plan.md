@@ -2345,6 +2345,86 @@ objects. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garb
 Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
 above the garbage, and a heap in which not one byte is free after a collection. `tests/gc_limit.rs` covers this section.
 
+## Generators on the frame stack
+
+This replaces the 119-level limit described under "Known limit" (generators) and "Recursion caps". A generator that script resumes
+now runs on the interpreter's own frame stack, like a call, so a chain of them is bounded by `MAX_FRAMES` (1000) and costs no native
+stack. Deepest chain that works, measured on wasm32 (native gives the same numbers, since the limits are counters):
+
+| pattern | before | now | QuickJS |
+|---|---:|---:|---:|
+| `yield*` to the next generator (also closed with `return`) | 119 | 998 | 454 |
+| `for-of` over the next generator (also with a `throw` through it) | 119 | 998 | 907 |
+| `for-of` left with `break` at the top | 59 | 998 | 442 |
+| `g.next()` called by hand | 119 | 998 | 442 |
+| array pattern, rest, spread, call spread | 118 to 119 | 998 | 907 |
+| a function with a `for-of` over a generator that calls it (two frames a level) | 119 | 499 | 442 |
+| bound function calling itself | wasm trap past 436 | 998 | 454 |
+| `yield*` with `next` replaced by a script function | 39 | 40 | 218 |
+| `Array.from` over the next generator | 119 | 120 | 408 |
+| async generators, `yield*` or `for await` | 59 | 59 | 389 to 398 |
+
+**`Ex::Switch`: a change of frames without a branch in the hot loop.** `run_loop` has no room for another branch ("Recursion caps"). So an
+op that needs a generator to run does not call it. It fills in `Vm::switch` and returns `Err(Ex::Switch)`. That takes the path every
+error of an op takes already: the pc is saved, `unwind` is called, and the loop goes on with the frame on top. `unwind` does what
+`Vm::switch` says instead of looking for a handler: push the frame of a call or of a generator, or take a generator's frame off and
+deliver what it gave. Only `call_at` and out-of-line ops give a switch; only `unwind` and `call_nested` take one. `call_nested` is how
+natives call: it runs the switch in a nested loop, so nothing outside the interpreter ever sees one.
+
+**Delivery.** The generator's frame is marked `FK_GEN`. When it yields, returns or throws, `gen_deliver` looks at the op the frame below
+stopped at (`pc - 1`) and finishes it: `IterNext` pushes the value or jumps, `YieldStar` passes the result on, `DStep` sets its done flag,
+`ArraySpread` and `DRest` append and run again, a close ignores the result, and anything else was a call and gets
+`{ value, done }`. A result that goes down a chain of `yield*` is passed on in a loop, not by recursion. An exception from a generator
+goes on to the frame below through `unwind` as it does through a call, except when that frame is closing an iterator because of an
+earlier exception, which wins; that also holds when the close finds no frame left.
+
+- `BodyDone` (it was `AsyncDone`) comes before every `Return` of a plain generator too, and ends an inline body, so `Return` is
+  unchanged.
+- Spread is now `GetIterator` and `ArraySpread` with the iterator on the stack, and a rest pattern makes its array first
+  (`NewArray`, `DRest`), so that both can stop between two values.
+- A bound script function called from script gets its frame on the frame stack. Before, `call_at` ran it in a nested loop that no
+  counter saw: recursion through `f.bind(...)()` was a wasm trap.
+
+**`return` completions.** Random generator programs compared with QuickJS turned up three older bugs, all in what the compiler emits
+when a `return` leaves loops and `try` blocks; the build before this stage has them too.
+
+1. The `return` a `yield` was resumed with left the operands of its expression on the stack (`f(1, yield x)`), so inside a loop
+   `IterClose` looked at the wrong slot: the iterator was not closed, and one program panicked the engine. `DropOperands` now drops them.
+2. A `return` at a `yield` inside an array pattern neither closed the pattern's iterator nor left its handler. The pattern is now an
+   entry of the control stack (`Ctl::Pattern`).
+3. A `return` that ran a `finally` left the cells of the loops it had left under the completion record. A `continue`, `break` or
+   `return` in that block then used the wrong ones (`for (k in o) try { for (j in o) return 1 } finally { continue }` returned 1).
+   They are dropped now, as for `break`.
+
+The second fix makes 25 more test262 tests pass (`dstr/array-*-rtrn-close*`).
+
+**Metering.** Fuel moves by one op per spread, per rest pattern, and per `return` of a generator that a native resumes, plus one for each value a
+generator gives to a spread or rest (the op runs again). Everything else costs what it did: saving and restoring a frame is charged as
+before, and a value that crosses a chain of `d` delegations costs fuel in proportion to `d`, which a test pins at 100, 200 and 400 levels.
+Peak memory grows by the 16 bytes of each added op in the bytecode.
+
+**Instructions.** `sieve`, `quicksort` and a few others use up to 0.7% more instructions, and none of it is work: in `run_loop` the counts of
+adds, compares and calls are the same to within 100, and what grew is register moves, padding `nop`s and the
+direction of some branches. Marking `yield_star` as not inlined in the previous build, and nothing else, moved `sieve` by the
+same 0.6%. Taking the whole `YieldStar` arm out of line got part of it back.
+
+**Not built.** Async generators keep the nested loop and their 59 levels: their queue of requests and the awaits in `yield*` and
+`for await` are driven from natives. So do generators that a native resumes (`Array.from`, `Map`, iterator helpers, a `next`
+called through a script function's `apply`), one or more of the 120 native levels each. All end in a catchable `RangeError`, also
+when they recurse through a `sort` comparator, a getter, a `Proxy` trap or all three in turn (12 corpus cases, run on wasm32 too).
+With the caps lifted, the probe traps no earlier than before on the twelve native recursions tried (202 to 417 levels now, 156 to
+399 before).
+
+**Tests.** `corpus/generator-frames.js` (148 cases, all agree with QuickJS, in the determinism list) and
+`tests/generator_frames.rs` (15 tests: exact depths on a 2 MiB native stack, the error past them, fuel and memory running out at 460
+points of deep chains, collections at every suspend, resume, `return` and `throw`, and the cases below). Beyond those, a build that
+collects before every op gave the same results as the normal one on 1,187 programs, and 6,000 random generator programs agree with
+QuickJS. `tests/recursion.rs` used a chain of 400 as "past the limit"; it uses 4,000 now.
+
+**Differences from QuickJS, kept on purpose.** The depths above. A `return` at a `yield` in the pattern of a `for-of` head closes the pattern's
+iterator and then the loop's; QuickJS closes only the first. When `next` itself throws inside a spread or `Array.from`, the iterator is not
+closed; QuickJS closes it. A `throw` queued on an async generator that has finished rejects its promise; QuickJS drops the rejection.
+
 ## Small built-ins: error `cause` and `stack`, `groupBy`, `sumPrecise`, JSON source text, base64 and hex
 
 - **Error `cause`.** `new Error(m, {cause})` and every native error constructor keep the cause; before, only
