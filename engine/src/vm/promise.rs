@@ -848,14 +848,12 @@ fn finish_one(vm: &mut Vm, record: Value, kind: Combinator) -> R<()> {
     let arg = if kind == Combinator::Any {
         let e = vm.make_error(vm.realm.aggregate_error_proto, "")?;
         let Value::Object(eo) = e else { return Ok(()) };
-        vm.temp_roots.push(e);
         vm.heap.define(eo, vm.atoms.errors, values, HIDDEN)?;
         e
     } else {
         values
     };
-    vm.temp_roots.push(arg);
-    vm.call_value(finish, Value::Undefined, &[arg])?;
+    vm.with_root(arg, |vm| vm.call_value(finish, Value::Undefined, &[arg]))?;
     Ok(())
 }
 
@@ -1019,13 +1017,12 @@ fn aggregate_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -
             vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
         }
         vm.install_cause(o, options)?;
-        let mut list = Vec::new();
+        let arr = vm.new_array(Vec::new())?;
+        vm.temp_roots.push(Value::Object(arr));
         vm.iterate(errors, |vm, v| {
-            vm.temp_roots.push(v);
-            list.push(v);
-            Ok(())
+            let n = vm.heap.array_len(arr);
+            vm.heap.array_set(arr, n, v).map_err(Ex::from)
         })?;
-        let arr = vm.new_array(list)?;
         vm.heap.define(o, vm.atoms.errors, Value::Object(arr), HIDDEN)?;
         Ok(Value::Object(o))
     })();

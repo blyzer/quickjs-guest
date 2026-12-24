@@ -1,5 +1,5 @@
-//! Typed arrays: `%TypedArray%` and the nine constructors built on it (`Int8Array` to
-//! `Float64Array`), their prototype methods, and `from`/`of`. The element codec and the
+//! Typed arrays: `%TypedArray%` and the constructors built on it (one per entry of
+//! `buffer::KINDS`), their prototype methods, and `from`/`of`. The element codec and the
 //! integer-indexed property behaviour are in `buffer.rs`; the property hooks are in `props.rs`.
 
 use super::array::{get_i, len_of, to_integer};
@@ -8,10 +8,9 @@ use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
-use crate::num::number_to_string;
+use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value, LEN_AUTO};
-use std::cmp::Ordering;
+use crate::value::{Class, Obj, Str, Value, LEN_AUTO};
 
 /// Run `f`, then drop whatever it rooted, on success and on error alike.
 fn scoped<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -129,7 +128,7 @@ impl Vm {
         self.heap.define(proto, ts, array_to_string, HIDDEN)?;
 
         let ctors: [NativeFn; N_KINDS] = [
-            ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8, ctor_9, ctor_10,
+            ctor_0, ctor_1, ctor_2, ctor_3, ctor_4, ctor_5, ctor_6, ctor_7, ctor_8, ctor_9, ctor_10, ctor_11,
         ];
         for (k, f) in ctors.into_iter().enumerate() {
             let (name, size) = KINDS[k];
@@ -157,7 +156,7 @@ macro_rules! ctor_fns {
 
 ctor_fns! {
     ctor_0, 0; ctor_1, 1; ctor_2, 2; ctor_3, 3; ctor_4, 4; ctor_5, 5; ctor_6, 6; ctor_7, 7; ctor_8, 8;
-    ctor_9, 9; ctor_10, 10;
+    ctor_9, 9; ctor_10, 10; ctor_11, 11;
 }
 
 fn typed_array_abstract(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
@@ -197,10 +196,7 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
             return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
         }
         let t = vm.make_typed(kind, s.len, Some(proto))?;
-        for i in 0..s.len {
-            let r = vm.ta_read(&s, i);
-            vm.ta_write(&t, i, r);
-        }
+        vm.ta_copy(&s, &t, 0)?;
         return Ok(Value::Object(t.obj));
     }
     // An ArrayBuffer.
@@ -259,36 +255,55 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
     // An iterable, or an array-like.
     let key = Key::Atom(vm.realm.sym.iterator);
     let using = vm.get_obj(src, key, first)?;
-    let keep = vm.temp_roots.len();
-    let r = (|| {
-        let mut values: Vec<Value> = Vec::new();
-        if !matches!(using, Value::Undefined | Value::Null) {
-            let (it, next) = vm.get_iterator_with(first, using)?;
-            vm.iterate_from(it, next, |vm, v| {
-                vm.temp_roots.push(v);
-                values.push(v);
-                Ok(())
-            })?;
-        } else {
+    scoped(vm, |vm| {
+        if matches!(using, Value::Undefined | Value::Null) {
+            // An array-like: each element is read and stored before the next one is read.
             let len = len_of(vm, src)?;
             if len > (MAX_BUFFER / size) as f64 {
                 return Err(vm.range_error("Invalid typed array length"));
             }
-            for k in 0..len as usize {
-                let v = get_i(vm, src, k as f64)?;
-                vm.temp_roots.push(v);
-                values.push(v);
+            let t = vm.make_typed(kind, len as usize, Some(proto))?;
+            vm.temp_roots.push(Value::Object(t.obj));
+            for k in 0..len as u32 {
+                let v = get_i(vm, src, f64::from(k))?;
+                vm.ta_set_element(t.obj, Key::Index(k), v)?;
             }
+            return Ok(Value::Object(t.obj));
         }
+        let (it, next) = vm.get_iterator_with(first, using)?;
+        let values = iterator_list(vm, it, next)?;
         let t = vm.make_typed(kind, values.len(), Some(proto))?;
         vm.temp_roots.push(Value::Object(t.obj));
         for (i, v) in values.into_iter().enumerate() {
-            vm.ta_set_element(t.obj, Some(i), v)?;
+            vm.heap.budget.charge(1)?;
+            vm.ta_set_element(t.obj, Key::Index(i as u32), v)?;
         }
         Ok(Value::Object(t.obj))
-    })();
-    vm.temp_roots.truncate(keep);
-    r
+    })
+}
+
+/// What a list kept in Rust memory costs for each value: its own slot and the one on `temp_roots`. Such
+/// a list lives only as long as the call, so it is checked against the memory limit, not charged.
+const LIST_ENTRY: u64 = 32;
+
+/// Add `v` to a list that later calls into script must not lose.
+fn keep_value(vm: &mut Vm, list: &mut Vec<Value>, v: Value) -> R<()> {
+    vm.heap.budget.check_fits(LIST_ENTRY * (list.len() as u64 + 1))?;
+    vm.temp_roots.push(v);
+    list.push(v);
+    Ok(())
+}
+
+/// `IteratorToList`. The iterator, its `next` and the values stay rooted until the caller's `scoped` ends.
+fn iterator_list(vm: &mut Vm, it: Value, next: Value) -> R<Vec<Value>> {
+    vm.temp_roots.push(it);
+    vm.temp_roots.push(next);
+    let mut values: Vec<Value> = Vec::new();
+    while let Some(v) = vm.iterator_step(it, next)? {
+        vm.heap.budget.charge(1)?;
+        keep_value(vm, &mut values, v)?;
+    }
+    Ok(values)
 }
 
 /// `TypedArrayCreateFromConstructor`: construct, then check the result is a typed array (and
@@ -341,18 +356,12 @@ fn typed_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 return Err(vm.type_error("TypedArray.from: the iterator method is not callable"));
             }
             let (it, next) = vm.get_iterator_with(source, using)?;
-            vm.iterate_from(it, next, |vm, v| {
-                vm.temp_roots.push(v);
-                values.push(v);
-                Ok(())
-            })?;
+            values = iterator_list(vm, it, next)?;
             None
         } else {
             let o = vm.to_object(source)?;
             vm.temp_roots.push(Value::Object(o));
-            let len = len_of(vm, o)?;
-            values.resize(0, Value::Undefined);
-            Some((o, len))
+            Some((o, len_of(vm, o)?))
         };
         let len = match src_obj {
             Some((_, l)) => l,
@@ -360,20 +369,22 @@ fn typed_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         };
         let target = create_from(vm, this, &[Value::Number(len)])?;
         vm.temp_roots.push(Value::Object(target.obj));
+        let roots = vm.temp_roots.len();
         #[allow(clippy::needless_range_loop)]
         for k in 0..len as usize {
             let kv = match src_obj {
                 Some((o, _)) => get_i(vm, o, k as f64)?,
                 None => values[k],
             };
-            vm.temp_roots.push(kv);
             let mapped = if mapping {
+                vm.temp_roots.push(kv);
                 vm.call_value(mapfn, this_arg, &[kv, Value::Number(k as f64)])?
             } else {
                 kv
             };
             vm.temp_roots.push(mapped);
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), mapped, true)?;
+            vm.temp_roots.truncate(roots);
         }
         Ok(Value::Object(target.obj))
     })
@@ -461,7 +472,10 @@ fn callback(vm: &mut Vm, this: Value, args: Argv) -> R<(Ta, Value, Value)> {
     Ok((t, f, vm.arg(args, 1)))
 }
 
+/// Element `k`, or `undefined` when the array no longer reaches it. It costs what
+/// `Array.prototype` pays to read one element: one for the step and one for the object asked.
 fn element(vm: &mut Vm, t: &Ta, k: usize) -> R<Value> {
+    vm.heap.budget.charge(2)?;
     vm.ta_element(t.obj, k)
 }
 
@@ -509,7 +523,8 @@ fn find_impl(vm: &mut Vm, this: Value, args: Argv, last: bool, want_index: bool)
     for n in 0..t.len {
         let k = if last { t.len - 1 - n } else { n };
         let v = element(vm, &t, k)?;
-        let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
+        // The callback may drop its argument, and `v` is still the result.
+        let r = vm.with_root(v, |vm| vm.call_value(f, th, &[v, Value::Number(k as f64), this]))?;
         if vm.to_boolean(r) {
             return Ok(if want_index { Value::Number(k as f64) } else { v });
         }
@@ -590,10 +605,9 @@ fn ta_filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut kept: Vec<Value> = Vec::new();
         for k in 0..t.len {
             let v = element(vm, &t, k)?;
-            let r = vm.call_value(f, th, &[v, Value::Number(k as f64), this])?;
+            let r = vm.with_root(v, |vm| vm.call_value(f, th, &[v, Value::Number(k as f64), this]))?;
             if vm.to_boolean(r) {
-                vm.temp_roots.push(v);
-                kept.push(v);
+                keep_value(vm, &mut kept, v)?;
             }
         }
         let a = species_create(vm, &t, &[Value::Number(kept.len() as f64)])?;
@@ -720,50 +734,50 @@ fn ta_last_index_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn ta_join(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
-    let sep = match vm.arg(args, 0) {
-        Value::Undefined => ",".to_string(),
-        s => {
-            let s = vm.to_string(s)?;
-            vm.heap.to_rust_string(s)?
-        }
-    };
-    let mut out = String::new();
-    for k in 0..t.len {
-        if k > 0 {
-            out.push_str(&sep);
-        }
-        match element(vm, &t, k)? {
-            Value::Number(n) => out.push_str(&number_to_string(n)),
-            v @ Value::BigInt(_) => {
-                let text = vm.to_string(v)?;
-                out.push_str(&vm.heap.to_rust_string(text)?);
-            }
-            _ => {}
-        }
-    }
-    vm.new_str(&out)
+    scoped(vm, |vm| {
+        let sep = match vm.arg(args, 0) {
+            Value::Undefined => vm.heap.new_str_from(",")?,
+            s => vm.to_string(s)?,
+        };
+        join_elements(vm, &t, sep, |_, v| Ok(v))
+    })
 }
 
 fn ta_to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
     let name = vm.heap.intern_permanent("toLocaleString")?;
     scoped(vm, |vm| {
-        let mut out = String::new();
-        for k in 0..t.len {
-            if k > 0 {
-                out.push(',');
-            }
-            let v = element(vm, &t, k)?;
-            if matches!(v, Value::Undefined | Value::Null) {
-                continue;
-            }
+        let sep = vm.heap.new_str_from(",")?;
+        join_elements(vm, &t, sep, |vm, v| {
             let f = vm.get_value(v, Key::Atom(name))?;
-            let r = vm.call_value(f, v, &[])?;
-            let s = vm.to_string(r)?;
-            out.push_str(&vm.heap.to_rust_string(s)?);
-        }
-        vm.new_str(&out)
+            vm.call_value(f, v, &[])
+        })
     })
+}
+
+/// The elements as text (what `f` makes of each, then `ToString`) with `sep` between them. An element
+/// the array no longer reaches is empty. The caller's `scoped` drops the roots.
+fn join_elements(vm: &mut Vm, t: &Ta, sep: Handle<Str>, mut f: impl FnMut(&mut Vm, Value) -> R<Value>) -> R<Value> {
+    vm.temp_roots.push(Value::String(sep));
+    let mut out = vm.heap.new_str_from("")?;
+    vm.temp_roots.push(Value::String(out));
+    let slot = vm.temp_roots.len() - 1;
+    for k in 0..t.len {
+        if k > 0 {
+            out = vm.heap.concat(out, sep)?;
+            vm.temp_roots[slot] = Value::String(out);
+        }
+        let v = element(vm, t, k)?;
+        if !v.is_undefined() {
+            let v = f(vm, v)?;
+            let s = vm.to_string(v)?;
+            // Making the digits is the larger part of the work.
+            vm.heap.budget.charge(u64::from(vm.heap.str_len(s)))?;
+            out = vm.heap.concat(out, s)?;
+            vm.temp_roots[slot] = Value::String(out);
+        }
+    }
+    Ok(Value::String(out))
 }
 
 // ---- writing in place ------------------------------------------------------------------------
@@ -776,16 +790,18 @@ fn ta_fill(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let end = relative(vm, vm.arg(args, 2), len, len)?;
     let t = vm.validate_ta(this)?;
     let end = end.min(t.len as f64);
-    let mut k = start as usize;
-    while (k as f64) < end {
-        vm.ta_write(&t, k, n);
-        k += 1;
+    if start < end {
+        vm.heap.budget.charge((end - start) as u64)?;
+        for k in start as usize..end as usize {
+            vm.ta_write(&t, k, n);
+        }
     }
     Ok(this)
 }
 
 fn ta_reverse(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
+    vm.heap.budget.charge(t.len as u64)?;
     let (mut lo, mut hi) = (0usize, t.len);
     while lo + 1 < hi {
         hi -= 1;
@@ -816,9 +832,7 @@ fn ta_copy_within(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 t.offset + to as usize * s,
                 count as usize * s,
             );
-            if let Class::ArrayBuffer(b) = vm.heap.class_mut(t.buf) {
-                b.data.copy_within(src..src + n, dst);
-            }
+            vm.copy_bytes(t.buf, src, t.buf, dst, n)?;
         }
     }
     Ok(this)
@@ -851,12 +865,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if offset == f64::INFINITY || s.len as f64 + offset > target.len as f64 {
                 return Err(vm.range_error("offset is out of bounds"));
             }
-            let off = offset as usize;
-            // Read the source first: it may overlap the target.
-            let values: Vec<Raw> = (0..s.len).map(|i| vm.ta_read(&s, i)).collect();
-            for (i, n) in values.into_iter().enumerate() {
-                vm.ta_write(&target, off + i, n);
-            }
+            vm.ta_copy(&s, &target, offset as usize)?;
             return Ok(Value::Undefined);
         }
     }
@@ -869,7 +878,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         for k in 0..len as usize {
             let v = get_i(vm, src, k as f64)?;
-            vm.ta_set_element(target.obj, Some(offset as usize + k), v)?;
+            vm.ta_set_element(target.obj, Key::Index((offset as usize + k) as u32), v)?;
         }
         Ok(Value::Undefined)
     })();
@@ -897,29 +906,20 @@ fn ta_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 // Same element type: the bytes move as they are.
                 let s = t.size();
                 let end = end.max(start) as usize;
-                let from = t.offset + k * s;
+                let (from, at) = (t.offset + k * s, a.offset);
                 let bytes = (end - k.min(end)) * s;
-                let at = a.offset;
-                if let Class::ArrayBuffer(b) = vm.heap.class_mut(a.buf) {
-                    // One byte at a time, forward: that is what a shared buffer must see.
-                    let room = b.data.len().saturating_sub(at);
-                    let n = bytes.min(room);
-                    if a.buf == t.buf {
-                        for i in 0..n {
+                if a.buf == t.buf {
+                    // One byte at a time, forward: a species array may overlap this one, and then a
+                    // byte already written is read again.
+                    vm.heap.budget.charge(Budget::copy_fuel(bytes as u64))?;
+                    if let Class::ArrayBuffer(b) = vm.heap.class_mut(a.buf) {
+                        for i in 0..bytes.min(b.data.len().saturating_sub(at)) {
                             b.data[at + i] = b.data[from + i];
                         }
                     }
-                }
-                if a.buf != t.buf {
-                    let chunk: Vec<u8> = match vm.heap.class(t.buf) {
-                        Class::ArrayBuffer(b) => b.data[from..from + bytes].to_vec(),
-                        _ => Vec::new(),
-                    };
-                    if let Class::ArrayBuffer(b) = vm.heap.class_mut(a.buf) {
-                        let room = b.data.len().saturating_sub(at);
-                        let n = chunk.len().min(room);
-                        b.data[at..at + n].copy_from_slice(&chunk[..n]);
-                    }
+                } else {
+                    let n = bytes.min(vm.buffer_len(a.buf).saturating_sub(at));
+                    vm.copy_bytes(t.buf, from, a.buf, at, n)?;
                 }
             } else {
                 while (k as f64) < end {
@@ -960,6 +960,7 @@ fn ta_subarray(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn ta_to_reversed(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let t = vm.validate_ta(this)?;
+    vm.heap.budget.charge(t.len as u64)?;
     let a = vm.make_typed(t.kind, t.len, None)?;
     for i in 0..t.len {
         let n = vm.ta_read(&t, t.len - 1 - i);
@@ -977,6 +978,7 @@ fn ta_with(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if idx < 0.0 || idx >= live as f64 {
         return Err(vm.range_error("Invalid typed array index"));
     }
+    vm.heap.budget.charge(t.len as u64)?;
     let a = vm.make_typed(t.kind, t.len, None)?;
     for i in 0..t.len {
         let n = if i == idx as usize {
@@ -1003,44 +1005,89 @@ impl Vm {
 
 // ---- sorting ----------------------------------------------------------------------------------------
 
-/// The order `sort` without a comparator gives: numbers as `default_order`, BigInts by value.
-fn raw_order(a: Raw, b: Raw) -> Ordering {
-    match (a, b) {
-        (Raw::N(x), Raw::N(y)) => default_order(x, y),
-        (Raw::I(x), Raw::I(y)) => x.cmp(&y),
-        (Raw::U(x), Raw::U(y)) => x.cmp(&y),
-        _ => Ordering::Equal,
-    }
-}
-
-fn default_order(a: f64, b: f64) -> Ordering {
-    match (a.is_nan(), b.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        _ => {
-            if a < b {
-                Ordering::Less
-            } else if a > b {
-                Ordering::Greater
-            } else if a == 0.0 && b == 0.0 {
-                // -0 sorts before +0.
-                b.is_sign_negative().cmp(&a.is_sign_negative())
-            } else {
-                Ordering::Equal
-            }
+/// Sort elements of an integer type whose order is the order wanted, after `key` and before `back`.
+macro_rules! sort_as {
+    ($t:ty, $bytes:expr, $key:expr, $back:expr) => {{
+        const SIZE: usize = <$t>::BITS as usize / 8;
+        let key: fn($t) -> $t = $key;
+        let back: fn($t) -> $t = $back;
+        let read = |b: &[u8]| key(<$t>::from_le_bytes(b.try_into().expect("one element")));
+        let mut v: Vec<$t> = $bytes.chunks_exact(SIZE).map(read).collect();
+        v.sort_unstable();
+        for (b, x) in $bytes.chunks_exact_mut(SIZE).zip(v) {
+            b.copy_from_slice(&back(x).to_le_bytes());
         }
+    }};
+}
+
+/// `sort_as` for a floating-point type: with the sign bit flipped, and all bits of a negative number, the
+/// patterns order as the numbers do, -0 before +0. `$nan` is the pattern a NaN is stored as, above Infinity.
+macro_rules! sort_floats {
+    ($t:ty, $bytes:expr, $nan:expr, $inf:expr) => {{
+        const SIGN: $t = 1 << (<$t>::BITS - 1);
+        sort_as!(
+            $t,
+            $bytes,
+            |x| {
+                let x = if x & !SIGN > $inf { $nan } else { x };
+                if x & SIGN != 0 {
+                    !x
+                } else {
+                    x | SIGN
+                }
+            },
+            |x| if x & SIGN != 0 { x & !SIGN } else { !x }
+        )
+    }};
+}
+
+/// Sort the elements in `bytes` in the order `sort` has without a comparator: by value, -0 before +0, NaN
+/// last. Equal elements are the same bytes, so the sort need not be stable.
+fn sort_bytes(kind: u8, bytes: &mut [u8]) {
+    const TOP32: u32 = 1 << 31;
+    const TOP64: u64 = 1 << 63;
+    match kind {
+        0 => sort_as!(u8, bytes, |x| x ^ 0x80, |x| x ^ 0x80),
+        1 | 2 => bytes.sort_unstable(),
+        3 => sort_as!(u16, bytes, |x| x ^ 0x8000, |x| x ^ 0x8000),
+        4 => sort_as!(u16, bytes, |x| x, |x| x),
+        5 => sort_as!(u32, bytes, |x| x ^ TOP32, |x| x ^ TOP32),
+        6 => sort_as!(u32, bytes, |x| x, |x| x),
+        7 => sort_floats!(u32, bytes, 0x7fc0_0000, 0x7f80_0000),
+        9 => sort_as!(u64, bytes, |x| x ^ TOP64, |x| x ^ TOP64),
+        10 => sort_as!(u64, bytes, |x| x, |x| x),
+        11 => sort_floats!(u16, bytes, crate::float16::NAN, 0x7c00),
+        _ => sort_floats!(u64, bytes, 0x7ff8_0000_0000_0000, 0x7ff0_0000_0000_0000),
     }
 }
 
-/// A stable merge sort with a comparator that can throw.
-fn sort_numbers(vm: &mut Vm, cmp: Value, items: &mut Vec<Raw>) -> R<()> {
-    if cmp.is_undefined() {
-        items.sort_by(|a, b| raw_order(*a, *b));
-        vm.heap.budget.charge(items.len() as u64)?;
-        return Ok(());
-    }
-    let n = items.len();
+/// What `sort_bytes` costs for `n` elements: one for each, which is read and written back, and a scan of
+/// one unit for each comparison the sort may make.
+fn sort_fuel(n: usize) -> u64 {
+    let n = n as u64;
+    n + Budget::copy_fuel(n * u64::from(n.checked_ilog2().unwrap_or(0) + 1))
+}
+
+/// Sort the elements of `t` in place, with no comparator.
+fn sort_default(vm: &mut Vm, t: &Ta) -> R<()> {
+    vm.heap.budget.charge(sort_fuel(t.len))?;
+    let n = t.len * t.size();
+    vm.heap.budget.check_fits(n as u64)?;
+    let mut bytes = vm.take_bytes(t.buf);
+    sort_bytes(t.kind, &mut bytes[t.offset..t.offset + n]);
+    vm.put_bytes(t.buf, bytes);
+    Ok(())
+}
+
+/// Bytes per element of the two lists a sort with a comparator works in.
+const SORT_ENTRY: u64 = 32;
+
+/// The elements of `t` in the order `cmp` gives: a stable merge sort, since the comparator can throw.
+fn sorted_by(vm: &mut Vm, cmp: Value, t: &Ta) -> R<Vec<Raw>> {
+    let n = t.len;
+    vm.heap.budget.charge(n as u64)?;
+    vm.heap.budget.check_fits(SORT_ENTRY * n as u64)?;
+    let mut items: Vec<Raw> = (0..n).map(|i| vm.ta_read(t, i)).collect();
     let mut buf = items.clone();
     let mut width = 1;
     while width < n {
@@ -1077,10 +1124,10 @@ fn sort_numbers(vm: &mut Vm, cmp: Value, items: &mut Vec<Raw>) -> R<()> {
             }
             i += 2 * width;
         }
-        std::mem::swap(items, &mut buf);
+        std::mem::swap(&mut items, &mut buf);
         width *= 2;
     }
-    Ok(())
+    Ok(items)
 }
 
 fn sort_comparator(vm: &mut Vm, args: Argv) -> R<Value> {
@@ -1094,8 +1141,11 @@ fn sort_comparator(vm: &mut Vm, args: Argv) -> R<Value> {
 fn ta_sort(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let cmp = sort_comparator(vm, args)?;
     let t = vm.validate_ta(this)?;
-    let mut items: Vec<Raw> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
-    sort_numbers(vm, cmp, &mut items)?;
+    if cmp.is_undefined() {
+        sort_default(vm, &t)?;
+        return Ok(this);
+    }
+    let items = sorted_by(vm, cmp, &t)?;
     // The comparator may have shrunk or detached the array: write what still fits.
     if let Some(now) = vm.ta_of(t.obj) {
         for (i, n) in items.into_iter().enumerate().take(now.len) {
@@ -1109,11 +1159,12 @@ fn ta_to_sorted(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let cmp = sort_comparator(vm, args)?;
     let t = vm.validate_ta(this)?;
     let a = vm.make_typed(t.kind, t.len, None)?;
-    vm.temp_roots.push(Value::Object(a.obj));
-    let mut items: Vec<Raw> = (0..t.len).map(|i| vm.ta_read(&t, i)).collect();
-    let r = sort_numbers(vm, cmp, &mut items);
-    vm.temp_roots.pop();
-    r?;
+    if cmp.is_undefined() {
+        vm.ta_copy(&t, &a, 0)?;
+        sort_default(vm, &a)?;
+        return Ok(Value::Object(a.obj));
+    }
+    let items = vm.with_root(Value::Object(a.obj), |vm| sorted_by(vm, cmp, &t))?;
     for (i, n) in items.into_iter().enumerate() {
         vm.ta_write(&a, i, n);
     }

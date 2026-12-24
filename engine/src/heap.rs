@@ -25,6 +25,10 @@ use std::rc::Rc;
 pub const DICT_THRESHOLD: usize = 64;
 /// The collector does not run below this much live heap.
 pub const GC_MIN_SOFT: u64 = 256 * 1024;
+/// Fuel of an unpaid collection for each slot of the arenas, which it visits, used or not.
+const GC_SLOT_FUEL: u64 = 1;
+/// Values and words of objects that it marks for one fuel.
+const GC_VALUES_PER_FUEL: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootId(u32);
@@ -74,6 +78,12 @@ pub struct Heap {
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
     soft_limit: u64,
+    /// Bytes in use when the last collection ended.
+    live: u64,
+    /// The limit made the next collection due before the bytes in use have doubled.
+    due_early: bool,
+    /// Collect at every point where a collection may run (`stress_gc`).
+    stress: bool,
     /// Registries a collection found a dead cell in (see `take_dead_registries`).
     dead_registries: Vec<Handle<Obj>>,
 }
@@ -84,7 +94,7 @@ impl Heap {
         let base = Shape::empty();
         budget.force_reserve(base.size());
         let empty_shape = shapes.alloc(base);
-        let soft_limit = GC_MIN_SOFT.min(budget.mem_limit());
+        let soft_limit = GC_MIN_SOFT.min(budget.mem_limit() / 2);
         Heap {
             budget,
             strs: Arena::new(),
@@ -99,6 +109,9 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            live: 0,
+            due_early: false,
+            stress: false,
             dead_registries: Vec::new(),
         }
     }
@@ -176,7 +189,10 @@ impl Heap {
     }
 
     pub fn str_len(&self, h: Handle<Str>) -> u32 {
-        self.strs.get(h).map_or(0, |s| s.len)
+        self.strs
+            .get(h)
+            .unwrap_or_else(|| panic!("stale string handle {h:?}"))
+            .len
     }
 
     /// The flat contents of `h`, flattening a rope in place the first time.
@@ -961,6 +977,15 @@ impl Heap {
 
     // ---- collection ----------------------------------------------------
 
+    /// For tests: from now on collect at every point where a collection may run, and never use the slot of
+    /// a freed atom again. A value that native code holds without a root is then gone the next time script
+    /// runs, instead of once in a while. Only `collect` looks at the setting, so a normal run pays nothing.
+    pub fn stress_gc(&mut self) {
+        self.stress = true;
+        self.soft_limit = 0;
+        self.atoms.never_reuse();
+    }
+
     pub fn should_collect(&self) -> bool {
         self.budget.mem_used() >= self.soft_limit
     }
@@ -968,6 +993,10 @@ impl Heap {
     /// Free everything not reachable from `roots`, `atom_roots`, the persistent
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
+        if self.charge_early_collection().is_err() {
+            // Out of fuel: the next instruction stops the run.
+            return;
+        }
         let mut work: Vec<Edge> = Vec::new();
         // Called from every arm of the marking loop; a call per edge costs real time.
         #[inline(always)]
@@ -1186,10 +1215,60 @@ impl Heap {
         self.stats.freed_shapes += fh as u64;
         self.stats.freed_atoms += fa as u64;
         self.stats.freed_bytes += freed;
-        let live = self.budget.mem_used();
-        // Room for the heap is what the limit leaves after the bytes held outside it.
+        self.live = self.budget.mem_used();
+        self.soft_limit = self.live.saturating_mul(2).max(GC_MIN_SOFT);
+        self.due_early = false;
+        self.keep_soft_limit_below_room();
+        if self.stress {
+            self.soft_limit = 0;
+        }
+    }
+
+    /// An allocation that does not fit stops the run, and a collection cannot run inside one, so the next
+    /// collection is due no later than half way from the bytes in use to the limit. Room for the heap is what
+    /// the limit leaves after the bytes held outside it.
+    fn keep_soft_limit_below_room(&mut self) {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
-        self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
+        let used = self.budget.mem_used();
+        let half_way = used + room.saturating_sub(used).div_ceil(2);
+        if used < room && half_way < self.soft_limit {
+            self.soft_limit = half_way;
+            self.due_early = true;
+        }
+    }
+
+    /// Account for `bytes` kept outside the heap for the life of the machine. They leave less room, so the
+    /// next collection may be due earlier.
+    pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
+        self.budget.reserve_external(bytes)?;
+        self.keep_soft_limit_below_room();
+        Ok(())
+    }
+
+    /// A collection costs about what is alive. The allocations since the last one paid for it when they
+    /// added as much as was alive then, which is so as long as the limit is far away. Near the limit
+    /// collections come sooner, and the part that was not paid for is charged here.
+    fn charge_early_collection(&mut self) -> Result<(), Trap> {
+        let missing = self.live.saturating_mul(2).saturating_sub(self.budget.mem_used());
+        if missing == 0 || !self.due_early || self.stress {
+            return Ok(());
+        }
+        let slots = [
+            self.strs.slot_count(),
+            self.bigs.slot_count(),
+            self.objs.slot_count(),
+            self.shapes.slot_count(),
+            self.atoms.slot_count(),
+        ];
+        // The bytes of a buffer are not looked at.
+        let words = |o: &Obj| match o.class {
+            Class::ArrayBuffer(_) => 0,
+            _ => o.size() / SLOT_BYTES,
+        };
+        let values: u64 = self.objs.iter().map(|(_, o)| words(o)).sum();
+        let work = GC_SLOT_FUEL * slots.iter().sum::<u64>() + values / GC_VALUES_PER_FUEL;
+        self.budget
+            .charge((work as u128 * missing as u128 / self.live as u128) as u64)
     }
 
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only

@@ -3,6 +3,7 @@
 //! machine, so a run is reproducible.
 
 use super::{Argv, NativeFn, Vm, R};
+use crate::float16;
 use crate::shape::PropFlags;
 use crate::value::Value;
 
@@ -73,6 +74,7 @@ unary!(cosh, libm::cosh);
 unary!(exp, libm::exp);
 unary!(expm1, libm::expm1);
 unary!(floor, f64::floor);
+unary!(f16round, |x| float16::to_f64(float16::from_f64(x)));
 unary!(fround, |x| x as f32 as f64);
 unary!(log, libm::log);
 unary!(log10, libm::log10);
@@ -202,6 +204,7 @@ const FUNCTIONS: &[(&str, u32, NativeFn)] = &[
     ("cosh", 1, cosh),
     ("exp", 1, exp),
     ("expm1", 1, expm1),
+    ("f16round", 1, f16round),
     ("floor", 1, floor),
     ("fround", 1, fround),
     ("hypot", 2, hypot),

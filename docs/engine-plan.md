@@ -1048,7 +1048,7 @@ come first.
 Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` and `byteOffset` read 0.
 
 **Not built:** `Float16Array` and `DataView.getFloat16`/`setFloat16`, immutable buffers,
-`SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
+`SharedArrayBuffer` and `Atomics`.
 
 **Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
 tests on memory charge, limits, transfer, GC and byte layout. On the tree merged with generators: differential 9,773
@@ -2254,6 +2254,96 @@ same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default 
 with more than about 6,000 of them is refused as too deep; two of the 49 files have one. The other file that does not compile is
 refused with "undefined label": a `break` to the first of two labels on a statement that is not a loop (`t: x: { break t }`). Both
 are older than this stage.
+
+## `Float16Array`, `getFloat16`/`setFloat16` and `Math.f16round`
+
+Element kind 11, two bytes (`KINDS`; `N_KINDS` is 12). It is appended after the two BigInt kinds, so no existing kind changes its
+number, and `is_big_kind` names 9 and 10 instead of testing for "9 and up". This replaces the "not built" notes in the two
+typed-array sections above.
+
+**Conversions** (`src/float16.rs`) are integer operations on the bit patterns, with no float16 support from the compiler or the
+hardware. `from_f64` rounds once, ties to even, straight from the 53-bit significand; through `f32` it would round twice, and
+one neighbour of each of the 31,744 midpoints would come out wrong. 65520 and above is Infinity, 2^-25 is a tie and gives 0, the
+sign of zero is kept, and every NaN is written as `0x7e00`. `to_f64` is exact.
+
+**Two defects in the shared typed-array code**, found by the new cases and fixed for every element type:
+- `set` and the constructor, given a typed array of the same element type, copy the bytes (`ta_copy`), as the specification
+  says. They used to go through a number, so a NaN in a `Float32Array` or `Float64Array` lost its bits.
+- `slice` panicked when one of its arguments shrank the buffer below the start of the copy.
+
+**Differences from QuickJS, kept on purpose** (pinned in `tests/float16.rs`, left out of the corpus):
+- A NaN is stored as `0x7e00`, the quiet NaN, like the other float kinds; QuickJS stores `0x7c01`.
+- `set` from an overlapping view of another element type reads the whole source first; QuickJS overwrites it as it goes.
+- `filter`, `map` and `subarray` refuse a species of the other content type even when no element would be stored.
+- 2^-24 prints as `5.960464477539063e-8`, the shortest text that reads back; QuickJS prints one digit more.
+
+**Cost.** The realm has one more constructor, prototype and global name and three more functions. A program that declares no
+global pays 102 fuel and 4,576 bytes of peak memory more, plus 24 bytes for each global it declares and one fuel for about every
+two. The global object gets a private shape (`DICT_THRESHOLD`) at the 13th declared global instead of the 14th, which
+saves one shape copy, so with 14 or more the increase is a flat 79 fuel and 3,280 bytes. Peak
+memory of a program that collects also moves with the point where the collector runs. Instructions on the 14 workloads
+move by -0.01% to +0.15%.
+
+**Verification.** `tests/float16.rs` (13 tests) checks all 65,536 patterns in both directions; every midpoint between neighbours and
+every value, with one f64 ulp on each side and both signs; and a million other doubles, against a reference that searches the
+ordered list of values. `corpus/float16.js` (64 cases) agrees with QuickJS and between native and wasm32. test262: 36 newly
+passing, none lost. Of the 58 tests that mention float16, 52 pass, 5 are skipped by feature (`SharedArrayBuffer`, `Atomics`, `ShadowRealm`) and one fails: `setFloat16/immutable-buffer.js` needs `transferToImmutable`.
+
+**Fuel of the element loops** (every element type; `tests/typed_metering.rs`). A native loop is charged for all its work before it
+runs, from the length read after the arguments were converted: what a conversion cut off the buffer is not charged, and what it
+added is not visited. An element that is compared or handed to script costs 2, what `Array.prototype` pays; one that is
+converted or moved costs 1 (`fill`, `reverse`, `toReversed`, `with`, `set` and the constructors between element types); a block of
+bytes costs `copy_fuel` (same-type `set`, `slice`, `copyWithin`, `ArrayBuffer` `slice`, `transfer`, `resize`). `sort` without a
+comparator costs one an element and `copy_fuel(n * (log2 n + 1))`, and sorts the elements as integers of their own width whose
+order is the order wanted; with a comparator it costs one a comparison, as before. `join` also pays for the characters it makes.
+A list kept in Rust memory is checked against the memory limit. A typed array made from an array-like is allocated first and then
+filled one element at a time, as the specification orders it.
+
+**`ta[i] = v`** converts `v` and only then checks `i`, because `valueOf` may resize the buffer (`ta_set_element`; also `Reflect.set`,
+`defineProperty`, `from` and `of`). QuickJS checks first for `Reflect.set` and string keys; `tests/typed_coercion.rs` pins those.
+A typed array over a resizable buffer cannot be made non-extensible: `freeze`, `seal` and `preventExtensions` throw.
+
+## Roots, and the GC stress mode
+
+A collection runs only between two instructions of `run_loop`. Native code that calls script must therefore root what it still
+needs afterwards: values on `temp_roots`, property names on `temp_atoms`. `with_root`, `with_desc` and `call_setter` do it for one
+value, for the values of a property descriptor, and for the value of an assignment. `iterate` drops what its callback pushed, so a
+list of iterated values is kept in an array, or built with `iterator_step`.
+
+**Names root themselves.** A freed atom's number is used again, so a name without a root could turn into another name. `to_key` and
+`own_keys` therefore put every name on `temp_atoms`, and `call_at` cuts the list back when the native ends, whichever way it ends.
+Two rules remain:
+- The interpreter's operators have no native return behind them, and a long native loop would collect every name it met. They use
+  `to_key_once`, for a key that goes straight to one operation on an object (which keeps it if it runs script), or they cut the
+  list back themselves after `own_keys` (`unroot_atoms`).
+- Code that takes an atom from the heap itself (`intern`, `atom_of_str`) and runs script before using it calls `keep_atom`.
+
+The list is checked against the memory limit as it grows.
+
+A missing root shows only when a collection falls into that one call. `Heap::stress_gc` makes that certain: `should_collect` is
+true at every instruction, and the slot of a freed atom is never used again. `collect` sets the soft limit to 0 for this, so a normal
+run does not test for the mode. Nothing but fuel, memory and the number of collections may differ from a normal run.
+
+- `jsr --stress-gc` runs one program so. `Vm::run_steps_with` runs one from Rust, then verifies the heap and that no root was left
+  behind.
+- `tools/stress-gc.mjs` runs the corpus both ways and compares; `t262 --stress-gc --shard I/N` does test262. Use a small
+  `--fuel`, since a unit of fuel may be a collection.
+- `tests/gc_roots.rs` runs a small set under `cargo test`.
+
+## Collections near the memory limit
+
+After a collection the next one is due when the bytes in use have doubled, or are half way from what is alive to the limit, if that
+comes first (`keep_soft_limit_below_room`). An allocation that does not fit stops the run, because no collection can run inside an
+instruction, so the point must lie below the limit. Bytes held outside the heap leave less room: `Heap::reserve_external` brings
+the point forward.
+
+Collections are free as long as as much is allocated between two of them as was alive. Near the limit they come sooner, and the
+missing part is charged when one starts (`charge_early_collection`): one fuel for each slot of the arenas and for every 8 words of the
+objects. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
+125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
+
+Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
+above the garbage, and a heap in which not one byte is free after a collection. `tests/gc_limit.rs` covers this section.
 
 ## Small built-ins: error `cause` and `stack`, `groupBy`, `sumPrecise`, JSON source text, base64 and hex
 

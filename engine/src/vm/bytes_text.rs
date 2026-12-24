@@ -78,7 +78,7 @@ impl Vm {
         let chars = self.heap.flat(s)?;
         let n = chars.len() as u64;
         self.heap.budget.charge(Budget::read_fuel(n))?;
-        self.heap.budget.reserve_external(3 * n)?;
+        self.heap.reserve_external(3 * n)?;
         let d = decode(&chars.to_units());
         let r = then(self, d);
         self.heap.budget.release_external(3 * n);
@@ -162,7 +162,7 @@ impl Vm {
     fn encoded(&mut self, t: &Ta, encode: impl FnOnce(&[u8]) -> Vec<u16>) -> R<Value> {
         let n = t.len as u64;
         self.heap.budget.charge(Budget::read_fuel(n))?;
-        self.heap.budget.reserve_external(5 * n + 512)?;
+        self.heap.reserve_external(5 * n + 512)?;
         let bytes = match self.heap.class(t.buf) {
             Class::ArrayBuffer(b) => b.data[t.offset..t.offset + t.len].to_vec(),
             _ => Vec::new(),

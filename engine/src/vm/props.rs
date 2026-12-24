@@ -444,23 +444,27 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
+                if cur == h && matches!(key, Key::Index(_)) {
+                    self.ta_set_element(h, key, v)?;
+                    return Ok(true);
+                }
                 match self.ta_key(cur, key) {
                     TaKey::Ordinary => {}
-                    // Found on a prototype: an ordinary set, which makes a property on `h`.
-                    TaKey::Index(_) if cur != h => {}
-                    k if cur == h => {
-                        let index = if let TaKey::Index(i) = k { Some(i) } else { None };
-                        self.ta_set_element(h, index, v)?;
+                    // The value is converted before the index is checked, so that is done there.
+                    _ if cur == h => {
+                        self.ta_set_element(h, key, v)?;
                         return Ok(true);
                     }
-                    _ => return Ok(true),
+                    // Found on a prototype: an ordinary set, which makes a property on `h`.
+                    TaKey::Index(_) => {}
+                    TaKey::Invalid => return Ok(true),
                 }
             }
             match self.own_prop_ordinary(cur, key)? {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
-                            self.call_value(Value::Object(s), Value::Object(h), &[v])?;
+                            self.call_setter(s, Value::Object(h), v)?;
                             Ok(true)
                         }
                         None => Ok(false),
@@ -497,6 +501,14 @@ impl Vm {
         }
         self.create_own(h, key, v)?;
         Ok(true)
+    }
+
+    /// Call a setter. The value stays rooted: it is what an assignment evaluates to, the interpreter has
+    /// taken it off its stack, and the setter may give its parameter another value.
+    #[inline(never)]
+    pub(super) fn call_setter(&mut self, setter: Handle<Obj>, receiver: Value, v: Value) -> R<()> {
+        self.with_root(v, |vm| vm.call_value(Value::Object(setter), receiver, &[v]))?;
+        Ok(())
     }
 
     fn create_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
@@ -630,11 +642,16 @@ impl Vm {
     }
 
     /// Own keys in spec order (indices ascending, then names in creation order),
-    /// each with whether it is enumerable.
+    /// each with whether it is enumerable. The names stay alive as those of `to_key` do; an operator, or a
+    /// loop over many objects, drops them with `unroot_atoms`.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
         // A proxy answers in its trap's order, and enumerability is asked of the property.
         if self.is_proxy(h) {
-            return Ok(self.proxy_own_keys(h)?.into_iter().map(|k| (k, true)).collect());
+            let keys = self.proxy_own_keys(h)?;
+            for k in &keys {
+                self.keep_key(*k)?;
+            }
+            return Ok(keys.into_iter().map(|k| (k, true)).collect());
         }
         let mut out: Vec<(Key, bool)> = Vec::new();
         match self.heap.class(h) {
@@ -676,6 +693,7 @@ impl Vm {
             out.push((Key::Atom(self.atoms.length), false));
         }
         for a in named {
+            self.keep_atom(a)?;
             out.push((Key::Atom(a), self.heap.is_enumerable(h, a)));
         }
         Ok(out)

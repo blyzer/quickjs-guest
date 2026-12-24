@@ -65,6 +65,7 @@ impl Vm {
         matches!(v, Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. } | Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. }))
     }
 
+    #[inline(always)]
     pub fn to_boolean(&self, v: Value) -> bool {
         match v {
             Value::Undefined | Value::Null | Value::Empty => false,
@@ -200,7 +201,18 @@ impl Vm {
         }
     }
 
+    /// `ToPropertyKey`, for native functions. The name stays alive until the native that script called
+    /// returns (`call_at`), so the caller may run script and use the key afterwards.
     pub fn to_key(&mut self, v: Value) -> R<Key> {
+        let k = self.to_key_once(v)?;
+        self.keep_key(k)?;
+        Ok(k)
+    }
+
+    /// `ToPropertyKey` for a key that goes straight to one operation on an object, which keeps it alive if
+    /// it runs script. For the interpreter's own operators, which no native return cleans up after, and for
+    /// native loops, which would keep every name they met.
+    pub fn to_key_once(&mut self, v: Value) -> R<Key> {
         match v {
             Value::Number(n) if number_index(n).is_some() => Ok(Key::Index(n as u32)),
             Value::String(s) => {
@@ -210,7 +222,7 @@ impl Vm {
             Value::Symbol(a) => Ok(Key::Atom(a)),
             Value::Object(_) => {
                 let p = self.to_primitive(v, Hint::String)?;
-                self.to_key(p)
+                self.to_key_once(p)
             }
             other => {
                 let s = self.to_string(other)?;
@@ -416,7 +428,7 @@ impl Vm {
         let Value::Object(h) = obj else {
             return Err(self.type_error("Cannot use 'in' operator to search for a key in a non-object"));
         };
-        let k = self.to_key(key)?;
+        let k = self.to_key_once(key)?;
         self.has_property(h, k)
     }
 

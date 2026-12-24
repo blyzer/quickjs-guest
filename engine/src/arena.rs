@@ -76,6 +76,11 @@ impl<T> Arena<T> {
         self.live == 0
     }
 
+    /// Every slot, those that are free included.
+    pub fn slot_count(&self) -> u64 {
+        self.slots.len() as u64
+    }
+
     pub fn alloc(&mut self, value: T) -> Handle<T> {
         self.live += 1;
         if let Some(index) = self.free.pop() {

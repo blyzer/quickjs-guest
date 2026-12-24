@@ -429,6 +429,12 @@ impl Vm {
     /// another does: the jobs a script queued run before the next starts. The report is that of
     /// the last step run (the first that does not succeed ends the run).
     pub fn run_steps(sources: &[&str], limits: Limits) -> Report {
+        Vm::run_steps_with(sources, limits, false)
+    }
+
+    /// `run_steps`; with `stress` a collection runs wherever one may (`Heap::stress_gc`), which must
+    /// change nothing but the fuel, the memory and the number of collections.
+    pub fn run_steps_with(sources: &[&str], limits: Limits, stress: bool) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -442,9 +448,20 @@ impl Vm {
                 }
             }
         };
+        if stress {
+            vm.heap.stress_gc();
+        }
         let mut outcome = Outcome::Ok { value: String::new() };
         for source in sources {
             outcome = vm.run_source(source);
+            if stress {
+                // Nothing that survived may point at something that was freed.
+                vm.heap.verify().expect("a consistent heap");
+                // And nothing may stay a root once the script is done.
+                if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
+                    assert_eq!((vm.temp_roots.len(), vm.temp_atoms.len()), (0, 0), "roots left behind");
+                }
+            }
             if !matches!(outcome, Outcome::Ok { .. }) {
                 break;
             }
@@ -515,7 +532,6 @@ impl Vm {
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
         self.heap
-            .budget
             .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
         self.sources.push(source);
         for mut c in module.codes {
@@ -555,7 +571,7 @@ impl Vm {
         self.run_loaded(first)
     }
 
-    /// Everything the collector must keep.
+    /// Run the collector on everything it must keep.
     pub(crate) fn collect(&mut self) {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
@@ -634,13 +650,17 @@ impl Vm {
         roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
+        // One call may have needed a long list of names; its room is not kept for the next.
+        if self.temp_atoms.capacity() > 4096 && self.temp_atoms.len() < 1024 {
+            self.temp_atoms.shrink_to(1024);
+        }
     }
 
     /// The name and message of a thrown value, for the outcome.
     fn describe_thrown(&mut self, v: Value) -> Outcome {
         let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error(_)));
         let (name, message) = if is_error {
-            let n = self.get_text(v, self.atoms.name);
+            let n = self.with_root(v, |vm| vm.get_text(v, vm.atoms.name));
             let m = self.get_text(v, self.atoms.message);
             match (n, m) {
                 (Ok(n), Ok(m)) => (n, m),
