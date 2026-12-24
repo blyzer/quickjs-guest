@@ -567,7 +567,7 @@ fn regexp_escape(vm: &mut Vm, _this: Value, args: Argv, _: bool) -> R<Value> {
     };
     let chars = vm.heap.flat(s)?;
     vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-    Text::build(vm, |vm, out| escape_text(vm, &chars, out))
+    Text::build_near(vm, chars.len(), |vm, out| escape_text(vm, &chars, out))
 }
 
 fn escape_text(vm: &mut Vm, chars: &Chars, text: &mut Text) -> R<()> {
@@ -888,14 +888,16 @@ fn regexp_replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             }
         }
         let chars = vm.heap.flat(s)?;
-        Text::build(vm, |vm, out| {
+        // The list of a match's groups is used again for the next one. No script sees it.
+        let captures = new_list(vm)?;
+        Text::build_near(vm, chars.len(), |vm, out| {
             let mut next_source = 0usize;
             for i in 0..vm.heap.array_len(results) {
                 let Value::Object(ro) = vm.heap.array_get(results, i) else {
                     continue;
                 };
                 let mark = vm.temp_roots.len();
-                next_source = replace_one(vm, ro, s, &chars, replace_value, next_source, out)?;
+                next_source = replace_one(vm, ro, s, &chars, replace_value, next_source, captures, out)?;
                 vm.temp_roots.truncate(mark);
             }
             out.push(vm, &chars, next_source.min(chars.len()), chars.len())
@@ -904,7 +906,9 @@ fn regexp_replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 /// Append the text from `next_source` on up to the match `ro`, then its replacement. Returns where the text
-/// after the match starts. A match that starts before `next_source` is evaluated and adds nothing.
+/// after the match starts. A match that starts before `next_source` is evaluated and adds nothing. `list` is
+/// where the groups go; what it holds from the match before is dropped.
+#[allow(clippy::too_many_arguments)]
 fn replace_one(
     vm: &mut Vm,
     ro: Handle<Obj>,
@@ -912,6 +916,7 @@ fn replace_one(
     chars: &Chars,
     replace_value: Value,
     next_source: usize,
+    list: Handle<Obj>,
     out: &mut Text,
 ) -> R<usize> {
     let result = Value::Object(ro);
@@ -925,7 +930,7 @@ fn replace_one(
     let position = to_integer(vm, pos_v)?.clamp(0.0, chars.len() as f64) as usize;
     let mut captures = None;
     if n_caps > 0 {
-        let list = new_list(vm)?;
+        vm.heap.array_resize(list, 0)?;
         for n in 1..=n_caps {
             let mut cap = vm.get_obj(ro, Key::Index(n), result)?;
             if !cap.is_undefined() {

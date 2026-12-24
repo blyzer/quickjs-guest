@@ -290,8 +290,9 @@ impl Heap {
 
     /// The text of a rope, last leaf first and without recursion; `None` when it is not `wide`
     /// and a leaf is. The caller has paid for the copy, which pays for finding a leaf in every sixteen
-    /// units; more leaves than that cost one each.
+    /// units; beyond that, `LEAVES_PER_FUEL` leaves cost one.
     fn gather_leaves(&mut self, h: Handle<Str>, total: usize, wide: bool) -> Result<Option<Chars>, Trap> {
+        const LEAVES_PER_FUEL: u64 = 4;
         let (strs, budget) = (&self.strs, &mut self.budget);
         let mut paid = Budget::copy_fuel(total as u64);
         let mut trap = None;
@@ -304,6 +305,8 @@ impl Heap {
             } else if let Err(t) = budget.charge_one() {
                 trap = Some(t);
                 return None;
+            } else {
+                paid = LEAVES_PER_FUEL - 1;
             }
             loop {
                 match &strs.get(n).expect("live rope child").repr {

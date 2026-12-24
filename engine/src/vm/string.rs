@@ -146,10 +146,20 @@ pub(super) struct Text {
 impl Text {
     /// The string that `f` builds. The buffer is given back however `f` ends.
     pub(super) fn build(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
+        Text::build_near(vm, 0, f)
+    }
+
+    /// `build` for a text of about `len` units: with room for them and a few more from the start, when that
+    /// fits, it is not held twice while it grows.
+    pub(super) fn build_near(vm: &mut Vm, len: usize, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
         let mut out = Text {
             units: Vec::new(),
             room: 0,
         };
+        let room = len + len / 16;
+        if len > MIN_UNITS && vm.guard_units(room).is_ok() {
+            out.grow(vm, room)?;
+        }
         let r = f(vm, &mut out);
         vm.heap.budget.release_external(UNIT_BYTES * out.room as u64);
         r?;
@@ -803,7 +813,7 @@ fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
     }
     // Looking a character up is more work than copying it.
     vm.heap.budget.charge(CASE_FUEL * Budget::read_fuel(c.len() as u64))?;
-    Text::build(vm, |vm, out| case_map(vm, &c, upper, out))
+    Text::build_near(vm, c.len(), |vm, out| case_map(vm, &c, upper, out))
 }
 
 fn to_lower(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -981,7 +991,7 @@ fn replace_text(vm: &mut Vm, h: Handle<Str>, s: Cs, args: Argv, all: bool) -> R<
     if next.is_none() {
         return Ok(Value::String(h));
     }
-    Text::build(vm, |vm, out| {
+    Text::build_near(vm, s.len() + template.as_ref().map_or(0, |t| t.len()), |vm, out| {
         let mut end_of_last = 0;
         while let Some(p) = next {
             next = None;
@@ -1084,7 +1094,9 @@ fn create_html(vm: &mut Vm, this: Value, args: Argv, tag: &str, attr: Option<&st
         vm.heap.budget.charge(Budget::copy_fuel(value.len() as u64))?;
         let quotes = value.units().filter(|&u| u == b'"' as u16).count();
         let ends = open.len() + usize::from(attr.is_some()) + 1 + close.len();
-        vm.filled_value(ends + value.len() + 5 * quotes + c.len(), |out| {
+        // More than a `usize` holds, where that has 32 bits, is too long as well.
+        let units = quotes.saturating_mul(5).saturating_add(ends + value.len() + c.len());
+        vm.filled_value(units, |out| {
             out.extend(open.encode_utf16());
             for u in value.units() {
                 if u == b'"' as u16 {

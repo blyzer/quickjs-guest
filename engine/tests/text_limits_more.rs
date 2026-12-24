@@ -270,7 +270,7 @@ fn a_template_is_expanded_in_linear_time() {
     assert!((3.0..=5.0).contains(&ratio), "{ratio}");
 }
 
-/// A leaf that a rope holds many times is visited as often.
+/// A leaf that a rope holds many times is visited as often: 64,000 of them here, and four cost at least one.
 #[test]
 fn the_leaves_of_a_rope_are_paid_for() {
     let src = |times: u32| {
@@ -278,7 +278,7 @@ fn the_leaves_of_a_rope_are_paid_for() {
     };
     let fuel = |times| value(&src(times), 64 * MB).1.fuel_used;
     let one = (fuel(11) - fuel(1)) / 10;
-    assert!(one >= 64_000, "{one}");
+    assert!(one >= 16_000, "{one}");
 }
 
 /// What a method counted for its buffer is there again for the next one, however the method ended.
@@ -335,4 +335,44 @@ fn escapes_keep_pairs_and_name_line_terminators() {
     ] {
         assert_eq!(value(src, 64 * MB).0, want, "{src}");
     }
+}
+
+/// A text that comes out about as long as its source is held once while it is built.
+#[test]
+fn an_edit_of_a_long_text_fits() {
+    let long = "var s = 'a'.repeat(12e6) + 'b'; ";
+    for (attempt, want) in [
+        ("s.replace('b', 'c').length", "12000001"),
+        ("s.replaceAll('b', '[$&]').length", "12000003"),
+        ("s.replace(/b/g, 'c').length", "12000001"),
+        ("s.replace(/(b)/, () => 'c').length", "12000001"),
+        ("RegExp.escape(s).length", "12000004"),
+        ("(s + '\\u00e9').toUpperCase().length", "12000002"),
+    ] {
+        assert_eq!(value(&format!("{long}{attempt}"), 64 * MB).0, want, "{attempt}");
+    }
+}
+
+/// The groups of one match are gone before the next: a hundred matches with many need the room of one.
+#[test]
+fn groups_are_kept_for_one_match() {
+    let src = "var c = 0, big = {length: 3e5, 0: 'a', index: 0}; \
+        RegExp.prototype[Symbol.replace].call({flags: 'g', exec() { return c++ < 100 ? big : null }}, 'aaa', '').length";
+    assert_eq!(value(src, 16 * MB).0, "2");
+}
+
+/// Reading a rope of short leaves pays for the walk, and no more than a quarter of a unit a leaf.
+#[test]
+fn a_leaf_of_a_rope_costs_part_of_a_unit() {
+    let fuel = |reads: u32| {
+        value(
+            &format!("var s = ''; for (var i = 0; i < 80000; i++) s += 'x'; for (var i = 0; i < {reads}; i++) (s + i).charCodeAt(0); 0"),
+            64 * MB,
+        )
+        .1
+        .fuel_used
+    };
+    let one = (fuel(21) - fuel(1)) / 20;
+    // 80,000 leaves: 5,000 units for the copy, which pay for as many leaves, and a quarter for the others.
+    assert!((23_000..25_000).contains(&one), "{one}");
 }
