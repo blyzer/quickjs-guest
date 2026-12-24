@@ -13,6 +13,7 @@ pub mod bigint;
 pub mod budget;
 pub mod chars;
 pub mod heap;
+pub mod index;
 pub mod lang;
 pub mod num;
 pub mod numfmt;

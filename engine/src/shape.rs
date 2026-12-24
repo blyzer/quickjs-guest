@@ -5,7 +5,7 @@
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::chars::DetMap;
+use crate::index::Index;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PropFlags(pub u8);
@@ -43,6 +43,31 @@ pub const SHAPE_KEY: u64 = 8;
 pub const SHAPE_TRANSITION: u64 = 24;
 pub const SHAPE_INDEX_ENTRY: u64 = 16;
 
+/// Where each key of a shape is in its key list.
+pub type KeyIndex = Index<Atom>;
+
+/// The hash and atom of a key, for the index.
+#[inline]
+pub(crate) fn key_of<'a>(keys: &'a [(Atom, PropFlags)]) -> impl Fn(u32) -> (u32, &'a Atom) + Copy + 'a {
+    move |i| {
+        let a = &keys[i as usize].0;
+        (atom_hash(*a), a)
+    }
+}
+
+/// Atoms are numbered in the order they are made; this spreads runs with a common stride.
+#[inline]
+fn atom_hash(a: Atom) -> u32 {
+    let h = a.id().wrapping_mul(0x9e37_79b9);
+    h ^ (h >> 16)
+}
+
+pub(crate) fn index_keys(keys: &[(Atom, PropFlags)]) -> KeyIndex {
+    let mut m = Index::new();
+    m.rebuild(0..keys.len() as u32, key_of(keys));
+    m
+}
+
 pub struct Shape {
     pub keys: Vec<(Atom, PropFlags)>,
     /// The shape this one was a transition from. Held strongly so a live shape
@@ -50,7 +75,7 @@ pub struct Shape {
     /// the same transitions instead of creating a duplicate.
     pub parent: Option<Handle<Shape>>,
     pub transitions: Vec<(Atom, PropFlags, Handle<Shape>)>,
-    pub index: Option<DetMap<Atom, u32>>,
+    pub index: Option<KeyIndex>,
     /// False for the private shape of an object that deleted a property
     /// ("dictionary mode"): it is not reachable from any transition table.
     pub shared: bool,
@@ -68,15 +93,7 @@ impl Shape {
     }
 
     pub fn with_keys(keys: Vec<(Atom, PropFlags)>, parent: Option<Handle<Shape>>, shared: bool) -> Shape {
-        let index = if keys.len() > INDEX_THRESHOLD {
-            let mut m: DetMap<Atom, u32> = DetMap::default();
-            for (i, (a, _)) in keys.iter().enumerate() {
-                m.insert(*a, i as u32);
-            }
-            Some(m)
-        } else {
-            None
-        };
+        let index = (keys.len() > INDEX_THRESHOLD).then(|| index_keys(&keys));
         Shape {
             keys,
             parent,
@@ -88,7 +105,9 @@ impl Shape {
 
     pub fn find(&self, atom: Atom) -> Option<usize> {
         if let Some(index) = &self.index {
-            index.get(&atom).map(|&i| i as usize)
+            index
+                .find(atom_hash(atom), &atom, key_of(&self.keys))
+                .map(|i| i as usize)
         } else {
             self.keys.iter().position(|(a, _)| *a == atom)
         }

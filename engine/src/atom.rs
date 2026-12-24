@@ -6,8 +6,9 @@
 //! the table without bound by inventing keys.
 
 use crate::budget::{Budget, Trap};
-use crate::chars::{Chars, DetMap};
-use std::rc::Rc;
+use crate::chars::{Chars, Fnv};
+use crate::index::Index;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct Atom(u32);
@@ -22,10 +23,12 @@ impl Atom {
 pub const ATOM_BASE: u64 = 24;
 
 struct Entry {
-    chars: Rc<Chars>,
+    chars: Chars,
+    /// `text_hash(chars)`, which only a string atom needs.
+    hash: u32,
     marked: bool,
     permanent: bool,
-    /// A symbol: unique, never in `map`, and `chars` is its description (empty for none).
+    /// A symbol: unique, never in `texts`, and `chars` is its description (empty for none).
     symbol: bool,
     /// For a symbol: it was given a description (which may be empty).
     has_description: bool,
@@ -36,32 +39,27 @@ struct Entry {
 pub struct AtomTable {
     entries: Vec<Option<Entry>>,
     free: Vec<u32>,
-    map: DetMap<Rc<Chars>, u32>,
+    /// Every string atom, by its text.
+    texts: Index<Chars>,
     symbols: usize,
     /// Live atoms whose text is a canonical array index ("0", "17", never "07" or "1.5").
     /// While there are none, no ordinary object has an index-keyed property.
     index_atoms: usize,
 }
 
-/// The text is a canonical array index: decimal digits without a leading zero, below 2^32 - 1.
-fn is_index_text(c: &Chars) -> bool {
-    let n = c.len();
-    if n == 0 || n > 10 {
-        return false;
+fn text_hash(c: &Chars) -> u32 {
+    let mut h = Fnv::default();
+    c.hash(&mut h);
+    h.finish() as u32
+}
+
+/// The hash and text of a string atom, for the index.
+#[inline]
+fn text_of<'a>(entries: &'a [Option<Entry>]) -> impl Fn(u32) -> (u32, &'a Chars) + Copy + 'a {
+    move |i| {
+        let e = entries[i as usize].as_ref().expect("a live atom");
+        (e.hash, &e.chars)
     }
-    let first = c.unit(0);
-    if !(b'0' as u16..=b'9' as u16).contains(&first) || (first == b'0' as u16 && n > 1) {
-        return false;
-    }
-    let mut v: u64 = 0;
-    for i in 0..n {
-        let u = c.unit(i);
-        if !(b'0' as u16..=b'9' as u16).contains(&u) {
-            return false;
-        }
-        v = v * 10 + (u - b'0' as u16) as u64;
-    }
-    v < 4294967295
 }
 
 impl AtomTable {
@@ -69,7 +67,7 @@ impl AtomTable {
         AtomTable {
             entries: Vec::new(),
             free: Vec::new(),
-            map: DetMap::default(),
+            texts: Index::new(),
             symbols: 0,
             index_atoms: 0,
         }
@@ -81,7 +79,7 @@ impl AtomTable {
     }
 
     pub fn len(&self) -> usize {
-        self.map.len() + self.symbols
+        self.texts.len() + self.symbols
     }
 
     pub fn is_empty(&self) -> bool {
@@ -89,13 +87,15 @@ impl AtomTable {
     }
 
     pub fn lookup(&self, chars: &Chars) -> Option<Atom> {
-        // HashMap<Rc<Chars>, _> can be probed with &Chars through Borrow.
-        self.map.get(chars).map(|&i| Atom(i))
+        self.texts
+            .find(text_hash(chars), chars, text_of(&self.entries))
+            .map(Atom)
     }
 
     /// Intern `chars`, charging `budget` for a new entry.
     pub fn intern(&mut self, chars: &Chars, permanent: bool, budget: &mut Budget) -> Result<Atom, Trap> {
-        if let Some(&i) = self.map.get(chars) {
+        let hash = text_hash(chars);
+        if let Some(i) = self.texts.find(hash, chars, text_of(&self.entries)) {
             if permanent {
                 if let Some(Some(e)) = self.entries.get_mut(i as usize) {
                     e.permanent = true;
@@ -104,20 +104,20 @@ impl AtomTable {
             return Ok(Atom(i));
         }
         budget.reserve(ATOM_BASE + chars.byte_size())?;
-        let rc = Rc::new(chars.clone());
         let entry = Entry {
-            chars: rc.clone(),
+            chars: chars.clone(),
+            hash,
             marked: false,
             permanent,
             symbol: false,
             has_description: false,
             private: false,
         };
-        if is_index_text(chars) {
+        if chars.array_index().is_some() {
             self.index_atoms += 1;
         }
         let index = self.place(entry);
-        self.map.insert(rc, index);
+        self.texts.insert(index, text_of(&self.entries));
         Ok(Atom(index))
     }
 
@@ -141,7 +141,8 @@ impl AtomTable {
         let chars = description.cloned().unwrap_or_else(Chars::empty);
         budget.reserve(ATOM_BASE + chars.byte_size())?;
         let index = self.place(Entry {
-            chars: Rc::new(chars),
+            chars,
+            hash: 0,
             marked: false,
             permanent,
             symbol: true,
@@ -156,7 +157,8 @@ impl AtomTable {
     pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
         budget.reserve(ATOM_BASE + description.byte_size())?;
         let index = self.place(Entry {
-            chars: Rc::new(description.clone()),
+            chars: description.clone(),
+            hash: 0,
             marked: false,
             permanent: false,
             symbol: true,
@@ -220,15 +222,21 @@ impl AtomTable {
                     if e.symbol {
                         self.symbols -= 1;
                     } else {
-                        if is_index_text(&e.chars) {
+                        if e.chars.array_index().is_some() {
                             self.index_atoms -= 1;
                         }
-                        self.map.remove(&e.chars);
                     }
                 }
                 self.free.push(i as u32);
                 freed += 1;
             }
+        }
+        if freed != 0 {
+            let live = |e: &Option<Entry>| matches!(e, Some(e) if !e.symbol);
+            let left: Vec<u32> = (0..self.entries.len() as u32)
+                .filter(|&i| live(&self.entries[i as usize]))
+                .collect();
+            self.texts.rebuild(left.iter().copied(), text_of(&self.entries));
         }
         (freed, bytes)
     }

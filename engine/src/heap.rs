@@ -11,7 +11,9 @@ use crate::atom::{Atom, AtomTable};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
-use crate::shape::{PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
+use crate::shape::{
+    index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
+};
 use crate::value::{
     big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
     COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
@@ -72,6 +74,9 @@ pub struct Heap {
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
     soft_limit: u64,
+    /// The last string used as a property key and its atom: forgotten by every collection, which
+    /// is the only thing that frees either.
+    last_key: Option<(Handle<Str>, Atom)>,
     /// Registries a collection found a dead cell in (see `take_dead_registries`).
     dead_registries: Vec<Handle<Obj>>,
 }
@@ -97,6 +102,7 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            last_key: None,
             dead_registries: Vec::new(),
         }
     }
@@ -323,8 +329,26 @@ impl Heap {
     }
 
     pub fn atom_of_str(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
-        let c = self.flat(h)?;
-        self.intern_chars(&c)
+        // The same string is often a key several times in a row (`if (k in o) o[k] = o[k] + 1`).
+        if let Some((s, a)) = self.last_key {
+            if s == h {
+                let n = self.str_len(h);
+                self.budget.charge(1 + Budget::copy_fuel(n as u64))?;
+                return Ok(a);
+            }
+        }
+        let n = self.flat_ref(h)?.len();
+        self.budget.charge(1 + Budget::copy_fuel(n as u64))?;
+        // Not through `flat_chars`, so the text can be read while the table changes.
+        let Some(Str {
+            repr: StrRepr::Flat(c), ..
+        }) = self.strs.get(h)
+        else {
+            unreachable!("just flattened")
+        };
+        let a = self.atoms.intern(c, false, &mut self.budget)?;
+        self.last_key = Some((h, a));
+        Ok(a)
     }
 
     pub fn atom_chars(&self, a: Atom) -> &Chars {
@@ -854,14 +878,9 @@ impl Heap {
             let sh = self.shapes.get_mut(sid).expect("live");
             sh.keys.push((a, flags));
             if indexed_after {
-                if sh.index.is_none() {
-                    let mut m = crate::chars::DetMap::default();
-                    for (i, (k, _)) in sh.keys.iter().enumerate() {
-                        m.insert(*k, i as u32);
-                    }
-                    sh.index = Some(m);
-                } else if let Some(m) = sh.index.as_mut() {
-                    m.insert(a, nkeys as u32);
+                match sh.index.as_mut() {
+                    Some(m) => m.insert(nkeys as u32, key_of(&sh.keys)),
+                    None => sh.index = Some(index_keys(&sh.keys)),
                 }
             }
             self.objs.get_mut(h).expect("live").slots.push(v);
@@ -908,12 +927,8 @@ impl Heap {
         sh.keys.remove(idx);
         let freed_index = sh.index.take().map_or(0, |m| m.len() as u64);
         if sh.keys.len() > INDEX_THRESHOLD {
-            let mut m = crate::chars::DetMap::default();
-            for (i, (k, _)) in sh.keys.iter().enumerate() {
-                m.insert(*k, i as u32);
-            }
-            let n = m.len() as u64;
-            sh.index = Some(m);
+            let n = sh.keys.len() as u64;
+            sh.index = Some(index_keys(&sh.keys));
             self.budget
                 .release((SHAPE_KEY + SLOT_BYTES).min(self.budget.mem_used()));
             if n > freed_index {
@@ -983,6 +998,7 @@ impl Heap {
     /// Free everything not reachable from `roots`, `atom_roots`, the persistent
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
+        self.last_key = None;
         let mut work: Vec<Edge> = Vec::new();
         // Called from every arm of the marking loop; a call per edge costs real time.
         #[inline(always)]

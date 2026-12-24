@@ -136,3 +136,29 @@ fn string_results_are_deterministic() {
     assert_eq!(a.fuel_used, b.fuel_used);
     assert_eq!(a.mem_peak, b.mem_peak);
 }
+
+fn fuel(src: &str) -> u64 {
+    let r = run_with(src, Limits::default());
+    assert!(matches!(r.outcome, Outcome::Ok { .. }), "{src:?}: {:?}", r.outcome);
+    r.fuel_used
+}
+
+#[test]
+fn a_key_string_remembered_across_collections_is_never_stale() {
+    // The one string kept as a key while its atom dies: its property is deleted and a collection
+    // runs, then other names take the atom's place before the same string is used again.
+    let src = "var k = 'key' + 1, o = {}, bad = 0; for (var r = 0; r < 30; r++) { o[k] = r; if (o[k] !== r) bad++; delete o[k]; \
+        for (var i = 0; i < 3000; i++) { var t = {}; t['n' + r + '-' + i] = i; } \
+        if (k in o || o[k] !== undefined) bad++; o[k] = 'again'; if (o.key1 !== 'again') bad++; delete o[k]; } bad";
+    let r = run_with(src, Limits::default());
+    assert!(r.collections > 5);
+    assert_eq!(ok(src), "0");
+}
+
+#[test]
+fn a_string_used_twice_as_a_key_costs_the_same_as_two_strings() {
+    // Remembering the last key saves time, not fuel.
+    let one = fuel("var o = {}, k = 'abc' + 1, l = 'abc' + 1; o[k] = 1; o[k] = 2; l; 0");
+    let two = fuel("var o = {}, k = 'abc' + 1, l = 'abc' + 1; o[k] = 1; o[l] = 2; l; 0");
+    assert_eq!(one, two);
+}
