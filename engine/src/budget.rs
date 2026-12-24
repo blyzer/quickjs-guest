@@ -288,6 +288,7 @@ impl Meter {
     /// Spend `n` fuel.
     #[inline]
     pub fn step(&self, n: u64) -> Result<(), Trap> {
+        self.check()?;
         let s = &*self.0;
         let used = s.fuel.get().saturating_add(n);
         s.fuel.set(used);

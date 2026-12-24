@@ -1662,6 +1662,9 @@ impl Parser {
         if let Some(&known) = self.arrows.get(&open) {
             return Ok(known);
         }
+        if !self.params_may_start(open)? {
+            return Ok(false);
+        }
         let mut lex = self.lex.clone();
         lex.pos = open;
         // The brackets open at the cursor, the outermost first: the position of a `(`, or nothing for
@@ -1728,6 +1731,21 @@ impl Parser {
             .free((stack.capacity() + subs.capacity()) as u64 * OPEN_BYTES);
         self.meter.check()?;
         Ok(self.arrows.get(&open).copied().unwrap_or(false))
+    }
+
+    /// Whether the token or two after the `(` at `open` can start a parameter list. Most
+    /// parentheses are not one, and need no search for their end.
+    fn params_may_start(&self, open: usize) -> R<bool> {
+        let mut lex = self.lex.clone();
+        lex.pos = open;
+        let mut next = || lex.next_token().map(|t| t.tok);
+        let may = match (next(), next()) {
+            (Ok(_), Ok(Tok::Punct(p))) => matches!(p, ")" | "[" | "{" | "..."),
+            (Ok(_), Ok(Tok::Name { .. })) => matches!(next(), Ok(Tok::Punct(")" | "," | "="))),
+            _ => false,
+        };
+        self.meter.check()?;
+        Ok(may)
     }
 
     fn note_arrow(&mut self, open: usize, arrow: bool) -> R<()> {
