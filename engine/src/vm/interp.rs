@@ -1139,6 +1139,7 @@ impl Vm {
                     | Op::InitGlobalLex(..)
                     | Op::MakeArguments(..)
                     | Op::ConstAssign(..)
+                    | Op::SuperDelete
                     | Op::TypeofGlobal(..)
                     | Op::DeclGlobalVar(..)
                     | Op::ArrayHole
@@ -2159,6 +2160,9 @@ impl Vm {
             Op::ConstAssign(_) => {
                 let e = self.type_error("Assignment to constant variable.");
                 return Err(e);
+            }
+            Op::SuperDelete => {
+                return Err(self.reference_error("Unsupported reference to 'super'"));
             }
             Op::TypeofGlobal(a) => {
                 let v = (self.global_get(a))?.unwrap_or(Value::Undefined);

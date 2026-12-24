@@ -1,10 +1,10 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
 use super::desc::Desc;
-use super::{Argv, Ex, Key, Vm, R};
+use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Obj, Value};
 
 impl Vm {
     /// Run `f` with `v` kept alive across any collection it triggers.
@@ -441,28 +441,29 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let iterable = vm.arg(args, 0);
-    let Value::Object(src) = iterable else {
+    if matches!(iterable, Value::Undefined | Value::Null) {
         return Err(vm.type_error("Object.fromEntries requires an iterable"));
-    };
-    // Only arrays are iterable until the iterator protocol exists.
-    if !matches!(vm.heap.class(src), Class::Array { .. }) {
-        return Err(Ex::Unsupported("Object.fromEntries of a non-array iterable"));
     }
     let out = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(out), |vm| {
-        let mut i = 0;
-        while i < vm.heap.array_length(src) {
-            let item = vm.get_obj(src, Key::Index(i), iterable)?;
-            i += 1;
-            let Value::Object(pair) = item else {
-                return Err(vm.type_error("Iterator value is not an entry object"));
-            };
-            let k = vm.get_obj(pair, Key::Index(0), item)?;
-            let v = vm.get_obj(pair, Key::Index(1), item)?;
-            let key = vm.to_key(k)?;
-            vm.define_data(out, key, v, PropFlags::DEFAULT)?;
-        }
-        Ok(Value::Object(out))
+        vm.with_root(iterable, |vm| {
+            let (it, next) = vm.get_iterator(iterable)?;
+            // `iterate_from` roots the iterator and closes it when the body fails.
+            vm.iterate_from(it, next, |vm, item| {
+                let Value::Object(pair) = item else {
+                    return Err(vm.type_error("Iterator value is not an entry object"));
+                };
+                let k = vm.get_obj(pair, Key::Index(0), item)?;
+                vm.with_root(k, |vm| {
+                    let v = vm.get_obj(pair, Key::Index(1), item)?;
+                    vm.with_root(v, |vm| {
+                        let key = vm.to_key(k)?;
+                        vm.define_data(out, key, v, PropFlags::DEFAULT)
+                    })
+                })
+            })?;
+            Ok(Value::Object(out))
+        })
     })
 }
 

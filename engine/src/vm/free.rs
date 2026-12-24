@@ -131,6 +131,7 @@ impl FreeCache {
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
             top.insert("%this".into());
+            top.insert("%nt".into());
         }
         w.scopes.push(top);
         // A default initializer runs in the function's own scope, so what it reads counts too.
@@ -181,6 +182,18 @@ impl FreeCache {
             out: DetSet::default(),
         };
         w.pattern(p);
+        w.out
+    }
+
+    /// The names a pattern's defaults and computed keys read (not the names it binds).
+    pub fn pattern_reads(&mut self, p: &Pattern) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: true,
+            out: DetSet::default(),
+        };
+        w.pattern_reads(p);
         w.out
     }
 
@@ -293,6 +306,39 @@ impl Walker<'_> {
     }
 
     /// What a pattern reads: defaults, computed keys, member targets, and the names it assigns.
+    /// Only what a pattern evaluates: defaults and computed keys, at every depth.
+    fn pattern_reads(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Name(_) => {}
+            Pattern::Target(e) => self.expr(e),
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    self.pattern_reads(&e.target);
+                    if let Some(d) = &e.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for pr in props {
+                    if let PropKey::Computed(e) = &pr.key {
+                        self.expr(e);
+                    }
+                    self.pattern_reads(&pr.target);
+                    if let Some(d) = &pr.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+        }
+    }
+
     fn pattern(&mut self, p: &Pattern) {
         match p {
             Pattern::Name(n) => self.reference(n),
@@ -547,7 +593,8 @@ impl Walker<'_> {
                 self.super_refs();
                 self.expr(e);
             }
-            Expr::NewTarget => {}
+            // An arrow reads the `new.target` of the function around it, through a hidden variable.
+            Expr::NewTarget => self.reference(&Name::from("%nt")),
             Expr::DefineField(k, v) => {
                 self.expr(k);
                 if let Some(v) = v {

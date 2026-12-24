@@ -526,7 +526,7 @@ setter takes one plain parameter.
   parameter when a closure needs it.
 - **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
   rest, which is not the number of arguments the frame copies (`nparams`).
-- **Not modelled, reported as `Unsupported`:** a default that reads itself or a later parameter (the
+- **Not modelled, reported as `Unsupported`** (a default that reads itself or a later parameter is now modelled, see "Small language gaps" below): (the
   specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
   `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
   so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
@@ -2092,3 +2092,34 @@ against a bound of 400 bytes a call. That bound sat on where the collector's tri
 cost is 400 to 440 bytes), and a larger realm moved it over. It now checks the property it names:
 the peak of six batches in one session equals the peak of three (a leak would add about 800,000
 bytes a batch), and keeps a looser per-call bound (460 bytes) on the pending cost.
+
+## Small language gaps: `Object.fromEntries`, `new.target` in arrows, `delete super.x`, parameter TDZ
+
+Four constructs that used to answer `Unsupported`.
+
+- **`Object.fromEntries`** takes any iterable. It goes through the iterator protocol, closes the
+  iterator when an entry is not an object or a key conversion throws, and roots the key while the value
+  is read.
+- **`new.target` in an arrow** reads a hidden variable `%nt`, in the same way `this` reads `%this`: a
+  function that is not an arrow declares it when an arrow inside captures it, and sets it from
+  `Op::NewTarget` at entry. Nested arrows, derived constructors, `Reflect.construct`, methods and getters
+  work. (`new.target` outside any function is a SyntaxError, in the parser.)
+- **`delete super.x` and `delete super[k]`** throw a ReferenceError after `this` is read (it may be
+  unbound in a derived constructor) and, for `super[k]`, after `k` is evaluated: `Op::SuperDelete`.
+- **A parameter default that reads itself or a later parameter** is a ReferenceError. A function with
+  such a read (a default, or a default or computed key inside a parameter pattern) declares its
+  parameters, rest parameter and the names its patterns bind as `let`-like bindings that start
+  uninitialized. The argument values stay in the argument slots; each is copied into its binding as the
+  list is evaluated, so a read of a later one hits the ordinary uninitialized check. Every other
+  function keeps its parameters in the argument slots as before.
+
+Not covered (separate bugs the tests above did not ask for): a function with parameter expressions
+should have a second variable environment for the body, so a closure made in a default does not see a
+body `var` of the same name (test262 `scope-*-paramsbody-var-open`, 21 tests).
+
+Checks: `corpus/language-gaps.js` (30 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/language_gaps.rs` (an endless iterator stops on memory, an endless repeat on fuel, entries
+survive a collection, a throwing default leaves no growth). test262: 92 more tests pass, none lost.
+Two existing tests changed because what they pinned as `Unsupported` is built now:
+`tests/classes.rs` (the `new.target` line) and `tests/destructuring.rs` (a default reading a later
+pattern name is a ReferenceError).

@@ -67,6 +67,8 @@ pub enum Op {
     CloneEnv,
     /// Assignment to a `const`: evaluates to a TypeError.
     ConstAssign(Atom),
+    /// `delete super.x`: always a ReferenceError (after `this` was checked and the key evaluated).
+    SuperDelete,
     GetGlobal(Atom),
     TypeofGlobal(Atom),
     /// Store the top of the stack in a global (strict: the global must exist).

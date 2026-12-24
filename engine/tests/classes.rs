@@ -174,10 +174,11 @@ fn computed_field_keys_are_evaluated_once_at_definition() {
 
 #[test]
 fn what_is_not_built_is_unsupported_not_guessed() {
+    // (`new.target` in an arrow function was in this list until it was built; corpus/language-gaps.js
+    // checks it against QuickJS now.)
     for src in [
         "var o = { m() { return super.x; } }",
         "class A extends Object { constructor() { var f = () => super(); f(); } }",
-        "class A { constructor() { var f = () => new.target; f(); } } new A()",
     ] {
         assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
     }

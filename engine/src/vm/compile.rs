@@ -1104,10 +1104,24 @@ impl Compiler<'_> {
         self.f().role = role;
         let derived = role.class_kind == 2;
         // A default initializer may only read the parameters before it: reading itself or a later one
-        // is a ReferenceError in the specification, which this compiler does not model.
-        for (i, d) in func.defaults.iter().enumerate() {
-            if let Some(e) = d {
-                let free = self.free.expr_free(e);
+        // is a ReferenceError. A function with such a read keeps every parameter in a binding that
+        // starts uninitialized (like a `let`), initialized one at a time as the list is evaluated;
+        // every other function keeps its parameters in the argument slots.
+        let mut tdz_params = false;
+        for i in 0..=func.params.len() {
+            // The expressions parameter `i` evaluates: its default, and the defaults and computed
+            // keys inside its pattern (the last round is the rest parameter's pattern).
+            let mut free: DetSet<Name> = DetSet::default();
+            let pattern = if i < func.params.len() { func.patterns[i].as_ref() } else { func.rest_pattern.as_ref() };
+            if let Some(pat) = pattern {
+                free.extend(self.free.pattern_reads(pat));
+            }
+            if i < func.params.len() {
+                if let Some(e) = &func.defaults[i] {
+                    free.extend(self.free.expr_free(e));
+                }
+            }
+            if !free.is_empty() {
                 // The names this and the later parameters bind (a pattern binds its own names).
                 let mut later: Vec<Name> = Vec::new();
                 for j in i..func.params.len() {
@@ -1121,7 +1135,7 @@ impl Compiler<'_> {
                     None => later.extend(func.rest.iter().cloned()),
                 }
                 if later.iter().any(|p| free.contains(p)) {
-                    return unsupported("a default parameter that reads itself or a later parameter");
+                    tdz_params = true;
                 }
             }
         }
@@ -1150,6 +1164,12 @@ impl Compiler<'_> {
             decls.push((this_name.clone(), if derived { BKind::Let } else { BKind::Var }));
         }
         self.f().this_cell = capture_this;
+        // And its `new.target`, the same way.
+        let nt_name: Name = Name::from("%nt");
+        let capture_nt = !func.arrow && captured.contains(&nt_name);
+        if capture_nt {
+            decls.push((nt_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
@@ -1170,15 +1190,29 @@ impl Compiler<'_> {
         let mut param_env: Vec<(Name, u32)> = Vec::new();
         let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        for p in func.params.iter().chain(func.rest.iter()) {
-            if captured.contains(p) && names_seen.insert(p.clone()) {
+        // The names a parameter pattern binds, which also start uninitialized in `tdz_params` mode.
+        let mut pattern_names: DetSet<Name> = DetSet::default();
+        if tdz_params {
+            let mut pn = Vec::new();
+            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+                pat.names(&mut pn);
+            }
+            pattern_names.extend(pn);
+        }
+        for (i, p) in func.params.iter().enumerate().map(|(i, p)| (Some(i), p)).chain(func.rest.iter().map(|r| (None, r))) {
+            if tdz_params {
+                let has_pattern = i.is_some_and(|i| func.patterns[i].is_some());
+                if !has_pattern && names_seen.insert(p.clone()) {
+                    decls.push((p.clone(), BKind::Let));
+                }
+            } else if captured.contains(p) && names_seen.insert(p.clone()) {
                 decls.push((p.clone(), BKind::Var));
                 param_env.push((p.clone(), param_slot[p]));
             }
         }
         for v in &vars {
             if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
-                decls.push((v.clone(), BKind::Var));
+                decls.push((v.clone(), if pattern_names.contains(v) { BKind::Let } else { BKind::Var }));
             }
         }
         for g in &funcs {
@@ -1272,7 +1306,13 @@ impl Compiler<'_> {
                 self.emit(Op::GetLocal(i as u32));
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
-            if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
+            if tdz_params {
+                // The value, defaulted, now initializes the parameter's own binding.
+                if func.patterns[i].is_none() && func.params.iter().rposition(|q| q == p) == Some(i) {
+                    self.emit(Op::GetLocal(i as u32));
+                    self.init_name(p, VarKind::Var)?;
+                }
+            } else if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
                 if *slot == i as u32 {
                     self.emit(Op::GetLocal(*slot));
                     self.init_name(p, VarKind::Var)?;
@@ -1283,7 +1323,7 @@ impl Compiler<'_> {
             self.emit(Op::GetLocal(nparams));
             self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
         } else if let Some(r) = &func.rest {
-            if param_env.iter().any(|(n, _)| n == r) {
+            if tdz_params || param_env.iter().any(|(n, _)| n == r) {
                 self.emit(Op::GetLocal(nparams));
                 self.init_name(r, VarKind::Var)?;
             }
@@ -1291,6 +1331,10 @@ impl Compiler<'_> {
         if capture_this && !derived {
             self.emit(Op::This);
             self.init_name(&this_name, VarKind::Var)?;
+        }
+        if capture_nt {
+            self.emit(Op::NewTarget);
+            self.init_name(&nt_name, VarKind::Var)?;
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
@@ -2301,9 +2345,11 @@ impl Compiler<'_> {
             Expr::Class(c) => self.class(c, hint)?,
             Expr::NewTarget => {
                 if self.f().arrow {
-                    return unsupported("new.target in an arrow function");
+                    // The enclosing function's `new.target`; the parser rejects an arrow outside one.
+                    self.load_name(&Name::from("%nt"))?;
+                } else {
+                    self.emit(Op::NewTarget);
                 }
-                self.emit(Op::NewTarget);
             }
             Expr::SuperCall(args) => {
                 self.check_super_call()?;
@@ -2809,7 +2855,19 @@ impl Compiler<'_> {
                     }
                     _ => self.emit(Op::False),
                 },
-                Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("delete of a super property"),
+                // `this` is read first (it may be unbound), then the key is evaluated, then the error.
+                Expr::SuperMember(_) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
+                Expr::SuperIndex(k) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.expr(k)?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Pop);
