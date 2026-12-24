@@ -534,6 +534,7 @@ impl Vm {
     pub(super) fn check_function_realm(&mut self, f: Handle<Obj>) -> R<()> {
         let mut h = f;
         loop {
+            self.heap.budget.charge(1)?;
             h = match self.heap.class(h) {
                 Class::Bound { target, .. }
                 | Class::Proxy {
