@@ -109,7 +109,7 @@ pub enum Op {
     /// `-> value`: the next value of the iterator in the three local slots (iterator, `next`,
     /// done flag), `undefined` once it is done.
     DStep(u32, u32, u32),
-    /// `-> array`: every value the iterator has left.
+    /// `array -> array`: append every value the iterator has left.
     DRest(u32, u32, u32),
     /// Close the iterator (iterator slot, done slot) unless it is done: a normal completion.
     DClose(u32, u32),
@@ -171,10 +171,11 @@ pub enum Op {
     SuperNt(u32),
     /// `parent result -> result`: bind the result as `this` (a second `super()` is an error).
     SuperBind,
-    /// `value -> value`, in a plain async function just before `Return`: when the function runs
-    /// inline on its caller's frame stack, settle its promise with the value and leave the promise
-    /// as the call's result. Otherwise nothing.
-    AsyncDone,
+    /// `value -> value`, in a plain async function or a generator just before `Return`: when the body
+    /// runs inline on its caller's frame stack, an async function settles its promise with the value
+    /// and leaves the promise as the call's result, and a generator ends here (its frame goes and
+    /// the frame below gets `{ value, done: true }`). Otherwise nothing.
+    BodyDone,
     /// `-> new.target`
     NewTarget,
     /// In a generator, once the parameters are bound: make the generator object around the
@@ -309,7 +310,11 @@ pub enum Op {
     IterCloseThrow,
     /// Remove the value `n` below the top of the stack.
     Nip(u32),
-    /// `array iterable -> array`: append everything the iterable yields.
+    /// Before the `return` a `yield` was resumed with: drop the operands under the value on top. What
+    /// stays is what the frame had at the innermost handler (after skipping the first number of
+    /// them) or at its start, and the second number of values above that.
+    DropOperands(u32, u32),
+    /// `array iterator next -> array`: append everything the iterator yields.
     ArraySpread,
     /// `callee this array -> result`: a call whose arguments are the array's elements.
     CallSpread,
