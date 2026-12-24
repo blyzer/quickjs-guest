@@ -2349,6 +2349,7 @@ impl Vm {
             Op::GetImport(h, i, a) => {
                 let env = self.env_at(self.frames.last().expect("a frame").env, h);
                 let Some(v) = self.import_value(env, i as usize) else {
+                    self.pay_for_message(self.heap.atom_chars(a).len())?;
                     let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 };

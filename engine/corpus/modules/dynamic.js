@@ -180,3 +180,42 @@ export default 8;
 (async () => { await t(import('./data.json', { with: { type: 'json' } })); await t(import('./data.json')); await t(import('./a.js', { with: { type: 'json' } })); await t(import('./a.js', { with: { type: 'x' } })); await t(import('./a.js')) })();
 //@@
 log.join()
+//// import() reads every attribute before it looks at one
+var log = []; const say = (e) => log.push(e && e.name || e);
+//@@ module a.js
+export {}
+//@@
+(async () => {
+  await import('a.js', { with: { a: 1, get b() { log.push('b read'); throw 'later' } } }).catch(say);
+  await import('a.js', { with: { get a() { log.push('a'); return 1 }, get b() { log.push('b'); return 2 } } }).catch(say);
+  await import('a.js', { with: { get a() { log.push('a'); return Symbol() }, get type() { log.push('type'); return 'json' } } }).catch(say);
+  await import('a.js', { with: { get type() { log.push('type'); return {} }, get z() { throw 'z' } } }).catch(say);
+  await import('none', { with: { a: undefined } }).catch(say);
+  await import('a.js', { with: { a: 'x', get b() { log.push('b'); return 'y' }, get c() { throw 'c' } } }).catch(say);
+  await import('a.js', { with: { a: 'x', get b() { log.push('b'); return 'y' } } }).catch(() => log.push('unknown'));
+  await import('a.js', { with: { type: 'text', get b() { throw 'not the type' } } }).catch(say);
+})();
+//@@
+log.join()
+//// import() keeps the specifier and the type while attributes are read
+var log = []; const junk = (n) => { let s = []; for (let i = 0; i < 50; i++) s.push('junk' + n + i); return s.join('') };
+//@@ module data.json
+7
+//@@
+(async () => {
+  let n = 0;
+  const specifier = { toString: () => ['da', 'ta.js', 'on'].join('') };
+  const kind = () => ['js', 'on'].join('');
+  const hidden = (o) => Object.defineProperty(o, 'later', { get() { junk(n++) }, enumerable: false });
+  log.push((await import(specifier, { get with() { junk(n++); return { get type() { junk(n++); return kind() } } } })).default);
+  log.push((await import(specifier, { with: hidden({ type: kind() }) })).default);
+  log.push((await import(specifier, { with: new Proxy({ type: '', no: 1 }, {
+    ownKeys() { return ['type', 'no'] },
+    getOwnPropertyDescriptor(t, k) { junk(n++); return { value: t[k], enumerable: k !== 'no', configurable: true, writable: true } },
+    get(t, k) { junk(n++); return kind() } }) })).default);
+  const gone = { get a() { delete this['b' + 1]; delete this.c; junk(n++); return kind() }, ['b' + 1]: 2, get c() { log.push('no') }, get d() { junk(n++); throw 'd' } };
+  await import(specifier, { with: gone }).catch((e) => log.push(e));
+  await import(specifier, { with: { ['long name '.repeat(5) + n]: kind(), get x() { junk(n++); return 'x' } } }).catch(() => log.push('unknown'));
+})();
+//@@
+log.join()

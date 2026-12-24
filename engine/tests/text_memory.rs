@@ -240,3 +240,28 @@ fn the_memory_counted_for_data_covers_what_it_takes() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Texts that `import()` holds or copies stay within the limit, whatever becomes of the import.
+#[test]
+fn an_import_call_holds_no_more_text_than_is_counted() {
+    let memory = 32 << 20;
+    let mut bad = Vec::new();
+    for (name, source) in [
+        (
+            "one text in many attributes",
+            "const s = '\\u4e00'.repeat(1e6), o = {}; for (let i = 0; i < 100; i++) o['k' + i] = s; import('x', { with: o }).catch(() => {}); 1",
+        ),
+        (
+            "a specifier only the call has",
+            "let d = 0; const go = () => { if (d++ < 100) import({ toString() { return ('\\u4e00' + d).repeat(1e6) } }, { get with() { go() } }).catch(() => {}) }; go(); 1",
+        ),
+        ("a specifier of many parts", "import('./' + '/'.repeat(1.7e6)).catch(() => {}); 1"),
+    ] {
+        let (r, real) = run(source, 1 << 32, memory);
+        println!("{name:32} real {real:>10} counted {:>10} {:?}", r.mem_peak, r.outcome);
+        if real > memory + memory / 4 {
+            bad.push(format!("{name}: {real} bytes allocated, {} counted", r.mem_peak));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

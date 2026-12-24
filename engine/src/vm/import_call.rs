@@ -5,13 +5,14 @@
 //! module and the promise to settle. It is made at the first use, so a program without modules pays
 //! nothing for it.
 
-use super::module::State;
+use super::module::{is, State};
 use super::object::KeyKind;
 use super::props::OwnProp;
 use super::{Argv, Ex, Key, Vm, R};
 use crate::arena::Handle;
+use crate::chars::Chars;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Str, Value};
 
 /// Index into `Realm::promise_fns`.
 const MODULE_STEP: usize = 25;
@@ -107,44 +108,66 @@ impl Vm {
     /// The module that an `import()` names, loaded without those it needs.
     fn import_load(&mut self, specifier: Value, options: Value) -> R<u32> {
         let from = self.running_module();
+        // The options run script. Until that is over the text is held by its handle, so that it counts.
         let specifier = self.to_string(specifier)?;
-        let specifier = self.heap.flat(specifier)?;
-        let mut attributes = Vec::new();
-        if !options.is_undefined() {
-            let Value::Object(options) = options else {
-                return Err(self.type_error("The second argument of import() must be an object"));
-            };
-            let with = Key::Atom(self.heap.intern_permanent("with")?);
-            match self.get_obj(options, with, Value::Object(options))? {
-                Value::Undefined => {}
-                Value::Object(with) => {
-                    self.with_root(Value::Object(with), |vm| {
-                        // Only the values are kept over a call of the script, and only if they are strings.
-                        for k in vm.own_key_list(with, false, KeyKind::Strings)? {
-                            if !vm.own_prop(with, k)?.is_some_and(|p: OwnProp| p.flags.enumerable()) {
-                                continue;
-                            }
-                            let v = vm.get_obj(with, k, Value::Object(with))?;
-                            let Value::String(v) = v else {
-                                return Err(vm.type_error("The value of an import attribute must be a string"));
-                            };
-                            let v = vm.heap.flat(v)?;
-                            attributes.push((vm.key_text(k), v.to_rust_string()));
-                        }
-                        Ok(())
-                    })?;
-                }
-                _ => return Err(self.type_error("The 'with' option of import() must be an object")),
+        self.with_root(Value::String(specifier), |vm| {
+            let kind = vm.import_type(options)?;
+            if !vm.modules.dynamic {
+                return Err(vm.type_error("import() is not allowed here"));
             }
+            let kind = kind.map(|k| vm.heap.flat(k)).transpose()?;
+            let specifier = vm.heap.flat(specifier)?;
+            vm.load_specifier(from, &specifier, kind.as_ref())
+        })
+    }
+
+    /// The `type` that the second argument of an `import()` asks for. Every attribute is read before
+    /// anything is wrong with one. The caller runs no script while it has the string.
+    fn import_type(&mut self, options: Value) -> R<Option<Handle<Str>>> {
+        if options.is_undefined() {
+            return Ok(None);
         }
-        if let Some((k, _)) = attributes.iter().find(|(k, _)| k != "type") {
-            return Err(self.type_error(&format!("Import attribute '{k}' is not supported")));
-        }
-        if !self.modules.dynamic {
-            return Err(self.type_error("import() is not allowed here"));
-        }
-        let kind = attributes.pop().map(|(_, v)| v);
-        self.load_specifier(from, &specifier, kind.as_deref())
+        let Value::Object(options) = options else {
+            return Err(self.type_error("The second argument of import() must be an object"));
+        };
+        let with = Key::Atom(self.heap.intern_permanent("with")?);
+        let with = match self.get_obj(options, with, Value::Object(options))? {
+            Value::Undefined => return Ok(None),
+            Value::Object(with) => with,
+            _ => return Err(self.type_error("The 'with' option of import() must be an object")),
+        };
+        self.with_root(Value::Object(with), |vm| {
+            let (mut all_strings, mut kind, mut unknown) = (true, None, None);
+            // The names stay alive until the caller of `import_load` lets go of them.
+            for k in vm.own_key_list(with, false, KeyKind::Strings)? {
+                vm.heap.budget.charge(1)?;
+                if !vm.own_prop(with, k)?.is_some_and(|p: OwnProp| p.flags.enumerable()) {
+                    continue;
+                }
+                let v = vm.get_obj(with, k, Value::Object(with))?;
+                let is_type = matches!(k, Key::Atom(a) if is(vm.heap.atom_chars(a), "type"));
+                match v {
+                    Value::String(s) if is_type => {
+                        vm.temp_roots.push(v);
+                        kind = Some(s);
+                    }
+                    Value::String(_) => unknown = unknown.or(Some(k)),
+                    _ => all_strings = false,
+                }
+            }
+            if !all_strings {
+                return Err(vm.type_error("The value of an import attribute must be a string"));
+            }
+            if let Some(k) = unknown {
+                let name = match k {
+                    Key::Atom(a) => vm.heap.atom_chars(a).clone(),
+                    Key::Index(i) => Chars::from_text(&i.to_string()),
+                };
+                let message = vm.unknown_attribute(&name)?;
+                return Err(vm.type_error(&message));
+            }
+            Ok(kind)
+        })
     }
 
     fn link_and_evaluate(&mut self, m: u32, promise: Handle<Obj>) -> R<()> {

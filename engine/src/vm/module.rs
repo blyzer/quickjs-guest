@@ -79,6 +79,10 @@ pub enum ModuleConfigError {
 const RECORD_BYTES: u64 = 256;
 const NAME_BYTES: u64 = 48;
 
+/// What the copies of a text take for each of its characters while a specifier is resolved or an error's
+/// message is put together: up to three bytes in each copy, and room to grow.
+const COPIES_BYTES: u64 = 16;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Unlinked,
@@ -211,19 +215,35 @@ pub fn join(from: &str, specifier: &str) -> Option<String> {
     if !specifier.starts_with("./") && !specifier.starts_with("../") {
         return Some(specifier.to_string());
     }
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop();
+    // The parts so far, joined. `any` tells no part from a single empty one.
+    let mut out = String::with_capacity(from.len() + specifier.len() + 1);
+    let mut any = false;
+    if let Some((directory, _)) = from.rsplit_once('/') {
+        out.push_str(directory);
+        any = true;
+    }
     for part in specifier.split('/') {
         match part {
             "." => {}
-            ".." => match parts.pop() {
-                None | Some("" | "." | "..") => return None,
-                Some(_) => {}
-            },
-            p => parts.push(p),
+            ".." => {
+                let slash = out.rfind('/');
+                let last = &out[slash.map_or(0, |i| i + 1)..];
+                if !any || matches!(last, "" | "." | "..") {
+                    return None;
+                }
+                any = slash.is_some();
+                out.truncate(slash.unwrap_or(0));
+            }
+            p => {
+                if any {
+                    out.push('/');
+                }
+                out.push_str(p);
+                any = true;
+            }
         }
     }
-    Some(parts.join("/"))
+    Some(out)
 }
 
 impl Vm {
@@ -297,11 +317,10 @@ impl Vm {
 
     /// The key a specifier stands for, if it names a module of the map.
     fn resolve_specifier(&mut self, from: &str, specifier: &Chars) -> R<Option<Rc<str>>> {
-        self.heap
-            .budget
-            .charge(1 + Budget::copy_fuel(specifier.len() as u64 + from.len() as u64))?;
-        // The copies made here and for the message of an error, of up to three bytes a unit each.
-        self.heap.budget.check_fits(12 * specifier.len() as u64)?;
+        // It is converted, split, joined and hashed.
+        let units = specifier.len() as u64 + from.len() as u64;
+        self.heap.budget.charge(1 + Budget::read_fuel(units))?;
+        self.heap.budget.check_fits(COPIES_BYTES * units)?;
         let Some(key) = join(from, &specifier.to_rust_string()) else {
             return Ok(None);
         };
@@ -310,6 +329,20 @@ impl Vm {
             _ => Rc::from(key),
         };
         Ok(self.modules.sources.contains_key(&key).then_some(key))
+    }
+
+    /// Pay for the message of an error that quotes `units` characters of the program's text, before they
+    /// are copied into it.
+    pub(super) fn pay_for_message(&mut self, units: usize) -> R<()> {
+        self.heap.budget.charge(Budget::read_fuel(units as u64))?;
+        Ok(self.heap.budget.check_fits(COPIES_BYTES * units as u64)?)
+    }
+
+    /// The message about an import attribute that is not `type`.
+    pub(super) fn unknown_attribute(&mut self, name: &Chars) -> R<String> {
+        self.pay_for_message(name.len())?;
+        let name = name.to_rust_string();
+        Ok(format!("Import attribute '{name}' is not supported"))
     }
 
     /// The module of the entry `key`, for the host.
@@ -322,28 +355,33 @@ impl Vm {
 
     /// The module that `specifier` names in the module `from`, or in a script. `kind` is the `type` the
     /// import asks for.
-    pub(super) fn load_specifier(&mut self, from: Option<u32>, specifier: &Chars, kind: Option<&str>) -> R<u32> {
+    pub(super) fn load_specifier(&mut self, from: Option<u32>, specifier: &Chars, kind: Option<&Chars>) -> R<u32> {
         let from = match from {
             Some(m) => self.module_at(m).key.clone(),
             None => self.modules.script_key.clone(),
         };
         let kind = match kind {
             None => ModuleKind::JavaScript,
-            Some("json") => ModuleKind::Json,
-            Some(k) => return Err(self.type_error(&format!("Import type '{k}' is not supported"))),
+            Some(k) if is(k, "json") => ModuleKind::Json,
+            Some(k) => {
+                self.pay_for_message(k.len())?;
+                let k = k.to_rust_string();
+                return Err(self.type_error(&format!("Import type '{k}' is not supported")));
+            }
         };
         let key = self.resolve_specifier(&from, specifier)?;
         let problem = match key {
             Some(key) if self.modules.sources[&key].kind == kind => return self.load_module(&key),
-            Some(_) if kind == ModuleKind::Json => "is not JSON",
-            Some(_) => "needs the import attribute type: 'json'",
-            None => {
-                let s = specifier.to_rust_string();
-                return Err(self.type_error(&format!("Cannot find module '{s}'")));
-            }
+            Some(_) if kind == ModuleKind::Json => Some("is not JSON"),
+            Some(_) => Some("needs the import attribute type: 'json'"),
+            None => None,
         };
+        self.pay_for_message(specifier.len())?;
         let s = specifier.to_rust_string();
-        Err(self.type_error(&format!("Module '{s}' {problem}")))
+        Err(self.type_error(&match problem {
+            Some(problem) => format!("Module '{s}' {problem}"),
+            None => format!("Cannot find module '{s}'"),
+        }))
     }
 
     /// The record of `key`, parsed and compiled the first time. A source with a SyntaxError gives the same
@@ -463,12 +501,12 @@ impl Vm {
         }
         let code = self.module_at(m).code.clone();
         let request = &code.requests[i];
-        if let Some((k, _)) = request.attributes.iter().find(|(k, _)| k.to_rust_string() != "type") {
-            let k = k.to_rust_string();
-            return Err(self.syntax_error(&format!("Import attribute '{k}' is not supported")));
+        if let Some((k, _)) = request.attributes.iter().find(|(k, _)| !is(k, "type")) {
+            let message = self.unknown_attribute(k)?;
+            return Err(self.syntax_error(&message));
         }
-        let kind = request.attributes.first().map(|(_, v)| v.to_rust_string());
-        let dep = self.load_specifier(Some(m), &request.specifier, kind.as_deref())?;
+        let kind = request.attributes.first().map(|(_, v)| v);
+        let dep = self.load_specifier(Some(m), &request.specifier, kind)?;
         self.modules.records[m as usize].requests[i] = Some(dep);
         Ok(dep)
     }
@@ -492,6 +530,9 @@ impl Vm {
         let mut imports: Vec<(u32, u16, Target)> = Vec::new();
         for &m in &order {
             let code = self.module_at(m).code.clone();
+            // A module that cannot be linked is gone through again by every `import()` of it.
+            let entries = code.export_names.len() + code.imports.len();
+            self.heap.budget.charge(entries as u64 / 4)?;
             for &name in &code.export_names {
                 if let Export::From(request, Some(from)) = code.exports[&name] {
                     self.resolve_import(m, request, from)?;
@@ -586,9 +627,9 @@ impl Vm {
             Resolved::Missing => "does not provide an export named",
             Resolved::Ambiguous => "contains conflicting star exports for name",
         };
-        let specifier = self.module_at(m).code.requests[request as usize]
-            .specifier
-            .to_rust_string();
+        let specifier = self.module_at(m).code.requests[request as usize].specifier.clone();
+        self.pay_for_message(specifier.len() + self.heap.atom_chars(name).len())?;
+        let specifier = specifier.to_rust_string();
         let name = self.atom_text(name);
         Err(self.syntax_error(&format!("The requested module '{specifier}' {problem} '{name}'")))
     }
@@ -665,9 +706,15 @@ impl Vm {
                 list.push((name, t));
             }
         }
+        // Sorting looks at every name about `rounds` times, and may read all of it each time.
         let n = list.len() as u64;
-        self.heap.budget.charge(n * u64::from(64 - n.leading_zeros()) / 8)?;
+        let rounds = u64::from(64 - n.leading_zeros());
+        self.heap.budget.charge(n * rounds / 8)?;
         let atoms = &self.heap.atoms;
+        let units: u64 = list.iter().map(|(a, _)| atoms.chars(*a).len() as u64).sum();
+        self.heap
+            .budget
+            .charge(Budget::copy_fuel(units.saturating_mul(rounds)))?;
         list.sort_by(|(a, _), (b, _)| atoms.chars(*a).cmp_units(atoms.chars(*b)));
         self.heap.reserve_external(n * NAME_BYTES)?;
         let places = list.iter().enumerate().map(|(i, (a, _))| (*a, i as u32)).collect();
@@ -734,6 +781,9 @@ impl Vm {
             Some(Target::Slot(of, slot)) => self.heap.env_get(self.module_env(of), slot as usize),
         };
         if v.is_empty() {
+            if let Key::Atom(a) = key {
+                self.pay_for_message(self.heap.atom_chars(a).len())?;
+            }
             let k = self.key_text(key);
             return Err(self.reference_error(&format!("{k} is not initialized")));
         }
@@ -897,6 +947,11 @@ impl Vm {
     }
 }
 
+/// Whether `c` is the text `s`.
+pub(super) fn is(c: &Chars, s: &str) -> bool {
+    *c == Chars::from_text(s)
+}
+
 fn specifier_is_relative(s: &Chars) -> bool {
     let at = |i: usize, c: char| i < s.len() && s.unit(i) == c as u16;
     at(0, '.') && (at(1, '/') || (at(1, '.') && at(2, '/')))
@@ -925,6 +980,15 @@ mod tests {
             ("lib/main.js", "/a.js", Some("/a.js")),
             ("lib/main.js", "./A%2e.js", Some("lib/A%2e.js")),
             ("lib/main.js", "", Some("")),
+            ("lib/main.js", ".//a.js", Some("lib//a.js")),
+            ("lib/main.js", ".//../a.js", None),
+            ("lib/main.js", "./", Some("lib/")),
+            ("lib/main.js", "./x/..", Some("lib")),
+            ("main.js", "./x/..", Some("")),
+            ("main.js", "./x/../a.js", Some("a.js")),
+            ("main.js", ".//a.js", Some("/a.js")),
+            ("/main.js", "./x/../a.js", Some("/a.js")),
+            ("/main.js", "../a.js", None),
         ] {
             assert_eq!(join(from, specifier).as_deref(), key, "{specifier} from {from}");
         }

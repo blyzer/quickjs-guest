@@ -393,3 +393,112 @@ log.join()",
     p.modules = config(vec![entry("nested", nested)]);
     assert_eq!(text(report(p, LIMITS, false).outcome), "\"RangeError,ok,7\"");
 }
+
+/// What a program spends more when its marker `N` is 40 than when it is 0.
+fn fuel_of_40(program: &str) -> u64 {
+    let fuel = |n: &str| {
+        let r = report(Program::parse(&program.replace("N", n)).unwrap(), LIMITS, false);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.fuel_used
+    };
+    fuel("40") - fuel("0")
+}
+
+/// An `import()` pays for the texts it reads, copies and quotes, each time.
+#[test]
+fn a_failing_import_pays_for_its_texts() {
+    let units = 100_000;
+    let imports = |modules: &str, import: &str| {
+        format!(
+            "{modules}
+//@@
+const s = './' + '/'.repeat({units}), u = '\\u4e00'.repeat({units}), key = {{ [u]: 'x' }};
+(async () => {{ for (let i = 0; i < N; i++) try {{ await {import} }} catch {{ }} }})()"
+        )
+    };
+    let name = "k".repeat(units);
+    let quoted = format!("//@@ module a\nexport {{}}\n//@@ module m\nimport 'a' with {{ '{name}': 'x' }}");
+    let missing = format!("//@@ module a\nexport {{}}\n//@@ module m\nimport {{ {name} as v }} from 'a'");
+    for (modules, import) in [
+        ("", "import(s)"),
+        ("", "import('./' + u)"),
+        ("", "import('x', { with: { type: u } })"),
+        ("", "import('x', { with: key })"),
+        (&quoted, "import('m')"),
+        (&missing, "import('m')"),
+    ] {
+        let fuel = fuel_of_40(&imports(modules, import));
+        assert!(fuel >= 40 * units as u64 / 4, "{import}: {fuel}");
+    }
+}
+
+#[test]
+fn import_attributes_are_paid_for_by_the_attribute() {
+    let program = "//@@
+const o = {}; for (let i = 0; i < 2000; i++) o['k' + i] = 'v';
+(async () => { for (let i = 0; i < N; i++) try { await import('x', { with: o }) } catch { } })()";
+    let fuel = fuel_of_40(program);
+    assert!(fuel >= 2 * 40 * 2000, "{fuel}");
+}
+
+/// A module that cannot be linked is looked at again by each `import()`.
+#[test]
+fn a_failing_link_is_paid_for_each_time() {
+    let names: Vec<String> = (0..20_000).map(|i| format!("v as e{i}")).collect();
+    let program = format!(
+        "//@@ module a
+export {{}}
+//@@ module m
+import {{ q }} from 'a'; let v; export {{ {} }};
+//@@
+(async () => {{ for (let i = 0; i < N; i++) try {{ await import('m') }} catch {{ }} }})()",
+        names.join(",")
+    );
+    let fuel = fuel_of_40(&program);
+    // The first import compiles the module, which costs more than all the others.
+    let once = report(Program::parse(&program.replace("N", "1")).unwrap(), LIMITS, false).fuel_used;
+    let none = report(Program::parse(&program.replace("N", "0")).unwrap(), LIMITS, false).fuel_used;
+    let again = fuel - (once - none);
+    assert!(again >= 39 * 20_000 / 4, "{again}");
+}
+
+/// Names that differ only at their end are read in full by the sort of every namespace that has them.
+#[test]
+fn a_namespace_pays_for_the_length_of_its_names() {
+    let length = 1000;
+    let names: Vec<String> = (0..99)
+        .map(|i| format!("v as {}{:02}", "x".repeat(length), i * 37 % 99))
+        .collect();
+    let fuel = |stars: usize| {
+        let source = |i: usize| match i {
+            0 => (0..stars)
+                .map(|k| format!("import * as n{k} from 'm{}';", k + 2))
+                .collect(),
+            1 => format!("let v; export {{ {} }}", names.join(",")),
+            _ => "export * from 'm1'".to_string(),
+        };
+        let r = report(graph(102, source, "count"), LIMITS, false);
+        assert_eq!(text(r.outcome), "0");
+        r.fuel_used
+    };
+    let one_more = (fuel(100) - fuel(1)) / 99;
+    assert!(one_more >= (99 * length * 6 / 16) as u64, "{one_more}");
+}
+
+/// Reading a name in its dead zone quotes it, through a namespace or an import.
+#[test]
+fn a_dead_zone_error_pays_for_the_name() {
+    let name = "k".repeat(100_000);
+    for (import, read) in [
+        ("* as ns".to_string(), format!("ns.{name}")),
+        (format!("{{ {name} as z{name} }}"), format!("z{name}")),
+    ] {
+        let program = format!(
+            "//@@ module m
+import {import} from 'm'; for (let i = 0; i < N; i++) try {{ {read} }} catch {{ }} export let {name};
+//@@ run m"
+        );
+        let fuel = fuel_of_40(&program);
+        assert!(fuel >= 40 * 100_000 / 4, "{fuel}");
+    }
+}
