@@ -95,18 +95,17 @@ fn rec_key(k: Key) -> u64 {
 }
 
 impl Rec {
-    fn element(&self, i: usize) -> Option<&Rec> {
-        match &self.src {
-            RecSrc::Array(v) => v.get(i),
+    /// The record of the element or property `k`.
+    fn member(&self, k: Key) -> Option<&Rec> {
+        match (&self.src, k) {
+            (RecSrc::Array(v), Key::Index(i)) => v.get(i as usize),
+            (RecSrc::Object(v), _) => {
+                let k = rec_key(k);
+                let end = v.partition_point(|e| e.0 <= k);
+                v[..end].last().filter(|e| e.0 == k).map(|e| &e.1)
+            }
             _ => None,
         }
-    }
-
-    fn entry(&self, k: Key) -> Option<&Rec> {
-        let RecSrc::Object(v) = &self.src else { return None };
-        let k = rec_key(k);
-        let end = v.partition_point(|e| e.0 <= k);
-        v[..end].last().filter(|e| e.0 == k).map(|e| &e.1)
     }
 }
 
@@ -499,6 +498,9 @@ impl Vm {
 
     /// `InternalizeJSONProperty(holder, name, reviver, record)`. `rec` is what the text said about this
     /// place, with the text; it no longer counts once script has put another value there.
+    ///
+    /// This calls itself once for each level of nesting, so what does not need to stay on the stack
+    /// meanwhile is in functions of its own, never inlined (`tools/stack.mjs`).
     fn json_internalize(
         &mut self,
         holder: Handle<Obj>,
@@ -514,60 +516,79 @@ impl Vm {
         let val = self.get_value(Value::Object(holder), name)?;
         scope(self, |vm| {
             vm.temp_roots.push(val);
-            let context = vm.heap.new_object(Some(vm.realm.object_proto))?;
-            vm.temp_roots.push(Value::Object(context));
             let rec = match rec {
                 Some((r, text)) if vm.same_value(r.value, val)? => Some((r, text)),
                 _ => None,
             };
-            if let Some((
-                &Rec {
-                    src: RecSrc::Text(a, b),
-                    ..
-                },
-                text,
-            )) = rec
-            {
-                vm.heap.budget.charge(Budget::copy_fuel((b - a) as u64))?;
-                let source = vm.heap.new_str(Chars::from_vec(text[a..b].to_vec()))?;
-                let k = vm.heap.intern_permanent("source")?;
-                vm.heap.define(context, k, Value::String(source), PropFlags::DEFAULT)?;
-            }
             if let Value::Object(o) = val {
-                let is_array = vm.is_array(val)?;
-                // Array indices are produced one at a time: the length can be enormous and the
-                // fuel charged per element is what stops a run, not the memory of a key list.
-                let (len, keys): (u64, Vec<Key>) = if is_array {
-                    (len_of(vm, o)? as u64, Vec::new())
-                } else {
-                    let ks = vm.json_keys(o)?;
-                    (ks.len() as u64, ks)
-                };
+                let (len, keys) = vm.json_members(o)?;
                 for i in 0..len {
-                    let k = if is_array {
-                        Key::Index(i as u32)
-                    } else {
-                        keys[i as usize]
-                    };
-                    let inner = rec.and_then(|(r, text)| {
-                        let r = if is_array { r.element(i as usize) } else { r.entry(k) };
-                        r.map(|r| (r, text))
-                    });
+                    let k = keys.as_ref().map_or(Key::Index(i as u32), |ks| ks[i as usize]);
+                    let inner = rec.and_then(|(r, text)| r.member(k).map(|r| (r, text)));
                     let el = vm.deeper(JSON_VALUE, |vm| vm.json_internalize(o, k, reviver, inner, depth + 1))?;
-                    if matches!(el, Value::Undefined) {
-                        vm.delete_property(o, k)?;
-                    } else {
-                        // CreateDataProperty: a refusal (a non-configurable property, a
-                        // non-extensible object) is not an error. A proxy's trap may throw.
-                        vm.with_root(el, |vm| {
-                            vm.define_own_property(o, k, &Desc::data(el, PropFlags::DEFAULT))
-                        })?;
-                    }
+                    vm.json_put(o, k, el)?;
                 }
             }
-            let name_v = vm.key_value(name)?;
-            vm.call_value(reviver, Value::Object(holder), &[name_v, val, Value::Object(context)])
+            vm.json_call_reviver(holder, name, reviver, val, rec)
         })
+    }
+
+    /// How many members of `o` a reviver visits, and their names unless `o` is an array. Array indices
+    /// are produced one at a time: the length can be enormous and the fuel charged per element is what
+    /// stops a run, not the memory of a key list.
+    #[inline(never)]
+    fn json_members(&mut self, o: Handle<Obj>) -> R<(u64, Option<Vec<Key>>)> {
+        if self.is_array(Value::Object(o))? {
+            return Ok((len_of(self, o)? as u64, None));
+        }
+        let keys = self.json_keys(o)?;
+        Ok((keys.len() as u64, Some(keys)))
+    }
+
+    /// Put what the reviver returned for `o[k]` in its place, or remove the property.
+    #[inline(never)]
+    fn json_put(&mut self, o: Handle<Obj>, k: Key, el: Value) -> R<()> {
+        if matches!(el, Value::Undefined) {
+            self.delete_property(o, k)?;
+        } else {
+            // CreateDataProperty: a refusal (a non-configurable property, a non-extensible object) is
+            // not an error. A proxy's trap may throw.
+            self.with_root(el, |vm| {
+                vm.define_own_property(o, k, &Desc::data(el, PropFlags::DEFAULT))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Call the reviver for `holder[name]`, which is `val`. The third argument has the source of a
+    /// primitive.
+    #[inline(never)]
+    fn json_call_reviver(
+        &mut self,
+        holder: Handle<Obj>,
+        name: Key,
+        reviver: Value,
+        val: Value,
+        rec: Option<(&Rec, &[u16])>,
+    ) -> R<Value> {
+        let context = self.heap.new_object(Some(self.realm.object_proto))?;
+        self.temp_roots.push(Value::Object(context));
+        if let Some((
+            &Rec {
+                src: RecSrc::Text(a, b),
+                ..
+            },
+            text,
+        )) = rec
+        {
+            self.heap.budget.charge(Budget::copy_fuel((b - a) as u64))?;
+            let source = self.heap.new_str(Chars::from_vec(text[a..b].to_vec()))?;
+            let k = self.heap.intern_permanent("source")?;
+            self.heap
+                .define(context, k, Value::String(source), PropFlags::DEFAULT)?;
+        }
+        let name_v = self.key_value(name)?;
+        self.call_value(reviver, Value::Object(holder), &[name_v, val, Value::Object(context)])
     }
 }
 
@@ -689,6 +710,7 @@ impl Vm {
 
     /// The first half of `SerializeJSONProperty`: fetch the value, apply `toJSON` and the replacer,
     /// unwrap the primitive wrapper objects, and decide what is to be written.
+    #[inline(never)]
     fn json_prep(&mut self, st: &mut Ser, key: Key, holder: Handle<Obj>) -> R<Prep> {
         self.heap.budget.charge(1)?;
         let mut value = self.get_value(Value::Object(holder), key)?;
@@ -787,10 +809,22 @@ impl Vm {
         self.json_push(st, &q)
     }
 
-    /// The second half: write what `json_prep` decided on, objects and arrays recursively.
+    /// The second half: write what `json_prep` decided on, objects and arrays recursively. As in
+    /// `json_internalize`, only what a level of nesting needs is in the two functions that recurse.
     fn json_emit(&mut self, st: &mut Ser, prep: Prep, depth: usize) -> R<()> {
+        let Prep::Object(o) = prep else {
+            return self.json_emit_primitive(st, prep);
+        };
+        scope(self, |vm| {
+            vm.temp_roots.push(Value::Object(o));
+            vm.deeper(JSON_VALUE, |vm| vm.json_emit_object(st, o, depth))
+        })
+    }
+
+    #[inline(never)]
+    fn json_emit_primitive(&mut self, st: &mut Ser, prep: Prep) -> R<()> {
         match prep {
-            Prep::Skip => Ok(()),
+            Prep::Skip | Prep::Object(_) => Ok(()),
             Prep::Null => self.json_push_ascii(st, "null"),
             Prep::Bool(b) => self.json_push_ascii(st, if b { "true" } else { "false" }),
             Prep::Num(n) => {
@@ -808,11 +842,29 @@ impl Vm {
                 let c = self.heap.flat(s)?;
                 self.json_push(st, &c.to_units())
             }
-            Prep::Object(o) => scope(self, |vm| {
-                vm.temp_roots.push(Value::Object(o));
-                vm.deeper(JSON_VALUE, |vm| vm.json_emit_object(st, o, depth))
-            }),
         }
+    }
+
+    /// What comes before a member: the comma, the line break, and the name `k` if there is one.
+    #[inline(never)]
+    fn json_member_head(&mut self, st: &mut Ser, first: bool, k: Option<Key>) -> R<()> {
+        if !first {
+            self.json_push(st, &[0x2c])?;
+        }
+        if !st.gap.is_empty() {
+            let mut nl = vec![0x0a];
+            nl.extend_from_slice(&st.indent);
+            self.json_push(st, &nl)?;
+        }
+        if let Some(k) = k {
+            let name = self.json_key_units(k);
+            self.json_quote(st, &name)?;
+            self.json_push(st, &[0x3a])?;
+            if !st.gap.is_empty() {
+                self.json_push(st, &[0x20])?;
+            }
+        }
+        Ok(())
     }
 
     fn json_emit_object(&mut self, st: &mut Ser, o: Handle<Obj>, depth: usize) -> R<()> {
@@ -848,23 +900,8 @@ impl Vm {
             if matches!(prep, Prep::Skip) && !is_array {
                 continue;
             }
-            if any {
-                self.json_push(st, &[0x2c])?;
-            }
+            self.json_member_head(st, !any, (!is_array).then_some(k))?;
             any = true;
-            if !st.gap.is_empty() {
-                let mut nl = vec![0x0a];
-                nl.extend_from_slice(&st.indent);
-                self.json_push(st, &nl)?;
-            }
-            if !is_array {
-                let name = self.json_key_units(k);
-                self.json_quote(st, &name)?;
-                self.json_push(st, &[0x3a])?;
-                if !st.gap.is_empty() {
-                    self.json_push(st, &[0x20])?;
-                }
-            }
             if matches!(prep, Prep::Skip) {
                 self.json_push_ascii(st, "null")?;
             } else {
