@@ -2160,7 +2160,12 @@ impl Compiler<'_> {
             // null the whole chain stops. A parenthesized chain, `(a?.b)()`, still calls with `this`.
             Expr::OptBase(inner) => {
                 match &**inner {
-                    Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                    // A parenthesized chain, `(a?.b)?.()`, is still a reference to `b` of `a`.
+                    Expr::Member(..)
+                    | Expr::Index(..)
+                    | Expr::SuperMember(_)
+                    | Expr::SuperIndex(_)
+                    | Expr::OptChain(_) => {
                         self.push_callee(inner)?;
                     }
                     other => {

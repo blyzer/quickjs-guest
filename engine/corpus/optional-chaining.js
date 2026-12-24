@@ -164,3 +164,11 @@ var o = {delete: 1, in: 2, typeof: 3, void: 4, return: 5, function: 6}; [o?.dele
 function f() { return arguments.length; } var o = {f}; [o?.f(...[1, 2]), o.f?.(...[1, 2, 3]), o.g?.(...[1])].join()
 //// a getter on the prototype with the chain base as the receiver
 var p = {get w() { return this.n; }}; var o = Object.create(p); o.n = 8; var u; [o?.w, u?.w].join()
+//// a parenthesized chain under an optional call keeps this
+var a = {b() { return this._b; }, _b: {c: 42}}; [a?.b().c, (a?.b)().c, a.b?.().c, (a.b)?.().c, a?.b?.().c, (a?.b)?.().c].join()
+//// a parenthesized chain under an optional call, short-circuited and not
+var a = {b() { return this === a; }}; var u; [(a?.b)?.(), (u?.b)?.(), (a?.['b'])?.(), (u?.['b'])?.(), ((a?.b))?.()].join()
+//// nested parenthesized chains as callees
+var a = {b: {c() { return this === a.b; }}}; [(a?.b?.c)(), (a?.b?.c)?.(), ((a?.b)?.c)?.(), (a?.b).c?.()].join()
+//// a parenthesized chain callee that is not a member
+var f = function () { return typeof this; }; var o = {f: f}; var u; [(o?.f)?.(), (u?.f)?.()].join()

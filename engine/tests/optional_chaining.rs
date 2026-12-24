@@ -182,3 +182,11 @@ fn a_long_chain_works_and_a_very_long_one_stops_cleanly() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_parenthesized_chain_under_an_optional_call_keeps_this() {
+    // `(a?.b)?.()` calls `b` with `this` set to `a`, as `(a?.b)()` and `a.b?.()` do.
+    let src = "var a = {b() { return this._b; }, _b: {c: 42}}; \
+               [(a?.b)().c, (a.b)?.().c, (a?.b)?.().c, ((a?.b))?.().c].join()";
+    assert_eq!(ok(src), "\"42,42,42,42\"");
+}
