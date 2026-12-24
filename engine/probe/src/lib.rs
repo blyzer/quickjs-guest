@@ -56,6 +56,7 @@ pub extern "C" fn probe_run(ptr: *const u8, len: usize, fuel: f64, memory: f64) 
         Outcome::SyntaxError { message } => (1, format!("SyntaxError: {message}")),
         Outcome::Unsupported { what } => (2, what.clone()),
         Outcome::Trap(t) => (3, t.name().to_string()),
+        Outcome::Pending => (4, String::new()),
     };
     LAST.with(|l| {
         *l.borrow_mut() = Last {

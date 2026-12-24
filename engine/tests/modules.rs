@@ -43,13 +43,14 @@ fn entry(key: impl Into<String>, source: impl Into<String>) -> ModuleEntry {
     ModuleEntry {
         key: key.into(),
         source: source.into(),
+        ..ModuleEntry::default()
     }
 }
 
 fn config(entries: Vec<ModuleEntry>) -> ModuleConfig {
     ModuleConfig {
         entries,
-        aliases: Vec::new(),
+        ..ModuleConfig::default()
     }
 }
 
@@ -194,6 +195,24 @@ fn a_chain_and_a_cycle_of_every_module_there_can_be() {
     assert_eq!(text(report(graph(n, last, "count"), LIMITS, false).outcome), "999");
 }
 
+/// Nothing of a module runs before `import()` has given its promise, and each step is one job, as the
+/// specification counts them.
+#[test]
+fn jobs_around_an_import_are_in_the_order_of_the_specification() {
+    let program = "var log = [];
+//@@ module a
+log.push('a'); export {};
+//@@ module b
+import 'a'; log.push('b'); Promise.resolve().then(() => log.push('job of b'));
+//@@
+let p = Promise.resolve(); for (let i = 0; i < 5; i++) p = p.then(() => log.push(i));
+import('b').then(() => log.push('b here')); import('a').then(() => log.push('a here'));
+import('none').catch(() => log.push('none')); log.push('sync');
+//@@
+log.join()";
+    assert_eq!(run(program), "\"sync,0,a,b,none,1,job of b,2,b here,a here,3,4\"");
+}
+
 /// Two `export *` in every module: the paths double with each, the work must not.
 #[test]
 fn a_ladder_of_diamonds_is_cheap() {
@@ -265,4 +284,90 @@ log.join()";
         vm.run_module(key);
     }
     assert_eq!(text(vm.run_source("log.join()")), "\"c,b,m\"");
+}
+
+#[test]
+fn a_host_can_turn_import_calls_off() {
+    let mut p = Program::parse(
+        "var log = [];
+//@@ module a
+export {};
+//@@ module m
+import 'a'; import('a').then(() => log.push('no'), (e) => log.push(e.message));
+//@@ run m
+//@@
+import('a').then(() => log.push('no'), (e) => log.push(e.name)); import('none').catch((e) => log.push(e.message));
+//@@
+log.join()",
+    )
+    .unwrap();
+    p.modules.dynamic_import = false;
+    let message = "import() is not allowed here";
+    assert_eq!(
+        text(report(p, LIMITS, false).outcome),
+        format!("\"{message},TypeError,{message}\"")
+    );
+}
+
+#[test]
+fn a_module_sees_only_the_url_the_host_wrote() {
+    let program = "var log = [];
+//@@ module a https://example.org/a
+log.push(import.meta.url, Reflect.ownKeys(import.meta).length, Object.getPrototypeOf(import.meta));
+//@@ module b
+import 'a'; log.push(import.meta.url, Reflect.ownKeys(import.meta).length);
+//@@ run b
+//@@
+log.join()";
+    assert_eq!(run(program), "\"https://example.org/a,1,,,0\"");
+}
+
+#[test]
+fn scripts_import_relative_to_the_key_the_host_gives_them() {
+    let mut p = Program::parse("var v;\n//@@ module app/x/a\nexport default 'a'\n//@@\nimport('./x/a').then((n) => { v = n.default })\n//@@\nv").unwrap();
+    p.modules.script_key = "app/main".into();
+    assert_eq!(text(report(p, LIMITS, false).outcome), "\"a\"");
+}
+
+#[test]
+fn a_long_chain_of_modules_that_wait() {
+    let n = 1000;
+    let chain = |i: usize| match i + 1 {
+        j if j < n => format!("import 'm{j}'; count++; {}", if i % 2 == 0 { "await 0" } else { "" }),
+        _ => "await 0; count++".into(),
+    };
+    assert_eq!(text(report(graph(n, chain, "count"), LIMITS, false).outcome), "1000");
+    let fails = |i: usize| match i + 1 {
+        j if j < n => format!("import 'm{j}'; count++"),
+        _ => "await 0; throw 'last'".into(),
+    };
+    let r = report(graph(n, fails, "count"), LIMITS, false);
+    assert_eq!(text(r.outcome), "Uncaught: last");
+}
+
+#[test]
+fn a_loop_of_imports_is_stopped() {
+    let limits = Limits {
+        fuel: 3_000_000,
+        ..LIMITS
+    };
+    for body in [
+        "(async () => { for (;;) await import('a') })()",
+        "(async () => { for (;;) await import('none').catch(() => {}) })()",
+        "for (;;) import('a')",
+        "(async () => { for (;;) await import('bad').catch(() => {}) })()",
+    ] {
+        let p = Program::parse(&format!(
+            "//@@ module a\nexport {{}}\n//@@ module bad\nlet let\n//@@\n{body}"
+        ));
+        let r = report(p.unwrap(), limits, false);
+        assert!(matches!(r.outcome, Outcome::Trap(_)), "{body}: {:?}", r.outcome);
+    }
+}
+
+#[test]
+fn a_deeply_nested_module_is_an_error_the_script_can_catch() {
+    let mut p = Program::parse("var v;\n//@@\nimport('deep').catch((e) => { v = e.name })\n//@@\nv").unwrap();
+    p.modules = config(vec![entry("deep", "(".repeat(100_000))]);
+    assert_eq!(text(report(p, LIMITS, false).outcome), "\"RangeError\"");
 }

@@ -27,6 +27,7 @@ mod function;
 mod fuse;
 mod generator;
 mod ic;
+mod import_call;
 mod interp;
 mod iter;
 mod iter_helpers;
@@ -270,7 +271,7 @@ pub struct Realm {
     /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
     pub promise_ctor: Value,
     /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
-    pub promise_fns: [Value; 25],
+    pub promise_fns: [Value; 26],
     /// The native `Proxy.revocable`'s revoke functions are bound over.
     pub proxy_revoke: Value,
     /// The `Iterator` constructor, `%IteratorHelperPrototype%` and `%WrapForValidIteratorPrototype%`.
@@ -593,6 +594,10 @@ impl Vm {
         self.load_eval_sites(&mut module)?;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
+        // What `Function` and `eval` compile belongs to the module that calls them.
+        if let Some(m) = self.running_module() {
+            self.modules.origins.entry(source_id).or_insert(m);
+        }
         // Source text and compiled code live as long as the machine; count them.
         // Fixed per-item costs, not `size_of`: struct sizes differ between wasm32 and x86-64,
         // and the cost model must be identical on every target.

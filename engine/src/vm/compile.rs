@@ -2938,8 +2938,15 @@ impl Compiler<'_> {
             Expr::Null => self.emit(Op::Null),
             Expr::This => self.emit_this()?,
             Expr::Class(c) => self.class(c, hint)?,
-            Expr::ImportMeta => return unsupported("import.meta"),
-            Expr::ImportCall(..) => return unsupported("import()"),
+            Expr::ImportMeta => self.emit(Op::ImportMeta),
+            Expr::ImportCall(specifier, options) => {
+                self.expr(specifier)?;
+                match options {
+                    Some(o) => self.expr(o)?,
+                    None => self.emit(Op::Undef),
+                }
+                self.emit(Op::ImportCall);
+            }
             Expr::NewTarget => {
                 if self.f().arrow {
                     self.load_name(&Name::from("%nt"))?;

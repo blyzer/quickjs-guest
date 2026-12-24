@@ -25,7 +25,7 @@
 use fabric_engine::budget::Meter;
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::{parse_module, parse_script, ErrKind};
-use fabric_engine::vm::module::{join, module_requests, ModuleConfig, ModuleEntry};
+use fabric_engine::vm::module::{join, module_requests, ModuleConfig, ModuleEntry, ModuleKind};
 use fabric_engine::vm::steps::{Program, Step};
 use fabric_engine::vm::Vm;
 use std::collections::BTreeMap;
@@ -51,6 +51,9 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "decorators",
     "source-phase-imports",
     "import-defer",
+    // Importing data as text or bytes: only JSON can be imported here, on purpose.
+    "import-text",
+    "import-bytes",
     "tail-call-optimization",
     // Explicit resource management (`using`): not yet stable across engines.
     "explicit-resource-management",
@@ -380,6 +383,10 @@ fn judge(
             status: Status::Fail,
             reason: format!("SyntaxError: {message}"),
         },
+        (_, Outcome::Pending) => Verdict {
+            status: Status::Fail,
+            reason: "the module still waits".into(),
+        },
         (_, Outcome::Trap(t)) => Verdict {
             status: Status::Fail,
             reason: format!("resource limit: {}", t.name()),
@@ -423,14 +430,37 @@ fn memory_for(path: &Path) -> u64 {
     }
 }
 
-/// The modules a test can import: itself first, and every file reached from it by static imports. A key
-/// is a path below the root.
+/// The modules a test can import: itself first, the fixtures next to it, and every file reached from
+/// those by static imports. A key is a path below the root.
 fn modules_for(root: &Path, path: &Path, src: &str) -> ModuleConfig {
     let key = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
     let mut entries = vec![ModuleEntry {
-        key,
+        key: key.clone(),
         source: src.to_string(),
+        ..ModuleEntry::default()
     }];
+    if src.contains("import") {
+        // What a dynamic import may name: the files the test comes with.
+        let dir = path.parent().unwrap_or(root);
+        for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let file = f.path();
+            let name = file.to_string_lossy().into_owned();
+            let kind = match () {
+                _ if name.ends_with("_FIXTURE.js") => ModuleKind::JavaScript,
+                _ if name.ends_with("_FIXTURE.json") => ModuleKind::Json,
+                _ => continue,
+            };
+            if let Ok(source) = fs::read_to_string(&file) {
+                entries.push(ModuleEntry {
+                    key: file.strip_prefix(root).unwrap_or(&file).to_string_lossy().into_owned(),
+                    source,
+                    kind,
+                    url: None,
+                });
+            }
+        }
+        entries[1..].sort_by(|a, b| a.key.cmp(&b.key));
+    }
     let mut at = 0;
     while at < entries.len() {
         for request in module_requests(&entries[at].source).unwrap_or_default() {
@@ -439,7 +469,11 @@ fn modules_for(root: &Path, path: &Path, src: &str) -> ModuleConfig {
             };
             if entries.iter().all(|e| e.key != key) {
                 if let Ok(source) = fs::read_to_string(root.join(&key)) {
-                    entries.push(ModuleEntry { key, source });
+                    entries.push(ModuleEntry {
+                        key,
+                        source,
+                        ..ModuleEntry::default()
+                    });
                 }
             }
         }
@@ -447,7 +481,8 @@ fn modules_for(root: &Path, path: &Path, src: &str) -> ModuleConfig {
     }
     ModuleConfig {
         entries,
-        aliases: Vec::new(),
+        script_key: key,
+        ..ModuleConfig::default()
     }
 }
 
@@ -468,11 +503,7 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
             reason: format!("feature {f}"),
         };
     }
-    let modules = if meta.is_module() {
-        modules_for(&cfg.root, path, &src)
-    } else {
-        ModuleConfig::default()
-    };
+    let modules = modules_for(&cfg.root, path, &src);
     let raw = meta.flags.iter().any(|f| f == "raw");
     let mut harness = String::new();
     if !raw {

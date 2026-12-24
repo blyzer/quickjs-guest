@@ -88,10 +88,15 @@ async function node(text) {
     return m;
   };
   const link = (m) => (m.status === "unlinked" ? m.link((s, from, e) => load(from.identifier, s, e.attributes)) : 0);
+  // One graph is linked at a time: Node's linking takes jobs, and two that share a module would meet. So
+  // cases must not count jobs around an import().
+  let linking = Promise.resolve();
   const dynamic = async (from, spec, attributes) => {
     const m = load(from, spec, attributes);
-    await link(m);
-    await m.evaluate();
+    linking = linking.then(() => link(m)).then(() => ({ done: m.evaluate() }), (error) => ({ error }));
+    const r = await linking;
+    if (r.error) throw r.error;
+    await r.done;
     return m;
   };
   let value;

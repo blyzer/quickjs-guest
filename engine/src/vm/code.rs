@@ -72,6 +72,9 @@ pub enum Op {
     CloneEnv,
     /// Assignment to a `const`: evaluates to a TypeError.
     ConstAssign(Atom),
+    /// `import(specifier, options)`: the promise takes the place of both.
+    ImportCall,
+    ImportMeta,
     /// `delete super.x`: always a ReferenceError (after `this` was checked and the key evaluated).
     SuperDelete,
     /// `proto this key -> proto this key current`: read `super[key]`, keeping the three.

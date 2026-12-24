@@ -188,7 +188,7 @@ impl Vm {
                 async_function_proto,
                 promise_proto,
                 promise_ctor: Value::Undefined,
-                promise_fns: [Value::Undefined; 25],
+                promise_fns: [Value::Undefined; 26],
             },
             atoms,
             temp_roots: Vec::new(),

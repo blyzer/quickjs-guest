@@ -1312,6 +1312,8 @@ impl Vm {
                     | Op::MakeArguments(..)
                     | Op::ConstAssign(..)
                     | Op::GetImport(..)
+                    | Op::ImportCall
+                    | Op::ImportMeta
                     | Op::SuperDelete
                     | Op::SuperGetKeep
                     | Op::SuperSet(..)
@@ -2334,6 +2336,16 @@ impl Vm {
                 self.stack.push(o);
             }
 
+            Op::ImportCall => {
+                let n = self.stack.len();
+                let promise = self.import_call(self.stack[n - 2], self.stack[n - 1])?;
+                self.stack.truncate(n - 2);
+                self.stack.push(promise);
+            }
+            Op::ImportMeta => {
+                let meta = self.import_meta()?;
+                self.stack.push(meta);
+            }
             Op::GetImport(h, i, a) => {
                 let env = self.env_at(self.frames.last().expect("a frame").env, h);
                 let Some(v) = self.import_value(env, i as usize) else {

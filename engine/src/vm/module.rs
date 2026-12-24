@@ -22,20 +22,47 @@ use std::rc::Rc;
 pub const MAX_MODULES: usize = 1000;
 pub const MAX_MODULE_BYTES: usize = 1 << 20;
 
+/// What an entry of the map holds. An import must ask for JSON with `with { type: "json" }`, and for
+/// JavaScript without: whoever writes a data file cannot have it run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModuleKind {
+    #[default]
+    JavaScript,
+    Json,
+}
+
 /// A module the host lets scripts import.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ModuleEntry {
     /// Its name: any text, with `/` between the parts a relative import walks over.
     pub key: String,
     pub source: String,
+    pub kind: ModuleKind,
+    /// What the module sees as `import.meta.url`. Nothing by default.
+    pub url: Option<String>,
 }
 
 /// The modules of a machine. Nothing else can ever be imported.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ModuleConfig {
     pub entries: Vec<ModuleEntry>,
     /// Other names for keys: `("lodash", "npm/lodash/index.js")`.
     pub aliases: Vec<(String, String)>,
+    /// Whether `import()` works. If not, only what the first module needs can ever run.
+    pub dynamic_import: bool,
+    /// The key that scripts count as having: a relative `import()` in one starts from there.
+    pub script_key: String,
+}
+
+impl Default for ModuleConfig {
+    fn default() -> ModuleConfig {
+        ModuleConfig {
+            entries: Vec::new(),
+            aliases: Vec::new(),
+            dynamic_import: true,
+            script_key: String::new(),
+        }
+    }
 }
 
 /// Why a [`ModuleConfig`] was refused. Nothing of it was taken then.
@@ -53,20 +80,26 @@ const RECORD_BYTES: u64 = 256;
 const NAME_BYTES: u64 = 48;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(super) enum State {
     Unlinked,
     Linked,
+    /// On the stack of `evaluate`.
     Evaluating,
+    /// Waiting for its own `await` or for another module.
+    Waiting,
     Evaluated,
 }
 
 /// A module that was loaded.
 pub(crate) struct Record {
     key: Rc<str>,
-    state: State,
-    code: Rc<ModuleCode>,
-    /// The module's first code in the machine's table: its body.
-    first: u32,
+    pub(super) state: State,
+    pub(super) code: Rc<ModuleCode>,
+    /// The module's first code in the machine's table: its body. A JSON module has none.
+    first: Option<u32>,
+    /// The value of a JSON module.
+    json: Value,
+    pub(super) url: Option<Rc<str>>,
     /// The module each request names, once it was loaded.
     requests: Vec<Option<u32>>,
     /// Every module it needs is loaded, and all that those need.
@@ -75,10 +108,20 @@ pub(crate) struct Record {
     namespace: Option<Handle<Obj>>,
     names: Option<Rc<Names>>,
     /// What evaluating it threw: every later import throws the same value.
-    error: Option<Value>,
+    pub(super) error: Option<Value>,
+    pub(super) meta: Option<Handle<Obj>>,
     /// Its place in the evaluation under way, and the earliest place it leads back to.
     index: u32,
     low: u32,
+    /// The first module of its cycle, once that is known.
+    pub(super) cycle_root: Option<u32>,
+    /// The promise of its evaluation, if it was asked for.
+    pub(super) done: Option<Handle<Obj>>,
+    /// Its place among the modules that wait, from when it starts to wait until it is done.
+    pub(super) order: Option<u64>,
+    /// How many modules it waits for, and the modules that wait for it.
+    pub(super) pending: u32,
+    pub(super) waiting: Vec<u32>,
 }
 
 /// The exports of a namespace object, in the order of their names.
@@ -103,20 +146,49 @@ enum Resolved {
 }
 
 /// The modules of a machine: the sources, and what was loaded of them.
-#[derive(Default)]
 pub(crate) struct Modules {
-    sources: DetMap<Rc<str>, Rc<str>>,
+    sources: DetMap<Rc<str>, Source>,
     aliases: DetMap<String, Rc<str>>,
-    records: Vec<Record>,
+    /// Whether `import()` is allowed.
+    pub(super) dynamic: bool,
+    script_key: Rc<str>,
+    /// The module that a source of the machine belongs to, if it is not a script's.
+    pub(super) origins: DetMap<u32, u32>,
+    /// How many modules have begun to wait.
+    waited: u64,
+    pub(super) records: Vec<Record>,
     by_key: DetMap<Rc<str>, Result<u32, Value>>,
+}
+
+struct Source {
+    text: Rc<str>,
+    kind: ModuleKind,
+    url: Option<Rc<str>>,
+}
+
+impl Default for Modules {
+    fn default() -> Modules {
+        Modules {
+            sources: DetMap::default(),
+            aliases: DetMap::default(),
+            dynamic: true,
+            script_key: Rc::from(""),
+            origins: DetMap::default(),
+            waited: 0,
+            records: Vec::new(),
+            by_key: DetMap::default(),
+        }
+    }
 }
 
 impl Modules {
     /// What the collector must keep: the scopes, namespaces and errors.
     pub(super) fn roots(&self, out: &mut Vec<Value>) {
         for r in &self.records {
-            out.extend(r.env.into_iter().chain(r.namespace).map(Value::Object));
+            let objects = [r.env, r.namespace, r.meta, r.done];
+            out.extend(objects.into_iter().flatten().map(Value::Object));
             out.extend(r.error);
+            out.push(r.json);
         }
         // The errors of sources that do not compile. The order is of no consequence to the collector.
         out.extend(self.by_key.values().filter_map(|r| r.err()));
@@ -174,21 +246,30 @@ impl Vm {
             return Err(ModuleConfigError::TooMany);
         }
         for e in config.entries {
-            self.modules.sources.insert(e.key.into(), e.source.into());
+            let source = Source {
+                text: e.source.into(),
+                kind: e.kind,
+                url: e.url.map(Rc::from),
+            };
+            self.modules.sources.insert(e.key.into(), source);
         }
         for (name, key) in config.aliases {
             self.modules.aliases.insert(name, key.into());
         }
+        self.modules.dynamic = config.dynamic_import;
+        self.modules.script_key = config.script_key.into();
         Ok(())
     }
 
     /// Run the module `key` and the modules it needs, and then the jobs they queued.
     pub fn run_module(&mut self, key: &str) -> Outcome {
-        let loaded = self.load_graph(key).and_then(|m| {
+        let key: Rc<str> = key.into();
+        let ready = self.load_key(&key).and_then(|m| {
+            self.load_graph(m)?;
             self.link(m)?;
             Ok(m)
         });
-        let m = match loaded {
+        let m = match ready {
             Ok(m) => m,
             Err(e) => {
                 // Nothing has run: a SyntaxError here is one of the source, as in a script.
@@ -198,8 +279,18 @@ impl Vm {
                 };
             }
         };
-        let r = self.evaluate(m);
-        self.finish_run(r.map(|()| String::new()))
+        // The promise is the record's, so it stays while the jobs run.
+        let done = self.evaluate(m).and_then(|p| {
+            self.run_jobs()?;
+            Ok(p)
+        });
+        let result = match done.map(|p| self.heap.class(p)) {
+            Ok(Class::Promise(p)) if p.state == 0 => return Outcome::Pending,
+            Ok(Class::Promise(p)) if p.state == 2 => Err(Ex::Throw(p.result)),
+            Ok(_) => Ok(String::new()),
+            Err(e) => Err(e),
+        };
+        self.finish_run(result)
     }
 
     // ---- loading --------------------------------------------------------------------------------
@@ -209,6 +300,8 @@ impl Vm {
         self.heap
             .budget
             .charge(1 + Budget::copy_fuel(specifier.len() as u64 + from.len() as u64))?;
+        // The copies made here and for the message of an error, of up to three bytes a unit each.
+        self.heap.budget.check_fits(12 * specifier.len() as u64)?;
         let Some(key) = join(from, &specifier.to_rust_string()) else {
             return Ok(None);
         };
@@ -217,6 +310,40 @@ impl Vm {
             _ => Rc::from(key),
         };
         Ok(self.modules.sources.contains_key(&key).then_some(key))
+    }
+
+    /// The module of the entry `key`, for the host.
+    fn load_key(&mut self, key: &Rc<str>) -> R<u32> {
+        match self.modules.sources.contains_key(key) {
+            true => self.load_module(key),
+            false => Err(self.type_error(&format!("Cannot find module '{key}'"))),
+        }
+    }
+
+    /// The module that `specifier` names in the module `from`, or in a script. `kind` is the `type` the
+    /// import asks for.
+    pub(super) fn load_specifier(&mut self, from: Option<u32>, specifier: &Chars, kind: Option<&str>) -> R<u32> {
+        let from = match from {
+            Some(m) => self.module_at(m).key.clone(),
+            None => self.modules.script_key.clone(),
+        };
+        let kind = match kind {
+            None => ModuleKind::JavaScript,
+            Some("json") => ModuleKind::Json,
+            Some(k) => return Err(self.type_error(&format!("Import type '{k}' is not supported"))),
+        };
+        let key = self.resolve_specifier(&from, specifier)?;
+        let problem = match key {
+            Some(key) if self.modules.sources[&key].kind == kind => return self.load_module(&key),
+            Some(_) if kind == ModuleKind::Json => "is not JSON",
+            Some(_) => "needs the import attribute type: 'json'",
+            None => {
+                let s = specifier.to_rust_string();
+                return Err(self.type_error(&format!("Cannot find module '{s}'")));
+            }
+        };
+        let s = specifier.to_rust_string();
+        Err(self.type_error(&format!("Module '{s}' {problem}")))
     }
 
     /// The record of `key`, parsed and compiled the first time. A source with a SyntaxError gives the same
@@ -239,13 +366,36 @@ impl Vm {
     }
 
     fn compile_key(&mut self, key: &Rc<str>) -> R<u32> {
-        let text = self.modules.sources[key].clone();
-        let source = self.source_text(&[Piece::Text(&text)])?;
-        let what = "a construct in a module";
-        let (compiled, code) = self.compile_parsed(source, crate::syntax::parse_module, what, compile_module)?;
+        let Source { text, kind, url } = &self.modules.sources[key];
+        let (text, kind, url) = (text.clone(), *kind, url.clone());
+        let (mut json, mut first) = (Value::Undefined, None);
+        let code = if kind == ModuleKind::Json {
+            let text = self.new_str(&text)?;
+            // Script does not run before the value is in the record: its names need no roots of their own.
+            let atoms = self.temp_atoms.len();
+            let value = self.json_of(text);
+            self.unroot_atoms(atoms);
+            json = value?;
+            let default = self.heap.intern_permanent("default")?;
+            ModuleCode {
+                slots: 1,
+                exports: [(default, Export::Slot(0))].into_iter().collect(),
+                export_names: vec![default],
+                default: Some(default),
+                ..ModuleCode::default()
+            }
+        } else {
+            let source = self.source_text(&[Piece::Text(&text)])?;
+            let what = "a construct in a module";
+            let (compiled, code) = self.compile_parsed(source, crate::syntax::parse_module, what, compile_module)?;
+            self.modules
+                .origins
+                .insert(self.sources.len() as u32, self.modules.records.len() as u32);
+            first = Some(self.load(compiled)?);
+            code
+        };
         self.heap
             .reserve_external(RECORD_BYTES + key.len() as u64 + code.bytes())?;
-        let first = self.load(compiled)?;
         self.modules.records.push(Record {
             key: key.clone(),
             state: State::Unlinked,
@@ -253,24 +403,27 @@ impl Vm {
             complete: code.requests.is_empty(),
             code: Rc::new(code),
             first,
+            json,
+            url,
             env: None,
             namespace: None,
             names: None,
             error: None,
+            meta: None,
             index: 0,
             low: 0,
+            cycle_root: None,
+            done: None,
+            order: None,
+            pending: 0,
+            waiting: Vec::new(),
         });
         Ok(self.modules.records.len() as u32 - 1)
     }
 
-    /// Load the module `key` and everything it needs, depth first in the order of the requests, so the
-    /// error is always that of the same module.
-    fn load_graph(&mut self, key: &str) -> R<u32> {
-        let key: Rc<str> = key.into();
-        if !self.modules.sources.contains_key(&key) {
-            return Err(self.type_error(&format!("Cannot find module '{key}'")));
-        }
-        let root = self.load_module(&key)?;
+    /// Load everything the module `root` needs, depth first in the order of the requests, so the error is
+    /// always that of the same module.
+    pub(super) fn load_graph(&mut self, root: u32) -> R<()> {
         let mut seen: DetSet<u32> = DetSet::default();
         let mut stack: Vec<(u32, usize)> = Vec::new();
         if !self.module_at(root).complete {
@@ -293,7 +446,7 @@ impl Vm {
         for &m in &seen {
             self.modules.records[m as usize].complete = true;
         }
-        Ok(root)
+        Ok(())
     }
 
     /// The module that request `i` of `m` names.
@@ -301,26 +454,20 @@ impl Vm {
         if let Some(dep) = self.module_at(m).requests[i] {
             return Ok(dep);
         }
-        let (from, code) = (self.module_at(m).key.clone(), self.module_at(m).code.clone());
+        let code = self.module_at(m).code.clone();
         let request = &code.requests[i];
         if let Some((k, _)) = request.attributes.iter().find(|(k, _)| k.to_rust_string() != "type") {
             let k = k.to_rust_string();
             return Err(self.syntax_error(&format!("Import attribute '{k}' is not supported")));
         }
-        if !request.attributes.is_empty() {
-            return Err(Ex::Unsupported("import attributes"));
-        }
-        let Some(key) = self.resolve_specifier(&from, &request.specifier)? else {
-            let s = request.specifier.to_rust_string();
-            return Err(self.type_error(&format!("Cannot find module '{s}'")));
-        };
-        let dep = self.load_module(&key)?;
+        let kind = request.attributes.first().map(|(_, v)| v.to_rust_string());
+        let dep = self.load_specifier(Some(m), &request.specifier, kind.as_deref())?;
         self.modules.records[m as usize].requests[i] = Some(dep);
         Ok(dep)
     }
 
     #[inline]
-    fn module_at(&self, m: u32) -> &Record {
+    pub(super) fn module_at(&self, m: u32) -> &Record {
         &self.modules.records[m as usize]
     }
 
@@ -333,7 +480,7 @@ impl Vm {
 
     /// Link the module `root` and everything it needs: find the variable behind every import, make the
     /// scopes, and fill in the functions. An error leaves every module as it was.
-    fn link(&mut self, root: u32) -> R<()> {
+    pub(super) fn link(&mut self, root: u32) -> R<()> {
         let order = self.unlinked(root)?;
         let mut imports: Vec<(u32, u16, Target)> = Vec::new();
         for &m in &order {
@@ -378,10 +525,15 @@ impl Vm {
             for &slot in &code.vars {
                 self.heap.env_set(env, slot as usize, Value::Undefined);
             }
-            for &(slot, idx) in &code.functions {
-                self.heap.budget.charge(1)?;
-                let f = self.make_closure(first + idx, Some(env))?;
-                self.heap.env_set(env, slot as usize, f);
+            match first {
+                None => self.heap.env_set(env, 0, self.module_at(m).json),
+                Some(first) => {
+                    for &(slot, idx) in &code.functions {
+                        self.heap.budget.charge(1)?;
+                        let f = self.make_closure(first + idx, Some(env))?;
+                        self.heap.env_set(env, slot as usize, f);
+                    }
+                }
             }
             self.modules.records[m as usize].state = State::Linked;
         }
@@ -495,7 +647,7 @@ impl Vm {
     // ---- namespaces -----------------------------------------------------------------------------
 
     /// The namespace object of a module: the same one every time.
-    fn namespace(&mut self, m: u32) -> R<Handle<Obj>> {
+    pub(super) fn namespace(&mut self, m: u32) -> R<Handle<Obj>> {
         if let Some(o) = self.module_at(m).namespace {
             return Ok(o);
         }
@@ -605,86 +757,124 @@ impl Vm {
 
     // ---- evaluation -----------------------------------------------------------------------------
 
-    /// Run the linked module `root`, after every module it needs: `InnerModuleEvaluation`. The members of
-    /// a cycle stay on `open` until the first of them is done, and share its fate.
-    fn evaluate(&mut self, root: u32) -> R<()> {
+    /// Run the linked module `root` after every module it needs, and give the promise that says when it is
+    /// done: `Evaluate`.
+    pub(super) fn evaluate(&mut self, root: u32) -> R<Handle<Obj>> {
+        let root = self.module_at(root).cycle_root.unwrap_or(root);
+        if let Some(p) = self.module_at(root).done {
+            return Ok(p);
+        }
+        let promise = self.new_promise()?;
+        self.modules.records[root as usize].done = Some(promise);
         let mut open: Vec<u32> = Vec::new();
         let r = self.evaluate_graph(root, &mut open);
-        if let Err(Ex::Throw(e)) = r {
+        if let Err(e) = &r {
+            // After a trap no script can look.
+            let e = match e {
+                Ex::Throw(e) => *e,
+                _ => Value::Undefined,
+            };
             for m in open {
                 let r = &mut self.modules.records[m as usize];
-                r.state = State::Evaluated;
-                r.error = Some(e);
+                (r.state, r.order, r.error) = (State::Evaluated, None, Some(e));
             }
         }
-        r
+        match r {
+            Ok(()) if self.module_at(root).state == State::Evaluated => self.settle(promise, 1, Value::Undefined)?,
+            Ok(()) => {}
+            Err(Ex::Throw(e)) => self.settle(promise, 2, e)?,
+            Err(e) => return Err(e),
+        }
+        Ok(promise)
     }
 
+    /// `InnerModuleEvaluation`. The members of a cycle stay on `open` until the first of them is done, and
+    /// share its fate.
     fn evaluate_graph(&mut self, root: u32, open: &mut Vec<u32>) -> R<()> {
         let mut index = 0;
         let mut stack: Vec<(u32, u32)> = Vec::new();
-        let mut enter = Some(root);
+        // The module to go into, or to look at once more now that it is done.
+        let mut next = Some(root);
         loop {
-            if let Some(m) = enter.take() {
-                let below = stack.last().map(|(p, _)| *p as usize);
+            if let Some(m) = next.take() {
                 let r = &mut self.modules.records[m as usize];
-                match r.state {
-                    State::Evaluated => {
-                        if let Some(e) = r.error {
-                            return Err(Ex::Throw(e));
-                        }
-                    }
-                    State::Evaluating => {
-                        let place = r.index;
-                        let p = &mut self.modules.records[below.expect("an importer")];
-                        p.low = p.low.min(place);
-                    }
-                    State::Linked => {
-                        (r.state, r.index, r.low) = (State::Evaluating, index, index);
-                        index += 1;
-                        open.push(m);
-                        stack.push((m, 0));
-                    }
-                    State::Unlinked => unreachable!("the graph is linked"),
+                if r.state == State::Linked {
+                    (r.state, r.index, r.low) = (State::Evaluating, index, index);
+                    index += 1;
+                    open.push(m);
+                    stack.push((m, 0));
+                } else {
+                    self.after_request(stack.last().map(|(p, _)| *p), m)?;
                 }
             }
-            let Some((m, next)) = stack.last_mut() else {
+            let Some((m, i)) = stack.last_mut() else {
                 return Ok(());
             };
-            let (m, i) = (*m, *next);
-            *next += 1;
+            let (m, request) = (*m, *i);
+            *i += 1;
             self.heap.budget.charge(1)?;
-            if (i as usize) < self.module_at(m).requests.len() {
-                enter = Some(self.requested(m, i));
+            if (request as usize) < self.module_at(m).requests.len() {
+                next = Some(self.requested(m, request));
                 continue;
             }
-            self.run_body(m)?;
-            let (index, low) = (self.module_at(m).index, self.module_at(m).low);
-            if index == low {
+            let has_await = self.module_at(m).code.has_await;
+            if self.module_at(m).pending > 0 || has_await {
+                self.modules.waited += 1;
+                self.modules.records[m as usize].order = Some(self.modules.waited);
+                if self.module_at(m).pending == 0 {
+                    self.start_body(m)?;
+                }
+            } else {
+                self.run_body(m)?;
+            }
+            if self.module_at(m).index == self.module_at(m).low {
                 while let Some(x) = open.pop() {
-                    self.modules.records[x as usize].state = State::Evaluated;
+                    let r = &mut self.modules.records[x as usize];
+                    r.cycle_root = Some(m);
+                    r.state = match r.order {
+                        Some(_) => State::Waiting,
+                        None => State::Evaluated,
+                    };
                     if x == m {
                         break;
                     }
                 }
             }
             stack.pop();
-            if let Some((p, _)) = stack.last() {
-                let p = &mut self.modules.records[*p as usize];
-                p.low = p.low.min(low);
-            }
+            next = stack.last().map(|_| m);
         }
     }
 
-    /// Run the code of a module.
-    fn run_body(&mut self, m: u32) -> R<()> {
-        if self.module_at(m).code.has_await {
-            return Err(Ex::Unsupported("await at the top level of a module"));
+    /// The module `m`, which `by` asked for, has been gone through, now or before.
+    fn after_request(&mut self, by: Option<u32>, m: u32) -> R<()> {
+        let Record { state, low, error, .. } = *self.module_at(m);
+        let m = match state {
+            State::Evaluating => m,
+            _ => self.module_at(m).cycle_root.unwrap_or(m),
+        };
+        if let Some(e) = error.or(self.module_at(m).error) {
+            return Err(Ex::Throw(e));
         }
-        let env = self.module_env(m);
-        let body = self.make_closure(self.module_at(m).first, Some(env))?;
-        self.call_value(body, Value::Undefined, &[])?;
+        let Some(by) = by else { return Ok(()) };
+        let waits = self.module_at(m).order.is_some();
+        let r = &mut self.modules.records[by as usize];
+        if state == State::Evaluating {
+            r.low = r.low.min(low);
+        }
+        if waits {
+            r.pending += 1;
+            self.modules.records[m as usize].waiting.push(by);
+        }
         Ok(())
+    }
+
+    /// Run the code of a module. One with `await` gives a promise.
+    pub(super) fn run_body(&mut self, m: u32) -> R<Value> {
+        let Some(first) = self.module_at(m).first else {
+            return Ok(Value::Undefined);
+        };
+        let body = self.make_closure(first, Some(self.module_env(m)))?;
+        self.call_value(body, Value::Undefined, &[])
     }
 
     /// `Op::GetImport`: the variable behind an imported name. `None` while it is uninitialized.

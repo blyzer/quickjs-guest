@@ -86,6 +86,7 @@ fn main() {
         Outcome::Error { .. } | Outcome::SyntaxError { .. } => ("error", 1),
         Outcome::Unsupported { .. } => ("unsupported", 2),
         Outcome::Trap(_) => ("trap", 3),
+        Outcome::Pending => ("pending", 4),
     };
     if json {
         let detail = match &report.outcome {
@@ -96,6 +97,7 @@ fn main() {
             Outcome::SyntaxError { message } => format!("\"name\":\"SyntaxError\",\"message\":{}", json_str(message)),
             Outcome::Unsupported { what } => format!("\"what\":{}", json_str(what)),
             Outcome::Trap(t) => format!("\"trap\":{}", json_str(t.name())),
+            Outcome::Pending => "\"what\":\"await\"".to_string(),
         };
         println!(
             "{{\"status\":\"{}\",{},\"fuel\":{},\"memPeak\":{},\"collections\":{}}}",
@@ -108,6 +110,7 @@ fn main() {
             Outcome::SyntaxError { message } => println!("SyntaxError: {message}"),
             Outcome::Unsupported { what } => println!("unsupported: {what}"),
             Outcome::Trap(t) => println!("trap: {}", t.name()),
+            Outcome::Pending => println!("pending: the module still waits"),
         }
     }
     std::process::exit(code);

@@ -3,14 +3,15 @@
 //!
 //! ```text
 //! //@@                  what follows is a script
-//! //@@ module KEY       what follows is the source of a module; it does not run by itself
+//! //@@ module KEY URL   what follows is the source of a module, which is JSON if the key ends in .json;
+//!                       it does not run by itself. The URL can be left out
 //! //@@ alias NAME KEY   another name for a module
 //! //@@ run KEY          run a module
 //! ```
 //!
 //! Text before the first such line is a script.
 
-use super::module::{ModuleConfig, ModuleEntry};
+use super::module::{ModuleConfig, ModuleEntry, ModuleKind};
 
 #[derive(Clone, Debug)]
 pub enum Step {
@@ -57,9 +58,14 @@ impl Program {
                 // Nothing before the first line of a program that starts with one.
                 [] if first && body.is_empty() && next.is_some() => {}
                 [] => out.steps.push(Step::Script(body)),
-                ["module", key] => out.modules.entries.push(ModuleEntry {
+                ["module", key] | ["module", key, _] => out.modules.entries.push(ModuleEntry {
                     key: key.to_string(),
                     source: body,
+                    kind: match key.ends_with(".json") {
+                        true => ModuleKind::Json,
+                        false => ModuleKind::JavaScript,
+                    },
+                    url: words.get(2).map(|u| u.to_string()),
                 }),
                 ["alias", name, key] => out.modules.aliases.push((name.to_string(), key.to_string())),
                 ["run", key] => out.steps.push(Step::Module(key.to_string())),

@@ -1554,7 +1554,7 @@ impl Parser {
                     }
                     let in_async = self.module
                         || if is_decl {
-                            self.ctx.in_async || self.ctx.in_async_params
+                            self.ctx.in_async || self.ctx.in_async_params || self.ctx.static_block
                         } else {
                             is_async
                         };

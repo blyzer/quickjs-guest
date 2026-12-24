@@ -178,6 +178,7 @@ fn programs(dir: &str, reps: usize) -> Vec<Row> {
             let el = t.elapsed().as_secs_f64() * 1000.0;
             match &r.outcome {
                 Outcome::Ok { value } => note = format!("result {value}"),
+                Outcome::Pending => note = "pending".into(),
                 Outcome::Unsupported { what } => {
                     note = format!("unsupported: {what}");
                     ran = false;

@@ -138,6 +138,10 @@ fn unit_text(c: u16) -> String {
 fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (text, reviver) = (vm.arg(args, 0), vm.arg(args, 1));
     let s = vm.to_string(text)?;
+    json_parse_text(vm, s, reviver)
+}
+
+fn json_parse_text(vm: &mut Vm, s: Handle<Str>, reviver: Value) -> R<Value> {
     let chars = vm.heap.flat(s)?;
     vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
     // The text in UTF-16.
@@ -216,6 +220,12 @@ fn json_is_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 impl Vm {
+    /// The value of a JSON text.
+    pub(super) fn json_of(&mut self, text: Value) -> R<Value> {
+        let s = self.to_string(text)?;
+        json_parse_text(self, s, Value::Undefined)
+    }
+
     fn json_empty_key(&mut self) -> R<Key> {
         let a = self.heap.intern("")?;
         self.keep_atom(a)?;
