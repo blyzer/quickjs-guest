@@ -62,17 +62,25 @@ fn an_endless_async_iterator_runs_out_of_fuel() {
 fn only_the_first_call_pays_for_compiling() {
     let one = steps(&["Array.fromAsync([1]); 0"], big()).fuel_used;
     let two = steps(&["Array.fromAsync([1]); Array.fromAsync([1]); 0"], big()).fuel_used;
-    let three = steps(&["Array.fromAsync([1]); Array.fromAsync([1]); Array.fromAsync([1]); 0"], big()).fuel_used;
+    let three = steps(
+        &["Array.fromAsync([1]); Array.fromAsync([1]); Array.fromAsync([1]); 0"],
+        big(),
+    )
+    .fuel_used;
     let first = one;
     let second = two - one;
     let third = three - two;
     assert_eq!(second, third, "a later call costs the same every time");
-    assert!(first > second * 5, "the first call carries the compile: {first} vs {second}");
+    assert!(
+        first > second * 5,
+        "the first call carries the compile: {first} vs {second}"
+    );
 }
 
 #[test]
 fn a_run_costs_the_same_every_time() {
-    let src = "var out = []; Array.fromAsync([1, 2, 3], function (x) { return x + 1; }).then(function (a) { out = a; });";
+    let src =
+        "var out = []; Array.fromAsync([1, 2, 3], function (x) { return x + 1; }).then(function (a) { out = a; });";
     let a = steps(&[src, "out.join()"], big());
     let b = steps(&[src, "out.join()"], big());
     assert_eq!(a.fuel_used, b.fuel_used);

@@ -39,7 +39,8 @@ fn a_doubling_string_runs_out_of_memory() {
         },
     );
     assert!(
-        matches!(r.outcome, Outcome::Trap(Trap::OutOfMemory)) || matches!(&r.outcome, Outcome::Error { name, .. } if name == "RangeError"),
+        matches!(r.outcome, Outcome::Trap(Trap::OutOfMemory))
+            || matches!(&r.outcome, Outcome::Error { name, .. } if name == "RangeError"),
         "{:?}",
         r.outcome
     );

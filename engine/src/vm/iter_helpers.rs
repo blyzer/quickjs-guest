@@ -574,7 +574,11 @@ fn iter_windows(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
     };
     let next = next_of(vm, o)?;
-    let flag = if allow_partial { Value::Bool(true) } else { Value::Undefined };
+    let flag = if allow_partial {
+        Value::Bool(true)
+    } else {
+        Value::Undefined
+    };
     make_helper(vm, WINDOWS, o, next, flag, size)
 }
 
@@ -592,9 +596,7 @@ fn iterator_concat(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 let what = vm.describe(item);
                 return Err(vm.type_error(&format!("Iterator.concat: {what} is not an object")));
             }
-            let method = vm.with_root(item, |vm| {
-                vm.get_value(item, Key::Atom(vm.realm.sym.iterator))
-            })?;
+            let method = vm.with_root(item, |vm| vm.get_value(item, Key::Atom(vm.realm.sym.iterator)))?;
             vm.temp_roots.push(method);
             if matches!(method, Value::Undefined | Value::Null) || !vm.is_callable(method) {
                 return Err(vm.type_error("Iterator.concat: an item is not iterable"));
@@ -719,7 +721,9 @@ fn zip_start(vm: &mut Vm, args: Argv, keyed: bool) -> R<Value> {
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(iterables);
     vm.temp_roots.push(options);
+    let atoms = vm.temp_atoms.len();
     let r = zip_build(vm, iterables, options, keyed, name);
+    vm.unroot_atoms(atoms);
     vm.temp_roots.truncate(keep);
     r
 }
@@ -770,9 +774,14 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
 
     // Open the iterators.
     if keyed {
-        let Value::Object(obj) = iterables else { unreachable!("checked") };
-        let keys = vm.own_keys(obj)?;
-        for (key, _) in keys {
+        let Value::Object(obj) = iterables else {
+            unreachable!("checked")
+        };
+        let keys: Vec<Key> = vm.own_keys(obj)?.into_iter().map(|(k, _)| k).collect();
+        // A getter can delete a later property: its name must stay alive, or it could become another
+        // name. `zip_start` lets go of them.
+        vm.root_keys(&keys);
+        for key in keys {
             let own = match vm.own_prop(obj, key) {
                 Ok(o) => o,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
@@ -861,8 +870,14 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
     }
 
     let h = make_helper(vm, ZIP, Value::Undefined, Value::Undefined, Value::Bool(keyed), mode)?;
-    let Value::Object(ho) = h else { unreachable!("an object") };
-    if let Class::Iter { target: Value::Object(st), .. } = vm.heap.class(ho) {
+    let Value::Object(ho) = h else {
+        unreachable!("an object")
+    };
+    if let Class::Iter {
+        target: Value::Object(st),
+        ..
+    } = vm.heap.class(ho)
+    {
         let st = *st;
         sset(vm, st, S_BUF, Value::Object(ents))?;
     }

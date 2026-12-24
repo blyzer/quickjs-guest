@@ -2,7 +2,10 @@
 //! parse a pattern without the `u` flag gets): to a tree of [`Node`]s.
 
 use super::charset::{self, Set, MAX_CP, MAX_UNIT};
-use super::{Error, Flags};
+use super::{Error, Flags, NODE_BYTES, RANGE_BYTES};
+use crate::budget::Meter;
+use crate::chars::DetMap;
+use crate::stack;
 
 /// `max` of a quantifier with no upper bound.
 pub const INF: u32 = u32::MAX;
@@ -178,13 +181,25 @@ struct P {
     /// each it is in: two groups can share a name only if some disjunction puts them in
     /// different alternatives.
     name_paths: Vec<Vec<(u32, u32)>>,
+    /// The places in `names` of each name.
+    by_name: DetMap<String, Vec<usize>>,
     /// The disjunctions open at the cursor: its number and the alternative being read.
     open: Vec<(u32, u32)>,
     disjunctions: u32,
     depth: u32,
+    meter: Meter,
 }
 
-pub fn parse(src: &[u16], flags: Flags) -> R<Parsed> {
+/// Fuel for a term: reading it, and compiling it later.
+const TERM_FUEL: u64 = 4;
+/// Fuel for finding a property's characters in the tables, and for case folding a set.
+const PROPERTY_FUEL: u64 = 512;
+const FOLD_FUEL: u64 = 1024;
+
+pub fn parse(src: &[u16], flags: Flags, meter: &Meter) -> R<Parsed> {
+    // The characters are counted twice over for the list that grows, and read once before the parse.
+    meter.step(1 + (src.len() as u64 >> 2))?;
+    meter.hold(src.len() as u64 * 12)?;
     let unicode = flags.unicode || flags.unicode_sets;
     let s: Vec<u32> = if unicode {
         char::decode_utf16(src.iter().copied())
@@ -211,9 +226,11 @@ pub fn parse(src: &[u16], flags: Flags) -> R<Parsed> {
         ncap: 0,
         names: Vec::new(),
         name_paths: Vec::new(),
+        by_name: DetMap::default(),
         open: Vec::new(),
         disjunctions: 0,
         depth: 0,
+        meter: meter.clone(),
     };
     p.prescan();
     let node = p.disjunction()?;
@@ -287,6 +304,27 @@ impl P {
         self.named = named;
     }
 
+    /// A character set of `n` ranges is made or copied: the work, and its bytes in the tree, in the
+    /// program and in the copies on the way.
+    fn pay_set(&self, n: usize) -> R<()> {
+        self.meter.step(2 + (n as u64 >> 1))?;
+        Ok(self.meter.hold(3 * RANGE_BYTES * n as u64)?)
+    }
+
+    /// `pay_set` for a class of the `v` flag. The strings of `\q{..}` and of the properties are small.
+    fn pay_vset(&self, v: &VSet) -> R<()> {
+        let units: usize = v.strings.iter().map(|q| 8 + q.len()).sum();
+        // Sorted, folded and put in a tree of shared beginnings.
+        self.meter.step(units as u64)?;
+        self.pay_set(v.set.len_ranges() + 2 * units)
+    }
+
+    /// Two classes are put together: a pass over both.
+    fn merge(&self, a: &VSet, b: &VSet) -> R<()> {
+        let n = a.set.len_ranges() + b.set.len_ranges() + 4 * (a.strings.len() + b.strings.len());
+        Ok(self.meter.step(n as u64 >> 1)?)
+    }
+
     // ---- structure -------------------------------------------------------------
 
     fn disjunction(&mut self) -> R<Node> {
@@ -295,7 +333,8 @@ impl P {
         let mut alts = vec![self.alternative()?];
         while self.eat('|') {
             self.open.last_mut().expect("this disjunction").1 += 1;
-            alts.push(self.alternative()?);
+            let a = self.alternative()?;
+            self.meter.push(&mut alts, a, NODE_BYTES)?;
         }
         self.open.pop();
         Ok(if alts.len() == 1 {
@@ -311,7 +350,8 @@ impl P {
             if c == '|' as u32 || c == ')' as u32 {
                 break;
             }
-            terms.push(self.term()?);
+            let t = self.term()?;
+            self.meter.push(&mut terms, t, NODE_BYTES)?;
         }
         Ok(match terms.len() {
             0 => Node::Empty,
@@ -321,6 +361,9 @@ impl P {
     }
 
     fn term(&mut self) -> R<Node> {
+        // A quantifier and a group each box what they hold.
+        self.meter.step(TERM_FUEL)?;
+        self.meter.hold(2 * NODE_BYTES)?;
         let caps_before = self.ncap;
         let c = self.next().expect("a term starts at a character");
         // Whether a quantifier may follow, and the atom.
@@ -331,6 +374,7 @@ impl P {
             '.' => (Node::Dot, true),
             '[' if self.v => {
                 let v = self.class_v()?;
+                self.pay_vset(&v)?;
                 (Self::vset_node(v), true)
             }
             '[' => (self.class()?, true),
@@ -350,6 +394,9 @@ impl P {
             '}' | ']' if self.unicode => return syntax("lone quantifier brackets"),
             _ => (Node::Char(c), true),
         };
+        if let Node::Class(c) = &atom {
+            self.pay_set(c.set.len_ranges())?;
+        }
         let Some((min, max, greedy)) = self.quantifier()? else {
             return Ok(atom);
         };
@@ -445,7 +492,9 @@ impl P {
         if self.depth > MAX_DEPTH {
             return syntax("pattern nested too deeply");
         }
+        self.meter.enter(stack::PATTERN_GROUP)?;
         let out = self.group_body();
+        self.meter.leave(stack::PATTERN_GROUP);
         self.depth -= 1;
         out
     }
@@ -496,11 +545,18 @@ impl P {
                                 .any(|(d, alt)| other.iter().any(|(od, oalt)| od == d && oalt != alt))
                         };
                         let here = self.open.clone();
-                        for (i, (n, _)) in self.names.iter().enumerate() {
-                            if *n == name && !apart(&self.name_paths[i], &here) {
+                        // The groups of this name before this one.
+                        let same = self.by_name.get(&name).map_or(&[][..], Vec::as_slice);
+                        self.meter.step(1 + (same.len() * (1 + here.len())) as u64)?;
+                        self.meter
+                            .hold(4 * (name.len() as u64 + 8 * here.len() as u64 + NODE_BYTES))?;
+                        for &i in same {
+                            self.meter.step((self.name_paths[i].len() * here.len()) as u64 >> 2)?;
+                            if !apart(&self.name_paths[i], &here) {
                                 return syntax("duplicate capture group name");
                             }
                         }
+                        self.by_name.entry(name.clone()).or_default().push(self.names.len());
                         self.ncap += 1;
                         let idx = self.ncap;
                         self.names.push((name, idx));
@@ -875,6 +931,7 @@ impl P {
 
     /// After `\p` or `\P` without the `v` flag.
     fn property(&mut self, negate: bool) -> R<Set> {
+        self.meter.step(PROPERTY_FUEL)?;
         let (name, value) = self.property_name()?;
         match charset::property_set(&name, value.as_deref()) {
             Some(s) => Ok(if negate { s.complement(MAX_CP) } else { s }),
@@ -897,10 +954,17 @@ impl P {
                 }
                 _ => {}
             }
+            self.pay_set(1)?;
             let a = self.class_atom()?;
+            if let Atom::Set(s) = &a {
+                self.pay_set(s.len_ranges())?;
+            }
             if self.peek() == Some('-' as u32) && self.peek_at(1).is_some_and(|c| c != ']' as u32) {
                 self.i += 1;
                 let b = self.class_atom()?;
+                if let Atom::Set(s) = &b {
+                    self.pay_set(s.len_ranges())?;
+                }
                 match (a, b) {
                     (Atom::Char(x), Atom::Char(y)) => {
                         if x > y {
@@ -1009,6 +1073,8 @@ impl P {
 
     /// `\d \D \s \S \w \W \p{..} \P{..}` in a `v`-flag pattern; `ch` is the letter after the backslash.
     fn class_escape_v(&mut self, ch: char) -> R<VSet> {
+        // Folding a set or taking its complement goes over the folding table.
+        self.meter.step(if self.mods.ic { FOLD_FUEL } else { 0 })?;
         let base = |s: Set| s;
         let set = match ch {
             'd' => base(charset::digit_set()),
@@ -1027,6 +1093,7 @@ impl P {
 
     /// After `\p` or `\P` with the `v` flag, which also names the properties of strings.
     fn property_v(&mut self, negate: bool) -> R<VSet> {
+        self.meter.step(PROPERTY_FUEL)?;
         let (name, value) = self.property_name()?;
         if value.is_none() && crate::unicode::is_string_property(&name) {
             if negate {
@@ -1045,6 +1112,7 @@ impl P {
         let Some(set) = charset::property_set(&name, value.as_deref()) else {
             return syntax("invalid property name");
         };
+        self.meter.step(if self.mods.ic { 2 * FOLD_FUEL } else { 0 })?;
         let set = self.vfold(set);
         Ok(VSet::of_set(if negate { self.vcomplement(&set) } else { set }))
     }
@@ -1055,8 +1123,11 @@ impl P {
         if self.depth > MAX_DEPTH {
             return syntax("character classes nested too deeply");
         }
+        self.meter.enter(stack::PATTERN_GROUP)?;
         let neg = self.eat('^');
         let v = self.class_contents_v()?;
+        self.meter.leave(stack::PATTERN_GROUP);
+        self.meter.step(if neg && self.mods.ic { FOLD_FUEL } else { 0 })?;
         self.depth -= 1;
         if !neg {
             return Ok(v);
@@ -1084,6 +1155,8 @@ impl P {
                 }
                 let next = self.class_operand_v()?;
                 let next = self.operand_set(next);
+                self.pay_vset(&next)?;
+                self.merge(&acc, &next)?;
                 acc = if op == '&' {
                     acc.intersect(next)
                 } else {
@@ -1106,6 +1179,8 @@ impl P {
                 _ => {}
             }
             let (item, _) = self.class_item_v()?;
+            self.pay_vset(&item)?;
+            self.merge(&acc, &item)?;
             acc = acc.union(item);
         }
     }
@@ -1122,6 +1197,7 @@ impl P {
                 if lo > hi {
                     return syntax("range out of order in character class");
                 }
+                self.meter.step(if self.mods.ic { FOLD_FUEL } else { 0 })?;
                 return Ok((VSet::of_set(self.vfold(Set::from_ranges(&[(lo, hi)]))), true));
             }
         }
@@ -1182,11 +1258,14 @@ impl P {
                 }
                 Some(c) if c == '|' as u32 => {
                     self.i += 1;
-                    list.push(Vec::new());
+                    self.meter.step(1)?;
+                    self.meter.push(&mut list, Vec::new(), 24)?;
                 }
                 _ => {
                     let c = self.class_set_character()?;
                     let c = self.vfold_char(c);
+                    self.meter.step(1)?;
+                    self.meter.hold(16)?;
                     list.last_mut().expect("a string").push(c);
                 }
             }

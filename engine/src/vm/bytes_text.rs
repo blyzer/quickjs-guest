@@ -64,16 +64,25 @@ impl Vm {
         self.validate_ta(Value::Object(h))
     }
 
-    /// The code units of an argument that must already be a string.
-    fn text_units(&mut self, v: Value) -> R<Vec<u16>> {
+    /// Decode an argument that must already be a string, and hand `then` the result. The units and the
+    /// decoded bytes are outside the heap, and counted until `then` returns.
+    fn with_decoded(
+        &mut self,
+        v: Value,
+        decode: impl FnOnce(&[u16]) -> Decoded,
+        then: impl FnOnce(&mut Vm, Decoded) -> R<Value>,
+    ) -> R<Value> {
         let Value::String(s) = v else {
             return Err(self.type_error("expected a string"));
         };
         let chars = self.heap.flat(s)?;
-        self.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-        // The units and the decoded bytes, both outside the heap until the result is made.
-        self.heap.budget.check_fits(3 * chars.len() as u64)?;
-        Ok(chars.to_units())
+        let n = chars.len() as u64;
+        self.heap.budget.charge(Budget::read_fuel(n))?;
+        self.heap.budget.reserve_external(3 * n)?;
+        let d = decode(&chars.to_units());
+        let r = then(self, d);
+        self.heap.budget.release_external(3 * n);
+        r
     }
 
     /// `GetOptionsObject`: an object, or nothing.
@@ -148,13 +157,19 @@ impl Vm {
         Ok(Value::Object(o))
     }
 
-    fn bytes_of(&mut self, t: &Ta) -> R<Vec<u8>> {
-        self.heap.budget.charge(Budget::copy_fuel(t.len as u64))?;
-        self.heap.budget.check_fits(3 * t.len as u64)?;
-        Ok(match self.heap.class(t.buf) {
+    /// The text `encode` makes of the bytes of `t`, at most two characters for each byte and four more.
+    /// The copy and the text are outside the heap, and counted until the string is made.
+    fn encoded(&mut self, t: &Ta, encode: impl FnOnce(&[u8]) -> Vec<u16>) -> R<Value> {
+        let n = t.len as u64;
+        self.heap.budget.charge(Budget::read_fuel(n))?;
+        self.heap.budget.reserve_external(5 * n + 512)?;
+        let bytes = match self.heap.class(t.buf) {
             Class::ArrayBuffer(b) => b.data[t.offset..t.offset + t.len].to_vec(),
             _ => Vec::new(),
-        })
+        };
+        let r = self.ascii_string(encode(&bytes));
+        self.heap.budget.release_external(5 * n + 512);
+        r
     }
 
     fn ascii_string(&mut self, out: Vec<u16>) -> R<Value> {
@@ -291,8 +306,7 @@ fn from_base64(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.options(vm.arg(args, 1))?;
     let url = vm.option_url(o)?;
     let last = vm.option_last_chunk(o)?;
-    let u = vm.text_units(text)?;
-    vm.new_u8(decode_base64(&u, url, last, usize::MAX))
+    vm.with_decoded(text, |u| decode_base64(u, url, last, usize::MAX), Vm::new_u8)
 }
 
 /// `Uint8Array.prototype.setFromBase64(string, options)`.
@@ -306,9 +320,11 @@ fn set_from_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let url = vm.option_url(o)?;
     let last = vm.option_last_chunk(o)?;
     let t = vm.u8_in_bounds(h)?;
-    let u = vm.text_units(text)?;
-    let d = decode_base64(&u, url, last, t.len);
-    vm.finish_set(&t, d)
+    vm.with_decoded(
+        text,
+        |u| decode_base64(u, url, last, t.len),
+        |vm, d| vm.finish_set(&t, d),
+    )
 }
 
 /// `Uint8Array.prototype.toBase64(options)`.
@@ -319,20 +335,22 @@ fn to_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let omit = vm.option(o, "omitPadding")?;
     let omit = vm.to_boolean(omit);
     let t = vm.u8_in_bounds(h)?;
-    let bytes = vm.bytes_of(&t)?;
-    let mut out: Vec<u16> = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let bits =
-            (c[0] as u32) << 16 | (c.get(1).copied().unwrap_or(0) as u32) << 8 | c.get(2).copied().unwrap_or(0) as u32;
-        for k in 0..4 {
-            if k <= c.len() {
-                out.push(table[(bits >> (18 - 6 * k) & 63) as usize] as u16);
-            } else if !omit {
-                out.push(b'=' as u16);
+    vm.encoded(&t, |bytes| {
+        let mut out: Vec<u16> = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+        for c in bytes.chunks(3) {
+            let bits = (c[0] as u32) << 16
+                | (c.get(1).copied().unwrap_or(0) as u32) << 8
+                | c.get(2).copied().unwrap_or(0) as u32;
+            for k in 0..4 {
+                if k <= c.len() {
+                    out.push(table[(bits >> (18 - 6 * k) & 63) as usize] as u16);
+                } else if !omit {
+                    out.push(b'=' as u16);
+                }
             }
         }
-    }
-    vm.ascii_string(out)
+        out
+    })
 }
 
 // ---- hex -------------------------------------------------------------------------------------
@@ -357,6 +375,7 @@ fn decode_hex(u: &[u16], max: usize) -> Decoded {
         d.error = Some("a hex string must have an even length");
         return d;
     }
+    d.bytes.reserve_exact((u.len() / 2).min(max));
     for pair in u.chunks(2).take(max) {
         let (Some(a), Some(b)) = (hex_digit(pair[0]), hex_digit(pair[1])) else {
             d.error = Some("invalid hex character");
@@ -370,16 +389,18 @@ fn decode_hex(u: &[u16], max: usize) -> Decoded {
 
 /// `Uint8Array.fromHex(string)`.
 fn from_hex(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    let u = vm.text_units(vm.arg(args, 0))?;
-    vm.new_u8(decode_hex(&u, usize::MAX))
+    vm.with_decoded(vm.arg(args, 0), |u| decode_hex(u, usize::MAX), Vm::new_u8)
 }
 
 /// `Uint8Array.prototype.setFromHex(string)`.
 fn set_from_hex(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let h = vm.this_u8(this)?;
-    let u = vm.text_units(vm.arg(args, 0))?;
+    let text = vm.arg(args, 0);
+    if !matches!(text, Value::String(_)) {
+        return Err(vm.type_error("Uint8Array.prototype.setFromHex requires a string"));
+    }
     let t = vm.u8_in_bounds(h)?;
-    vm.finish_set(&t, decode_hex(&u, t.len))
+    vm.with_decoded(text, |u| decode_hex(u, t.len), |vm, d| vm.finish_set(&t, d))
 }
 
 /// `Uint8Array.prototype.toHex()`.
@@ -387,10 +408,11 @@ fn to_hex(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let h = vm.this_u8(this)?;
     let t = vm.u8_in_bounds(h)?;
-    let bytes = vm.bytes_of(&t)?;
-    let mut out = Vec::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.extend([DIGITS[(b >> 4) as usize] as u16, DIGITS[(b & 15) as usize] as u16]);
-    }
-    vm.ascii_string(out)
+    vm.encoded(&t, |bytes| {
+        let mut out = Vec::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            out.extend([DIGITS[(b >> 4) as usize] as u16, DIGITS[(b & 15) as usize] as u16]);
+        }
+        out
+    })
 }

@@ -61,7 +61,10 @@ fn a_call_costs_the_same_every_time() {
     let src = "function f(a = b, b = 1) { return a; } var r = 0; try { f(); } catch (e) { r++; } function G() { return (() => new.target)(); } new G(); Object.fromEntries(new Map([['a', 1]])).a + r";
     let a = run_with(src, Limits::default());
     let b = run_with(src, Limits::default());
-    assert_eq!((a.fuel_used, a.mem_peak, a.collections), (b.fuel_used, b.mem_peak, b.collections));
+    assert_eq!(
+        (a.fuel_used, a.mem_peak, a.collections),
+        (b.fuel_used, b.mem_peak, b.collections)
+    );
     assert!(matches!(a.outcome, Outcome::Ok { .. }), "{:?}", a.outcome);
 }
 
@@ -77,7 +80,12 @@ fn a_parameter_default_that_throws_for_a_later_parameter_leaves_no_trace() {
     };
     let (some, many) = (run(20_000), run(60_000));
     assert!(matches!(many.outcome, Outcome::Ok { .. }), "{:?}", many.outcome);
-    assert!(many.mem_peak < some.mem_peak + 20_000, "{} vs {}", many.mem_peak, some.mem_peak);
+    assert!(
+        many.mem_peak < some.mem_peak + 20_000,
+        "{} vs {}",
+        many.mem_peak,
+        some.mem_peak
+    );
 }
 
 // ---- the specification and QuickJS agree here, so these pin only the shape ----------------------
@@ -103,7 +111,12 @@ fn object_literals_with_super_methods_do_not_leak() {
     };
     let (some, many) = (run(20_000), run(60_000));
     assert!(matches!(many.outcome, Outcome::Ok { .. }), "{:?}", many.outcome);
-    assert!(many.mem_peak < some.mem_peak + 20_000, "{} vs {}", many.mem_peak, some.mem_peak);
+    assert!(
+        many.mem_peak < some.mem_peak + 20_000,
+        "{} vs {}",
+        many.mem_peak,
+        some.mem_peak
+    );
 }
 
 #[test]
@@ -132,6 +145,9 @@ fn super_costs_the_same_every_time() {
     let src = "var o = { __proto__: { a: 1, set b(v) {} }, m() { super.b = super.a; super.c ||= 2; return super.a++; } }; o.m()";
     let a = run_with(src, Limits::default());
     let b = run_with(src, Limits::default());
-    assert_eq!((a.fuel_used, a.mem_peak, a.collections), (b.fuel_used, b.mem_peak, b.collections));
+    assert_eq!(
+        (a.fuel_used, a.mem_peak, a.collections),
+        (b.fuel_used, b.mem_peak, b.collections)
+    );
     assert!(matches!(a.outcome, Outcome::Ok { .. }), "{:?}", a.outcome);
 }

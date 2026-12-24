@@ -7,15 +7,14 @@ use super::code::*;
 use super::desc::Desc;
 use super::generator::YStar;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
-use super::{
-    fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, FK_ASYNC_BIT, FK_NEW, MAX_FRAMES, MAX_NATIVE_DEPTH, R,
-};
+use super::{fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, FK_ASYNC_BIT, FK_NEW, MAX_FRAMES, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
 use crate::chars::Chars;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
+use crate::stack;
 use crate::value::{Class, Obj, Value};
 use std::rc::Rc;
 
@@ -61,7 +60,7 @@ impl Vm {
 
     /// Call `f` with `this` and `args` from native code.
     pub fn call_value(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
-        if self.native_depth >= MAX_NATIVE_DEPTH {
+        if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let f_idx = self.stack.len();
@@ -69,15 +68,17 @@ impl Vm {
         self.stack.push(this);
         self.stack.extend_from_slice(args);
         self.native_depth += 1;
+        self.native_stack += stack::NATIVE_CALL;
         let r = self.call_at(f_idx, args.len(), None);
         self.native_depth -= 1;
+        self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
         r
     }
 
     /// `new f(...args)` from native code.
     pub fn construct_value(&mut self, f: Value, args: &[Value]) -> R<Value> {
-        if self.native_depth >= MAX_NATIVE_DEPTH {
+        if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let this = self.new_this_for(f, Value::Undefined)?;
@@ -86,15 +87,17 @@ impl Vm {
         self.stack.push(this);
         self.stack.extend_from_slice(args);
         self.native_depth += 1;
+        self.native_stack += stack::NATIVE_CALL;
         let r = self.call_at(f_idx, args.len(), Some(this));
         self.native_depth -= 1;
+        self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
         r
     }
 
     /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
     pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
-        if self.native_depth >= MAX_NATIVE_DEPTH {
+        if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let this = self.new_this_for(f, nt)?;
@@ -104,8 +107,10 @@ impl Vm {
         self.stack.extend_from_slice(args);
         self.pending_nt = nt;
         self.native_depth += 1;
+        self.native_stack += stack::NATIVE_CALL;
         let r = self.call_at(f_idx, args.len(), Some(this));
         self.native_depth -= 1;
+        self.native_stack -= stack::NATIVE_CALL;
         self.pending_nt = Value::Undefined;
         self.stack.truncate(f_idx);
         let r = r?;
@@ -207,7 +212,7 @@ impl Vm {
                     self.stack.splice(f_idx + 2..f_idx + 2, args.iter().copied());
                     argc += args.len();
                 }
-                self.call_at(f_idx, argc, construct)
+                self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct))
             }
             // Everything else: a proxy, or not callable. This is not an arm of its own, because one
             // more arm slows every call down.
@@ -2185,9 +2190,21 @@ impl Vm {
                 // The four values stay on the stack (rooted) while a setter may run.
                 let n = self.stack.len();
                 let (proto, this, k, v, kept) = if mode & 2 == 0 {
-                    (self.stack[n - 4], self.stack[n - 3], self.stack[n - 2], self.stack[n - 1], true)
+                    (
+                        self.stack[n - 4],
+                        self.stack[n - 3],
+                        self.stack[n - 2],
+                        self.stack[n - 1],
+                        true,
+                    )
                 } else {
-                    (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1], self.stack[n - 4], false)
+                    (
+                        self.stack[n - 3],
+                        self.stack[n - 2],
+                        self.stack[n - 1],
+                        self.stack[n - 4],
+                        false,
+                    )
                 };
                 let key = self.to_key(k)?;
                 let Value::Object(p) = proto else {

@@ -39,6 +39,7 @@ mod regexp;
 mod string;
 mod sum_precise;
 mod symbol;
+mod text;
 mod typed;
 mod uri;
 mod weakref;
@@ -55,7 +56,7 @@ use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
-use crate::syntax::{parse_script, ErrKind};
+use crate::syntax::ParseContext;
 use crate::value::{Obj, Value};
 use code::Code;
 use std::rc::Rc;
@@ -312,6 +313,8 @@ pub struct Vm {
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
     pub(crate) now_ms: f64,
     pub(crate) native_depth: u32,
+    /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
+    pub(crate) native_stack: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -323,8 +326,6 @@ pub struct Vm {
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
     pub(crate) nt_stack: Vec<Value>,
-    /// Bytes accounted for the records of the `JSON.parse` calls that have a reviver.
-    pub(crate) json_rec_bytes: u64,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
 
@@ -395,6 +396,30 @@ pub const MAX_NATIVE_DEPTH: u32 = 120;
 pub const MAX_PROXY_DEPTH: u32 = 400;
 
 impl Vm {
+    /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
+    /// there is no room it is a `RangeError`, like calls nested too deeply.
+    #[inline]
+    pub(super) fn deeper<T>(&mut self, bytes: u32, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+        if self.native_stack + bytes > crate::stack::LIMIT {
+            return Err(self.range_error("Maximum call stack size exceeded"));
+        }
+        self.native_stack += bytes;
+        let r = f(self);
+        self.native_stack -= bytes;
+        r
+    }
+
+    /// Whether native code may call a script: both the number of such calls and the stack are limited.
+    #[inline]
+    fn may_call(&self) -> bool {
+        self.native_depth < MAX_NATIVE_DEPTH && self.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
+    }
+
+    /// An allowance for one compilation, which starts at this depth of the native stack.
+    fn open_meter(&self) -> crate::budget::Meter {
+        self.heap.budget.open_meter().at_stack(self.native_stack)
+    }
+
     /// Run `source` as a script under `limits`.
     pub fn run(source: &str, limits: Limits) -> Report {
         Vm::run_steps(&[source], limits)
@@ -438,24 +463,15 @@ impl Vm {
     }
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
-        let program = match parse_script(source, false) {
-            Ok(p) => p,
-            Err(e) => {
-                return match e.kind {
-                    ErrKind::Syntax => Outcome::SyntaxError { message: e.msg },
-                    ErrKind::Unsupported => Outcome::Unsupported { what: e.msg },
-                    ErrKind::TooDeep => Outcome::Trap(Trap::TooDeep),
-                }
-            }
-        };
-        let module = match compile::compile_program(&mut self.heap, &program) {
-            Ok(m) => m,
+        let source: Vec<char> = source.chars().collect();
+        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
+        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
+            Ok((c, ())) => c,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        drop(program);
-        let result = self.exec_module(module, source).and_then(|v| {
+        let result = self.exec_module(compiled).and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -477,8 +493,10 @@ impl Vm {
         }
     }
 
-    /// Add the module's code to the table and run its script.
-    pub fn exec_module(&mut self, module: code::Module, source: &str) -> R<Value> {
+    /// Add a compiled text's code to the table, and return the index of its first code: the text
+    /// itself, whose functions follow it. Code and text stay for the life of the machine.
+    fn load(&mut self, compiled: text::Compiled) -> R<u32> {
+        let text::Compiled { module, source } = compiled;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
         // Source text and compiled code live as long as the machine; count them.
@@ -495,12 +513,11 @@ impl Vm {
             })
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
-        let source_chars: Vec<char> = source.chars().collect();
-        let source_bytes = source_chars.len() as u64 * SOURCE_CHAR_BYTES;
+        let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
         self.heap
             .budget
             .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
-        self.sources.push(Rc::new(source_chars));
+        self.sources.push(source);
         for mut c in module.codes {
             c.base = base;
             ic::assign(&mut c, &mut self.ics);
@@ -523,8 +540,19 @@ impl Vm {
             c.source = source_id;
             self.codes.push(Rc::new(c));
         }
-        let code = self.codes[base as usize].clone();
+        Ok(base)
+    }
+
+    /// Run a loaded text as a script, in the global scope.
+    fn run_loaded(&mut self, first: u32) -> R<Value> {
+        let code = self.codes[first as usize].clone();
         self.run_code(code)
+    }
+
+    /// `load` and `run_loaded` together.
+    fn exec_module(&mut self, compiled: text::Compiled) -> R<Value> {
+        let first = self.load(compiled)?;
+        self.run_loaded(first)
     }
 
     /// Everything the collector must keep.

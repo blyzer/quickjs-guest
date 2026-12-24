@@ -54,9 +54,7 @@ fn unescaped(u: u16, whole_uri: bool) -> bool {
         return false;
     }
     let b = u as u8;
-    b.is_ascii_alphanumeric()
-        || UNRESERVED_MARKS.contains(&b)
-        || (whole_uri && (RESERVED.contains(&b) || b == b'#'))
+    b.is_ascii_alphanumeric() || UNRESERVED_MARKS.contains(&b) || (whole_uri && (RESERVED.contains(&b) || b == b'#'))
 }
 
 fn encode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {

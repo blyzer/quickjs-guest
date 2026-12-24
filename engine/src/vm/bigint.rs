@@ -145,7 +145,8 @@ impl Vm {
     /// `StringToBigInt`: `None` when the text is not an integer literal.
     pub fn string_to_bigint(&mut self, s: Handle<Str>) -> R<Option<Big>> {
         let c = self.heap.flat(s)?;
-        self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+        self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+        self.heap.budget.check_fits(2 * c.len() as u64)?;
         let units = c.to_units();
         let mut lo = 0;
         let mut hi = units.len();

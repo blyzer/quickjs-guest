@@ -192,7 +192,8 @@ fn fused_sequences_give_the_answers_quickjs_gives() {
     }
 }
 
-/// Fuel for the loop body alone: the cost of `n` more iterations, divided by `n`.
+/// Fuel for the loop body alone: the cost of `n` more iterations, divided by `n`. The two programs must
+/// be of the same length, because compiling is paid for too: hence the padded counts (`{n:4}`).
 fn per_iteration(program: impl Fn(u32) -> String, n: u32) -> u64 {
     let (a, b) = (fuel_of(&program(0)), fuel_of(&program(n)));
     assert_eq!((b - a) % n as u64, 0, "iterations do not cost a whole number of fuel");
@@ -203,7 +204,7 @@ fn per_iteration(program: impl Fn(u32) -> String, n: u32) -> u64 {
 fn a_counting_loop_costs_three_fuel_per_iteration() {
     // compare-and-branch on two locals, `i++` on a local, and the jump back: one unit each.
     let cost = per_iteration(
-        |n| format!("function f(n) {{ for (var i = 0; i < n; i++) {{}} }} f({n})"),
+        |n| format!("function f(n) {{ for (var i = 0; i < n; i++) {{}} }} f({n:4})"),
         1000,
     );
     assert_eq!(cost, 3);
@@ -217,7 +218,7 @@ fn an_element_store_loop_costs_eight_fuel_per_iteration() {
         |n| {
             format!(
                 "var q = []; for (var i = 0; i < 1000; i++) q.push(1); \
-                 function f(n, a, p) {{ for (var m = 0; m < n; m += p) a[m] = false; }} f({n}, q, 1)"
+                 function f(n, a, p) {{ for (var m = 0; m < n; m += p) a[m] = false; }} f({n:4}, q, 1)"
             )
         },
         1000,
@@ -232,7 +233,7 @@ fn an_inner_product_step_costs_fourteen_fuel() {
         |n| {
             format!(
                 "var m = []; for (var r = 0; r < 100; r++) {{ var row = []; for (var c = 0; c < 100; c++) row.push(r + c); m.push(row); }} \
-                 function f(n, a, b, i, j) {{ var s = 0; for (var k = 0; k < n; k++) s += a[i][k] * b[k][j]; return s; }} f({n}, m, m, 3, 4)"
+                 function f(n, a, b, i, j) {{ var s = 0; for (var k = 0; k < n; k++) s += a[i][k] * b[k][j]; return s; }} f({n:4}, m, m, 3, 4)"
             )
         },
         100,
@@ -247,11 +248,11 @@ fn a_read_that_misses_the_dense_part_walks_the_chain_and_costs_more_than_a_hit()
     // fused op (`LocalElemL`); a constant index has no fused form and costs three more.
     let hole = |reads: u32| {
         format!(
-            "Array.prototype[1] = 'p'; function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, , 3], {reads})"
+            "Array.prototype[1] = 'p'; function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, , 3], {reads:4})"
         )
     };
     let hit = |reads: u32| {
-        format!("function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, 2, 3], {reads})")
+        format!("function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, 2, 3], {reads:4})")
     };
     let (hole, hit) = (per_iteration(hole, 100), per_iteration(hit, 100));
     assert_eq!(

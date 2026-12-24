@@ -15,7 +15,7 @@ mod parse;
 
 pub use exec::{find, UNSET};
 
-use crate::budget::Budget;
+use crate::budget::{Budget, Meter, Trap};
 use compile::Inst;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,7 +84,22 @@ pub enum Error {
     Syntax(String),
     /// The pattern uses something this engine has no implementation of.
     Unsupported(&'static str),
+    /// The meter ran out of fuel or memory.
+    Stopped(Trap),
 }
+
+impl From<Trap> for Error {
+    fn from(t: Trap) -> Error {
+        Error::Stopped(t)
+    }
+}
+
+/// What the pattern's tree costs while it exists, in fixed bytes: a node (in its list or its box) and a
+/// range of a character set.
+const NODE_BYTES: u64 = 64;
+const RANGE_BYTES: u64 = 8;
+/// An instruction of the compiled program.
+const INST_BYTES: u64 = 20;
 
 /// A compiled pattern.
 #[derive(Debug)]
@@ -107,7 +122,7 @@ impl Program {
         let ranges: usize = self.sets.iter().map(|(s, _)| s.len_ranges()).sum();
         let names: usize = self.names.iter().map(|(n, _)| n.len() + 16).sum();
         let switched: usize = self.switches.iter().map(Vec::len).sum();
-        64 + 16 * self.insts.len() as u64
+        64 + INST_BYTES * self.insts.len() as u64
             + 8 * ranges as u64
             + 24 * self.sets.len() as u64
             + 8 * switched as u64
@@ -115,9 +130,16 @@ impl Program {
     }
 }
 
+/// Compile with no limits: for tests and tools.
 pub fn compile(pattern: &[u16], flags: Flags) -> Result<Program, Error> {
-    let parsed = parse::parse(pattern, flags)?;
-    let out = compile::compile(&parsed.node, parsed.ncap, &parsed.names, flags)?;
+    compile_metered(pattern, flags, &Meter::unlimited())
+}
+
+/// Compile `pattern`, charging `meter` for the work and for the memory held on the way. What it holds
+/// at the end is the caller's to free, with the meter; the program itself is `mem_bytes`.
+pub fn compile_metered(pattern: &[u16], flags: Flags, meter: &Meter) -> Result<Program, Error> {
+    let parsed = parse::parse(pattern, flags, meter)?;
+    let out = compile::compile(&parsed.node, parsed.ncap, &parsed.names, flags, meter)?;
     Ok(Program {
         insts: out.insts,
         sets: out.sets,
@@ -133,4 +155,18 @@ pub fn compile(pattern: &[u16], flags: Flags) -> Result<Program, Error> {
 pub fn exec_unlimited(prog: &Program, input: &crate::chars::Chars, from: usize) -> Option<Vec<u32>> {
     let mut b = Budget::unlimited();
     find(prog, input, from, prog.flags.sticky, &mut b).expect("an unlimited budget")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn the_cost_constants_are_not_under_estimates() {
+        assert!(size_of::<Inst>() as u64 <= INST_BYTES, "Inst is {}", size_of::<Inst>());
+        let node = size_of::<parse::Node>() as u64;
+        assert!(node <= NODE_BYTES, "Node is {node}");
+        assert_eq!(size_of::<(u32, u32)>() as u64, RANGE_BYTES);
+    }
 }

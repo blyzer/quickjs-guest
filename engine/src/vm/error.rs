@@ -8,6 +8,7 @@ use super::desc::Desc;
 use super::realm::HIDDEN;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
+use crate::budget::Budget;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Str, Value};
@@ -25,7 +26,12 @@ impl Vm {
         if self.frames.is_empty() {
             return Ok(None);
         }
-        let mut out: Vec<u16> = Vec::new();
+        // A name can be as long as any string, so the text is paid for before it is put together.
+        let named = |f: &super::Frame| f.code.name.map_or(0, |a| self.heap.atom_chars(a).len());
+        let len: usize = self.frames.iter().rev().take(MAX_TRACE).map(|f| 20 + named(f)).sum();
+        self.heap.budget.charge(Budget::copy_fuel(len as u64))?;
+        self.heap.budget.check_fits(4 * len as u64)?;
+        let mut out: Vec<u16> = Vec::with_capacity(len);
         for f in self.frames.iter().rev().take(MAX_TRACE) {
             out.extend("    at ".encode_utf16());
             match f.code.name {

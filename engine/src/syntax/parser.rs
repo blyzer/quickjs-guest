@@ -4,16 +4,17 @@
 //! reported as *unsupported*, never mis-parsed.
 
 use super::ast::*;
-use super::lexer::{Lexer, Tok, Token};
-use super::{ErrKind, ParseError};
-use crate::chars::{Chars, DetMap};
+use super::lexer::{stopped, Lexer, Tok, Token};
+use super::{ErrKind, ParseContext, ParseError};
+use crate::bigint;
+use crate::budget::Meter;
+use crate::chars::{Chars, DetMap, DetSet};
+use crate::stack;
 use std::rc::Rc;
 
 type R<T> = Result<T, ParseError>;
 
-/// Native recursion: each level of nesting costs a few hundred bytes of stack.
-const MAX_RECURSION: u32 = 1500;
-/// Tree height: recursion plus the links of every left-leaning chain, so the
+/// Tree height: recursion (which `stack` limits) plus the links of every left-leaning chain, so the
 /// compiler and `Drop` never recurse deeper than this.
 const MAX_HEIGHT: u32 = 6000;
 
@@ -118,7 +119,6 @@ pub struct Parser {
     prev_end: usize,
     strict: bool,
     ctx: FnCtx,
-    rec: u32,
     height: u32,
     has_regex: bool,
     last_paren_end: usize,
@@ -127,7 +127,16 @@ pub struct Parser {
     cover_inits: usize,
     /// The private names each enclosing class body declares and the ones it uses.
     priv_scopes: Vec<PrivScope>,
+    /// The private names of the classes around the whole text.
+    outer_private: DetSet<Name>,
+    meter: Meter,
+    /// For each `(` a look-ahead has gone over, by position: whether `=>` follows its `)`. One pass
+    /// over a parenthesis answers for every one inside it, so nested ones are not read once per level.
+    arrows: DetMap<usize, bool>,
 }
+
+/// Fuel for parsing one token, on top of the lexer's.
+const PARSE_FUEL: u64 = 13;
 
 /// The private names of one class body: what it declares and what the code in it refers to
 /// (checked at the end of the body, since a name may be used before its declaration).
@@ -137,6 +146,8 @@ struct PrivScope {
     declared: DetMap<Name, (u8, bool)>,
     refs: Vec<(Name, usize)>,
 }
+
+const PRIV_REF_BYTES: u64 = 24;
 
 const PRIV_PLAIN: u8 = 1;
 const PRIV_GET: u8 = 2;
@@ -158,6 +169,8 @@ struct ParamItem {
     default: Option<Expr>,
     pattern: Option<Pattern>,
 }
+
+const PARAM_ITEM_BYTES: u64 = 144;
 
 /// A parameter list as parsed: the items and an optional rest parameter.
 #[derive(Default)]
@@ -182,11 +195,14 @@ impl ParamList {
         self.rest.is_none() && self.items.iter().all(|i| i.default.is_none() && i.pattern.is_none())
     }
 
-    fn split(self) -> SplitParams {
+    fn split(self, meter: &Meter) -> R<SplitParams> {
+        let n = self.items.len();
+        meter.hold(cost::FUNCTION + n as u64 * cost::PARAM)?;
+        let was = self.items.capacity() as u64 * PARAM_ITEM_BYTES;
         let mut out = SplitParams {
-            params: Vec::new(),
-            defaults: Vec::new(),
-            patterns: Vec::new(),
+            params: Vec::with_capacity(n),
+            defaults: Vec::with_capacity(n),
+            patterns: Vec::with_capacity(n),
             rest: None,
             rest_pattern: None,
         };
@@ -199,87 +215,31 @@ impl ParamList {
             out.rest = Some(n);
             out.rest_pattern = p;
         }
-        out
-    }
-}
-
-/// Skip a whole template literal whose backtick the lexer is positioned at, substitutions
-/// included. A template token does not advance the lexer by itself.
-fn skip_template(lex: &mut Lexer) -> bool {
-    let mut from = lex.pos + 1;
-    loop {
-        let chunk = match lex.template_chunk(from) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        if chunk.tail {
-            return true;
-        }
-        let mut depth = 0u32;
-        loop {
-            let t = match lex.next_token() {
-                Ok(t) => t,
-                Err(_) => return false,
-            };
-            match t.tok {
-                Tok::Eof => return false,
-                Tok::Template => {
-                    if !skip_template(lex) {
-                        return false;
-                    }
-                }
-                Tok::Punct("{") => depth += 1,
-                Tok::Punct("}") => {
-                    if depth == 0 {
-                        from = t.end;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Whether the parenthesis whose first token is `first` closes and is followed by `=>`.
-fn arrow_follows(mut lex: Lexer, first: Token) -> bool {
-    let mut depth = 1u32;
-    let mut tok = first;
-    loop {
-        match tok.tok {
-            Tok::Eof => return false,
-            Tok::Template => {
-                if !skip_template(&mut lex) {
-                    return false;
-                }
-            }
-            Tok::Punct("(") | Tok::Punct("[") | Tok::Punct("{") => depth += 1,
-            Tok::Punct(")") | Tok::Punct("]") | Tok::Punct("}") => {
-                depth -= 1;
-                if depth == 0 {
-                    return matches!(
-                        lex.next_token(),
-                        Ok(Token {
-                            tok: Tok::Punct("=>"),
-                            ..
-                        })
-                    );
-                }
-            }
-            _ => {}
-        }
-        tok = match lex.next_token() {
-            Ok(t) => t,
-            Err(_) => return false,
-        };
+        meter.free(was);
+        Ok(out)
     }
 }
 
 /// Parse a script. `strict` starts the program in strict mode (as eval code
 /// called from strict code is).
 pub fn parse_script(src: &str, strict: bool) -> R<Program> {
-    let mut p = Parser::new(src, strict)?;
+    let ctx = ParseContext {
+        strict,
+        ..ParseContext::default()
+    };
+    parse_text(Rc::new(src.chars().collect()), ctx, &Meter::unlimited())
+}
+
+/// Parse `source` as a script in the surroundings `ctx`, charging `meter` for the text read and for
+/// the tree as it grows. A meter that stopped decides the result, whatever the parser made of it.
+pub fn parse_text(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<Program> {
+    let r = parse_metered(source, ctx, meter);
+    meter.check().map_err(|t| stopped(t, 0))?;
+    r
+}
+
+fn parse_metered(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<Program> {
+    let mut p = Parser::new(source, ctx, meter)?;
     let (body, strict) = p.body(true)?;
     if !matches!(p.cur.tok, Tok::Eof) {
         return Err(p.err("unexpected token"));
@@ -291,33 +251,56 @@ pub fn parse_script(src: &str, strict: bool) -> R<Program> {
     })
 }
 
+/// Whether a value can end with `t`, so that a `/` after it divides. After a `)` or a `}` that ends a
+/// statement's head or a block it does not, but only the parser proper can tell those.
+fn ends_operand(t: &Tok) -> bool {
+    match t {
+        Tok::Punct(p) => matches!(*p, ")" | "]" | "}" | "++" | "--"),
+        Tok::Name { name, escaped } => {
+            *escaped
+                || !KEYWORDS.contains(&name.as_str())
+                || matches!(name.as_str(), "this" | "super" | "null" | "true" | "false")
+        }
+        _ => true,
+    }
+}
+
 fn is_reserved_word(name: &str, strict: bool) -> bool {
     KEYWORDS.contains(&name) || (strict && STRICT_RESERVED.contains(&name))
 }
 
 impl Parser {
-    fn new(src: &str, strict: bool) -> R<Parser> {
-        let mut lex = Lexer::new(src);
-        let source = lex.source();
+    fn new(source: Rc<Vec<char>>, outer: ParseContext, meter: &Meter) -> R<Parser> {
+        let mut lex = Lexer::new(source.clone(), meter.clone());
         let first = lex.next_token()?;
-        Ok(Parser {
+        let p = Parser {
             lex,
             src: source,
             cur: first,
+            arrows: DetMap::default(),
             class_fn: None,
             next_async: false,
             last_body_directive: false,
             prev_end: 0,
-            strict,
-            ctx: FnCtx::default(),
-            rec: 0,
+            strict: outer.strict,
+            ctx: FnCtx {
+                new_target: outer.new_target,
+                super_prop: outer.super_prop,
+                super_call: outer.super_call,
+                in_field: outer.in_field,
+                ..FnCtx::default()
+            },
+            meter: meter.clone(),
+            outer_private: outer.private_names,
             has_regex: false,
             height: 0,
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
             cover_inits: 0,
             priv_scopes: Vec::new(),
-        })
+        };
+        p.pay_token(&p.cur)?;
+        Ok(p)
     }
 
     // ---- plumbing --------------------------------------------------------
@@ -355,10 +338,8 @@ impl Parser {
     /// Note a use of the private name `n`, to be checked against the enclosing classes.
     fn private_ref(&mut self, n: &Name, pos: usize) -> R<()> {
         match self.priv_scopes.last_mut() {
-            Some(s) => {
-                s.refs.push((n.clone(), pos));
-                Ok(())
-            }
+            Some(s) => Ok(self.meter.push(&mut s.refs, (n.clone(), pos), PRIV_REF_BYTES)?),
+            None if self.outer_private.contains(n) => Ok(()),
             None => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: format!("private name {n} is not defined"),
@@ -371,6 +352,7 @@ impl Parser {
     /// kind of member may share one; anything else repeated is a syntax error. Returns whether
     /// the name is new.
     fn declare_private(&mut self, n: &Name, bits: u8, is_static: bool, pos: usize) -> R<bool> {
+        self.meter.hold(cost::HIDDEN)?;
         let scope = self.priv_scopes.last_mut().expect("a class body");
         match scope.declared.get_mut(n) {
             None => {
@@ -411,8 +393,40 @@ impl Parser {
 
     fn advance(&mut self) -> R<Token> {
         self.prev_end = self.cur.end;
-        let next = self.lex.next_token()?;
+        let next = self.read()?;
         Ok(std::mem::replace(&mut self.cur, next))
+    }
+
+    /// The next token of the program itself, as opposed to a look-ahead: the work and the memory of
+    /// the tree it becomes part of are paid for here.
+    fn read(&mut self) -> R<Token> {
+        let t = self.lex.next_token()?;
+        self.pay_token(&t)?;
+        Ok(t)
+    }
+
+    fn pay_token(&self, t: &Token) -> R<()> {
+        let text = match &t.tok {
+            // A name can be in the tree twice (`{a}` is a key and a variable).
+            Tok::Name { name, .. } => 2 * name.len(),
+            Tok::BigInt(d) => 2 * d.len(),
+            Tok::Str { value, .. } => 2 * value.len(),
+            Tok::Regex { pattern, .. } => pattern.len(),
+            _ => 0,
+        };
+        // What only closes or separates makes no node of its own.
+        let node = match &t.tok {
+            Tok::Punct(")" | "]" | "}" | "," | ";") => cost::SEPARATOR,
+            _ => cost::TOKEN,
+        };
+        self.meter.step(PARSE_FUEL + text as u64 / 2)?;
+        self.meter.hold(node + text as u64)?;
+        Ok(())
+    }
+
+    /// Append to a list of the tree, whose items cost `unit` bytes each (see `ast::cost`).
+    fn push<T>(&self, list: &mut Vec<T>, item: T, unit: u64) -> R<()> {
+        Ok(self.meter.push(list, item, unit)?)
     }
 
     fn peek(&self) -> R<Token> {
@@ -420,17 +434,17 @@ impl Parser {
         l.next_token()
     }
 
-    fn enter(&mut self) -> R<()> {
-        self.rec += 1;
+    /// Go one level deeper, by a construct that takes `cost` bytes of the native stack (see `stack`).
+    fn enter(&mut self, cost: u32) -> R<()> {
         self.height += 1;
-        if self.rec > MAX_RECURSION || self.height > MAX_HEIGHT {
+        if self.height > MAX_HEIGHT || self.meter.enter(cost).is_err() {
             return Err(self.too_deep());
         }
         Ok(())
     }
 
-    fn leave(&mut self) {
-        self.rec -= 1;
+    fn leave(&mut self, cost: u32) {
+        self.meter.leave(cost);
         self.height -= 1;
     }
 
@@ -591,7 +605,7 @@ impl Parser {
                     prologue = false;
                 }
             }
-            out.push(stmt);
+            self.push(&mut out, stmt, cost::STMT)?;
         }
         let strict = self.strict;
         self.strict = was_strict;
@@ -602,9 +616,9 @@ impl Parser {
     // ---- statements -------------------------------------------------------------
 
     fn statement_list_item(&mut self) -> R<Stmt> {
-        self.enter()?;
+        self.enter(stack::ITEM)?;
         let r = self.statement_list_item_inner();
-        self.leave();
+        self.leave(stack::ITEM);
         r
     }
 
@@ -680,7 +694,7 @@ impl Parser {
             if init.is_none() && !target.is_simple() && allow_in {
                 return Err(self.err("a destructuring declaration needs an initializer"));
             }
-            out.push(Declarator { target, init });
+            self.push(&mut out, Declarator { target, init }, cost::DECLARATOR)?;
             if !self.eat_punct(",")? {
                 break;
             }
@@ -689,9 +703,9 @@ impl Parser {
     }
 
     fn statement(&mut self) -> R<Stmt> {
-        self.enter()?;
+        self.enter(stack::STATEMENT)?;
         let r = self.statement_inner();
-        self.leave();
+        self.leave(stack::STATEMENT);
         r
     }
 
@@ -718,6 +732,7 @@ impl Parser {
     fn if_body(&mut self) -> R<Stmt> {
         if self.is_word("function") && !self.strict {
             let f = self.function(true)?;
+            self.meter.hold(cost::STMT)?;
             return Ok(Stmt::Block(vec![Stmt::Function(f)]));
         }
         self.sub_statement()
@@ -852,18 +867,27 @@ impl Parser {
     fn check_unique(&self, p: &Pattern) -> R<()> {
         let mut all = Vec::new();
         p.bound(&mut all);
-        for (i, n) in all.iter().enumerate() {
-            if all[..i].contains(n) {
+        let mut seen = self.name_set(all.len())?;
+        for n in &all {
+            if !seen.insert(n.clone()) {
                 return Err(self.err(format!("Identifier '{n}' has already been declared")));
             }
         }
+        self.meter.free(all.len() as u64 * cost::HIDDEN);
         Ok(())
     }
 
+    /// A set for `n` names, paid for; `n * cost::HIDDEN` bytes are the caller's to free.
+    fn name_set(&self, n: usize) -> R<DetSet<Name>> {
+        self.meter.step(n as u64)?;
+        self.meter.hold(n as u64 * cost::HIDDEN)?;
+        Ok(DetSet::with_capacity_and_hasher(n, Default::default()))
+    }
+
     fn binding_pattern(&mut self, lexical: bool) -> R<Pattern> {
-        self.enter()?;
+        self.enter(stack::PATTERN)?;
         let r = self.binding_pattern_inner(lexical);
-        self.leave();
+        self.leave(stack::PATTERN);
         r
     }
 
@@ -888,7 +912,7 @@ impl Parser {
             while !self.is_punct("]") {
                 if self.is_punct(",") {
                     self.advance()?;
-                    elems.push(None);
+                    self.push(&mut elems, None, cost::PATTERN_ELEM)?;
                     continue;
                 }
                 if self.is_punct("...") {
@@ -905,7 +929,7 @@ impl Parser {
                 } else {
                     None
                 };
-                elems.push(Some(PatElem { target, default }));
+                self.push(&mut elems, Some(PatElem { target, default }), cost::PATTERN_ELEM)?;
                 if !self.is_punct("]") {
                     self.expect_punct(",")?;
                 }
@@ -935,7 +959,7 @@ impl Parser {
                     } else {
                         None
                     };
-                    props.push(PatProp { key, target, default });
+                    self.push(&mut props, PatProp { key, target, default }, cost::PATTERN_PROP)?;
                 } else if let Tok::Name { name, escaped } = &key_tok.tok {
                     // `{ a }` and `{ a = 1 }` bind the name `a`, which must be a valid binding.
                     if self.reserved(name) {
@@ -956,11 +980,8 @@ impl Parser {
                     } else {
                         None
                     };
-                    props.push(PatProp {
-                        key,
-                        target: Pattern::Name(name.as_str().into()),
-                        default,
-                    });
+                    let target = Pattern::Name(name.as_str().into());
+                    self.push(&mut props, PatProp { key, target, default }, cost::PATTERN_PROP)?;
                 } else {
                     return Err(self.err("expected ':' in an object pattern"));
                 }
@@ -992,14 +1013,17 @@ impl Parser {
                 let mut rest = None;
                 for (i, it) in items.into_iter().enumerate() {
                     match it {
-                        None => elems.push(None),
+                        None => self.push(&mut elems, None, cost::PATTERN_ELEM)?,
                         Some(Expr::Spread(inner)) => {
                             if i + 1 != n {
                                 return Err(self.err("a rest element must be last"));
                             }
                             rest = Some(Box::new(self.cover_pattern(*inner)?));
                         }
-                        Some(x) => elems.push(Some(self.cover_elem(x)?)),
+                        Some(x) => {
+                            let el = self.cover_elem(x)?;
+                            self.push(&mut elems, Some(el), cost::PATTERN_ELEM)?;
+                        }
                     }
                 }
                 Ok(Pattern::Array(elems, rest))
@@ -1012,22 +1036,24 @@ impl Parser {
                     match p {
                         Prop::Init(key, v) => {
                             let el = self.cover_elem(v)?;
-                            out.push(PatProp {
+                            let p = PatProp {
                                 key,
                                 target: el.target,
                                 default: el.default,
-                            });
+                            };
+                            self.push(&mut out, p, cost::PATTERN_PROP)?;
                         }
                         Prop::ShorthandInit(name, d) => {
                             self.cover_inits -= 1;
                             if self.strict && (&*name == "eval" || &*name == "arguments") {
                                 return Err(self.err(format!("cannot assign to '{name}' in strict code")));
                             }
-                            out.push(PatProp {
+                            let p = PatProp {
                                 key: PropKey::Name(name.clone()),
                                 target: Pattern::Name(name),
                                 default: Some(d),
-                            });
+                            };
+                            self.push(&mut out, p, cost::PATTERN_PROP)?;
                         }
                         Prop::Spread(inner) => {
                             if i + 1 != n {
@@ -1074,7 +1100,7 @@ impl Parser {
     }
 
     /// The left side of `for (... in ...)` or `for (... of ...)` when it is an expression.
-    fn for_expr_target(&mut self, e: Expr, at: &Token) -> R<ForTarget> {
+    fn for_expr_target(&mut self, e: Expr, at: usize) -> R<ForTarget> {
         if matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end {
             return Ok(ForTarget::Pattern(self.cover_pattern(e)?));
         }
@@ -1095,6 +1121,7 @@ impl Parser {
     fn labeled(&mut self, pending: usize) -> R<Stmt> {
         let name = self.identifier()?;
         self.expect_punct(":")?;
+        self.meter.step(self.ctx.labels.len() as u64 >> 3)?;
         if self.ctx.labels.iter().any(|l| l.name == name) {
             return Err(self.err(format!("duplicate label '{name}'")));
         }
@@ -1123,7 +1150,8 @@ impl Parser {
             if matches!(self.cur.tok, Tok::Eof) {
                 return Err(self.err("unterminated block"));
             }
-            list.push(self.statement_list_item()?);
+            let s = self.statement_list_item()?;
+            self.push(&mut list, s, cost::STMT)?;
         }
         self.advance()?;
         self.ctx.pending_labels = saved_pending;
@@ -1145,6 +1173,7 @@ impl Parser {
             if let Tok::Name { name, .. } = &self.cur.tok {
                 if !KEYWORDS.contains(&name.as_str()) {
                     let l = self.identifier()?;
+                    self.meter.step(self.ctx.labels.len() as u64 >> 3)?;
                     match self.ctx.labels.iter().find(|x| x.name == l) {
                         None => return Err(self.err(format!("undefined label '{l}'"))),
                         Some(x) if !is_break && !x.is_loop => {
@@ -1173,6 +1202,13 @@ impl Parser {
     }
 
     fn for_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::FOR)?;
+        let r = self.for_statement_inner();
+        self.leave(stack::FOR);
+        r
+    }
+
+    fn for_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         let is_await = self.is_word("await");
         if is_await {
@@ -1225,7 +1261,7 @@ impl Parser {
                     return Err(self.err("a for-of binding cannot have an initializer"));
                 }
                 self.advance()?;
-                let right = self.assign(true)?;
+                let right = Box::new(self.assign(true)?);
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForOf {
@@ -1244,7 +1280,7 @@ impl Parser {
                     return Err(self.err("a for-in binding cannot have an initializer here"));
                 }
                 self.advance()?;
-                let right = self.expression(true)?;
+                let right = Box::new(self.expression(true)?);
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(Stmt::ForIn {
@@ -1260,7 +1296,9 @@ impl Parser {
             }
             init = Some(ForInit::Var(kind, decls));
         } else {
-            let start_tok = self.cur.clone();
+            let start = self.cur.start;
+            let first_word = |w: &str| matches!(&self.cur.tok, Tok::Name { name, escaped: false } if name == w);
+            let (starts_let, starts_async) = (first_word("let"), first_word("async"));
             let e = self.expression(false)?;
             if self.is_word("of") || self.is_word("in") {
                 let is_of = self.is_word("of");
@@ -1268,21 +1306,18 @@ impl Parser {
                     // `for (let of ...)` and `for (async of ...)` (not `for await`) are errors: the
                     // head may not start with `let`, nor be the lone word `async`. An escaped
                     // spelling is an ordinary identifier.
-                    let starts_with =
-                        |w: &str| matches!(&start_tok.tok, Tok::Name { name, escaped: false } if name == w);
-                    let lone_async =
-                        !is_await && starts_with("async") && matches!(&e, Expr::Ident(n) if &**n == "async");
-                    if starts_with("let") || lone_async {
+                    let lone_async = !is_await && starts_async && matches!(&e, Expr::Ident(n) if &**n == "async");
+                    if starts_let || lone_async {
                         return Err(self.err("the left side of a for-of cannot start this way"));
                     }
                 }
-                let left = self.for_expr_target(e, &start_tok)?;
+                let left = self.for_expr_target(e, start)?;
                 self.advance()?;
-                let right = if is_of {
+                let right = Box::new(if is_of {
                     self.assign(true)?
                 } else {
                     self.expression(true)?
-                };
+                });
                 self.expect_punct(")")?;
                 let body = self.loop_body()?;
                 return Ok(if is_of {
@@ -1303,19 +1338,19 @@ impl Parser {
             if self.cover_inits != 0 {
                 return Err(self.err("a shorthand property initializer is only valid in a pattern"));
             }
-            init = Some(ForInit::Expr(e));
+            init = Some(ForInit::Expr(Box::new(e)));
         }
         self.expect_punct(";")?;
         let test = if self.is_punct(";") {
             None
         } else {
-            Some(self.expression(true)?)
+            Some(Box::new(self.expression(true)?))
         };
         self.expect_punct(";")?;
         let update = if self.is_punct(")") {
             None
         } else {
-            Some(self.expression(true)?)
+            Some(Box::new(self.expression(true)?))
         };
         self.expect_punct(")")?;
         let body = self.loop_body()?;
@@ -1328,6 +1363,13 @@ impl Parser {
     }
 
     fn try_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::TRY)?;
+        let r = self.try_statement_inner();
+        self.leave(stack::TRY);
+        r
+    }
+
+    fn try_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         self.expect_punct("{")?;
         let block = self.block_rest()?;
@@ -1358,6 +1400,13 @@ impl Parser {
     }
 
     fn switch_statement(&mut self) -> R<Stmt> {
+        self.enter(stack::SWITCH)?;
+        let r = self.switch_statement_inner();
+        self.leave(stack::SWITCH);
+        r
+    }
+
+    fn switch_statement_inner(&mut self) -> R<Stmt> {
         self.advance()?;
         self.expect_punct("(")?;
         let disc = self.expression(true)?;
@@ -1384,9 +1433,10 @@ impl Parser {
                 if matches!(self.cur.tok, Tok::Eof) {
                     return Err(self.err("unterminated switch"));
                 }
-                body.push(self.statement_list_item()?);
+                let s = self.statement_list_item()?;
+                self.push(&mut body, s, cost::STMT)?;
             }
-            cases.push(Case { test, body });
+            self.push(&mut cases, Case { test, body }, cost::CASE)?;
         }
         self.advance()?;
         self.ctx.switches -= 1;
@@ -1463,6 +1513,21 @@ impl Parser {
         method: bool,
         generator: bool,
     ) -> R<Rc<Function>> {
+        self.enter(stack::FUNCTION)?;
+        let r = self.function_rest_inner(name, start, min_params, want_params, method, generator);
+        self.leave(stack::FUNCTION);
+        r
+    }
+
+    fn function_rest_inner(
+        &mut self,
+        name: Option<Name>,
+        start: usize,
+        min_params: usize,
+        want_params: usize,
+        method: bool,
+        generator: bool,
+    ) -> R<Rc<Function>> {
         self.expect_punct("(")?;
         let is_async = std::mem::take(&mut self.next_async);
         let (super_prop, super_call) = match self.class_fn.take() {
@@ -1528,7 +1593,7 @@ impl Parser {
         }
         // A method takes no duplicate parameters, as an arrow does.
         self.check_params(&params, strict, directive, method, start)?;
-        let sp = params.split();
+        let sp = params.split(&self.meter)?;
         Ok(Rc::new(Function {
             name,
             params: sp.params,
@@ -1573,7 +1638,8 @@ impl Parser {
                 None => all.push((r.clone(), *at)),
             }
         }
-        for (i, (p, at)) in all.iter().enumerate() {
+        let mut seen = self.name_set(all.len())?;
+        for (p, at) in &all {
             if bad(p) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1581,7 +1647,7 @@ impl Parser {
                     pos: *at,
                 });
             }
-            let dup = all[..i].iter().any(|(q, _)| q == p);
+            let dup = !seen.insert(p.clone());
             if dup && (strict || arrow || !simple) {
                 return Err(ParseError {
                     kind: ErrKind::Syntax,
@@ -1590,6 +1656,7 @@ impl Parser {
                 });
             }
         }
+        self.meter.free(all.len() as u64 * cost::HIDDEN);
         // A `"use strict"` directive is an error over a non-simple list, in code that is strict already too.
         if !simple && directive {
             return Err(ParseError {
@@ -1625,28 +1692,126 @@ impl Parser {
                 let second = lex.next_token();
                 Ok(matches!((first, second), (Ok(_), Ok(t)) if matches!(t.tok, Tok::Punct("=>")) && !t.nl_before))
             }
-            Tok::Punct("(") => {
-                let mut lex = self.lex.clone();
-                // Skip the `(`; the arrow parameters start after it.
-                let _ = lex.next_token();
-                match lex.next_token() {
-                    Ok(first) => Ok(arrow_follows(lex, first)),
-                    Err(_) => Ok(false),
-                }
-            }
+            // The cursor is at `async`, and the lexer after it: the `(` is the token peeked at.
+            Tok::Punct("(") => self.arrow_follows(next.start),
             _ => Ok(false),
         }
     }
 
-    fn at_arrow_params(&self) -> bool {
+    fn at_arrow_params(&mut self) -> R<bool> {
         if !self.is_punct("(") {
-            return false;
+            return Ok(false);
+        }
+        self.arrow_follows(self.cur.start)
+    }
+
+    /// Whether the parenthesis at `open` closes and is followed by `=>`. Text that cannot be read,
+    /// or that ends first, is no arrow: the parser proper finds the error.
+    fn arrow_follows(&mut self, open: usize) -> R<bool> {
+        if let Some(&known) = self.arrows.get(&open) {
+            return Ok(known);
+        }
+        if !self.params_may_start(open)? {
+            return Ok(false);
         }
         let mut lex = self.lex.clone();
-        match lex.next_token() {
-            Ok(first) => arrow_follows(lex, first),
-            Err(_) => false,
+        lex.pos = open;
+        // The brackets open at the cursor, the outermost first: the position of a `(`, or nothing for
+        // a `[` or a `{`. Any closing bracket closes the last one, whatever its kind.
+        let mut stack: Vec<Option<usize>> = Vec::new();
+        // The template substitutions open: how many brackets were open before it, and how many `{`
+        // are open in it. Only a `}` that closes none of those ends a substitution.
+        let mut subs: Vec<(usize, usize)> = Vec::new();
+        // The `(` whose `)` is the token just read.
+        let mut closed: Option<usize> = None;
+        // Whether a `/` read next divides what is before it. If not, it starts a regular expression.
+        let mut divides = false;
+        while let Ok(mut t) = lex.next_token() {
+            if !divides && matches!(t.tok, Tok::Punct("/" | "/=")) {
+                match lex.regex_from(t.start) {
+                    Ok(re) => t = re,
+                    Err(_) => break,
+                }
+            }
+            divides = ends_operand(&t.tok);
+            if let Some(at) = closed.take() {
+                self.note_arrow(at, matches!(t.tok, Tok::Punct("=>")))?;
+                if stack.is_empty() {
+                    break;
+                }
+            }
+            let mut template = None;
+            match t.tok {
+                Tok::Eof => break,
+                Tok::Template => template = Some(t.start + 1),
+                Tok::Punct("(") => self.push(&mut stack, Some(t.start), OPEN_BYTES)?,
+                Tok::Punct(p @ ("[" | "{")) => {
+                    self.push(&mut stack, None, OPEN_BYTES)?;
+                    if let ("{", Some(sub)) = (p, subs.last_mut()) {
+                        sub.1 += 1;
+                    }
+                }
+                Tok::Punct(p @ (")" | "]" | "}")) => match subs.last_mut() {
+                    Some((base, 0)) if p == "}" => {
+                        // A `(` still open in the substitution has no answer here.
+                        stack.truncate(*base);
+                        subs.pop();
+                        template = Some(t.end);
+                    }
+                    sub => {
+                        let mut base = 0;
+                        if let Some((b, braces)) = sub {
+                            base = *b;
+                            *braces -= usize::from(p == "}");
+                        }
+                        if stack.len() > base {
+                            closed = stack.pop().flatten();
+                        }
+                    }
+                },
+                _ => {}
+            }
+            // A template token does not move the lexer past its text.
+            if let Some(from) = template {
+                match lex.template_chunk(from) {
+                    Ok(chunk) if chunk.tail => divides = true,
+                    Ok(_) => {
+                        self.push(&mut subs, (stack.len(), 0), OPEN_BYTES)?;
+                        divides = false;
+                    }
+                    Err(_) => break,
+                }
+            }
         }
+        // What is still open does not close, as far as can be told from here.
+        for at in stack.iter().copied().flatten().chain(closed) {
+            self.note_arrow(at, false)?;
+        }
+        self.meter
+            .free((stack.capacity() + subs.capacity()) as u64 * OPEN_BYTES);
+        self.meter.check()?;
+        Ok(self.arrows.get(&open).copied().unwrap_or(false))
+    }
+
+    /// Whether the token or two after the `(` at `open` can start a parameter list. Most
+    /// parentheses are not one, and need no search for their end.
+    fn params_may_start(&self, open: usize) -> R<bool> {
+        let mut lex = self.lex.clone();
+        lex.pos = open;
+        let mut next = || lex.next_token().map(|t| t.tok);
+        let may = match (next(), next()) {
+            (Ok(_), Ok(Tok::Punct(p))) => matches!(p, ")" | "[" | "{" | "..."),
+            (Ok(_), Ok(Tok::Name { .. })) => matches!(next(), Ok(Tok::Punct(")" | "," | "="))),
+            _ => false,
+        };
+        self.meter.check()?;
+        Ok(may)
+    }
+
+    fn note_arrow(&mut self, open: usize, arrow: bool) -> R<()> {
+        self.meter.hold(cost::HIDDEN)?;
+        self.arrows.insert(open, arrow);
+        Ok(())
     }
 
     /// An untagged template literal. The lexer leaves the backtick unconsumed; the pieces between
@@ -1678,29 +1843,31 @@ impl Parser {
                     pos: open,
                 });
             }
-            quasis.push(chunk.cooked.map(Chars::from_vec));
-            raws.push(Chars::from_vec(chunk.raw));
+            let text = chunk.raw.len() + chunk.cooked.as_ref().map_or(0, Vec::len);
+            self.meter.hold(cost::TOKEN + 2 * text as u64)?;
+            self.push(&mut quasis, chunk.cooked.map(Chars::from_vec), cost::CHARS)?;
+            self.push(&mut raws, Chars::from_vec(chunk.raw), cost::CHARS)?;
             if chunk.tail {
                 break;
             }
             // The substitution: its first token comes from just after the `${`.
             self.prev_end = self.lex.pos;
-            self.cur = self.lex.next_token()?;
+            self.cur = self.read()?;
             if self.is_punct("}") {
                 return Err(self.err("an empty substitution in a template literal"));
             }
-            self.enter()?;
+            self.enter(stack::TEMPLATE)?;
             let e = self.expression(true);
-            self.leave();
+            self.leave(stack::TEMPLATE);
             let e = e?;
             if !self.is_punct("}") {
                 return Err(self.err("expected '}' to end a template substitution"));
             }
-            exprs.push(e);
+            self.push(&mut exprs, e, cost::EXPR)?;
             from = self.cur.end;
         }
         self.prev_end = self.lex.pos;
-        self.cur = self.lex.next_token()?;
+        self.cur = self.read()?;
         Ok((quasis, raws, exprs))
     }
 
@@ -1738,19 +1905,20 @@ impl Parser {
             };
             let default = if self.is_punct("=") {
                 self.advance()?;
-                self.enter()?;
+                self.enter(stack::DEFAULT)?;
                 let e = self.assign(true);
-                self.leave();
+                self.leave(stack::DEFAULT);
                 Some(e?)
             } else {
                 None
             };
-            list.items.push(ParamItem {
+            let item = ParamItem {
                 name,
                 at,
                 default,
                 pattern,
-            });
+            };
+            self.push(&mut list.items, item, PARAM_ITEM_BYTES)?;
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
             }
@@ -1782,6 +1950,13 @@ impl Parser {
 
     /// `x => body`, `(a, b) => body`, `() => { ... }`.
     fn arrow_function(&mut self, allow_in: bool, async_start: Option<usize>) -> R<Expr> {
+        self.enter(stack::FUNCTION)?;
+        let r = self.arrow_function_inner(allow_in, async_start);
+        self.leave(stack::FUNCTION);
+        r
+    }
+
+    fn arrow_function_inner(&mut self, allow_in: bool, async_start: Option<usize>) -> R<Expr> {
         let is_async = async_start.is_some();
         let start = async_start.unwrap_or(self.cur.start);
         let params = if self.is_punct("(") {
@@ -1855,13 +2030,14 @@ impl Parser {
             self.ctx.static_block = was_block;
             let e = e?;
             end = self.prev_end;
+            self.meter.hold(cost::STMT)?;
             body = vec![Stmt::Return(Some(e))];
             strict = self.strict;
         }
         // Parameter names are checked against the arrow's own strictness, and duplicates are
         // an error in every mode.
         self.check_params(&params, strict, arrow_directive, true, start)?;
-        let sp = params.split();
+        let sp = params.split(&self.meter)?;
         Ok(Expr::Function(Rc::new(Function {
             name: None,
             params: sp.params,
@@ -1890,17 +2066,18 @@ impl Parser {
         let mut list = vec![first];
         while self.eat_punct(",")? {
             self.link()?;
-            list.push(self.assign(allow_in)?);
+            let e = self.assign(allow_in)?;
+            self.push(&mut list, e, cost::EXPR)?;
         }
         self.height = base;
         Ok(Expr::Seq(list))
     }
 
     fn assign(&mut self, allow_in: bool) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::ASSIGN)?;
         let before = self.cover_inits;
         let r = self.assign_inner(allow_in);
-        self.leave();
+        self.leave(stack::ASSIGN);
         let e = r?;
         // A `{a = 1}` that did not become part of a pattern is a syntax error. A bare array or
         // object literal may still be converted by whatever contains it, unless it was parenthesized.
@@ -1988,13 +2165,12 @@ impl Parser {
                 return self.arrow_function(allow_in, None);
             }
         }
-        if self.at_arrow_params() {
+        if self.at_arrow_params()? {
             return self.arrow_function(allow_in, None);
         }
-        let start_tok = self.cur.clone();
+        let start = self.cur.start;
         let target = self.conditional(allow_in)?;
         if self.is_punct("=>") {
-            let _ = &start_tok;
             return Err(self.err("unexpected '=>'"));
         }
         let Some(op) = self.assign_op() else { return Ok(target) };
@@ -2007,7 +2183,7 @@ impl Parser {
             let value = self.assign(allow_in)?;
             return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
-        self.check_target(&target, &start_tok)?;
+        self.check_target(&target, start)?;
         self.advance()?;
         let value = self.assign(allow_in)?;
         Ok(Expr::Assign {
@@ -2017,14 +2193,14 @@ impl Parser {
         })
     }
 
-    fn check_target(&self, e: &Expr, at: &Token) -> R<()> {
+    fn check_target(&self, e: &Expr, at: usize) -> R<()> {
         match e {
             Expr::Ident(n) => {
                 if self.strict && (&**n == "eval" || &**n == "arguments") {
                     return Err(ParseError {
                         kind: ErrKind::Syntax,
                         msg: format!("cannot assign to '{n}' in strict code"),
-                        pos: at.start,
+                        pos: at,
                     });
                 }
                 Ok(())
@@ -2033,7 +2209,7 @@ impl Parser {
             _ => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "invalid assignment target".into(),
-                pos: at.start,
+                pos: at,
             }),
         }
     }
@@ -2091,11 +2267,11 @@ impl Parser {
     /// of the returned tree when it was not parenthesized, so `??` cannot be
     /// mixed with `&&` and `||`.
     fn binary(&mut self, min: u8, allow_in: bool) -> R<(Expr, Option<LogicalOp>)> {
-        self.enter()?;
+        self.enter(stack::BINARY)?;
         let base = self.height;
         let r = self.binary_inner(min, allow_in);
         self.height = base;
-        self.leave();
+        self.leave(stack::BINARY);
         r
     }
 
@@ -2163,9 +2339,9 @@ impl Parser {
     }
 
     fn unary(&mut self) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::UNARY)?;
         let r = self.unary_inner();
-        self.leave();
+        self.leave(stack::UNARY);
         r
     }
 
@@ -2197,12 +2373,10 @@ impl Parser {
         }
         if self.is_punct("++") || self.is_punct("--") {
             let increment = self.is_punct("++");
-            let at = self.cur.clone();
+            let at = self.cur.start;
             self.advance()?;
-            let target_tok = self.cur.clone();
             let target = self.unary()?;
-            self.check_target(&target, &target_tok)
-                .map_err(|e| ParseError { pos: at.start, ..e })?;
+            self.check_target(&target, at)?;
             // An update expression may be the base of `**`; `last_unary_end` stays put.
             return Ok(Expr::Update {
                 increment,
@@ -2223,11 +2397,11 @@ impl Parser {
                 return Ok(Expr::Await(Box::new(operand)));
             }
         }
-        let start_tok = self.cur.clone();
+        let start = self.cur.start;
         let e = self.lhs()?;
         if (self.is_punct("++") || self.is_punct("--")) && !self.cur.nl_before {
             let increment = self.is_punct("++");
-            self.check_target(&e, &start_tok)?;
+            self.check_target(&e, start)?;
             self.advance()?;
             return Ok(Expr::Update {
                 increment,
@@ -2244,9 +2418,11 @@ impl Parser {
         while !self.is_punct(")") {
             if self.is_punct("...") {
                 self.advance()?;
-                args.push(Expr::Spread(Box::new(self.assign(true)?)));
+                let e = Expr::Spread(Box::new(self.assign(true)?));
+                self.push(&mut args, e, cost::EXPR)?;
             } else {
-                args.push(self.assign(true)?);
+                let e = self.assign(true)?;
+                self.push(&mut args, e, cost::EXPR)?;
             }
             if !self.is_punct(")") {
                 self.expect_punct(",")?;
@@ -2257,6 +2433,13 @@ impl Parser {
     }
 
     fn lhs(&mut self) -> R<Expr> {
+        self.enter(stack::OPERAND)?;
+        let r = self.lhs_inner();
+        self.leave(stack::OPERAND);
+        r
+    }
+
+    fn lhs_inner(&mut self) -> R<Expr> {
         let base = self.height;
         let mut e = if self.is_word("new") {
             self.new_expression()?
@@ -2351,9 +2534,8 @@ impl Parser {
         if !member {
             return Err(self.err("'super' keyword unexpected here"));
         }
-        match self.ctx.super_prop {
-            0 => return Err(self.err("'super' property access is only valid in a method")),
-            _ => {}
+        if self.ctx.super_prop == 0 {
+            return Err(self.err("'super' property access is only valid in a method"));
         }
         if self.eat_punct(".")? {
             if self.is_punct("#") {
@@ -2382,6 +2564,13 @@ impl Parser {
     }
 
     fn class_rest(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
+        self.enter(stack::CLASS)?;
+        let r = self.class_rest_inner(start, declaration);
+        self.leave(stack::CLASS);
+        r
+    }
+
+    fn class_rest_inner(&mut self, start: usize, declaration: bool) -> R<Rc<Class>> {
         let name = if matches!(&self.cur.tok, Tok::Name { name, .. } if name != "extends") {
             Some(self.binding_ident(true)?)
         } else if declaration {
@@ -2396,6 +2585,7 @@ impl Parser {
         };
         let derived = heritage.is_some();
         self.expect_punct("{")?;
+        self.meter.hold(cost::CLASS)?;
         self.priv_scopes.push(PrivScope::default());
         let mut ctor: Option<Rc<Function>> = None;
         let mut members: Vec<ClassMember> = Vec::new();
@@ -2405,6 +2595,8 @@ impl Parser {
         let mut privates: Vec<Name> = Vec::new();
         let mut priv_fns: Vec<Name> = Vec::new();
         let mut priv_methods: Vec<PrivMethod> = Vec::new();
+        // The accessors among them, by name.
+        let mut priv_accessors: DetMap<Name, usize> = DetMap::default();
         while !self.is_punct("}") {
             if self.eat_punct(";")? {
                 continue;
@@ -2435,7 +2627,9 @@ impl Parser {
                             },
                         );
                         let saved_paren = self.last_paren_end;
+                        self.enter(stack::STATIC_BLOCK)?;
                         let r = self.body(false);
+                        self.leave(stack::STATIC_BLOCK);
                         self.last_paren_end = saved_paren;
                         self.ctx = saved;
                         let (stmts, _) = r?;
@@ -2444,6 +2638,7 @@ impl Parser {
                         }
                         let block_end = self.cur.end;
                         self.advance()?;
+                        self.meter.hold(cost::FUNCTION)?;
                         let f = Rc::new(Function {
                             name: None,
                             params: Vec::new(),
@@ -2459,7 +2654,8 @@ impl Parser {
                             start: block_start as u32,
                             end: block_end as u32,
                         });
-                        static_body.push(Stmt::Expr(Expr::Call(Box::new(Expr::Function(f)), Vec::new())));
+                        let call = Stmt::Expr(Expr::Call(Box::new(Expr::Function(f)), Vec::new()));
+                        self.push(&mut static_body, call, cost::STMT)?;
                         continue;
                     }
                     self.advance()?;
@@ -2571,16 +2767,20 @@ impl Parser {
                         None => PRIV_PLAIN,
                     };
                     if self.declare_private(pn, bits, is_static, key_at)? {
-                        privates.push(pn.clone());
+                        self.push(&mut privates, pn.clone(), cost::NAME)?;
                     }
                     let h: Name = format!("%pf{}", priv_fns.len()).as_str().into();
-                    priv_fns.push(h.clone());
+                    self.meter.hold(cost::HIDDEN)?;
+                    self.push(&mut priv_fns, h.clone(), cost::NAME)?;
                     // Where this function is installed: a plain method on its own, and a getter
                     // and a setter of one name together.
-                    let slot = priv_methods
-                        .iter_mut()
-                        .find(|m| &m.name == pn && m.kind == PrivKind::Accessor);
-                    match (accessor, slot) {
+                    self.meter.hold(cost::HIDDEN)?;
+                    let next = priv_methods.len();
+                    let slot = match accessor {
+                        Some(_) => *priv_accessors.entry(pn.clone()).or_insert(next),
+                        None => next,
+                    };
+                    match (accessor, priv_methods.get_mut(slot)) {
                         (Some(is_get), Some(m)) => {
                             if is_get {
                                 m.get = Some(h.clone());
@@ -2588,29 +2788,30 @@ impl Parser {
                                 m.set = Some(h.clone());
                             }
                         }
-                        (Some(is_get), None) => priv_methods.push(PrivMethod {
-                            name: pn.clone(),
-                            is_static,
-                            kind: PrivKind::Accessor,
-                            get: is_get.then(|| h.clone()),
-                            set: (!is_get).then(|| h.clone()),
-                        }),
-                        (None, _) => priv_methods.push(PrivMethod {
-                            name: pn.clone(),
-                            is_static,
-                            kind: PrivKind::Method,
-                            get: Some(h.clone()),
-                            set: None,
-                        }),
+                        (is_get, _) => {
+                            let m = PrivMethod {
+                                name: pn.clone(),
+                                is_static,
+                                kind: if is_get.is_some() {
+                                    PrivKind::Accessor
+                                } else {
+                                    PrivKind::Method
+                                },
+                                get: (is_get != Some(false)).then(|| h.clone()),
+                                set: (is_get == Some(false)).then(|| h.clone()),
+                            };
+                            self.push(&mut priv_methods, m, cost::MEMBER)?;
+                        }
                     }
                     hidden_fn = Some(h);
                 }
-                members.push(ClassMember {
+                let m = ClassMember {
                     is_static,
                     key,
                     kind,
                     hidden_fn,
-                });
+                };
+                self.push(&mut members, m, cost::MEMBER)?;
                 continue;
             }
             // A field.
@@ -2619,13 +2820,14 @@ impl Parser {
             }
             if let PropKey::Private(pn) = &key {
                 if self.declare_private(pn, PRIV_PLAIN, is_static, key_at)? {
-                    privates.push(pn.clone());
+                    self.push(&mut privates, pn.clone(), cost::NAME)?;
                 }
             }
             let hidden = match &key {
                 PropKey::Computed(_) => {
                     let n: Name = format!("%fk{}", field_keys.len()).as_str().into();
-                    field_keys.push(n.clone());
+                    self.meter.hold(cost::HIDDEN)?;
+                    self.push(&mut field_keys, n.clone(), cost::NAME)?;
                     Some(n)
                 }
                 _ => None,
@@ -2665,27 +2867,30 @@ impl Parser {
                 Stmt::Expr(Expr::DefineField(Box::new(key_expr), value))
             };
             if is_static {
-                static_body.push(def);
+                self.push(&mut static_body, def, cost::STMT)?;
             } else {
-                init_body.push(def);
+                self.push(&mut init_body, def, cost::STMT)?;
             }
-            members.push(ClassMember {
+            let m = ClassMember {
                 is_static,
                 key,
                 kind: MemberKind::Field(hidden),
                 hidden_fn: None,
-            });
+            };
+            self.push(&mut members, m, cost::MEMBER)?;
         }
         let end = self.cur.end;
         self.advance()?;
         // Every private name used inside must be declared here or by an enclosing class.
         let scope = self.priv_scopes.pop().expect("this class's scope");
+        self.meter.step(scope.refs.len() as u64)?;
         for (n, pos) in scope.refs {
             if scope.declared.contains_key(&n) {
                 continue;
             }
             match self.priv_scopes.last_mut() {
-                Some(outer) => outer.refs.push((n, pos)),
+                Some(outer) => self.meter.push(&mut outer.refs, (n, pos), PRIV_REF_BYTES)?,
+                None if self.outer_private.contains(&n) => {}
                 None => {
                     return Err(ParseError {
                         kind: ErrKind::Syntax,
@@ -2700,14 +2905,22 @@ impl Parser {
         for m in priv_methods {
             let hole = |h: Option<Name>| h.map(|h| Box::new(Expr::Ident(h)));
             let def = Stmt::Expr(Expr::PrivDefine(m.kind, m.name, hole(m.get), hole(m.set)));
-            if m.is_static {
-                static_pre.push(def);
+            self.meter.hold(cost::EXPR)?;
+            self.push(
+                if m.is_static { &mut static_pre } else { &mut init_pre },
+                def,
+                cost::STMT,
+            )?;
+        }
+        for (pre, body) in [(&mut init_pre, &mut init_body), (&mut static_pre, &mut static_body)] {
+            if pre.is_empty() {
+                std::mem::swap(pre, body);
             } else {
-                init_pre.push(def);
+                self.meter.hold((pre.len() + body.len()) as u64 * cost::STMT)?;
+                pre.reserve_exact(body.len());
+                pre.append(body);
             }
         }
-        init_pre.append(&mut init_body);
-        static_pre.append(&mut static_body);
         let (init_body, static_body) = (init_pre, static_pre);
         let (start32, end32) = (start as u32, end as u32);
         let blank = |body: Vec<Stmt>, rest: Option<Name>| {
@@ -2757,9 +2970,9 @@ impl Parser {
     }
 
     fn new_expression(&mut self) -> R<Expr> {
-        self.enter()?;
+        self.enter(stack::NEW)?;
         let r = self.new_inner();
-        self.leave();
+        self.leave(stack::NEW);
         r
     }
 
@@ -2830,6 +3043,13 @@ impl Parser {
     }
 
     fn primary(&mut self) -> R<Expr> {
+        self.enter(stack::PRIMARY)?;
+        let r = self.primary_inner();
+        self.leave(stack::PRIMARY);
+        r
+    }
+
+    fn primary_inner(&mut self) -> R<Expr> {
         let t = self.cur.clone();
         match &t.tok {
             Tok::Num { value, legacy_octal } => {
@@ -2854,11 +3074,12 @@ impl Parser {
             Tok::Punct("/") | Tok::Punct("/=") => {
                 let mut re = self.lex.regex_from(t.start)?;
                 re.nl_before = t.nl_before;
+                self.pay_token(&re)?;
                 self.prev_end = t.end;
                 let Tok::Regex { pattern, flags } = re.tok.clone() else {
                     return Err(self.err("bad regular expression"));
                 };
-                self.cur = self.lex.next_token()?;
+                self.cur = self.read()?;
                 self.prev_end = re.end;
                 self.has_regex = true;
                 Ok(Expr::Regex { pattern, flags })
@@ -2924,6 +3145,13 @@ impl Parser {
     }
 
     fn array_literal(&mut self) -> R<Expr> {
+        self.enter(stack::ARRAY)?;
+        let r = self.array_literal_inner();
+        self.leave(stack::ARRAY);
+        r
+    }
+
+    fn array_literal_inner(&mut self) -> R<Expr> {
         self.advance()?;
         let mut items: Vec<Option<Expr>> = Vec::new();
         loop {
@@ -2933,16 +3161,18 @@ impl Parser {
             if self.is_punct(",") {
                 self.advance()?;
                 self.link()?;
-                items.push(None);
+                self.push(&mut items, None, cost::EXPR)?;
                 continue;
             }
             self.link()?;
             let spread = self.is_punct("...");
             if spread {
                 self.advance()?;
-                items.push(Some(Expr::Spread(Box::new(self.assign(true)?))));
+                let e = Expr::Spread(Box::new(self.assign(true)?));
+                self.push(&mut items, Some(e), cost::EXPR)?;
             } else {
-                items.push(Some(self.assign(true)?));
+                let e = self.assign(true)?;
+                self.push(&mut items, Some(e), cost::EXPR)?;
             }
             if !self.is_punct("]") {
                 self.expect_punct(",")?;
@@ -2982,7 +3212,10 @@ impl Parser {
             }
             Tok::BigInt(d) => {
                 // The property is named by the number's decimal text: `{0x10n: 1}` is `"16"`.
-                let name = crate::bigint::Big::parse_literal(&d).map_or_else(|| d.clone(), |b| b.to_string_radix(10));
+                let limbs = d.len() / 9 + 1;
+                let work = bigint::text_ops(limbs) + bigint::print_ops(limbs, 10);
+                self.meter.step(bigint::fuel_for(work))?;
+                let name = bigint::Big::parse_literal(&d).map_or_else(|| d.clone(), |b| b.to_string_radix(10));
                 self.advance()?;
                 Ok(PropKey::Name(name.into()))
             }
@@ -3000,6 +3233,13 @@ impl Parser {
     }
 
     fn object_literal(&mut self) -> R<Expr> {
+        self.enter(stack::OBJECT)?;
+        let r = self.object_literal_inner();
+        self.leave(stack::OBJECT);
+        r
+    }
+
+    fn object_literal_inner(&mut self) -> R<Expr> {
         self.advance()?;
         let mut props: Vec<Prop> = Vec::new();
         while !self.is_punct("}") {
@@ -3014,7 +3254,7 @@ impl Parser {
                         e = Expr::Seq(vec![e]);
                     }
                 }
-                props.push(Prop::Spread(e));
+                self.push(&mut props, Prop::Spread(e), cost::PROP)?;
                 continue;
             }
             let lit_start = self.cur.start;
@@ -3068,18 +3308,19 @@ impl Parser {
                 } else {
                     self.function_rest(None, start, 1, 1, true, false)?
                 };
-                props.push(if is_get { Prop::Get(key, f) } else { Prop::Set(key, f) });
+                let p = if is_get { Prop::Get(key, f) } else { Prop::Set(key, f) };
+                self.push(&mut props, p, cost::PROP)?;
             } else {
                 let key_tok = self.cur.clone();
                 let key = self.prop_key()?;
                 if self.is_punct(":") {
                     self.advance()?;
                     let value = self.assign(true)?;
-                    props.push(Prop::Init(key, value));
+                    self.push(&mut props, Prop::Init(key, value), cost::PROP)?;
                 } else if self.is_punct("(") {
                     self.next_async = is_async_method;
                     let f = self.function_rest(None, lit_start, 0, usize::MAX, true, generator)?;
-                    props.push(Prop::Method(key, f));
+                    self.push(&mut props, Prop::Method(key, f), cost::PROP)?;
                 } else if generator {
                     return Err(self.err("expected '(' after a generator method name"));
                 } else if let (Tok::Name { name, escaped }, true) =
@@ -3093,7 +3334,8 @@ impl Parser {
                             format!("'{name}' is reserved")
                         }));
                     }
-                    props.push(Prop::Init(key, Expr::Ident(name.as_str().into())));
+                    let p = Prop::Init(key, Expr::Ident(name.as_str().into()));
+                    self.push(&mut props, p, cost::PROP)?;
                 } else if let (Tok::Name { name, escaped }, true) = (&key_tok.tok, self.is_punct("=")) {
                     if self.reserved(name) {
                         return Err(self.err(if *escaped {
@@ -3105,7 +3347,8 @@ impl Parser {
                     self.advance()?;
                     let default = self.assign(true)?;
                     self.cover_inits += 1;
-                    props.push(Prop::ShorthandInit(name.as_str().into(), default));
+                    let p = Prop::ShorthandInit(name.as_str().into(), default);
+                    self.push(&mut props, p, cost::PROP)?;
                 } else {
                     return Err(self.err("expected a property value"));
                 }
@@ -3118,6 +3361,9 @@ impl Parser {
         Ok(Expr::Object(props))
     }
 }
+
+/// A bracket or a substitution open in a look-ahead.
+const OPEN_BYTES: u64 = 16;
 
 enum BinOrLogical {
     Bin(BinaryOp),

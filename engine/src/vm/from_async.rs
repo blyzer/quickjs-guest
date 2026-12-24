@@ -13,8 +13,9 @@
 //! `Call`, `ToObject`, `ArrayCreate`, `LengthOfArrayLike`, `GetIteratorFromMethod`).
 
 use super::array::{array_create, create_i, is_constructor, len_of};
+use super::compile::compile_program_metered;
 use super::{Argv, Key, Vm, R};
-use crate::syntax::parse_script;
+use crate::syntax::ParseContext;
 use crate::value::Value;
 
 /// Index into `Realm::promise_fns`.
@@ -196,17 +197,13 @@ fn is_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// Compile the script and build the function from it, rooting what is half built.
 fn build(vm: &mut Vm) -> R<Value> {
-    let program = match parse_script(SOURCE, false) {
-        Ok(p) => p,
-        Err(e) => panic!("the Array.fromAsync source does not parse: {}", e.msg),
-    };
-    let module = match super::compile::compile_program(&mut vm.heap, &program) {
-        Ok(m) => m,
-        Err(super::compile::CompileError::Trap(t)) => return Err(super::Ex::Trap(t)),
-        Err(_) => panic!("the Array.fromAsync source does not compile"),
-    };
-    drop(program);
-    let factory = vm.exec_module(module, SOURCE)?;
+    let (compiled, ()) = vm.compile_text(
+        SOURCE.chars().collect(),
+        ParseContext::default(),
+        "the Array.fromAsync source",
+        |heap, program, meter| Ok((compile_program_metered(heap, program, meter)?, ())),
+    )?;
+    let factory = vm.exec_module(compiled)?;
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(factory);
     let r = (|| {

@@ -87,6 +87,9 @@ impl Exact {
     }
 }
 
+/// Fuel for adding one number, on top of the step of the iterator.
+const ITEM_FUEL: u64 = 2;
+
 pub(super) fn sum_precise(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let items = vm.arg(args, 0);
     if matches!(items, Value::Undefined | Value::Null) {
@@ -100,6 +103,7 @@ pub(super) fn sum_precise(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value
         let Value::Number(n) = v else {
             return Err(vm.type_error("Math.sumPrecise: every item must be a number"));
         };
+        vm.heap.budget.charge(ITEM_FUEL)?;
         only_minus_zero &= n == 0.0 && n.is_sign_negative();
         if n.is_finite() {
             sum.add(n);

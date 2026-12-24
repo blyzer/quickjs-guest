@@ -246,7 +246,8 @@ fn global_is_finite(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn global_parse_float(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let h = vm.to_string(vm.arg(args, 0))?;
     let c = vm.heap.flat(h)?;
-    vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+    vm.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+    vm.heap.budget.check_fits(3 * c.len() as u64)?;
     Ok(Value::Number(numfmt::parse_float(&c.to_units())))
 }
 
@@ -254,7 +255,8 @@ fn global_parse_int(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let h = vm.to_string(vm.arg(args, 0))?;
     let radix = vm.to_number(vm.arg(args, 1))?;
     let c = vm.heap.flat(h)?;
-    vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+    vm.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+    vm.heap.budget.check_fits(3 * c.len() as u64)?;
     Ok(Value::Number(numfmt::parse_int(
         &c.to_units(),
         super::ops::to_int32(radix),

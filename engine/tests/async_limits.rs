@@ -71,10 +71,23 @@ fn memory_comes_back_when_the_calls_finish() {
     let three = steps(&[batch, batch, batch], big());
     let six = steps(&[batch, batch, batch, batch, batch, batch], big());
     assert!(matches!(one.outcome, Outcome::Ok { .. }) && matches!(six.outcome, Outcome::Ok { .. }));
-    assert!(six.mem_peak < three.mem_peak + 50_000, "{} vs {}", six.mem_peak, three.mem_peak);
+    assert!(
+        six.mem_peak < three.mem_peak + 50_000,
+        "{} vs {}",
+        six.mem_peak,
+        three.mem_peak
+    );
     // And the cost while pending is bounded per call.
-    let few = steps(&["async function f(i) { await 0; return i; } for (var i = 0; i < 10; i++) f(i); 1"], big());
-    assert!(one.mem_peak < few.mem_peak + 2000 * 460, "{} vs {}", one.mem_peak, few.mem_peak);
+    let few = steps(
+        &["async function f(i) { await 0; return i; } for (var i = 0; i < 10; i++) f(i); 1"],
+        big(),
+    );
+    assert!(
+        one.mem_peak < few.mem_peak + 2000 * 460,
+        "{} vs {}",
+        one.mem_peak,
+        few.mem_peak
+    );
 }
 
 #[test]

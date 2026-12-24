@@ -235,7 +235,7 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
                 status: Status::Fail,
                 reason: format!("SyntaxError: {}", e.msg),
             },
-            ErrKind::TooDeep => Verdict {
+            ErrKind::TooDeep | ErrKind::Stopped(_) => Verdict {
                 status: Status::Fail,
                 reason: "nesting too deep".into(),
             },

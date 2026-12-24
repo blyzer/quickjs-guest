@@ -3,7 +3,7 @@
 //!
 //! Two things are particular to a machine that meters everything it does:
 //!
-//! * The work is charged. Parsing charges for scanning the text (`copy_fuel` of its length);
+//! * The work is charged. Parsing charges for scanning the text (`read_fuel` of its length);
 //!   every object, array and string it builds is charged by the heap as usual. Serializing
 //!   charges one unit per property visited and `copy_fuel` for every unit of output.
 //! * Nesting is bounded by a counter, not by the native stack: past [`MAX_DEPTH`] levels both
@@ -20,6 +20,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
+use crate::stack::JSON_VALUE;
 use crate::value::{Class, Obj, Str, Value, MAX_STRING_LEN};
 
 /// Levels of nesting `parse` and `stringify` accept.
@@ -62,6 +63,9 @@ struct P<'a> {
     i: usize,
     /// For a reviver: the records of the values parsed and not yet put into their container's.
     recs: Option<Vec<Rec>>,
+    /// Bytes counted for the text, the lists of elements that are being built (see `Vm::json_elem`)
+    /// and the records. Whoever made this gives them back.
+    held: u64,
 }
 
 /// What the text said about one value, so that a reviver can be given its source: the value as
@@ -79,8 +83,9 @@ enum RecSrc {
     Object(Vec<(u64, Rec)>),
 }
 
-/// What one record is accounted as: itself, its key, and the roots of its value and name.
-const REC_BYTES: u64 = 96;
+/// What one record is accounted as: itself, in lists that double while they grow, its key, and the roots
+/// of its value and name (`tests/text_memory.rs` measures it).
+const REC_BYTES: u64 = 224;
 
 fn rec_key(k: Key) -> u64 {
     match k {
@@ -104,6 +109,11 @@ impl Rec {
         v[..end].last().filter(|e| e.0 == k).map(|e| &e.1)
     }
 }
+
+/// Fuel for a value or a key, on top of what the heap charges for what it makes.
+const VALUE_FUEL: u64 = 4;
+/// Bytes of an element in the list it is collected in.
+const ELEM_BYTES: u64 = 16;
 
 impl P<'_> {
     fn peek(&self) -> Option<u16> {
@@ -129,39 +139,37 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (text, reviver) = (vm.arg(args, 0), vm.arg(args, 1));
     let s = vm.to_string(text)?;
     let chars = vm.heap.flat(s)?;
-    vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-    vm.heap.budget.check_fits(2 * chars.len() as u64)?;
+    vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
+    // The text in UTF-16.
+    let text_bytes = 2 * chars.len() as u64;
+    vm.heap.budget.reserve_external(text_bytes)?;
     let units = chars.to_units();
-    if !vm.is_callable(reviver) {
-        return vm.json_text(&mut P {
-            u: &units,
-            i: 0,
-            recs: None,
-        });
-    }
-    let before = vm.json_rec_bytes;
-    let r = json_revive(vm, &units, reviver);
-    let held = vm.json_rec_bytes - before;
-    vm.json_rec_bytes = before;
-    vm.heap.budget.release(held);
+    let mut p = P {
+        u: &units,
+        i: 0,
+        recs: None,
+        held: text_bytes,
+    };
+    let r = if vm.is_callable(reviver) {
+        json_revive(vm, &mut p, reviver)
+    } else {
+        vm.json_text(&mut p)
+    };
+    vm.heap.budget.release_external(p.held);
     r
 }
 
 /// `JSON.parse` with a reviver.
-fn json_revive(vm: &mut Vm, units: &[u16], reviver: Value) -> R<Value> {
+fn json_revive(vm: &mut Vm, p: &mut P, reviver: Value) -> R<Value> {
     scope(vm, |vm| {
-        let mut p = P {
-            u: units,
-            i: 0,
-            recs: Some(Vec::new()),
-        };
-        let v = vm.json_text(&mut p)?;
-        let rec = p.recs.and_then(|mut r| r.pop());
+        p.recs = Some(Vec::new());
+        let v = vm.json_text(p)?;
+        let rec = p.recs.take().and_then(|mut r| r.pop());
         let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
         vm.temp_roots.push(Value::Object(root));
         let empty = vm.json_empty_key()?;
         vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
-        vm.json_internalize(root, empty, reviver, rec.as_ref().map(|r| (r, units)), 0)
+        vm.json_internalize(root, empty, reviver, rec.as_ref().map(|r| (r, p.u)), 0)
     })
 }
 
@@ -169,24 +177,34 @@ fn json_revive(vm: &mut Vm, units: &[u16], reviver: Value) -> R<Value> {
 fn json_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let s = vm.to_string(vm.arg(args, 0))?;
     let chars = vm.heap.flat(s)?;
-    vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-    vm.heap.budget.check_fits(2 * chars.len() as u64)?;
-    let units = chars.to_units();
-    let space = |c: Option<&u16>| matches!(c, None | Some(0x09 | 0x0a | 0x0d | 0x20));
-    if space(units.first()) || space(units.last()) || matches!(units[0], 0x5b | 0x7b) {
-        return Err(vm.syntax_error("JSON.rawJSON requires the JSON text of a primitive value"));
-    }
-    vm.json_text(&mut P {
-        u: &units,
-        i: 0,
-        recs: None,
-    })?;
+    vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
+    // The text in UTF-16, and a string in it as it is collected in a list that doubles.
+    let text_bytes = 8 * chars.len() as u64;
+    vm.heap.budget.reserve_external(text_bytes)?;
+    let r = json_check_raw(vm, &chars.to_units());
+    vm.heap.budget.release_external(text_bytes);
+    r?;
     let o = vm.heap.new_object_of(None, Class::RawJson)?;
     let k = vm.heap.intern_permanent("rawJSON")?;
     vm.heap
         .define(o, k, Value::String(s), PropFlags(PropFlags::ENUMERABLE))?;
     vm.heap.set_extensible(o, false);
     Ok(Value::Object(o))
+}
+
+/// Refuse text that is not one JSON primitive with nothing around it.
+fn json_check_raw(vm: &mut Vm, units: &[u16]) -> R<()> {
+    let space = |c: Option<&u16>| matches!(c, None | Some(0x09 | 0x0a | 0x0d | 0x20));
+    if space(units.first()) || space(units.last()) || matches!(units[0], 0x5b | 0x7b) {
+        return Err(vm.syntax_error("JSON.rawJSON requires the JSON text of a primitive value"));
+    }
+    vm.json_text(&mut P {
+        u: units,
+        i: 0,
+        recs: None,
+        held: 0,
+    })?;
+    Ok(())
 }
 
 /// `JSON.isRawJSON(v)`.
@@ -229,6 +247,7 @@ impl Vm {
         if depth > MAX_DEPTH {
             return Err(self.too_deep());
         }
+        self.heap.budget.charge(VALUE_FUEL)?;
         p.skip_ws();
         let start = p.i;
         let v = self.json_value_at(p, depth)?;
@@ -240,8 +259,8 @@ impl Vm {
     }
 
     fn json_record(&mut self, p: &mut P, value: Value, src: RecSrc) -> R<()> {
-        self.heap.budget.reserve(REC_BYTES)?;
-        self.json_rec_bytes += REC_BYTES;
+        self.heap.budget.reserve_external(REC_BYTES)?;
+        p.held += REC_BYTES;
         self.temp_roots.push(value);
         if let Some(r) = &mut p.recs {
             r.push(Rec { value, src });
@@ -251,8 +270,8 @@ impl Vm {
 
     fn json_value_at(&mut self, p: &mut P, depth: usize) -> R<Value> {
         match p.peek() {
-            Some(0x7b) => self.json_object(p, depth),
-            Some(0x5b) => self.json_array(p, depth),
+            Some(0x7b) => self.deeper(JSON_VALUE, |vm| vm.json_object(p, depth)),
+            Some(0x5b) => self.deeper(JSON_VALUE, |vm| vm.json_array(p, depth)),
             Some(0x22) => {
                 let units = self.json_string(p)?;
                 Ok(Value::String(self.heap.new_str(Chars::from_vec(units))?))
@@ -321,6 +340,10 @@ impl Vm {
                 return Err(self.syntax_error("Unterminated string in JSON"));
             };
             p.i += 1;
+            if out.len() == out.capacity() && out.len() >= 1024 {
+                // It is about to double, and nothing is allocated while a string is read.
+                self.heap.budget.check_fits(6 * out.len() as u64)?;
+            }
             match c {
                 0x22 => return Ok(out),
                 0x5c => {
@@ -375,7 +398,8 @@ impl Vm {
             p.i += 1;
         } else {
             loop {
-                elems.push(self.json_value(p, depth + 1)?);
+                let v = self.json_value(p, depth + 1)?;
+                self.json_elem(p, &mut elems, v)?;
                 p.skip_ws();
                 match p.peek() {
                     Some(0x2c) => p.i += 1,
@@ -387,7 +411,10 @@ impl Vm {
                 }
             }
         }
+        let held = elems.capacity() as u64 * ELEM_BYTES;
         let v = Value::Object(self.new_array(elems)?);
+        self.heap.budget.release_external(held);
+        p.held -= held;
         if let Some(r) = &mut p.recs {
             let items = r.split_off(mark);
             self.json_record(p, v, RecSrc::Array(items))?;
@@ -406,6 +433,20 @@ impl Vm {
         Ok(v)
     }
 
+    /// Collect an element of an array: the list doubles, and both copies count while it does.
+    fn json_elem(&mut self, p: &mut P, elems: &mut Vec<Value>, v: Value) -> R<()> {
+        if elems.len() == elems.capacity() {
+            let old = elems.capacity();
+            let new = (2 * old).max(4);
+            self.heap.budget.reserve_external(new as u64 * ELEM_BYTES)?;
+            elems.reserve_exact(new - old);
+            self.heap.budget.release_external(old as u64 * ELEM_BYTES);
+            p.held += (new - old) as u64 * ELEM_BYTES;
+        }
+        elems.push(v);
+        Ok(())
+    }
+
     fn json_object(&mut self, p: &mut P, depth: usize) -> R<Value> {
         p.i += 1;
         let obj = self.heap.new_object(Some(self.realm.object_proto))?;
@@ -421,6 +462,7 @@ impl Vm {
             if p.peek() != Some(0x22) {
                 return Err(self.json_unexpected(p));
             }
+            self.heap.budget.charge(VALUE_FUEL)?;
             let name = self.json_string(p)?;
             p.skip_ws();
             if p.peek() != Some(0x3a) {
@@ -534,7 +576,7 @@ impl Vm {
                         let r = if is_array { r.element(i as usize) } else { r.entry(k) };
                         r.map(|r| (r, text))
                     });
-                    let el = vm.json_internalize(o, k, reviver, inner, depth + 1)?;
+                    let el = vm.deeper(JSON_VALUE, |vm| vm.json_internalize(o, k, reviver, inner, depth + 1))?;
                     if matches!(el, Value::Undefined) {
                         vm.delete_property(o, k)?;
                     } else {
@@ -793,7 +835,7 @@ impl Vm {
             }
             Prep::Object(o) => scope(self, |vm| {
                 vm.temp_roots.push(Value::Object(o));
-                vm.json_emit_object(st, o, depth)
+                vm.deeper(JSON_VALUE, |vm| vm.json_emit_object(st, o, depth))
             }),
         }
     }

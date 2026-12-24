@@ -47,6 +47,32 @@ jobs:
           cargo build --release
           (cd probe && cargo build --release --target wasm32-unknown-unknown)
           node tools/determinism.mjs
+      # The depth limits in src/stack.rs are measured on optimized code; the debug tests above have a larger stack.
+      - name: Nesting tests on 2 MiB, native release
+        run: cargo test --release --test nesting
+
+  # The most stack the depth limits in src/stack.rs let a script use, in wasm32. The part V8 keeps on its own stack
+  # depends on its version, so a limit that holds on one Node can overflow on another.
+  stack:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22, 24]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown
+          rustup default stable
+      - run: cd probe && cargo build --release --target wasm32-unknown-unknown
+      - run: node tools/stack.mjs
 
   # The same native-against-wasm check, with the engine built for wasm64. wasm64 is a tier-3 Rust target, so
   # this needs a nightly toolchain with rust-src and `-Zbuild-std`, and a browser: Node 22's V8 rejects the

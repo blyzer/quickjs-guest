@@ -87,3 +87,16 @@ fn an_element_with_no_next_is_accepted_until_it_is_stepped() {
     let v = value("var r = []; try { Iterator.zip([function () {}]); r.push('ok'); } catch (e) { r.push(e.name); } try { Iterator.zip([function () {}]).next(); } catch (e) { r.push(e.name); } r.join()");
     assert_eq!(v, "ok,TypeError");
 }
+
+#[test]
+fn a_name_deleted_while_zip_keyed_opens_its_iterators_does_not_become_another() {
+    // The getter deletes later properties, a collection runs, and new names are made.
+    let junk = "function junk() { for (var i = 0; i < 60000; i++) ({i: i}); }";
+    let more = "junk(); for (var i = 0; i < 20; i++) o['zz' + i] = [i]; return ";
+    for src in [
+        format!("{junk} var o = {{get a1() {{ delete o['b' + 1]; delete o['c' + 1]; {more} [1]; }}}}; o['b' + 1] = [2]; o['c' + 1] = [3]; Object.keys(Iterator.zipKeyed(o).next().value).join()"),
+        format!("{junk} var o = {{a1: {{[Symbol.iterator]() {{ delete o['b' + 1]; {more} [1].values(); }}}}}}; o['b' + 1] = [2]; Object.keys(Iterator.zipKeyed(o).next().value).join()"),
+    ] {
+        assert_eq!(value(&src), "a1");
+    }
+}

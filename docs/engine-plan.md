@@ -2156,6 +2156,105 @@ the frame stack does not let an arrow reach; the constructor would have to read 
 everywhere. Two existing tests that pinned `super` in an object literal as unsupported
 (`tests/classes.rs`, `tests/syntax.rs`) now pin the built behaviour.
 
+## Paying for text as it is read
+
+Text that a script hands to `Function`, `RegExp`, `JSON.parse`, `BigInt`, `Number` or `Date`, and the host's own script, is charged
+while it is read, in fuel and in memory, and either limit stops the work in the middle. Everything here is a fixed number, the same
+on every target.
+
+**One entry point.** `Vm::compile_source` (`src/vm/text.rs`) compiles all source text. `ParseContext` says what surrounds the text,
+and the step from tree to code is a closure, so a caller can compile the same way for `Function` and for `eval`. A `Meter`
+(`src/budget.rs`), opened from the budget and shared by the lexer, the parser, the compiler and the RegExp compiler, counts fuel
+(`step`) and bytes (`hold`, `free`). Closing it gives back what is still held, on success and on every error. Out of fuel and out of
+memory stay traps that a script cannot catch.
+
+| work | fuel | memory |
+|---|---|---|
+| token, look-ahead included | 5, and 1 for each 4 characters | 128 (16 for a closing bracket, comma or semicolon) and its text |
+| token the parser takes | 13, and 1 for each 2 bytes of text | list items, functions (296) and classes (1,024) on top |
+| op, function | 3, 100 | the size of the code |
+| RegExp term, property, case folding | 4, 512, 1,024 | instructions 20, nodes 64, ranges 8 |
+| JSON value or key | 4, and 1 for each 4 characters | 16 for each waiting element |
+| number, `BigInt` | 1 for each 4 characters | |
+| date text | 2 for each 4 characters | |
+
+Compiling costs 8 to 9 fuel for each character of an ordinary program; on the 14 workloads that adds 0.006% to 0.28%. Peak memory
+moves in two of them (`interpreter` +50,529, `nbody` +66,665 bytes), because the tree of the script is now counted.
+
+**Work that is linear now.** The search that decides whether a `(` starts an arrow function remembers what it found for each
+parenthesis, and is skipped when the first tokens cannot start a parameter list. String constants, parameter names and the names a
+mapped `arguments` shows are looked up in maps. The search also reads a regular expression as one token: `(a = /[)]/) => a` was refused.
+
+**Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
+and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
+text is built from are the heap's account.
+
+**Compiler versions.** CI builds with the newest stable Rust. `bench/ir-baseline.json` was recorded again when 1.101 came out: it
+is `main` before this stage, built with 1.101, so the gate compares two trees and not two compilers (1.101 alone costs up to
+0.8%, on `sieve`). Against it this stage costs 0.67% on `array-pipeline`, which is the account of the stack around each callback (8
+instructions a call), and 0.14% or less elsewhere. CI also runs `tools/stack.mjs` and `cargo test --release --test nesting`,
+because a compiler that makes larger frames would not show in the debug tests, which run with a larger stack.
+
+## One stack
+
+The parser, the compiler, the RegExp parser, JSON, `flat`, proxies, and calls that native code makes back into a script all share one
+native stack. Each level counts the bytes it takes, and all count against one limit of 840,000 (`src/stack.rs`). Text compiled at run
+time starts from what is in use where it is compiled. A call of a bound function by a script counts as well. The older limits on the
+number of native calls (120), proxies (400), JSON levels (512) and RegExp groups (300) still hold.
+
+Text nested too deeply is a `RangeError` (`Maximum call stack size exceeded`) that a script can catch. In the host's own script it is
+the `TooDeep` trap. QuickJS 0.18 throws an `InternalError` or, for some shapes, runs out of wasm stack itself.
+
+Deepest nesting accepted at the top level. "Before" is where the wasm32 probe trapped or refused, and QuickJS is the reference build,
+through `Function`:
+
+| shape | before | now | QuickJS |
+|---|---:|---:|---:|
+| `(((1)))` | 429 | 310 | 652 |
+| `[[[]]]` | 419 | 281 | 686 |
+| `{a:{a:1}}` | 400 | 260 | 685 |
+| `f(f(1))` | 487 | 331 | 685 |
+| `a[a[1]]` | 498 | 331 | 685 |
+| `` `${`${1}`}` `` | 373 | 278 | 614 |
+| `!!1`, `a=a=1`, `1?1:1?1:1` | 898 | 931 | 6,929 or more |
+| `(function(){})` | 128 | 108 | 291 |
+| `function f(){}` | 740 | 560 | 1,014 |
+| `()=>{}` | 267 | 260 | 676 |
+| `({a(){}})` | 126 | 101 | 291 |
+| `(function*(){yield 1})` | 117 | 97 | 278 |
+| `class A{x=1}` | 179 | 186 | 609 |
+| `x=class{[1]=1}` | 325 | 220 | 574 |
+| `(class extends Object{})` | 273 | 173 | 541 |
+| `{}` | 415 | 608 | 1,803 |
+| `if(1)`, `while(0)` | 516, 524 | 932 | 2,704 |
+| `for(;0;)` | 353 | 577 | 2,703 |
+| `try{}catch(e){}` | 363 | 456 | 1,803 |
+| `switch(1){case 1:}` | 389 | 543 | 2,704 |
+| `var [[a]]=1` | 898 | 931 | 255 |
+| `[[a]]=1` | 418 | 280 | 255 |
+| `(a=1)=>1` | 448 | 387 | 255 |
+
+At the deepest native recursion (119 levels) about 37% of these depths is left: 113 parentheses or 39 functions.
+
+Real files stay far from this. In 49 bundles and minified libraries (jQuery, axios, ajv, the TypeScript compiler and others; 21 KB
+to 11 MB) functions nest at most 10 deep, arrays 11, object literals 12 and calls 60. 37 of them are scripts and were compiled here;
+none took more than 11% of the stack. 30 of the 37 compile, five use a construct the engine does not support yet, and two are
+refused for other reasons (below).
+
+**Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
+over, from the top level and from inside other recursion, and reports the most that was used: 791,784 bytes, 75.5% of 1 MiB. It fails
+above 85%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
+default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
+and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
+and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the tool after any change to a function that recurses. On x86-64 the
+same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default there: an embedder has to set 2 MiB, as
+`probe/build.rs` does.
+
+**Not covered.** The parser counts the elements of an array literal and the properties of an object literal as height, so a literal
+with more than about 6,000 of them is refused as too deep; two of the 49 files have one. The other file that does not compile is
+refused with "undefined label": a `break` to the first of two labels on a statement that is not a loop (`t: x: { break t }`). Both
+are older than this stage.
+
 ## Small built-ins: error `cause` and `stack`, `groupBy`, `sumPrecise`, JSON source text, base64 and hex
 
 - **Error `cause`.** `new Error(m, {cause})` and every native error constructor keep the cause; before, only
@@ -2169,7 +2268,7 @@ everywhere. Two existing tests that pinned `super` in an object literal as unsup
   integer arithmetic and the same on every platform.
 - **JSON.** A reviver gets a third argument whose `source` is the text of a primitive. The records behind
   it exist only when there is a reviver, count against the memory limit while they are used, and are given
-  back afterwards. `JSON.rawJSON` and `isRawJSON` are in, and a reviver's result is stored through
+  back afterwards. Each counts 224 bytes, measured with a counting allocator (`tests/text_memory.rs`). `JSON.rawJSON` and `isRawJSON` are in, and a reviver's result is stored through
   `[[DefineOwnProperty]]`, so a proxy put in by a reviver sees its traps.
 - **`Uint8Array`** `fromBase64`, `fromHex`, `setFromBase64`, `setFromHex`, `toBase64`, `toHex`.
 

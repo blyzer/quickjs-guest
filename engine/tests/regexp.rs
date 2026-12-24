@@ -1,5 +1,7 @@
 //! The pattern matcher on its own: syntax, matching, captures, and the limits.
 
+mod stack;
+
 use fabric_engine::budget::{Budget, Trap};
 use fabric_engine::chars::Chars;
 use fabric_engine::regexp::{self, Error, Flags};
@@ -307,7 +309,7 @@ fn a_long_input_and_a_long_match_do_not_recurse() {
 #[test]
 fn deeply_nested_groups_are_refused_not_overflowed() {
     let pat = format!("{}a{}", "(".repeat(5000), ")".repeat(5000));
-    assert!(syntax_error(&pat, ""));
+    assert!(stack::on_test_stack(|| syntax_error(&pat, "")));
 }
 
 #[test]
