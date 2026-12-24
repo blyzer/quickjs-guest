@@ -229,6 +229,8 @@ impl Vm {
         if rebuild {
             let had_tombstones = c.entries.len() != c.live as usize;
             c.entries.retain(|e| !e.key.is_empty());
+            // Room for the entries this index takes, and no more: only live ones are counted now.
+            c.entries.shrink_to(new_tlen / 2);
             if had_tombstones {
                 c.epoch = c.epoch.wrapping_add(1);
             }

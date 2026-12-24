@@ -111,7 +111,7 @@ impl From<Trap> for Ex {
 pub type R<T> = Result<T, Ex>;
 
 /// A property key: an array index, or an atom for everything else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Atom(Atom),
     Index(u32),

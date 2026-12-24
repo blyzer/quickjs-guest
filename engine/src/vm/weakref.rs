@@ -27,6 +27,7 @@
 
 use super::{Argv, Ex, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::heap::shrink_spare;
 use crate::shape::PropFlags;
 use crate::value::{Class, FinCell, FinReg, Obj, Value, FIN_CELL_BYTES, KEPT_BYTES};
 
@@ -111,6 +112,7 @@ impl Vm {
         let again = match self.heap.class_mut(reg) {
             Class::FinReg(f) => {
                 f.cells.retain(|c| !c.is_spent());
+                shrink_spare(&mut f.cells);
                 f.queued = f.cells.iter().any(|c| c.is_due());
                 f.queued
             }
@@ -299,6 +301,7 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
         (Value::Symbol(a), Value::Symbol(b)) => a != b,
         _ => true,
     });
+    shrink_spare(&mut f.cells);
     let removed = (before - f.cells.len()) as u64;
     if removed > 0 {
         // A cleanup walking the cells with a cursor starts over.
