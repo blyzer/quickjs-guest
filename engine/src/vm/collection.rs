@@ -341,6 +341,8 @@ impl Vm {
             ("get", 1, weak_map_get),
             ("set", 2, weak_map_set),
             ("has", 1, weak_map_has),
+            ("getOrInsert", 2, weak_map_get_or_insert),
+            ("getOrInsertComputed", 2, weak_map_get_or_insert_computed),
         ] {
             self.method(wmp, name, len, f)?;
         }
@@ -719,7 +721,7 @@ fn weak_set_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Val
 
 impl Vm {
     /// `CanBeHeldWeakly`: an object, or a symbol that is not in the global registry.
-    fn held_weakly(&self, v: Value) -> bool {
+    pub(super) fn held_weakly(&self, v: Value) -> bool {
         match v {
             Value::Object(_) => true,
             Value::Symbol(a) => !self.symbol_registry.contains(&a),
@@ -746,6 +748,41 @@ fn weak_map_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     }
     vm.coll_put(h, k, v)?;
     Ok(this)
+}
+
+/// `WeakMap.prototype.getOrInsert(key, value)`: as for `Map`, with a key that must be held weakly.
+fn weak_map_get_or_insert(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let h = vm.this_coll_of(this, true, true, "WeakMap.prototype.getOrInsert")?;
+    let (key, v) = (vm.arg(args, 0), vm.arg(args, 1));
+    if !vm.held_weakly(key) {
+        let what = vm.describe(key);
+        return Err(vm.type_error(&format!("invalid value used as weak map key: {what}")));
+    }
+    if let Some(found) = vm.coll_get(h, key)? {
+        return Ok(found);
+    }
+    vm.coll_put(h, key, v)?;
+    Ok(v)
+}
+
+/// `WeakMap.prototype.getOrInsertComputed(key, callback)`: the key is checked before the callback.
+fn weak_map_get_or_insert_computed(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let h = vm.this_coll_of(this, true, true, "WeakMap.prototype.getOrInsertComputed")?;
+    let (key, cb) = (vm.arg(args, 0), vm.arg(args, 1));
+    if !vm.held_weakly(key) {
+        let what = vm.describe(key);
+        return Err(vm.type_error(&format!("invalid value used as weak map key: {what}")));
+    }
+    if !vm.is_callable(cb) {
+        let what = vm.describe(cb);
+        return Err(vm.type_error(&format!("{what} is not a function")));
+    }
+    if let Some(found) = vm.coll_get(h, key)? {
+        return Ok(found);
+    }
+    let v = vm.with_root(key, |vm| vm.call_value(cb, Value::Undefined, &[key]))?;
+    vm.with_root(v, |vm| vm.coll_put(h, key, v))?;
+    Ok(v)
 }
 
 fn weak_map_has(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

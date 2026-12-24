@@ -249,3 +249,15 @@ var s = new WeakSet(); [typeof s.size, typeof s.forEach, typeof s.values, Object
 var keep = [], s = new WeakSet(); for (var i = 0; i < 300; i++) { var k = {i: i}; s.add(k); if (i % 10 === 0) keep.push(k); var junk = [i, [i]]; } var n = 0; keep.forEach(function (k) { if (s.has(k)) n++; }); [keep.length, n]
 //// weakset: the same object twice is one member
 var a = {}, s = new WeakSet([a, a]); [s.has(a), s.delete(a), s.has(a)]
+//// weakmap: getOrInsert and getOrInsertComputed
+var w = new WeakMap(); var a = {}, b = Symbol('b'); var calls = []; [typeof WeakMap.prototype.getOrInsert, WeakMap.prototype.getOrInsert.length, WeakMap.prototype.getOrInsertComputed.length, w.getOrInsert(a, 1), w.getOrInsert(a, 2), w.get(a), w.getOrInsert(b, 'sym'), w.getOrInsert(b, 'again'), w.getOrInsertComputed({}, function (k) { calls.push(typeof k); return 7; }), w.getOrInsertComputed(a, function () { calls.push('never'); return 9; }), calls.join()]
+//// weakmap: getOrInsert and getOrInsertComputed reject keys that cannot be held weakly
+var w = new WeakMap(); var out = []; for (var k of [undefined, null, 1, 'x', true, 1n, Symbol.for('r')]) { try { w.getOrInsert(k, 1); out.push('ok'); } catch (e) { out.push(e.constructor.name); } try { w.getOrInsertComputed(k, function () { return 1; }); out.push('ok'); } catch (e) { out.push(e.constructor.name); } } out.join()
+//// weakmap: getOrInsertComputed checks the key before the callback and does not call it for a present key
+var w = new WeakMap(); var o = {}; var out = []; try { w.getOrInsertComputed(1, 1); } catch (e) { out.push(e.constructor.name); } try { w.getOrInsertComputed(o, 1); } catch (e) { out.push(e.constructor.name); } w.set(o, 'there'); out.push(w.getOrInsertComputed(o, 1 === 1 ? function () { out.push('called'); } : 0)); out.join()
+//// weakmap: getOrInsertComputed keeps what the callback stored out of the result and replaces it
+var w = new WeakMap(); var o = {}; var r = w.getOrInsertComputed(o, function (k) { w.set(k, 'inner'); return 'outer'; }); [r, w.get(o)]
+//// weakmap: getOrInsertComputed leaves the map alone when the callback throws
+var w = new WeakMap(); var o = {}; var out = []; try { w.getOrInsertComputed(o, function () { throw new RangeError('boom'); }); } catch (e) { out.push(e.constructor.name); } out.push(w.has(o)); out
+//// weakmap: getOrInsert on the wrong receiver
+var out = []; for (var v of [undefined, null, 1, {}, [], new Map(), new WeakSet(), WeakMap.prototype, Object.create(WeakMap.prototype)]) { try { WeakMap.prototype.getOrInsert.call(v, {}, 1); out.push('ok'); } catch (e) { out.push(e.constructor.name); } try { WeakMap.prototype.getOrInsertComputed.call(v, {}, function () {}); out.push('ok'); } catch (e) { out.push(e.constructor.name); } } out.join()

@@ -163,6 +163,48 @@ pub enum Class {
         call: bool,
         ctor: bool,
     },
+    /// A `WeakRef` (`vm::weakref`): its target, an object or a symbol, which the collector clears
+    /// to `Empty` once nothing else reaches it. A symbol target is never cleared (see `Heap::collect`).
+    WeakRef {
+        target: Value,
+    },
+    /// A `FinalizationRegistry` (`vm::weakref`).
+    FinReg(Box<FinReg>),
+}
+
+/// One thing registered with a `FinalizationRegistry`. `target` and `token` are weak: the
+/// collector sets `target` to `Empty` when the target is gone (the cell is then due for cleanup),
+/// and `token` to `Empty` when the token is gone (it can no longer be unregistered). `held` is
+/// strong, as long as the registry is.
+pub struct FinCell {
+    pub target: Value,
+    pub held: Value,
+    /// `Undefined` when none was given.
+    pub token: Value,
+}
+
+/// A `FinalizationRegistry`: the callback it was made with and its cells in registration order.
+/// `queued` is set while the registry waits in the machine's cleanup queue, so it is there once.
+/// `epoch` counts the times `unregister` removed cells, so a cleanup that is walking the cells
+/// (with a cursor) can tell they moved.
+pub struct FinReg {
+    pub cleanup: Value,
+    pub cells: Vec<FinCell>,
+    pub queued: bool,
+    pub epoch: u32,
+}
+
+impl FinCell {
+    /// A cell a cleanup job has already handed to the callback and not yet compacted away: its
+    /// held value is `Empty`, which no registration can have.
+    pub fn is_spent(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    /// A cell whose target is gone and whose callback has not run yet.
+    pub fn is_due(&self) -> bool {
+        self.target.is_empty() && !self.held.is_empty()
+    }
 }
 
 /// What a `RegExp` object holds besides its `lastIndex`: the program (shared with nothing, but
@@ -187,6 +229,9 @@ pub const REITER_BYTES: u64 = 48;
 
 /// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
 pub const COLL_ENTRY_BYTES: u64 = 48;
+/// What one cell of a `FinalizationRegistry` costs, and one object on the keep-alive list of a job.
+pub const FIN_CELL_BYTES: u64 = 48;
+pub const KEPT_BYTES: u64 = 24;
 /// What one reaction waiting on a promise, and one queued job, cost in the model.
 pub const REACTION_BYTES: u64 = 80;
 pub const JOB_BYTES: u64 = 96;
@@ -399,6 +444,7 @@ impl Class {
             Class::ReIter(_) => REITER_BYTES,
             Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
             Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
+            Class::FinReg(f) => FIN_CELL_BYTES * f.cells.len() as u64,
             _ => 0,
         }
     }
