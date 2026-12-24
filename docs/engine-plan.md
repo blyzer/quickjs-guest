@@ -1036,8 +1036,9 @@ baselines were regenerated on purpose.
 ### Stage 5i: `ArrayBuffer`, typed arrays and `DataView`
 
 `Class::ArrayBuffer` owns its bytes (charged to the heap budget and returned on `transfer` and on death);
-`Class::Typed` and `Class::DataView` are views holding the buffer, a byte offset and a length. The nine element
-kinds (`Int8Array` to `Float64Array`) are little-endian with a canonical NaN. Integer-indexed exotic behaviour is in
+`Class::Typed` and `Class::DataView` are views holding the buffer, a byte offset and a length. The nine numeric element
+kinds (`Int8Array` to `Float64Array`) are little-endian with a canonical NaN; the two BigInt kinds are in
+"`BigInt64Array`, `BigUint64Array` and the `DataView` BigInt accessors" below. Integer-indexed exotic behaviour is in
 `props.rs`, `desc.rs` and `reflect.rs`. The constructors read `new.target.prototype` lazily so validation errors
 come first.
 
@@ -1046,7 +1047,7 @@ come first.
 (`LEN_AUTO`); a fixed one goes out of bounds when the buffer shrinks below its end and comes back when it grows.
 Methods on an out-of-bounds array throw `TypeError`, its `length`, `byteLength` and `byteOffset` read 0.
 
-**Not built:** `BigInt64Array` and `BigUint64Array` (need BigInt), `Float16Array`, immutable buffers,
+**Not built:** `Float16Array` and `DataView.getFloat16`/`setFloat16`, immutable buffers,
 `SharedArrayBuffer` and `Atomics`. The test262 `resizable-arraybuffer` feature is still skipped by the runner.
 
 **Verification.** `corpus/typed-arrays.js` has 98 cases against QuickJS, all agreeing; `tests/typed_arrays.rs` has 9
@@ -1453,7 +1454,8 @@ shifts and bitwise operators, the relational and equality operators, `in` and `i
 - The realm grew, so every program costs about 77 more accounted bytes of peak memory and a few more fuel; the fuel golden
   and both bench baselines were regenerated on purpose.
 
-**Not built yet:** `BigInt64Array`, `BigUint64Array` and `DataView.getBigInt64`/`setBigInt64`.
+**Not built yet:** the typed arrays of BigInts (see "`BigInt64Array`, `BigUint64Array` and the `DataView` BigInt
+accessors").
 
 **Next:** `BigInt64Array` and `BigUint64Array`, then `Proxy`.
 
@@ -1562,8 +1564,6 @@ payload, made no measurable difference (boxing cost 1.2M instructions on `binary
 **Not built:** a proxy across realms (the test262 tests for it are skipped) and `with` (nine `Proxy` tests report it as
 unsupported).
 
-**Next:** `BigInt64Array` and `BigUint64Array`, the `Iterator` helpers, and indirect `eval`.
-
 ## CI coverage
 
 Until now CI ran the unit tests, determinism (wasm32, wasm64, arm64), the fuel and memory baselines and the instruction gate.
@@ -1582,3 +1582,159 @@ locally:
 case that is meant to stop (catastrophic regexp backtracking, where QuickJS runs on). A case can now declare that with
 `[expect: limit]` at the end of its name. An unmarked stop still fails, and so does a marked case that finishes, so the marker
 cannot go stale.
+
+## `BigInt64Array`, `BigUint64Array` and the `DataView` BigInt accessors
+
+Two more element kinds, 9 and 10, eight bytes each. `KINDS`, `realm.typed_protos`, `realm.typed_ctors` and the
+constructor table all have `N_KINDS` (11) entries; `is_big_kind(kind)` is the content type of an array.
+
+**One raw element type.** Reading and writing an element no longer goes through `f64`. `Raw` is a Number, a signed
+64-bit integer or an unsigned one, `decode_raw`/`encode_raw` move it to and from the bytes, and `ta_read`/`ta_write`
+carry it. Copying, `set`, `fill`, `with`, `reverse`, `sort`, `toSorted`, `toReversed` and the typed-array constructor work on `Raw`, so
+they are the same code for both content types and a BigInt is only made when script has to see one (`raw_value`).
+Storing script values is `coerce_element(kind, v)`: `ToNumber` for the numeric kinds, `ToBigInt` then the low 64 bits for the
+BigInt ones (a Number, a Symbol, `undefined` and `null` are `TypeError`s, a string parses, a bad string is a `SyntaxError`).
+`ta_set_element` and every caller of it, which includes `[[Set]]`, `defineProperty` and `Reflect.set`, go through it.
+
+**Content types.** A Number into a BigInt array, a BigInt into a numeric one, a typed array of the other content type as
+the source of the constructor or of `set`, `from`/`of`/`map`/`filter`/`slice`/`subarray` through a species of the other content type, all are
+`TypeError`s ("Cannot mix BigInt and other types"). The species check is in `species_create`.
+
+**Searching and sorting.** `includes`, `indexOf` and `lastIndexOf` compare a BigInt element with a BigInt by value, and a Number
+never matches a BigInt array (and the other way). `sort` with no comparator orders by value (signed or unsigned, not by text);
+with one, the comparator gets the two BigInts and its result is `ToNumber`ed, so a BigInt result is a `TypeError`, as in
+the specification.
+
+**`DataView`.** `getBigInt64`, `getBigUint64` (length 1) and `setBigInt64`, `setBigUint64` (length 2), in the specified
+order: the index (`ToIndex`), then `ToBigInt(value)`, then `ToBoolean(littleEndian)`, then the view is read again and the
+range checked, so a value that throws is seen before an out-of-range index.
+
+**GC.** Creating a value never collects; a collection runs only while user code does. The one place a fresh BigInt has to be rooted by hand is
+`filter`: the kept elements wait in a `Vec` while later callbacks run, so each is pushed on `temp_roots`. The comparator's two
+arguments are rooted by the call. `the_values_filter_keeps_survive_the_collections_its_callback_starts` fails without that root. The `toLocaleString` test
+guards behaviour but passes either way, because the property lookup roots its receiver.
+
+**Differences from QuickJS 0.18, kept on purpose.**
+- A species constructor of the other content type is refused for `subarray` too (the specification checks it in
+  `TypedArraySpeciesCreate`); QuickJS returns an array of the wrong content type. `tests/bigint_typed.rs` pins this.
+
+**Verification.** `corpus/bigint-typed.js` (95 cases: construction, wrapping at both ends, every method, `DataView`,
+resizable and detached buffers, coercion order, species) and `corpus/bigint-typed-random.js` (400 generated programs over
+both types) agree with QuickJS. `tests/bigint_typed.rs` has 15 tests: wrapping, content types, species, searches, sorting,
+the `DataView` order, four collection cases and the memory limit. Native and wasm32 agree on every program in both files.
+
+**Still failing** in the typed-array directories (test262): the `Float16` tests (32 in `DataView`, none built), the immutable
+`ArrayBuffer` proposal tests (which need `transferToImmutable`) and one that needs `$262.createRealm`.
+
+**Not built:** `Float16Array`, `SharedArrayBuffer` and `Atomics` on BigInt arrays, immutable buffers.
+
+## Iterator helpers
+
+`Iterator` is a global constructor (`vm/iter_helpers.rs`): abstract (`new Iterator()` and `Iterator()` are a `TypeError`),
+subclassable (`class X extends Iterator`, `Reflect.construct(Iterator, [], F)` takes `F.prototype`), with `Iterator.prototype` the
+existing `%IteratorPrototype%`, so every built-in iterator and every generator already inherits the helpers. `constructor` and
+`@@toStringTag` on `Iterator.prototype` are the specification's accessors whose setters write an own property of the receiver
+(`SetterThatIgnoresPrototypeProperties`). `Iterator.from` runs `GetIteratorFlattenable` (strings accepted), returns an iterator that
+already inherits from `Iterator.prototype`, and wraps any other in a `%WrapForValidIteratorPrototype%` object.
+
+**The methods.** `map`, `filter`, `take`, `drop` and `flatMap` return an `%IteratorHelperPrototype%` object; `reduce`, `toArray`,
+`forEach`, `some`, `every` and `find` consume at once. A helper is not a new object class: it is a `Class::Iter` of kind `HELPER`
+(the wrapper is kind `WRAP`) whose `target` is a hidden state array holding the underlying iterator, its `next` (read once, never
+checked until called), the callback, the counters and, for `flatMap`, the inner iterator and its `next`. The collector already
+follows `Class::Iter.target`, so the state costs no new edge. A generator is a suspended closure in the specification; here each
+`next` runs the loop body up to the next yield, and the state is one of start, yielded, running and done, so a helper that finds
+itself running (its callback or its source calls back into it) throws a `TypeError`, as a running generator does.
+`iter_state` now refuses kinds above `STRING`, so `%ArrayIteratorPrototype%.next` does not accept a helper or a wrapper.
+
+**Closing, as the current specification has it.** An argument that fails validation (a callback that is not callable, a `take` or
+`drop` limit that is `NaN`, negative, or finite and above 2^53 - 1, or a `valueOf` that throws) closes the underlying iterator
+*before* `next` is read. A callback that throws closes it and the callback's error wins over a throwing `return`. `take` closes
+when the count is reached, `some`, `every` and `find` close on the first decision, and `return()` on a helper closes the inner
+iterator of a `flatMap` first and then the outer one. `drop` reads `done` of a dropped result but never its `value`.
+
+**Rooting.** Every value that has to outlive a call into script is on the VM stack, in the state array (which hangs off the
+receiver), or in `temp_roots` (`reduce`'s accumulator, `toArray`'s array, the cached `next` of the eager consumers). The
+collector only runs inside script, so a value held in a Rust local between two user calls is safe and a value held across one is
+not. `tests/iterator_helpers.rs` has 17 tests; removing the accumulator root, the array root, or the `next` and receiver roots of
+`reduce` and the consumers makes tests fail (checked by mutation), and the source of those tests allocates enough in its own
+`next` for the collector to run there.
+
+**Where QuickJS differs.** QuickJS 0.18 has the helpers, and all 85 cases of `corpus/iterator-helpers.js` agree with it, including
+the closing order, the running-helper re-entry, the weird setters and five programs that collect inside callbacks and sources.
+Where the differential cannot reach (a source whose `next` allocates and removes itself), the specification and `tests/iterator_helpers.rs`
+are the oracle.
+
+**Results.** test262: 428 more tests pass than before and none is lost; the parse-only ratchet gains 412, none lost. The runner no longer skips the `iterator-helpers` feature, which is why the eligible count rose by 412.
+`built-ins/Iterator` is 435 of 685: every test of the ES2025 helpers passes (`map`, `filter`, `take`, `drop`, `flatMap`, `reduce`,
+`toArray`, `forEach`, `some`, `every`, `find`, `from`, the constructor and the accessors); the 7 skipped need a second realm. The 85
+cases of `corpus/iterator-helpers.js` agree with QuickJS and with native and wasm32.
+
+**Cost and baselines.** The realm grows by a constructor, two prototypes and about twenty natives, so every program costs about
+210 more fuel and the peak memory moves by a few KB either way: `fuel-exact.txt`, both bench baselines and both test262 baselines
+were regenerated.
+
+**Not built, and the 243 `built-ins/Iterator` failures that remain are all of these (none is an ES2025 helper):** `Iterator.concat`
+(37), `Iterator.zip` and `Iterator.zipKeyed` (77), `Iterator.prototype.includes` (40), `chunks` and `windows` (73), `join` (16). They
+are later proposals, outside the stage. `Iterator.prototype[Symbol.dispose]` needs explicit resource management, which the runner
+skips.
+
+## Optional chaining and tagged templates
+
+**Optional chaining.** `a?.b`, `a?.[k]`, `a?.(args)`, `a?.#p`, `delete a?.b`, and a chain used as a callee that keeps its `this`
+(`a?.b()`, `a.b?.()`, `(a?.b)?.()`).
+- **Representation.** The parser wraps a whole chain in `OptChain` and marks each `?.` with an `OptBase` around the value that
+  is tested. A parenthesized chain is a chain of its own, so `(a?.b).c` does not stop at the `?.`; the parser already drops
+  parentheses around a plain member, which is why `(a.b)()` and `(a?.b)()` both keep `this`.
+- **Compilation.** An `OptBase` compiles to the existing `JumpIfNotNullishKeep` followed by a jump to the chain's end label.
+  A chain whose callee is a member or index tests the function with the receiver still on the stack, drops both and
+  jumps; the end label leaves one `undefined` (two for a callee, `true` for `delete`). No instruction was added to the
+  interpreter: a `?.` link costs one nullish test and one jump.
+- **Early errors.** A chain is not an assignment, compound-assignment, update, `for-in/of` or destructuring target; it cannot be
+  `new`'s callee (`new a?.b()`, `new a?.()`); a template cannot follow it (``a?.b`x` ``, ``a?.`x` ``); `super?.x` is a syntax
+  error. `?.` followed by a digit stays a conditional (`a?.5:1`).
+- **Depth.** Each `?.` adds two levels of nesting (an `OptBase` and the member it feeds), so a chain reaches the compiler's
+  nesting limit at about half the length of a plain member chain (about 400 links work, 5,000 stop with the `TooDeep` trap).
+
+**Tagged templates.** `` tag`a${x}b` `` for any call target (name, member, index, call result, parenthesized expression, another
+tagged template), `String.raw`, and an invalid escape allowed in a tagged template (the cooked string is `undefined`; an
+untagged template still rejects it).
+- **The template object** is a frozen array of the cooked strings with a frozen, non-enumerable, non-writable `raw` array of
+  the raw ones (line breaks normalized to `\n`, escapes as written). It is made on the first evaluation of a site and cached
+  per machine under the module's base and the site's number: the same object every time the site runs, a different one for
+  every site, even two with identical text. The cache is a collector root.
+- **Compilation.** The tag is pushed like a callee (so ``o.t`x` `` and ``o['t']`x` `` keep `this`), then the template object, then
+  the substitutions, then `Call`. The site's cooked and raw strings are kept in the code's string table. The object is made by
+  the out-of-line arm of `Op::RegExp` (a flag in its second operand picks it), so the op enum did not grow and the
+  interpreter loop did not change.
+- **Cost.** A site that never runs costs only its strings. One that runs a million times allocates its template once.
+
+**Numbers.**
+- `corpus/optional-chaining.js` (86 cases) and `corpus/tagged-templates.js` (74 cases) agree with QuickJS, 0 mismatch,
+  including garbage collection inside a chain's arguments and getters, `yield` and `await` inside a chain, and `CR`/`CRLF`
+  line endings in a template. The early errors, the one-object-per-site rule and the memory cost are tests in
+  `tests/optional_chaining.rs`, since the corpus has no `eval`.
+- test262: 99 more tests pass than before and none is lost; parse-only gains 103, none lost. In the `optional-chaining` and `tagged-template` directories 100 of the 105 tests pass; the other five need `eval`.
+- No instruction was added, so this stage alone leaves the instruction count against QuickJS unchanged.
+
+**A bug found by test262 and fixed:** `(a?.b)?.()` lost `this`, because the call compiler treated the parenthesized chain under
+`?.(` as a plain value. `optional-call-preserves-this.js` found it; the corpus had `(a.b)?.()` but not the chained form.
+
+**Differences from QuickJS.** None found in the 160 differential cases of the two corpora.
+
+**Not built:** the remaining `optional-chaining` and `tagged-template` failures are direct or indirect `eval` (`eval?.()` and the
+three template-cache tests that build their sites with `eval`).
+
+## Three stages verified together
+
+`BigInt64Array`/`BigUint64Array`, the `Iterator` helpers, and optional chaining with tagged templates were built in parallel
+and each was checked alone; this is the run of the three together on `main` plus #27.
+
+- test262: 36,783 passing (91.73% of the 40,098 eligible), 1,299 more than before (772 + 428 + 99) and none lost; parse-only
+  38,890 (96.99%), 515 more (412 + 103) and none lost.
+- The differential is 12,410 cases: 12,400 agree, 9 are `Unsupported`, 1 stops at a limit as marked, **0 mismatch**. Native and
+  wasm32 agree on 4,230 corpus programs. `casefold.mjs` shows 0 differences. The instruction count against QuickJS is
+  unchanged at 1.82x and the 1% gate passes with no refresh.
+- The realm grew (two constructors, `Iterator` and its prototypes, the `DataView` accessors), so every program costs a few more
+  fuel and its peak memory moves: the fuel golden and both bench baselines were regenerated on purpose.
+
+**Next:** direct and indirect `eval`, and the later iterator proposals (`Iterator.concat`, `zip`, `chunks`).
