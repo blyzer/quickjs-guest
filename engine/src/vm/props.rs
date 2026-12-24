@@ -632,11 +632,16 @@ impl Vm {
     }
 
     /// Own keys in spec order (indices ascending, then names in creation order),
-    /// each with whether it is enumerable.
+    /// each with whether it is enumerable. The names stay alive as those of `to_key` do; an operator, or a
+    /// loop over many objects, drops them with `unroot_atoms`.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
         // A proxy answers in its trap's order, and enumerability is asked of the property.
         if self.is_proxy(h) {
-            return Ok(self.proxy_own_keys(h)?.into_iter().map(|k| (k, true)).collect());
+            let keys = self.proxy_own_keys(h)?;
+            for k in &keys {
+                self.keep_key(*k)?;
+            }
+            return Ok(keys.into_iter().map(|k| (k, true)).collect());
         }
         let mut out: Vec<(Key, bool)> = Vec::new();
         match self.heap.class(h) {
@@ -678,6 +683,7 @@ impl Vm {
             out.push((Key::Atom(self.atoms.length), false));
         }
         for a in named {
+            self.keep_atom(a)?;
             out.push((Key::Atom(a), self.heap.is_enumerable(h, a)));
         }
         Ok(out)

@@ -111,7 +111,7 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 impl Vm {
     fn json_empty_key(&mut self) -> R<Key> {
         let a = self.heap.intern("")?;
-        self.temp_atoms.push(a);
+        self.keep_atom(a)?;
         Ok(self.key_of_atom(a))
     }
 
@@ -310,30 +310,7 @@ impl Vm {
     /// The own enumerable string-keyed properties of `h`, in order. Their atoms are pinned for as
     /// long as the caller's scope lasts.
     fn json_keys(&mut self, h: Handle<Obj>) -> R<Vec<Key>> {
-        let mut out = Vec::new();
-        // A proxy's trap lists the keys and each one's descriptor says whether it counts.
-        if self.is_proxy(h) {
-            for k in self.own_key_list(h, true, super::object::KeyKind::Strings)? {
-                if let Key::Atom(a) = k {
-                    self.temp_atoms.push(a);
-                }
-                out.push(k);
-            }
-            return Ok(out);
-        }
-        for (k, enumerable) in self.own_keys(h)? {
-            if !enumerable {
-                continue;
-            }
-            if let Key::Atom(a) = k {
-                if self.heap.atoms.is_symbol(a) {
-                    continue;
-                }
-                self.temp_atoms.push(a);
-            }
-            out.push(k);
-        }
-        Ok(out)
+        self.own_key_list(h, true, super::object::KeyKind::Strings)
     }
 
     /// `InternalizeJSONProperty(holder, name, reviver)`.
@@ -410,7 +387,7 @@ fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (value, replacer, space) = (vm.arg(args, 0), vm.arg(args, 1), vm.arg(args, 2));
     scope(vm, |vm| {
         let to_json = vm.heap.intern("toJSON")?;
-        vm.temp_atoms.push(to_json);
+        vm.keep_atom(to_json)?;
         let mut st = Ser {
             out: Vec::new(),
             gap: Vec::new(),
@@ -445,11 +422,9 @@ fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                     };
                     if let Some(n) = name {
                         vm.temp_roots.push(n);
-                        let k = vm.to_key(n)?;
-                        if let Key::Atom(a) = k {
-                            vm.temp_atoms.push(a);
-                        }
+                        let k = vm.to_key_once(n)?;
                         if !names.contains(&k) {
+                            vm.keep_key(k)?;
                             names.push(k);
                         }
                     }

@@ -174,6 +174,8 @@ impl Vm {
                 if construct.is_some() {
                     self.pending_nt = Value::Undefined;
                 }
+                // The keys the native made are roots until it is done, whichever way it ends.
+                let atoms = self.temp_atoms.len();
                 let r = f(
                     self,
                     this,
@@ -182,7 +184,9 @@ impl Vm {
                         len: argc,
                     },
                     construct.is_some(),
-                )?;
+                );
+                self.temp_atoms.truncate(atoms);
+                let r = r?;
                 match (construct, r) {
                     (Some(_), Value::Object(_)) => Ok(r),
                     (Some(t), _) => Ok(t),
@@ -668,14 +672,11 @@ impl Vm {
                 self.temp_roots.push(Value::Object(o));
                 let proxy = self.is_proxy(o);
                 let keys = self.own_keys(o)?;
-                for (k, _) in &keys {
-                    if let Key::Atom(a) = k {
-                        self.temp_atoms.push(*a);
-                    }
-                }
                 for (k, enumerable) in keys {
                     let a = self.key_atom(k)?;
-                    self.temp_atoms.push(a);
+                    if let Key::Index(_) = k {
+                        self.keep_atom(a)?;
+                    }
                     if self.heap.atoms.is_symbol(a) {
                         continue;
                     }
@@ -719,7 +720,7 @@ impl Vm {
             // traps, and asking it `has` would send a key only `ownKeys` lists to the target.
             if let (Value::Object(o), Value::String(_)) = (self.heap.array_get(it, 1), key) {
                 if !self.is_proxy(o) {
-                    let k = self.to_key(key)?;
+                    let k = self.to_key_once(key)?;
                     if !self.has_property(o, k)? {
                         continue;
                     }
@@ -1083,7 +1084,7 @@ impl Vm {
                         let Some(Value::Object(o)) = self.stack.last().copied() else {
                             unreachable!("an object")
                         };
-                        let key = tri!(self.to_key(k));
+                        let key = tri!(self.to_key_once(k));
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::GetIterator
@@ -1727,7 +1728,7 @@ impl Vm {
                 self.get_value(base, key)
             }
             _ => {
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 self.get_value(base, key)
             }
         }
@@ -1751,8 +1752,8 @@ impl Vm {
     fn elem_write_slow(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
         let key = match (base, k) {
             (Value::Undefined | Value::Null | Value::Empty, _) => self.key_lenient(k)?,
-            (_, Value::Object(_)) => self.to_key_rooted(k, &[base, v])?,
-            _ => self.to_key(k)?,
+            (_, Value::Object(_)) => self.key_rooted(k, &[base, v])?,
+            _ => self.to_key_once(k)?,
         };
         self.put_value(base, key, v, strict)
     }
@@ -1760,10 +1761,10 @@ impl Vm {
     /// `to_key` of an object, whose conversion runs script, for an operator that took its operands off the
     /// stack and still needs those in `live` afterwards.
     #[inline(never)]
-    fn to_key_rooted(&mut self, k: Value, live: &[Value]) -> R<Key> {
+    fn key_rooted(&mut self, k: Value, live: &[Value]) -> R<Key> {
         let keep = self.temp_roots.len();
         self.temp_roots.extend_from_slice(live);
-        let key = self.to_key(k);
+        let key = self.to_key_once(k);
         self.temp_roots.truncate(keep);
         key
     }
@@ -1971,7 +1972,7 @@ impl Vm {
             }
             Op::ToKey => {
                 let k = self.stack.pop().expect("a value");
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 let v = self.key_value(key)?;
                 self.stack.push(v);
             }
@@ -1991,7 +1992,7 @@ impl Vm {
                 let Value::Object(fo) = f else {
                     unreachable!("a function")
                 };
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 let a = self.key_atom(key)?;
                 let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
                 if matches!(op, Op::InitGetterElem) {
@@ -2017,7 +2018,7 @@ impl Vm {
                 let Some(Value::Object(t)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 self.class_member(t, key, kind, f)?;
             }
             Op::DefField => {
@@ -2026,7 +2027,7 @@ impl Vm {
                 let Some(Value::Object(o)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 // CreateDataPropertyOrThrow: a frozen `this`, or a non-configurable property such as a
                 // class's own `prototype`, is a TypeError.
                 if !self.define_own_property(o, key, &Desc::data(v, PropFlags::DEFAULT))? {
@@ -2132,7 +2133,7 @@ impl Vm {
             Op::SuperGetElem => {
                 let n = self.stack.len();
                 let (proto, this, k) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
-                let key = self.to_key(k)?;
+                let key = self.to_key_once(k)?;
                 let r = self.super_get(proto, key, this)?;
                 self.stack.truncate(n - 3);
                 self.stack.push(r);
@@ -2258,7 +2259,7 @@ impl Vm {
                 let strict = self.frames.last().expect("a frame").code.strict;
                 let k = self.stack.pop().expect("a value");
                 let base = self.stack.pop().expect("a value");
-                let key = self.to_key_rooted(k, &[base])?;
+                let key = self.key_rooted(k, &[base])?;
                 let r = (self.delete_op(base, key, strict))?;
                 self.stack.push(Value::Bool(r));
             }
@@ -2541,7 +2542,7 @@ impl Vm {
     fn key_lenient(&mut self, k: Value) -> R<Key> {
         match k {
             Value::Object(_) => Ok(Key::Atom(self.atoms.name)),
-            other => self.to_key(other),
+            other => self.to_key_once(other),
         }
     }
 

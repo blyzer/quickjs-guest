@@ -204,7 +204,7 @@ fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn reflect_define_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.reflect_target(vm.arg(args, 0), "defineProperty")?;
     let key = vm.to_key(vm.arg(args, 1))?;
-    let r = vm.with_desc(key, vm.arg(args, 2), |vm, d| vm.define_own_property(o, key, d))?;
+    let r = vm.with_desc(vm.arg(args, 2), |vm, d| vm.define_own_property(o, key, d))?;
     Ok(Value::Bool(r))
 }
 

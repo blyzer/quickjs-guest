@@ -424,6 +424,10 @@ impl Vm {
             if stress {
                 // Nothing that survived may point at something that was freed.
                 vm.heap.verify().expect("a consistent heap");
+                // And nothing may stay a root once the script is done.
+                if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
+                    assert_eq!((vm.temp_roots.len(), vm.temp_atoms.len()), (0, 0), "roots left behind");
+                }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {
                 break;
@@ -532,7 +536,7 @@ impl Vm {
         self.run_code(code)
     }
 
-    /// Everything the collector must keep.
+    /// Run the collector on everything it must keep.
     pub(crate) fn collect(&mut self) {
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
@@ -610,6 +614,10 @@ impl Vm {
         roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
+        // One call may have needed a long list of names; its room is not kept for the next.
+        if self.temp_atoms.capacity() > 4096 && self.temp_atoms.len() < 1024 {
+            self.temp_atoms.shrink_to(1024);
+        }
     }
 
     /// The name and message of a thrown value, for the outcome.
