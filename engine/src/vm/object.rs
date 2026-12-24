@@ -473,9 +473,14 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             let Value::Object(pair) = item else {
                 return Err(vm.type_error("Iterator value is not an entry object"));
             };
+            let keep = vm.temp_roots.len();
+            vm.temp_roots.push(item);
             let k = vm.get_obj(pair, Key::Index(0), item)?;
+            vm.temp_roots.push(k);
             let v = vm.get_obj(pair, Key::Index(1), item)?;
+            vm.temp_roots.push(v);
             let key = vm.to_key(k)?;
+            vm.temp_roots.truncate(keep);
             vm.define_data(out, key, v, PropFlags::DEFAULT)?;
         }
         Ok(Value::Object(out))

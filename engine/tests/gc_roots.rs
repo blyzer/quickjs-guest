@@ -99,6 +99,7 @@ fn natives_keep_what_they_read_while_later_reads_run_script() {
         ("Array.prototype.map.call('ab', x => [x])", "[[\"a\"],[\"b\"]]"),
         ("Object.create({}, { a: { get value() { return [1] } }, ['b' + 1]: { get get() { return () => [7] } } }).b1", "[7]"),
         ("JSON.stringify({ get a() { return { toJSON(k) { return [k + 1] } } }, get b() { return [2] } })", "\"{\\\"a\\\":[\\\"a1\\\"],\\\"b\\\":[2]}\""),
+        ("Object.fromEntries([{ get 0() { return { toString() { [1]; return 'a' + 1 } } }, get 1() { [1]; return [2] } }]).a1", "[2]"),
         ("parseInt({ toString() { return '' + 77 } }, { valueOf() { [1]; return 8 } })", "63"),
         ("Error.prototype.toString.call({ get name() { return 'N' + [1] }, get message() { return 'm' + [1] } })", "\"N1: m1\""),
         ("[3, 1, 2].map(x => ({ toString() { return 's' + x } })).sort().join()", "\"s1,s2,s3\""),

@@ -368,6 +368,10 @@ fn builds_every_code_point(path: &Path) -> bool {
 }
 
 fn fuel_for(cfg: &Config, path: &Path) -> u64 {
+    // Every unit may be a collection: only the limit asked for keeps such a run short.
+    if cfg.stress {
+        return cfg.fuel;
+    }
     if builds_every_code_point(path) {
         cfg.fuel.max(PROPERTY_ESCAPE_FUEL)
     } else {
