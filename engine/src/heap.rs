@@ -235,12 +235,17 @@ impl Heap {
     fn flatten(&mut self, h: Handle<Str>) -> Result<(), Trap> {
         let total = self.strs.get(h).map_or(0, |s| s.len as usize);
         self.budget.charge(Budget::copy_fuel(total as u64))?;
-        let flat = match self.gather_leaves(h, total, false) {
+        // A rope of a few nodes can stand for a gigabyte, so its text has to fit before it is made.
+        let grow = |bytes: u64| bytes.saturating_sub(ROPE_NODE);
+        self.budget.check_fits(grow(total as u64))?;
+        let flat = match self.gather_leaves(h, total, false)? {
             Some(c) => c,
-            None => self.gather_leaves(h, total, true).expect("a wide copy takes any leaf"),
+            None => {
+                self.budget.check_fits(grow(2 * total as u64))?;
+                self.gather_leaves(h, total, true)?.expect("a wide copy takes any leaf")
+            }
         };
-        let grow = flat.byte_size().saturating_sub(ROPE_NODE);
-        self.budget.reserve(grow)?;
+        self.budget.reserve(grow(flat.byte_size()))?;
         if let Some(s) = self.strs.get_mut(h) {
             s.repr = StrRepr::Flat(flat);
         }
@@ -248,14 +253,24 @@ impl Heap {
     }
 
     /// The text of a rope, last leaf first and without recursion; `None` when it is not `wide`
-    /// and a leaf is.
-    fn gather_leaves(&self, h: Handle<Str>, total: usize, wide: bool) -> Option<Chars> {
+    /// and a leaf is. The caller has paid for the copy, which pays for finding a leaf in every sixteen
+    /// units; more leaves than that cost one each.
+    fn gather_leaves(&mut self, h: Handle<Str>, total: usize, wide: bool) -> Result<Option<Chars>, Trap> {
+        let (strs, budget) = (&self.strs, &mut self.budget);
+        let mut paid = Budget::copy_fuel(total as u64);
+        let mut trap = None;
         // Most ropes were built by appending, so taking the right side first keeps this short.
         let mut stack = vec![h];
         let next = || {
             let mut n = stack.pop()?;
+            if paid != 0 {
+                paid -= 1;
+            } else if let Err(t) = budget.charge_one() {
+                trap = Some(t);
+                return None;
+            }
             loop {
-                match &self.strs.get(n).expect("live rope child").repr {
+                match &strs.get(n).expect("live rope child").repr {
                     StrRepr::Flat(c) => return Some(c),
                     StrRepr::Rope { left, right } => {
                         stack.push(*left);
@@ -264,7 +279,8 @@ impl Heap {
                 }
             }
         };
-        Chars::join_back(next, total, wide)
+        let text = Chars::join_back(next, total, wide);
+        trap.map_or(Ok(text), Err)
     }
 
     pub fn concat(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<Handle<Str>, Trap> {

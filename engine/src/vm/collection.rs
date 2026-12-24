@@ -724,7 +724,7 @@ impl Vm {
     pub(super) fn held_weakly(&self, v: Value) -> bool {
         match v {
             Value::Object(_) => true,
-            Value::Symbol(a) => !self.symbol_registry.contains(&a),
+            Value::Symbol(a) => !self.symbol_registry.contains(a),
             _ => false,
         }
     }
