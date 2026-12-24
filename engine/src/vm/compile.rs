@@ -107,6 +107,9 @@ enum Ctl {
     /// A `for-of` loop's iterator and its `next` method (two stack values). Leaving the
     /// loop early closes the iterator.
     Iter,
+    /// Inside an array pattern: its iterator and done flag are in these slots, and a handler is
+    /// active. Only the `return` of a `yield` in the pattern can leave it, and closes the iterator.
+    Pattern(u32, u32),
 }
 
 /// What the compiler's own data costs while it exists, in fixed bytes: a function being compiled, a
@@ -171,8 +174,9 @@ struct Func {
     this_cell: bool,
     /// An async generator: `yield` and `return` await their operand.
     async_gen: bool,
-    /// A plain async function: every return settles its promise first (`Op::AsyncDone`).
-    async_fn: bool,
+    /// A plain async function or a plain generator: every return finishes the body first
+    /// (`Op::BodyDone`).
+    body_done: bool,
 }
 
 /// What a function is to the class it belongs to, set by the class compiler just before it
@@ -828,6 +832,7 @@ impl Compiler<'_> {
                 self.emit(Op::InitLocal(dn));
                 let (handler, end) = (self.label(), self.label());
                 self.emit(Op::TryEnter(handler));
+                self.f().ctl.push(Ctl::Pattern(it, dn));
                 for e in elems {
                     match e {
                         None => {
@@ -843,9 +848,11 @@ impl Compiler<'_> {
                 }
                 if let Some(r) = rest {
                     let prep = self.prep_target(r)?;
+                    self.emit(Op::NewArray);
                     self.emit(Op::DRest(it, nx, dn));
                     self.store_prepared(r, prep, mode)?;
                 }
+                self.f().ctl.pop();
                 self.emit(Op::TryLeave);
                 self.emit(Op::DClose(it, dn));
                 self.emit(Op::Jump(end));
@@ -1055,7 +1062,7 @@ impl Compiler<'_> {
             role: FnRole::default(),
             this_cell: false,
             async_gen: false,
-            async_fn: false,
+            body_done: false,
         });
     }
 
@@ -1219,7 +1226,7 @@ impl Compiler<'_> {
         let args_slot = uses_args.then(|| nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
         self.f().async_gen = func.generator && func.is_async;
-        self.f().async_fn = func.is_async && !func.generator;
+        self.f().body_done = func.is_async != func.generator;
         if func.arrow {
             // An arrow's `super` is the one of the function around it.
             let outer = self.stack.len() - 2;
@@ -1760,6 +1767,7 @@ impl Compiler<'_> {
             FinBody,
             Iter,
             AsyncIter,
+            Pattern(u32, u32),
         }
         #[derive(Default, Clone)]
         struct Seg {
@@ -1803,6 +1811,10 @@ impl Compiler<'_> {
                     seg.iter = true;
                     seg.items.push(Item::AsyncIter);
                 }
+                Ctl::Pattern(it, dn) => {
+                    seg.iter = true;
+                    seg.items.push(Item::Pattern(*it, *dn));
+                }
                 Ctl::FinTry { table, entry } => {
                     fins.push((*table, *entry));
                     segs.push(Seg::default());
@@ -1812,14 +1824,20 @@ impl Compiler<'_> {
         }
         // Leave one segment's entries in order, innermost first, with `top` values above them
         // (the return value, or a pending completion record). A `for-of` iterator is closed on
-        // the way. A `return` leaves its values in place, since the frame is dropped anyway, so
-        // `carry` counts the ones an earlier segment left; the result is the new count.
-        let leave_seg = |c: &mut Self, items: &[Item], top: u32, carry: u32| -> u32 {
-            let mut above = carry;
+        // the way. A `return` with no `finally` to run leaves its values in place, since the frame
+        // is dropped anyway; one that runs a `finally` drops them, because the block can go on in
+        // this frame (`continue`, `break`, a `yield`) and has to find the stack as it knows it.
+        let in_place = is_return && fins.is_empty();
+        let leave_seg = |c: &mut Self, items: &[Item], top: u32| {
+            let mut above = 0;
             for it in items {
                 match it {
                     Item::Leave => c.emit(Op::TryLeave),
                     Item::Env => c.emit(Op::PopEnv),
+                    Item::Pattern(it, dn) => {
+                        c.emit(Op::TryLeave);
+                        c.emit(Op::DClose(*it, *dn));
+                    }
                     Item::Drop | Item::FinBody | Item::Iter | Item::AsyncIter => {
                         let cells = if *it == Item::Drop { 1 } else { 2 };
                         if *it == Item::Iter {
@@ -1828,7 +1846,7 @@ impl Compiler<'_> {
                             c.async_iter_close(top + above);
                         }
                         for _ in 0..cells {
-                            if is_return {
+                            if in_place {
                                 above += 1;
                             } else if top == 0 {
                                 c.emit(Op::Pop);
@@ -1839,24 +1857,18 @@ impl Compiler<'_> {
                     }
                 }
             }
-            above
         };
-        // What the segments before the one being left have left on the stack.
-        let mut carry = 0u32;
         if segs[0].iter {
             let items = segs[0].items.clone();
-            carry = leave_seg(self, &items, u32::from(is_return), 0);
+            leave_seg(self, &items, u32::from(is_return));
         } else {
-            if is_return {
-                carry = segs[0].drop;
-            }
             let first = &segs[0];
             for _ in 0..first.leave {
                 self.emit(Op::TryLeave);
             }
-            if !is_return {
+            if !in_place {
                 for _ in 0..first.drop {
-                    self.emit(Op::Pop);
+                    self.emit(if is_return { Op::Nip(1) } else { Op::Pop });
                 }
             }
             for _ in 0..first.envs {
@@ -1884,17 +1896,13 @@ impl Compiler<'_> {
         for (i, (table, _)) in fins.iter().enumerate() {
             let next = &segs[i + 1];
             let last = i + 1 == fins.len();
-            let before = carry;
-            if is_return {
-                carry += next.drop;
-            }
             let action = if next.iter {
                 // The segment holds a `for-of` iterator to close: run its exit as code that
                 // follows the `finally`, with the record kept on the stack.
                 let tramp = self.label();
                 self.bind(tramp);
                 let items = next.items.clone();
-                leave_seg(self, &items, 2, before);
+                leave_seg(self, &items, 2);
                 if !last {
                     self.emit(Op::Jump(fins[i + 1].1));
                 } else if is_return {
@@ -1917,7 +1925,7 @@ impl Compiler<'_> {
                 FinAction {
                     kind,
                     leave: if is_return && last { 0 } else { next.leave },
-                    drop: if is_return { 0 } else { next.drop },
+                    drop: next.drop,
                     envs: if is_return && last { 0 } else { next.envs },
                     goto: if !last {
                         fins[i + 1].1
@@ -1940,11 +1948,38 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// `Return`, preceded in a plain async function by the op that settles its promise. The
-    /// settling is an op of its own so that `Return` itself, which every call runs, stays as it is.
+    /// The `return` a `yield` was resumed with leaves the generator with its value on the stack,
+    /// under it the operands of the expression the `yield` is in. What `jump_out` and the `finally`
+    /// blocks do counts from the top of the stack, so the operands go first.
+    fn yield_return(&mut self) -> CR<()> {
+        let ctl = &self.f().ctl;
+        if ctl
+            .iter()
+            .any(|c| matches!(c, Ctl::Iter | Ctl::AsyncIter | Ctl::FinTry { .. }))
+        {
+            // The entries that own stack values, above the innermost handler of a statement. (That of
+            // a pattern is part of the expression.)
+            let (mut cells, mut patterns) = (0, 0);
+            for c in ctl.iter().rev() {
+                match c {
+                    Ctl::Slot => cells += 1,
+                    Ctl::FinBody | Ctl::Iter | Ctl::AsyncIter => cells += 2,
+                    Ctl::Pattern(..) => patterns += 1,
+                    Ctl::Try => break,
+                    _ => {}
+                }
+            }
+            self.emit(Op::DropOperands(patterns, cells));
+        }
+        self.jump_out(None, 0, true)
+    }
+
+    /// `Return`, preceded in a plain async function or generator by the op that ends the body (settles
+    /// the promise, hands `{ value, done: true }` to the frame below). It is an op of its own so that
+    /// `Return` itself, which every call runs, stays as it is.
     fn emit_return(&mut self) {
-        if self.f().async_fn {
-            self.emit(Op::AsyncDone);
+        if self.f().body_done {
+            self.emit(Op::BodyDone);
         }
         self.emit(Op::Return);
     }
@@ -2624,6 +2659,7 @@ impl Compiler<'_> {
                     match it {
                         Some(Expr::Spread(e)) => {
                             self.expr(e)?;
+                            self.emit(Op::GetIterator);
                             self.emit(Op::ArraySpread);
                         }
                         Some(e) => {
@@ -2888,7 +2924,7 @@ impl Compiler<'_> {
                 if async_gen {
                     self.emit_await();
                 }
-                self.jump_out(None, 0, true)?;
+                self.yield_return()?;
                 self.bind(next);
             }
             Expr::Await(e) => {
@@ -2944,13 +2980,13 @@ impl Compiler<'_> {
                 self.bind(ret_exit);
                 self.emit(Op::Nip(1));
                 self.emit(Op::Nip(1));
-                self.jump_out(None, 0, true)?;
+                self.yield_return()?;
                 // No `return` method: return what was received, awaited.
                 self.bind(ret_nomethod);
                 self.emit_await();
                 self.emit(Op::Nip(1));
                 self.emit(Op::Nip(1));
-                self.jump_out(None, 0, true)?;
+                self.yield_return()?;
                 // No `throw` method: close the delegate, then complain.
                 self.bind(nothrow);
                 self.emit(Op::Pop);
@@ -2975,7 +3011,7 @@ impl Compiler<'_> {
                 self.emit(Op::YieldStar(ret));
                 self.emit(Op::Jump(end));
                 self.bind(ret);
-                self.jump_out(None, 0, true)?;
+                self.yield_return()?;
                 self.bind(end);
             }
             Expr::Seq(es) => {
@@ -2997,6 +3033,7 @@ impl Compiler<'_> {
             match a {
                 Expr::Spread(e) => {
                     self.expr(e)?;
+                    self.emit(Op::GetIterator);
                     self.emit(Op::ArraySpread);
                 }
                 e => {

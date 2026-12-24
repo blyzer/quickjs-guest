@@ -66,6 +66,37 @@ pub enum Ex {
     /// A built-in met a case it does not implement yet. Like a trap, script
     /// cannot catch it: the run ends as `Outcome::Unsupported`, never a guess.
     Unsupported(&'static str),
+    /// Not an error: the interpreter loop must change its frames before it goes on (push a
+    /// generator's frame, or finish one), as `Vm::switch` says. It takes the way of an exception
+    /// because that is the one exit every op and every native already has: the loop saves the pc
+    /// and calls `unwind`, which does the switch and lets the loop go on with the frame now on
+    /// top, so the hot ops carry no test for it. Only `call_at` and the ops of `rare_op` give it,
+    /// and only `unwind` and `call_nested` take it; script and natives never see it.
+    Switch,
+}
+
+/// What `Ex::Switch` asks for (`Vm::frame_switch`).
+#[derive(Clone, Copy)]
+pub(crate) enum Switch {
+    None,
+    /// Call the script function whose callee slot is `f_idx` (reached through a bound function).
+    Call {
+        f_idx: usize,
+        argc: usize,
+        construct: bool,
+    },
+    /// Resume the generator `g` with `v` (`mode` 0 `next`, 1 `throw`, 2 `return`), its frame
+    /// starting at stack index `sp`. What happens to its result is up to the op that asked.
+    Resume {
+        g: Handle<Obj>,
+        mode: u8,
+        v: Value,
+        sp: usize,
+    },
+    /// The running generator, at a `yield*`, hands on the result its delegate gave.
+    StarYield(Value),
+    /// The body of the running generator returned the value.
+    Return(Value),
 }
 
 impl From<Trap> for Ex {
@@ -257,11 +288,19 @@ pub(crate) const FK_ASYNC_BIT: u8 = 4;
 /// The first segment of an async function, run on the caller's frame stack: the call's value is
 /// the function's promise, and the body is saved into its state object at the first `await`.
 pub(crate) const FK_ASYNC: u8 = FK_NEW | FK_ASYNC_BIT;
+/// The bit that tells a resumed generator's frame.
+pub(crate) const FK_GEN_BIT: u8 = 8;
+/// The body of a generator, resumed on the frame stack of the code that asked for its next value.
+/// Its generator object is the frame's entry of `gen_stack`, and what a `yield`, a `return` or a
+/// throw does to the frame below is decided by the op that frame stopped at (`gen_deliver`).
+pub(crate) const FK_GEN: u8 = FK_NEW | FK_GEN_BIT;
+/// The frames whose body runs inline and suspends into its caller's frame.
+pub(crate) const FK_INLINE: u8 = FK_ASYNC_BIT | FK_GEN_BIT;
 
 /// A frame that was called with `new` (and owns an entry of `nt_stack`).
 #[inline(always)]
 pub(crate) const fn fk_construct(kind: u8) -> bool {
-    kind & (FK_NEW | FK_ASYNC_BIT) == FK_NEW
+    kind & (FK_NEW | FK_INLINE) == FK_NEW
 }
 
 pub(crate) struct Frame {
@@ -324,6 +363,8 @@ pub struct Vm {
     pub(crate) nt_stack: Vec<Value>,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
+    /// What the `Ex::Switch` now on its way to the interpreter loop asks for.
+    pub(crate) switch: Switch,
 
     /// Promise jobs waiting to run, oldest first (`vm::promise`).
     pub(crate) jobs: std::collections::VecDeque<promise::Job>,
@@ -502,6 +543,7 @@ impl Vm {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
             Err(Ex::Unsupported(what)) => Outcome::Unsupported { what: what.to_string() },
+            Err(Ex::Switch) => unreachable!("the interpreter loop takes every switch"),
             Err(Ex::Throw(v)) => self.describe_thrown(v),
         }
     }

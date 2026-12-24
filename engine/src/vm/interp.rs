@@ -5,9 +5,11 @@ use super::bigint::NumOp;
 use super::binops::cmp_num;
 use super::code::*;
 use super::desc::Desc;
-use super::generator::YStar;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
-use super::{fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Vm, FK_ASYNC_BIT, FK_NEW, MAX_FRAMES, R};
+use super::{
+    fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW,
+    MAX_FRAMES, R,
+};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Trap;
@@ -69,7 +71,7 @@ impl Vm {
         self.stack.extend_from_slice(args);
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_at(f_idx, args.len(), None);
+        let r = self.call_nested(f_idx, args.len(), None);
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
@@ -88,7 +90,7 @@ impl Vm {
         self.stack.extend_from_slice(args);
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_at(f_idx, args.len(), Some(this));
+        let r = self.call_nested(f_idx, args.len(), Some(this));
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
@@ -108,7 +110,7 @@ impl Vm {
         self.pending_nt = nt;
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_at(f_idx, args.len(), Some(this));
+        let r = self.call_nested(f_idx, args.len(), Some(this));
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.pending_nt = Value::Undefined;
@@ -156,7 +158,55 @@ impl Vm {
         }
     }
 
-    /// Run the call whose callee is at `f_idx` to completion.
+    /// Run the call whose callee is at `f_idx` to completion, from native code: what the interpreter
+    /// loop would do on its frame stack (`Ex::Switch`) runs in a nested loop here.
+    fn call_nested(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
+        match self.call_at(f_idx, argc, construct) {
+            Err(Ex::Switch) => self.switch_nested(),
+            r => r,
+        }
+    }
+
+    #[inline(never)]
+    fn switch_nested(&mut self) -> R<Value> {
+        match std::mem::replace(&mut self.switch, Switch::None) {
+            Switch::Call { f_idx, argc, construct } => {
+                let Value::Object(h) = self.stack[f_idx] else {
+                    unreachable!("a script function")
+                };
+                let Class::Function { code, env } = self.heap.class(h) else {
+                    unreachable!("a script function")
+                };
+                let (code, env) = (*code, *env);
+                self.run_function(f_idx, argc, code, env, construct)
+            }
+            Switch::Resume { g, mode, v, .. } => self.gen_resume_nested(g, mode, v),
+            _ => unreachable!("a call only asks for a call or a resume"),
+        }
+    }
+
+    /// Run a script function, whose callee slot is `f_idx`, in a nested interpreter loop.
+    fn run_function(
+        &mut self,
+        f_idx: usize,
+        argc: usize,
+        code: u32,
+        env: Option<Handle<Obj>>,
+        construct: bool,
+    ) -> R<Value> {
+        let frames_before = self.frames.len();
+        self.push_frame(f_idx, argc, code, env, construct)?;
+        let entry = self.frames.len();
+        let r = self.run_loop(entry);
+        if r.is_err() {
+            self.truncate_frames(frames_before);
+        }
+        r
+    }
+
+    /// Run the call whose callee is at `f_idx` to completion, or give `Ex::Switch` when it is one
+    /// the frame stack can take: the `next`, `return` or `throw` of a generator, or a bound script
+    /// function.
     fn call_at(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
         let callee = self.stack[f_idx];
         let Value::Object(h) = callee else {
@@ -165,14 +215,7 @@ impl Vm {
         match self.heap.class(h) {
             Class::Function { code, env } => {
                 let (code, env) = (*code, *env);
-                let frames_before = self.frames.len();
-                self.push_frame(f_idx, argc, code, env, construct.is_some())?;
-                let entry = self.frames.len();
-                let r = self.run_loop(entry);
-                if r.is_err() {
-                    self.truncate_frames(frames_before);
-                }
-                r
+                self.run_function(f_idx, argc, code, env, construct.is_some())
             }
             Class::Native(i) => {
                 let f = self.natives[*i as usize].f;
@@ -216,6 +259,16 @@ impl Vm {
                     }
                     self.stack.splice(f_idx + 2..f_idx + 2, args.iter().copied());
                     argc += args.len();
+                }
+                if matches!(self.stack[f_idx], Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. }))
+                {
+                    // Its frame goes on the frame stack, like that of a function called directly.
+                    self.switch = Switch::Call {
+                        f_idx,
+                        argc,
+                        construct: construct.is_some(),
+                    };
+                    return Err(Ex::Switch);
                 }
                 self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct))
             }
@@ -459,10 +512,18 @@ impl Vm {
 
     // ---- exceptions -------------------------------------------------------------------
 
-    /// Find a handler for `ex`, unwinding frames down to (not below) the entry frame.
+    /// Find a handler for `ex`, unwinding frames down to (not below) the entry frame. `Ex::Switch` is
+    /// no exception: it changes the frames as `Vm::switch` says and goes on, unless that throws.
     #[inline(never)]
     fn unwind(&mut self, ex: Ex, entry: usize) -> R<()> {
-        let Ex::Throw(v) = ex else { return Err(ex) };
+        let v = match ex {
+            Ex::Throw(v) => v,
+            Ex::Switch => match self.frame_switch() {
+                Err(Ex::Throw(v)) => v,
+                r => return r,
+            },
+            _ => return Err(ex),
+        };
         self.pending_nt = Value::Undefined;
         loop {
             let f = self.frames.last_mut().expect("a frame is running");
@@ -495,6 +556,12 @@ impl Vm {
                     self.async_inline_threw(f.ret_sp, v)?;
                     return Ok(());
                 }
+                if f.kind & FK_GEN_BIT != 0 {
+                    self.stack.truncate(f.ret_sp);
+                    if self.gen_inline_threw() {
+                        return Ok(());
+                    }
+                }
             }
             self.stack.truncate(f.ret_sp);
         }
@@ -513,6 +580,37 @@ impl Vm {
                 self.gen_stack.pop();
                 self.gen_stack.pop();
             }
+            if f.kind & FK_GEN_BIT != 0 {
+                let g = self.gen_stack.pop().expect("a generator is running");
+                self.gen_finish(g);
+            }
+        }
+    }
+
+    /// Do what the `Ex::Switch` that has just reached the interpreter loop asks for. The pc of the
+    /// running frame is saved, past the op that asked. An error is thrown from the frame that is on
+    /// top when this returns.
+    #[inline(never)]
+    fn frame_switch(&mut self) -> R<()> {
+        match std::mem::replace(&mut self.switch, Switch::None) {
+            Switch::Call { f_idx, argc, construct } => {
+                let Value::Object(h) = self.stack[f_idx] else {
+                    unreachable!("a script function")
+                };
+                let Class::Function { code, env } = self.heap.class(h) else {
+                    unreachable!("a script function")
+                };
+                let (code, env) = (*code, *env);
+                self.push_frame(f_idx, argc, code, env, construct)
+            }
+            Switch::Resume { g, mode, v, sp } => self.gen_resume_inline(g, mode, v, sp),
+            Switch::StarYield(r) => {
+                // The generator goes on at the `yield*` again, with the next value it receives.
+                self.frames.last_mut().expect("a frame").pc -= 1;
+                self.gen_inline_yield(r, true)
+            }
+            Switch::Return(v) => self.gen_inline_done(v),
+            Switch::None => unreachable!("a switch says what it is for"),
         }
     }
 
@@ -1129,6 +1227,7 @@ impl Vm {
                     | Op::IterClose(_)
                     | Op::IterCloseThrow
                     | Op::Nip(_)
+                    | Op::DropOperands(..)
                     | Op::Rot3
                     | Op::ArraySpread
                     | Op::ToKey
@@ -1148,7 +1247,7 @@ impl Vm {
                     | Op::SuperPrep
                     | Op::SuperNt(_)
                     | Op::SuperBind
-                    | Op::AsyncDone
+                    | Op::BodyDone
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -1245,9 +1344,10 @@ impl Vm {
                     Op::Yield => {
                         let v = pop!();
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        if self.frames.last().expect("a frame").kind & FK_ASYNC_BIT != 0 {
-                            // An inline async function awaits: out of line.
-                            tri!(self.async_inline_await(v));
+                        if self.frames.last().expect("a frame").kind & FK_INLINE != 0 {
+                            // A generator yields, or an async function awaits, to the frame below:
+                            // out of line.
+                            tri!(self.inline_suspend(v));
                             continue 'frames;
                         }
                         tri!(self.gen_suspend(false));
@@ -1261,16 +1361,10 @@ impl Vm {
                     }
                     Op::YieldStar(t) => {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        match tri!(self.yield_star()) {
-                            YStar::Continue => {}
-                            YStar::Jump => pc = t as usize,
-                            YStar::Yield(r) => {
-                                // Resume at this op again, with the next received value.
-                                self.frames.last_mut().expect("a frame").pc = pc - 1;
-                                tri!(self.gen_suspend(true));
-                                return Ok(r);
-                            }
+                        if let Some(r) = tri!(self.yield_star(t)) {
+                            return Ok(r);
                         }
+                        continue 'frames;
                     }
                     Op::ResumeNext(t) => {
                         if matches!(top!(), Value::Number(m) if m == 0.0) {
@@ -1519,7 +1613,7 @@ impl Vm {
                                     self.stack.push(Value::Number(kind as f64));
                                 }
                                 if action.goto == GOTO_RETURN {
-                                    let value = tri!(self.async_before_return(value));
+                                    let value = tri!(self.before_return(value));
                                     let f = self.frames.pop().expect("a frame");
                                     let v = construct_ret!(&f, value);
                                     self.stack.truncate(f.ret_sp);
@@ -1930,19 +2024,19 @@ impl Vm {
             Op::IterNext(t) => {
                 let n = self.stack.len();
                 let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
-                match self.iterator_step(it, next)? {
+                match self.iterator_step_inline(it, next)? {
                     Some(v) => self.stack.push(v),
                     None => return Ok(Some(t)),
                 }
             }
             Op::IterClose(skip) => {
                 let it = self.stack[self.stack.len() - 2 - skip as usize];
-                self.iterator_close(it)?;
+                self.iterator_close_in(it, true)?;
             }
             Op::IterCloseThrow => {
                 let n = self.stack.len();
                 let (it, exc) = (self.stack[n - 3], self.stack[n - 1]);
-                self.iterator_close_throw(it, exc)?;
+                self.iterator_close_throw_in(it, exc, true)?;
             }
             Op::RequireCoercible => {
                 let v = *self.stack.last().expect("a value");
@@ -1955,10 +2049,7 @@ impl Vm {
                 let v = self.d_step(i, nx, dn)?;
                 self.stack.push(v);
             }
-            Op::DRest(i, nx, dn) => {
-                let v = self.d_rest(i, nx, dn)?;
-                self.stack.push(v);
-            }
+            Op::DRest(i, nx, dn) => self.d_rest(i, nx, dn)?,
             Op::DClose(i, dn) => self.d_close(i, dn)?,
             Op::DAbort(i, dn) => {
                 let exc = *self.stack.last().expect("an exception");
@@ -1983,21 +2074,22 @@ impl Vm {
                 let at = self.stack.len() - 1 - n as usize;
                 self.stack.remove(at);
             }
+            Op::DropOperands(skip, cells) => {
+                let f = self.frames.last().expect("a frame");
+                let floor = match f.handlers.iter().rev().nth(skip as usize) {
+                    Some(h) => h.sp,
+                    None => f.base + f.code.nlocals as usize,
+                };
+                let v = self.stack.pop().expect("a value");
+                self.stack.truncate(floor + cells as usize);
+                self.stack.push(v);
+            }
             Op::Rot3 => {
                 let n = self.stack.len();
                 let a = self.stack.remove(n - 3);
                 self.stack.push(a);
             }
-            Op::ArraySpread => {
-                let iterable = self.stack.pop().expect("a value");
-                let Some(Value::Object(arr)) = self.stack.last().copied() else {
-                    unreachable!("an array")
-                };
-                self.iterate(iterable, |vm, v| {
-                    let n = vm.heap.array_len(arr);
-                    vm.heap.array_set(arr, n, v).map_err(Ex::from)
-                })?;
-            }
+            Op::ArraySpread => self.array_spread()?,
             Op::ToKey => {
                 let k = self.stack.pop().expect("a value");
                 let key = self.to_key_once(k)?;
@@ -2169,9 +2261,9 @@ impl Vm {
             Op::SuperPrep => self.super_prep(),
             Op::SuperNt(n) => self.super_nt(n as usize)?,
             Op::SuperBind => self.super_bind()?,
-            Op::AsyncDone => {
+            Op::BodyDone => {
                 let v = self.stack.pop().expect("a value");
-                let r = self.async_before_return(v)?;
+                let r = self.before_return(v)?;
                 self.stack.push(r);
             }
             Op::NewTarget => {
@@ -2492,15 +2584,20 @@ impl Vm {
         Ok(())
     }
 
-    /// Before a plain async function returns `v`: when it runs inline on its caller's frame stack,
-    /// settle its promise with `v` and return the promise instead, and make the frame an ordinary
-    /// one so that the return that follows is a plain return. A function running on a nested loop
-    /// (called from a native) keeps its value for `gen_run`.
+    /// Before a plain async function or a generator returns `v`. When an async function runs inline on
+    /// its caller's frame stack, settle its promise with `v` and return the promise instead, and make
+    /// the frame an ordinary one so that the return that follows is a plain return. An inline
+    /// generator ends here and never gets to that return: the op below decides what to do with `v`.
+    /// A body running on a nested loop (called from a native) keeps its value for `gen_run`.
     #[inline(never)]
-    fn async_before_return(&mut self, v: Value) -> R<Value> {
+    fn before_return(&mut self, v: Value) -> R<Value> {
         let f = self.frames.last_mut().expect("a frame");
-        if f.kind & FK_ASYNC_BIT == 0 {
+        if f.kind & FK_INLINE == 0 {
             return Ok(v);
+        }
+        if f.kind & FK_GEN_BIT != 0 {
+            self.switch = Switch::Return(v);
+            return Err(Ex::Switch);
         }
         f.kind = 0;
         self.async_inline_done(v)
