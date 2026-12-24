@@ -335,6 +335,20 @@ impl Compiler<'_> {
         })
     }
 
+    /// The name of the getter or setter for the key `a`.
+    fn accessor_name(&mut self, a: Atom, get: bool) -> CR<Atom> {
+        let prefix = if get { "get " } else { "set " };
+        let key = self.heap.atom_chars(a);
+        let text = key.to_rust_string();
+        if Chars::from_text(&text) == *key {
+            return self.atom(&format!("{prefix}{text}"));
+        }
+        // A key with a lone surrogate is no Rust string.
+        let units: Vec<u16> = prefix.encode_utf16().chain(key.units()).collect();
+        self.meter.hold(ATOM_BYTES + 2 * units.len() as u64)?;
+        Ok(self.heap.intern_chars_permanent(&Chars::from_units(&units))?)
+    }
+
     /// The index of the string constant `c`.
     fn str_const(&mut self, c: &Chars) -> u32 {
         let f = self.stack.last_mut().expect("a function is being compiled");
@@ -760,11 +774,7 @@ impl Compiler<'_> {
                             let a = self.key_atom(key)?;
                             let name = match kind {
                                 0 => a,
-                                _ => {
-                                    let text = self.heap.atom_chars(a).to_rust_string();
-                                    let p = if kind == 1 { "get" } else { "set" };
-                                    self.atom(&format!("{p} {text}"))?
-                                }
+                                _ => self.accessor_name(a, kind == 1)?,
                             };
                             let idx = self.class_fn(f, m.is_static, Some(name))?;
                             self.emit(Op::Closure(idx));
@@ -2746,6 +2756,7 @@ impl Compiler<'_> {
                             }
                         }
                         Prop::Get(k, f) | Prop::Set(k, f) => {
+                            let get = matches!(p, Prop::Get(..));
                             let a = match k {
                                 PropKey::Computed(ke) => {
                                     self.expr(ke)?;
@@ -2754,16 +2765,19 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            let name = match a {
+                                Some(a) => Some(self.accessor_name(a, get)?),
+                                None => None,
+                            };
                             self.role = FnRole {
                                 home: 3,
                                 ..FnRole::default()
                             };
-                            let idx = self.function(f, true, None)?;
+                            let idx = self.function(f, true, name)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
                             }
                             self.emit(Op::Closure(idx));
-                            let get = matches!(p, Prop::Get(..));
                             match a {
                                 Some(a) => self.emit(if get { Op::InitGetter(a) } else { Op::InitSetter(a) }),
                                 None => {

@@ -174,26 +174,6 @@ fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         return Err(vm.type_error(&format!("{d} is not a constructor")));
     }
     let items = vm.list_from_array_like(vm.arg(args, 1))?;
-    // A bound function constructs through its target, and a new target equal to the bound
-    // function means the target too.
-    let (mut f, mut nt) = (f, nt);
-    let mut items = items;
-    while let Value::Object(h) = f {
-        let crate::value::Class::Bound {
-            target, args: bound, ..
-        } = vm.heap.class(h)
-        else {
-            break;
-        };
-        let same = matches!(nt, Value::Object(n) if n == h);
-        let mut all = bound.clone();
-        all.extend_from_slice(&items);
-        items = all;
-        f = Value::Object(*target);
-        if same {
-            nt = f;
-        }
-    }
     let keep = vm.temp_roots.len();
     vm.temp_roots.extend_from_slice(&items);
     let r = vm.construct_with(f, &items, nt);

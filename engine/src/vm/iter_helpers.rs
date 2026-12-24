@@ -249,6 +249,7 @@ fn iterator_from(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         };
         let target = vm.realm.iterator_proto;
         loop {
+            vm.heap.budget.charge(1)?;
             match vm.get_prototype_of(cur)? {
                 Some(p) if p == target => return Ok(it),
                 Some(p) => cur = p,

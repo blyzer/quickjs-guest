@@ -15,8 +15,8 @@ use crate::shape::{
     index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
 };
 use crate::value::{
-    big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
-    COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    big_size, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES,
+    MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 
@@ -1163,7 +1163,7 @@ impl Heap {
                                             work.push(Edge::Obj(*x));
                                         }
                                     }
-                                    Class::Bound { target, this, args } => {
+                                    Class::Bound { target, this, args, .. } => {
                                         work.push(Edge::Obj(*target));
                                         push(&mut work, this);
                                         args.iter().for_each(|v| push(&mut work, v));
@@ -1466,26 +1466,19 @@ impl Heap {
                 // The entries stay in place as tombstones until the index next fills, and they
                 // count against the memory limit and (through the live size) set when the next
                 // collection runs. A weak collection that loses most of its keys in one
-                // collection is compacted at once, so its footprint follows what is alive.
-                if c.entries.len() >= 16 && (c.live as usize) * 2 <= c.entries.len() {
-                    let before = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
-                    c.entries.retain(|e| !e.key.is_empty());
-                    c.entries.shrink_to_fit();
-                    c.epoch = c.epoch.wrapping_add(1);
+                // collection is compacted at once, so its footprint follows what is alive. One whose
+                // keys collide waits for the next key it is given.
+                if c.ordered.is_none() && c.entries.len() >= 16 && (c.live as usize) * 2 <= c.entries.len() {
                     let tlen = (4 * (c.live as usize + 1)).max(8).next_power_of_two();
-                    c.table.clear();
-                    c.table.resize(tlen, COLL_EMPTY);
-                    c.table.shrink_to_fit();
-                    let mask = tlen - 1;
-                    for (i, e) in c.entries.iter().enumerate() {
-                        let mut at = e.hash as usize & mask;
-                        while c.table[at] != COLL_EMPTY {
-                            at = (at + 1) & mask;
-                        }
-                        c.table[at] = i as u32;
+                    let live = c.entries.iter().filter(|e| !e.key.is_empty());
+                    if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
+                        let before = c.bytes();
+                        c.entries.retain(|e| !e.key.is_empty());
+                        c.entries.shrink_to_fit();
+                        c.epoch = c.epoch.wrapping_add(1);
+                        c.table = table;
+                        freed += before.saturating_sub(c.bytes());
                     }
-                    let after = COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64;
-                    freed += before.saturating_sub(after);
                 }
             }
         }

@@ -27,6 +27,7 @@ impl Vm {
 
         // Number
         let number = self.constructor("Number", 1, number_ctor, np)?;
+        self.mark_lazy(number);
         for (name, v) in [
             ("EPSILON", f64::EPSILON),
             ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -110,6 +111,7 @@ fn boolean_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 // ---- Number ----------------------------------------------------------------------------
 
 fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target();
     let n = if args.len == 0 {
         0.0
     } else {
@@ -122,6 +124,7 @@ fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     };
     if construct {
         if let Value::Object(o) = this {
+            vm.proto_from_nt_for(o, nt, vm.realm.number_proto)?;
             vm.heap.set_class(o, Class::Primitive(Value::Number(n)));
             return Ok(this);
         }

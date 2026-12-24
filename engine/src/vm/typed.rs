@@ -54,6 +54,7 @@ impl Vm {
         let proto = self.realm.typed_array_proto;
         // %TypedArray%: not on the global object.
         let base = self.native("TypedArray", 0, typed_array_abstract, true)?;
+        self.mark_lazy(base);
         self.heap.define(
             base,
             self.atoms.prototype,
@@ -160,6 +161,7 @@ ctor_fns! {
 }
 
 fn typed_array_abstract(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
+    vm.take_new_target();
     Err(vm.type_error("Abstract class TypedArray not directly constructable"))
 }
 

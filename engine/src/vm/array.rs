@@ -109,16 +109,7 @@ fn is_array(vm: &mut Vm, v: Value) -> R<bool> {
 }
 
 pub(super) fn is_constructor(vm: &Vm, v: Value) -> bool {
-    let Value::Object(mut h) = v else { return false };
-    while let Class::Bound { target, .. } = vm.heap.class(h) {
-        h = *target;
-    }
-    match vm.heap.class(h) {
-        Class::Function { code, .. } => !vm.codes[*code as usize].is_method,
-        Class::Native(i) => vm.natives[*i as usize].ctor,
-        Class::Proxy { ctor, .. } => *ctor,
-        _ => false,
-    }
+    matches!(v, Value::Object(h) if vm.is_constructor(h))
 }
 
 /// `ArrayCreate(len)`.
