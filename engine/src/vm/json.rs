@@ -13,6 +13,7 @@
 //! any call into script (`toJSON`, a replacer, a reviver), because such a call can collect.
 
 use super::array::len_of;
+use super::desc::Desc;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
@@ -30,7 +31,9 @@ impl Vm {
         let g = self.global;
         let name = self.heap.intern_permanent("JSON")?;
         self.heap.define(g, name, Value::Object(json), super::realm::HIDDEN)?;
+        self.method(json, "isRawJSON", 1, json_is_raw)?;
         self.method(json, "parse", 2, json_parse)?;
+        self.method(json, "rawJSON", 1, json_raw)?;
         self.method(json, "stringify", 3, json_stringify)?;
         let tag = self.new_str("JSON")?;
         let key = self.realm.sym.to_string_tag;
@@ -57,6 +60,49 @@ fn scope<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
 struct P<'a> {
     u: &'a [u16],
     i: usize,
+    /// For a reviver: the records of the values parsed and not yet put into their container's.
+    recs: Option<Vec<Rec>>,
+}
+
+/// What the text said about one value, so that a reviver can be given its source: the value as
+/// parsed, and where it came from. The values are rooted for as long as the records are used.
+struct Rec {
+    value: Value,
+    src: RecSrc,
+}
+
+enum RecSrc {
+    /// A primitive: its range in the text.
+    Text(usize, usize),
+    Array(Vec<Rec>),
+    /// Sorted by `rec_key`. A repeated name has several entries, and the last one counts.
+    Object(Vec<(u64, Rec)>),
+}
+
+/// What one record is accounted as: itself, its key, and the roots of its value and name.
+const REC_BYTES: u64 = 96;
+
+fn rec_key(k: Key) -> u64 {
+    match k {
+        Key::Index(i) => i as u64,
+        Key::Atom(a) => 1 << 32 | a.id() as u64,
+    }
+}
+
+impl Rec {
+    fn element(&self, i: usize) -> Option<&Rec> {
+        match &self.src {
+            RecSrc::Array(v) => v.get(i),
+            _ => None,
+        }
+    }
+
+    fn entry(&self, k: Key) -> Option<&Rec> {
+        let RecSrc::Object(v) = &self.src else { return None };
+        let k = rec_key(k);
+        let end = v.partition_point(|e| e.0 <= k);
+        v[..end].last().filter(|e| e.0 == k).map(|e| &e.1)
+    }
 }
 
 impl P<'_> {
@@ -86,26 +132,69 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
     vm.heap.budget.check_fits(2 * chars.len() as u64)?;
     let units = chars.to_units();
-    let mut p = P { u: &units, i: 0 };
-    let v = vm.json_value(&mut p, 0)?;
-    p.skip_ws();
-    if let Some(c) = p.peek() {
-        return Err(vm.syntax_error(&format!(
-            "Unexpected token {} in JSON at position {}",
-            unit_text(c),
-            p.i
-        )));
-    }
     if !vm.is_callable(reviver) {
-        return Ok(v);
+        return vm.json_text(&mut P {
+            u: &units,
+            i: 0,
+            recs: None,
+        });
     }
+    let before = vm.json_rec_bytes;
+    let r = json_revive(vm, &units, reviver);
+    let held = vm.json_rec_bytes - before;
+    vm.json_rec_bytes = before;
+    vm.heap.budget.release(held);
+    r
+}
+
+/// `JSON.parse` with a reviver.
+fn json_revive(vm: &mut Vm, units: &[u16], reviver: Value) -> R<Value> {
     scope(vm, |vm| {
+        let mut p = P {
+            u: units,
+            i: 0,
+            recs: Some(Vec::new()),
+        };
+        let v = vm.json_text(&mut p)?;
+        let rec = p.recs.and_then(|mut r| r.pop());
         let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
         vm.temp_roots.push(Value::Object(root));
         let empty = vm.json_empty_key()?;
         vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
-        vm.json_internalize(root, empty, reviver, 0)
+        vm.json_internalize(root, empty, reviver, rec.as_ref().map(|r| (r, units)), 0)
     })
+}
+
+/// `JSON.rawJSON(text)`: an object that `JSON.stringify` writes out as `text`, a JSON primitive.
+fn json_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let s = vm.to_string(vm.arg(args, 0))?;
+    let chars = vm.heap.flat(s)?;
+    vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
+    vm.heap.budget.check_fits(2 * chars.len() as u64)?;
+    let units = chars.to_units();
+    let space = |c: Option<&u16>| matches!(c, None | Some(0x09 | 0x0a | 0x0d | 0x20));
+    if space(units.first()) || space(units.last()) || matches!(units[0], 0x5b | 0x7b) {
+        return Err(vm.syntax_error("JSON.rawJSON requires the JSON text of a primitive value"));
+    }
+    vm.json_text(&mut P {
+        u: &units,
+        i: 0,
+        recs: None,
+    })?;
+    let o = vm.heap.new_object_of(None, Class::RawJson)?;
+    let k = vm.heap.intern_permanent("rawJSON")?;
+    vm.heap
+        .define(o, k, Value::String(s), PropFlags(PropFlags::ENUMERABLE))?;
+    vm.heap.set_extensible(o, false);
+    Ok(Value::Object(o))
+}
+
+/// `JSON.isRawJSON(v)`.
+fn json_is_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let v = vm.arg(args, 0);
+    Ok(Value::Bool(
+        matches!(v, Value::Object(h) if matches!(vm.heap.class(h), Class::RawJson)),
+    ))
 }
 
 impl Vm {
@@ -126,11 +215,41 @@ impl Vm {
         }
     }
 
+    /// A whole text: one value and nothing after it.
+    fn json_text(&mut self, p: &mut P) -> R<Value> {
+        let v = self.json_value(p, 0)?;
+        p.skip_ws();
+        if p.peek().is_some() {
+            return Err(self.json_unexpected(p));
+        }
+        Ok(v)
+    }
+
     fn json_value(&mut self, p: &mut P, depth: usize) -> R<Value> {
         if depth > MAX_DEPTH {
             return Err(self.too_deep());
         }
         p.skip_ws();
+        let start = p.i;
+        let v = self.json_value_at(p, depth)?;
+        // An array or object has recorded itself, with what is in it.
+        if p.recs.is_some() && !matches!(v, Value::Object(_)) {
+            self.json_record(p, v, RecSrc::Text(start, p.i))?;
+        }
+        Ok(v)
+    }
+
+    fn json_record(&mut self, p: &mut P, value: Value, src: RecSrc) -> R<()> {
+        self.heap.budget.reserve(REC_BYTES)?;
+        self.json_rec_bytes += REC_BYTES;
+        self.temp_roots.push(value);
+        if let Some(r) = &mut p.recs {
+            r.push(Rec { value, src });
+        }
+        Ok(())
+    }
+
+    fn json_value_at(&mut self, p: &mut P, depth: usize) -> R<Value> {
         match p.peek() {
             Some(0x7b) => self.json_object(p, depth),
             Some(0x5b) => self.json_array(p, depth),
@@ -250,6 +369,7 @@ impl Vm {
     fn json_array(&mut self, p: &mut P, depth: usize) -> R<Value> {
         p.i += 1;
         let mut elems: Vec<Value> = Vec::new();
+        let mark = p.recs.as_ref().map_or(0, Vec::len);
         p.skip_ws();
         if p.peek() == Some(0x5d) {
             p.i += 1;
@@ -267,16 +387,34 @@ impl Vm {
                 }
             }
         }
-        Ok(Value::Object(self.new_array(elems)?))
+        let v = Value::Object(self.new_array(elems)?);
+        if let Some(r) = &mut p.recs {
+            let items = r.split_off(mark);
+            self.json_record(p, v, RecSrc::Array(items))?;
+        }
+        Ok(v)
+    }
+
+    /// Finish an object: record it with its entries, whose values' records are those past `mark`.
+    fn json_object_done(&mut self, p: &mut P, obj: Handle<Obj>, mark: usize, names: Vec<u64>) -> R<Value> {
+        let v = Value::Object(obj);
+        if let Some(r) = &mut p.recs {
+            let mut entries: Vec<(u64, Rec)> = names.into_iter().zip(r.split_off(mark)).collect();
+            entries.sort_by_key(|e| e.0);
+            self.json_record(p, v, RecSrc::Object(entries))?;
+        }
+        Ok(v)
     }
 
     fn json_object(&mut self, p: &mut P, depth: usize) -> R<Value> {
         p.i += 1;
         let obj = self.heap.new_object(Some(self.realm.object_proto))?;
+        let mark = p.recs.as_ref().map_or(0, Vec::len);
+        let mut names: Vec<u64> = Vec::new();
         p.skip_ws();
         if p.peek() == Some(0x7d) {
             p.i += 1;
-            return Ok(Value::Object(obj));
+            return self.json_object_done(p, obj, mark, names);
         }
         loop {
             p.skip_ws();
@@ -295,12 +433,16 @@ impl Vm {
             // CreateDataProperty: `__proto__` is an ordinary key here, and a repeated key keeps
             // its first position with the last value.
             self.define_data(obj, key, v, PropFlags::DEFAULT)?;
+            if p.recs.is_some() {
+                self.temp_atoms.push(atom);
+                names.push(rec_key(key));
+            }
             p.skip_ws();
             match p.peek() {
                 Some(0x2c) => p.i += 1,
                 Some(0x7d) => {
                     p.i += 1;
-                    return Ok(Value::Object(obj));
+                    return self.json_object_done(p, obj, mark, names);
                 }
                 _ => return Err(self.json_unexpected(p)),
             }
@@ -336,8 +478,16 @@ impl Vm {
         Ok(out)
     }
 
-    /// `InternalizeJSONProperty(holder, name, reviver)`.
-    fn json_internalize(&mut self, holder: Handle<Obj>, name: Key, reviver: Value, depth: usize) -> R<Value> {
+    /// `InternalizeJSONProperty(holder, name, reviver, record)`. `rec` is what the text said about this
+    /// place, with the text; it no longer counts once script has put another value there.
+    fn json_internalize(
+        &mut self,
+        holder: Handle<Obj>,
+        name: Key,
+        reviver: Value,
+        rec: Option<(&Rec, &[u16])>,
+        depth: usize,
+    ) -> R<Value> {
         if depth > MAX_DEPTH {
             return Err(self.too_deep());
         }
@@ -345,6 +495,25 @@ impl Vm {
         let val = self.get_value(Value::Object(holder), name)?;
         scope(self, |vm| {
             vm.temp_roots.push(val);
+            let context = vm.heap.new_object(Some(vm.realm.object_proto))?;
+            vm.temp_roots.push(Value::Object(context));
+            let rec = match rec {
+                Some((r, text)) if vm.same_value(r.value, val)? => Some((r, text)),
+                _ => None,
+            };
+            if let Some((
+                &Rec {
+                    src: RecSrc::Text(a, b),
+                    ..
+                },
+                text,
+            )) = rec
+            {
+                vm.heap.budget.charge(Budget::copy_fuel((b - a) as u64))?;
+                let source = vm.heap.new_str(Chars::from_vec(text[a..b].to_vec()))?;
+                let k = vm.heap.intern_permanent("source")?;
+                vm.heap.define(context, k, Value::String(source), PropFlags::DEFAULT)?;
+            }
             if let Value::Object(o) = val {
                 let is_array = vm.is_array(val)?;
                 // Array indices are produced one at a time: the length can be enormous and the
@@ -361,24 +530,24 @@ impl Vm {
                     } else {
                         keys[i as usize]
                     };
-                    let el = vm.json_internalize(o, k, reviver, depth + 1)?;
+                    let inner = rec.and_then(|(r, text)| {
+                        let r = if is_array { r.element(i as usize) } else { r.entry(k) };
+                        r.map(|r| (r, text))
+                    });
+                    let el = vm.json_internalize(o, k, reviver, inner, depth + 1)?;
                     if matches!(el, Value::Undefined) {
                         vm.delete_property(o, k)?;
                     } else {
                         // CreateDataProperty: a refusal (a non-configurable property, a
-                        // non-extensible object) is not an error.
-                        let allowed = match vm.own_prop(o, k)? {
-                            Some(p) => p.flags.0 & PropFlags::CONFIGURABLE != 0,
-                            None => vm.heap.is_extensible(o),
-                        };
-                        if allowed {
-                            vm.define_data(o, k, el, PropFlags::DEFAULT)?;
-                        }
+                        // non-extensible object) is not an error. A proxy's trap may throw.
+                        vm.with_root(el, |vm| {
+                            vm.define_own_property(o, k, &Desc::data(el, PropFlags::DEFAULT))
+                        })?;
                     }
                 }
             }
             let name_v = vm.key_value(name)?;
-            vm.call_value(reviver, Value::Object(holder), &[name_v, val])
+            vm.call_value(reviver, Value::Object(holder), &[name_v, val, Value::Object(context)])
         })
     }
 }
@@ -392,6 +561,8 @@ enum Prep {
     Bool(bool),
     Num(f64),
     Str(Handle<Str>),
+    /// The text of a `JSON.rawJSON` object.
+    Raw(Handle<Str>),
     Object(Handle<Obj>),
 }
 
@@ -525,6 +696,12 @@ impl Vm {
                 Class::Primitive(Value::String(_)) => value = Value::String(self.to_string(value)?),
                 Class::Primitive(Value::Bool(b)) => value = Value::Bool(*b),
                 Class::Primitive(Value::BigInt(h)) => value = Value::BigInt(*h),
+                Class::RawJson => {
+                    let k = self.heap.intern_permanent("rawJSON")?;
+                    if let Value::String(s) = self.get_value(value, Key::Atom(k))? {
+                        return Ok(Prep::Raw(s));
+                    }
+                }
                 _ => {}
             }
         }
@@ -609,6 +786,10 @@ impl Vm {
             Prep::Str(s) => {
                 let c = self.heap.flat(s)?;
                 self.json_quote(st, &c.to_units())
+            }
+            Prep::Raw(s) => {
+                let c = self.heap.flat(s)?;
+                self.json_push(st, &c.to_units())
             }
             Prep::Object(o) => scope(self, |vm| {
                 vm.temp_roots.push(Value::Object(o));

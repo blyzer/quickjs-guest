@@ -200,6 +200,7 @@ impl Vm {
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
+            json_rec_bytes: 0,
             gen_stack: Vec::new(),
             jobs: std::collections::VecDeque::new(),
             kept: Vec::new(),
@@ -392,6 +393,7 @@ impl Vm {
                 .define(proto, self.atoms.message, Value::String(empty), HIDDEN)?;
         }
         self.method(ep, "toString", 0, error_to_string)?;
+        self.install_error_extras(error)?;
         // `AggregateError` is made with the promises, before `Error` exists; link it now.
         let agg = self.heap.intern_permanent("AggregateError")?;
         if let Value::Object(c) = self.get_obj(g, Key::Atom(agg), Value::Undefined)? {
@@ -441,7 +443,7 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Function { .. } | Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => {
                 "Function"
             }
-            Class::Error => "Error",
+            Class::Error(_) => "Error",
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
             Class::RegExp(_) => "RegExp",
@@ -529,19 +531,23 @@ fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 // ---- Errors -----------------------------------------------------------------------
 
 fn make_error_object(vm: &mut Vm, this: Value, args: Argv, construct: bool, proto: Handle<Obj>) -> R<Value> {
+    let class = vm.error_class()?;
     let o = match (construct, this) {
         (true, Value::Object(o)) => {
-            vm.heap.set_class(o, Class::Error);
+            vm.heap.set_class(o, class);
             o
         }
-        _ => vm.heap.new_object_of(Some(proto), Class::Error)?,
+        _ => vm.heap.new_object_of(Some(proto), class)?,
     };
-    let msg = vm.arg(args, 0);
-    if !msg.is_undefined() {
-        let s = vm.to_string(msg)?;
-        vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
-    }
-    Ok(Value::Object(o))
+    vm.with_root(Value::Object(o), |vm| {
+        let msg = vm.arg(args, 0);
+        if !msg.is_undefined() {
+            let s = vm.to_string(msg)?;
+            vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
+        }
+        vm.install_cause(o, vm.arg(args, 1))?;
+        Ok(Value::Object(o))
+    })
 }
 
 fn error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {

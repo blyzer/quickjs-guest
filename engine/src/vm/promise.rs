@@ -1002,12 +1002,13 @@ fn any_elem_fn(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 fn aggregate_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
     let proto = vm.realm.aggregate_error_proto;
+    let class = vm.error_class()?;
     let o = match (construct, this) {
         (true, Value::Object(o)) => {
-            vm.heap.set_class(o, Class::Error);
+            vm.heap.set_class(o, class);
             o
         }
-        _ => vm.heap.new_object_of(Some(proto), Class::Error)?,
+        _ => vm.heap.new_object_of(Some(proto), class)?,
     };
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(Value::Object(o));
@@ -1017,13 +1018,7 @@ fn aggregate_error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -
             let s = vm.to_string(msg)?;
             vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
         }
-        if let Value::Object(oo) = options {
-            let cause = vm.heap.intern_permanent("cause")?;
-            if vm.has_property(oo, Key::Atom(cause))? {
-                let c = vm.get_obj(oo, Key::Atom(cause), options)?;
-                vm.heap.define(o, cause, c, HIDDEN)?;
-            }
-        }
+        vm.install_cause(o, options)?;
         let mut list = Vec::new();
         vm.iterate(errors, |vm, v| {
             vm.temp_roots.push(v);

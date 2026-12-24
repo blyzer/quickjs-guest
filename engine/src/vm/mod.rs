@@ -12,12 +12,14 @@ mod async_gen;
 mod bigint;
 mod binops;
 mod buffer;
+mod bytes_text;
 pub mod code;
 mod collection;
 pub mod compile;
 mod date;
 mod desc;
 mod destruct;
+mod error;
 mod free;
 mod from_async;
 mod function;
@@ -35,6 +37,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod string;
+mod sum_precise;
 mod symbol;
 mod typed;
 mod uri;
@@ -319,6 +322,8 @@ pub struct Vm {
     /// the frame so an ordinary call does not pay for it; the frame on top, when it is a
     /// constructor frame, owns the last entry.
     pub(crate) nt_stack: Vec<Value>,
+    /// Bytes accounted for the records of the `JSON.parse` calls that have a reviver.
+    pub(crate) json_rec_bytes: u64,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
 
@@ -603,7 +608,7 @@ impl Vm {
 
     /// The name and message of a thrown value, for the outcome.
     fn describe_thrown(&mut self, v: Value) -> Outcome {
-        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error));
+        let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error(_)));
         let (name, message) = if is_error {
             let n = self.get_text(v, self.atoms.name);
             let m = self.get_text(v, self.atoms.message);

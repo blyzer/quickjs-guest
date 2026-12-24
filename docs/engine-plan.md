@@ -2155,3 +2155,33 @@ with the enclosing constructor's `new.target` and bind `this` in that constructo
 the frame stack does not let an arrow reach; the constructor would have to read `this` from its cell
 everywhere. Two existing tests that pinned `super` in an object literal as unsupported
 (`tests/classes.rs`, `tests/syntax.rs`) now pin the built behaviour.
+
+## Small built-ins: error `cause` and `stack`, `groupBy`, `sumPrecise`, JSON source text, base64 and hex
+
+- **Error `cause`.** `new Error(m, {cause})` and every native error constructor keep the cause; before, only
+  `AggregateError` did.
+- **`Error.prototype.stack`** is an accessor, as in the proposal and in QuickJS. The text is the names of
+  up to ten running calls, innermost first (`    at f`), taken when the error is made. It has **no line
+  numbers**, which QuickJS gives: compiled code keeps no source positions, and adding them changes the
+  compiler and the size of all code. Each error now also pays for that one string.
+- **`Error.isError`, `Object.groupBy`.** As specified. Grouping keeps its groups on the result object.
+- **`Math.sumPrecise`** adds into an exact fixed-point integer in units of 2^-1074 and rounds once, so it is
+  integer arithmetic and the same on every platform.
+- **JSON.** A reviver gets a third argument whose `source` is the text of a primitive. The records behind
+  it exist only when there is a reviver, count against the memory limit while they are used, and are given
+  back afterwards. `JSON.rawJSON` and `isRawJSON` are in, and a reviver's result is stored through
+  `[[DefineOwnProperty]]`, so a proxy put in by a reviver sees its traps.
+- **`Uint8Array`** `fromBase64`, `fromHex`, `setFromBase64`, `setFromHex`, `toBase64`, `toHex`.
+
+Checks: `corpus/small-builtins.js` (39 cases against QuickJS, in the native-vs-wasm32 check), which includes
+every base64 text of up to five characters over six symbols in all three modes; `tests/small_builtins.rs`
+(11 tests); and a unit test of the exact sum against hardware addition on over 150,000 pairs. test262: 151
+more tests pass, none lost (93.97% of eligible). The fuel golden and both benchmark baselines were recorded again
+because the realm grew; `bench/ir-baseline.json` was not.
+
+Where QuickJS differs from the specification, pinned in `tests/small_builtins.rs`: `groupBy` calls back with
+`this` undefined and closes the iterator on an error (the steps are quoted in test262), and a repeated name in
+JSON has the source of its last value (no test262 case covers this one).
+
+Not built: `Error.captureStackTrace` and `Error.stackTraceLimit` (not standard; QuickJS has both), and immutable
+ArrayBuffers, which two of the `Uint8Array` tests need.

@@ -143,7 +143,7 @@ impl Vm {
             self.heap.define(p, b, bytes, PropFlags::FROZEN_HIDDEN)?;
             self.realm.typed_ctors[k] = Value::Object(c);
         }
-        Ok(())
+        self.install_bytes_text()
     }
 }
 

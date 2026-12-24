@@ -40,6 +40,7 @@ impl Vm {
             ("is", 2, is),
             ("hasOwn", 2, has_own),
             ("fromEntries", 1, from_entries),
+            ("groupBy", 2, group_by),
         ] {
             self.method(object, name, len, f)?;
         }
@@ -464,6 +465,42 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             })?;
             Ok(Value::Object(out))
         })
+    })
+}
+
+/// `Object.groupBy(items, callback)`.
+fn group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let (items, cb) = (vm.arg(args, 0), vm.arg(args, 1));
+    if matches!(items, Value::Undefined | Value::Null) {
+        let what = vm.describe(items);
+        return Err(vm.type_error(&format!("{what} is not iterable")));
+    }
+    if !vm.is_callable(cb) {
+        let what = vm.describe(cb);
+        return Err(vm.type_error(&format!("{what} is not a function")));
+    }
+    // Script never sees this object before it is returned, and it has no prototype, so its own
+    // properties can hold the groups while they grow.
+    let out = vm.heap.new_object(None)?;
+    vm.with_root(Value::Object(out), |vm| {
+        let mut k = 0f64;
+        vm.iterate(items, |vm, item| {
+            let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
+            k += 1.0;
+            let key = vm.with_root(key, |vm| vm.to_key(key))?;
+            let group = match vm.get_obj(out, key, Value::Object(out))? {
+                Value::Object(g) => g,
+                _ => {
+                    let g = vm.new_array(Vec::new())?;
+                    vm.define_data(out, key, Value::Object(g), PropFlags::DEFAULT)?;
+                    g
+                }
+            };
+            let n = vm.heap.array_len(group);
+            vm.heap.array_set(group, n, item)?;
+            Ok(())
+        })?;
+        Ok(Value::Object(out))
     })
 }
 

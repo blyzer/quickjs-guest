@@ -48,7 +48,8 @@ impl Vm {
     // ---- errors -------------------------------------------------------------
 
     pub fn make_error(&mut self, proto: Handle<Obj>, msg: &str) -> R<Value> {
-        let o = self.heap.new_object_of(Some(proto), Class::Error)?;
+        let class = self.error_class()?;
+        let o = self.heap.new_object_of(Some(proto), class)?;
         if !msg.is_empty() {
             let m = self.heap.new_str_from(msg)?;
             let flags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
