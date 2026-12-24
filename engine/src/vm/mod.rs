@@ -538,11 +538,16 @@ impl Vm {
         });
         // The host runs the jobs the script queued once the script is done, as a host does. Its
         // result is already captured, so a job that throws changes nothing; one that runs out
-        // of fuel or memory ends the run.
+        // of fuel or memory ends the run. A value the script threw is reported after the jobs.
+        let keep = self.temp_roots.len();
+        if let Err(Ex::Throw(v)) = &result {
+            self.temp_roots.push(*v);
+        }
         let result = match (self.run_jobs(), result) {
             (Err(Ex::Trap(t)), Ok(_)) => Err(Ex::Trap(t)),
             (_, r) => r,
         };
+        self.temp_roots.truncate(keep);
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),

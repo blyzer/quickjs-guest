@@ -220,3 +220,21 @@ fn an_ordinary_collection_in_a_key_conversion_loses_nothing() {
         assert_eq!(eval(&format!("{junk}{src}"), false), value, "{src}");
     }
 }
+
+#[test]
+fn a_thrown_value_is_kept_while_the_queued_jobs_run() {
+    let job = "Promise.resolve().then(() => { [1]; [2] }); ";
+    let busy = "Promise.resolve().then(() => { for (var i = 0; i < 100000; i++) [i, { i }] }); ";
+    for (job, stress) in [(job, true), (busy, false)] {
+        for (thrown, text) in [
+            ("new Error('a' + 1)", r#"Error { name: "Error", message: "a1" }"#),
+            ("'a' + 1", r#"Error { name: "Uncaught", message: "a1" }"#),
+        ] {
+            assert_eq!(
+                eval(&format!("{job}throw {thrown}"), stress),
+                text,
+                "stress {stress}: {thrown}"
+            );
+        }
+    }
+}
