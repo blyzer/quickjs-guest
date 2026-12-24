@@ -51,10 +51,10 @@ fn pattern_parameters_bind_before_the_body_runs() {
 
 #[test]
 fn a_default_may_not_read_a_name_a_later_pattern_binds() {
-    assert_eq!(
-        err("function f(a = b, { b } = {}) { return a; } f()"),
-        "Unsupported: a default parameter that reads itself or a later parameter"
-    );
+    // A ReferenceError, as the specification says (this was "Unsupported" until parameters could
+    // start uninitialized; corpus/language-gaps.js compares it with QuickJS).
+    assert_eq!(err("function f(a = b, { b } = {}) { return a; } f()"), "ReferenceError");
+    assert_eq!(ok("function f(a = b, { b } = { b: 4 }) { return a; } f(1)"), "1");
 }
 
 #[test]

@@ -264,6 +264,8 @@ enum Prepared {
     Member(Atom),
     Index,
     PrivIndex,
+    /// `proto this key` of a `super` property.
+    Super,
 }
 
 /// A property key of an object pattern.
@@ -585,10 +587,29 @@ impl Compiler<'_> {
         let home = match self.f().role.home {
             1 => "%proto",
             2 => "%ctor",
+            3 => "%home",
             _ => return unsupported("super outside a class member"),
         };
         self.load_name(&Name::from(home))?;
         self.emit(Op::ProtoOf);
+        Ok(())
+    }
+
+    /// `proto this key` for `super.name` or `super[expr]`, the target of a store.
+    fn super_triple(&mut self, e: &Expr) -> CR<()> {
+        self.super_base()?;
+        self.emit_this()?;
+        match e {
+            Expr::SuperMember(n) => {
+                let i = self.str_const(&Chars::from_text(n));
+                self.emit(Op::Str(i));
+            }
+            Expr::SuperIndex(k) => {
+                self.expr(k)?;
+                self.emit(Op::ToKey);
+            }
+            _ => unreachable!("a super property"),
+        }
         Ok(())
     }
 
@@ -910,6 +931,10 @@ impl Compiler<'_> {
                         Prepared::Index
                     })
                 }
+                e @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
+                    self.super_triple(e)?;
+                    Ok(Prepared::Super)
+                }
                 _ => syntax("Invalid destructuring assignment target".into()),
             },
             _ => Ok(Prepared::No),
@@ -931,6 +956,12 @@ impl Compiler<'_> {
             }
             Prepared::PrivIndex => {
                 self.emit(Op::PrivSet);
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::Super => {
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict));
                 self.emit(Op::Pop);
                 Ok(())
             }
@@ -1197,8 +1228,14 @@ impl Compiler<'_> {
         self.f().role = role;
         let derived = role.class_kind == 2;
         // A default initializer may only read the parameters before it: reading itself or a later one
-        // is a ReferenceError in the specification, which this compiler does not model.
-        if func.defaults.iter().any(Option::is_some) {
+        // is a ReferenceError. A function with such a read keeps every parameter in a binding that
+        // starts uninitialized (like a `let`), initialized one at a time as the list is evaluated;
+        // every other function keeps its parameters in the argument slots.
+        let mut tdz_params = false;
+        if func.defaults.iter().any(Option::is_some)
+            || func.patterns.iter().any(Option::is_some)
+            || func.rest_pattern.is_some()
+        {
             // The last parameter that binds each name (a pattern binds its own names).
             let mut last: DetMap<Name, usize> = DetMap::default();
             for (j, p) in func.params.iter().enumerate() {
@@ -1220,15 +1257,21 @@ impl Compiler<'_> {
             }
             last.extend(names.into_iter().map(|n| (n, usize::MAX)));
             self.meter.step(last.len() as u64)?;
-            for (i, d) in func.defaults.iter().enumerate() {
-                let Some(e) = d else { continue };
-                if self
-                    .free
-                    .expr_free(e)
-                    .iter()
-                    .any(|n| last.get(n).is_some_and(|&j| j >= i))
-                {
-                    return unsupported("a default parameter that reads itself or a later parameter");
+            for i in 0..=func.params.len() {
+                // The expressions parameter `i` evaluates: its default, and the defaults and computed
+                // keys inside its pattern (the last round is the rest parameter's pattern).
+                let pattern = if i < func.params.len() {
+                    func.patterns[i].as_ref()
+                } else {
+                    func.rest_pattern.as_ref()
+                };
+                let mut reads: DetSet<Name> = pattern.map(|p| self.free.pattern_reads(p)).unwrap_or_default();
+                if let Some(e) = func.defaults.get(i).and_then(Option::as_ref) {
+                    reads.extend(self.free.expr_free(e));
+                }
+                if reads.iter().any(|n| last.get(n).is_some_and(|&j| j >= i)) {
+                    tdz_params = true;
+                    break;
                 }
             }
         }
@@ -1257,6 +1300,12 @@ impl Compiler<'_> {
             decls.push((this_name.clone(), if derived { BKind::Let } else { BKind::Var }));
         }
         self.f().this_cell = capture_this;
+        // And its `new.target`, the same way.
+        let nt_name: Name = Name::from("%nt");
+        let capture_nt = !func.arrow && captured.contains(&nt_name);
+        if capture_nt {
+            decls.push((nt_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
@@ -1276,14 +1325,41 @@ impl Compiler<'_> {
         // frame's own argument slots.
         let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        for p in func.params.iter().chain(func.rest.iter()) {
-            if captured.contains(p) && names_seen.insert(p.clone()) {
+        // The names a parameter pattern binds, which also start uninitialized in `tdz_params` mode.
+        let mut pattern_names: DetSet<Name> = DetSet::default();
+        if tdz_params {
+            let mut pn = Vec::new();
+            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+                pat.names(&mut pn);
+            }
+            pattern_names.extend(pn);
+        }
+        for (i, p) in func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Some(i), p))
+            .chain(func.rest.iter().map(|r| (None, r)))
+        {
+            if tdz_params {
+                let has_pattern = i.is_some_and(|i| func.patterns[i].is_some());
+                if !has_pattern && names_seen.insert(p.clone()) {
+                    decls.push((p.clone(), BKind::Let));
+                }
+            } else if captured.contains(p) && names_seen.insert(p.clone()) {
                 decls.push((p.clone(), BKind::Var));
             }
         }
         for v in &vars {
             if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
-                decls.push((v.clone(), BKind::Var));
+                decls.push((
+                    v.clone(),
+                    if pattern_names.contains(v) {
+                        BKind::Let
+                    } else {
+                        BKind::Var
+                    },
+                ));
             }
         }
         for g in &funcs {
@@ -1378,6 +1454,7 @@ impl Compiler<'_> {
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
             if names_seen.contains(p) && param_slot.get(p) == Some(&(i as u32)) {
+                // The value, defaulted, initializes the parameter's own binding.
                 self.emit(Op::GetLocal(i as u32));
                 self.init_name(p, VarKind::Var)?;
             }
@@ -1394,6 +1471,10 @@ impl Compiler<'_> {
         if capture_this && !derived {
             self.emit(Op::This);
             self.init_name(&this_name, VarKind::Var)?;
+        }
+        if capture_nt {
+            self.emit(Op::NewTarget);
+            self.init_name(&nt_name, VarKind::Var)?;
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
@@ -2098,7 +2179,12 @@ impl Compiler<'_> {
                 self.emit(elem_set(k));
                 self.emit(Op::Pop);
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                // value -> value proto this key
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict | 2));
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
@@ -2423,9 +2509,11 @@ impl Compiler<'_> {
             Expr::Class(c) => self.class(c, hint)?,
             Expr::NewTarget => {
                 if self.f().arrow {
-                    return unsupported("new.target in an arrow function");
+                    // The enclosing function's `new.target`; the parser rejects an arrow outside one.
+                    self.load_name(&Name::from("%nt"))?;
+                } else {
+                    self.emit(Op::NewTarget);
                 }
-                self.emit(Op::NewTarget);
             }
             Expr::SuperCall(args) => {
                 self.check_super_call()?;
@@ -2548,7 +2636,23 @@ impl Compiler<'_> {
             }
             Expr::Spread(_) => return syntax("unexpected spread element".into()),
             Expr::Object(props) => {
+                // A method that uses `super` reads the literal as its home object: the literal keeps
+                // itself in a hidden variable for as long as it is being built.
+                let home_n: Name = Name::from("%home");
+                let has_methods = props
+                    .iter()
+                    .any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
+                let home = has_methods && self.free.nested_free_expr(e).contains(&home_n);
+                if home {
+                    let mut cap: DetSet<Name> = DetSet::default();
+                    cap.insert(home_n.clone());
+                    self.open_scope(&[(home_n.clone(), BKind::Var)], &cap)?;
+                }
                 self.emit(Op::NewObject);
+                if home {
+                    self.emit(Op::Dup);
+                    self.init_name(&home_n, VarKind::Var)?;
+                }
                 for p in props {
                     match p {
                         Prop::Spread(src) => {
@@ -2575,6 +2679,10 @@ impl Compiler<'_> {
                                     None
                                 }
                                 _ => Some(self.key_atom(k)?),
+                            };
+                            self.role = FnRole {
+                                home: 3,
+                                ..FnRole::default()
                             };
                             let idx = self.function(f, true, hint)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
@@ -2610,6 +2718,10 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            self.role = FnRole {
+                                home: 3,
+                                ..FnRole::default()
+                            };
                             let idx = self.function(f, true, None)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
@@ -2625,6 +2737,9 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                }
+                if home {
+                    self.close_scope();
                 }
             }
             Expr::Function(f) => {
@@ -2930,7 +3045,19 @@ impl Compiler<'_> {
                     }
                     _ => self.emit(Op::False),
                 },
-                Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("delete of a super property"),
+                // `this` is read first (it may be unbound), then the key is evaluated, then the error.
+                Expr::SuperMember(_) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
+                Expr::SuperIndex(k) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.expr(k)?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Pop);
@@ -3005,7 +3132,21 @@ impl Compiler<'_> {
                     self.emit(Op::Pop);
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperGetKeep);
+                if prefix {
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                } else {
+                    self.emit(Op::ToNumeric);
+                    self.emit(Op::Insert3);
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                    self.emit(Op::Pop);
+                }
+            }
             _ => return syntax("Invalid left-hand side expression in postfix operation".into()),
         }
         Ok(())
@@ -3097,7 +3238,36 @@ impl Compiler<'_> {
                     }
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                match op {
+                    AssignOp::Assign => {
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Op(b) => {
+                        self.emit(Op::SuperGetKeep);
+                        self.expr(value)?;
+                        self.emit(binary_op(b));
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Logical(l) => {
+                        self.emit(Op::SuperGetKeep);
+                        let (short, end) = (self.label(), self.label());
+                        self.emit(logical_jump(l, short));
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                        self.emit(Op::Jump(end));
+                        self.bind(short);
+                        // proto this key current -> current
+                        for _ in 0..3 {
+                            self.emit(Op::Nip(1));
+                        }
+                        self.bind(end);
+                    }
+                }
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())

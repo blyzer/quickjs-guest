@@ -186,7 +186,7 @@ impl Vm {
                 async_function_proto,
                 promise_proto,
                 promise_ctor: Value::Undefined,
-                promise_fns: [Value::Undefined; 24],
+                promise_fns: [Value::Undefined; 25],
             },
             atoms,
             temp_roots: Vec::new(),
@@ -306,6 +306,7 @@ impl Vm {
         self.install_iterator_helpers()?;
         self.install_generators()?;
         self.install_number()?;
+        self.install_uri()?;
         self.install_bigint()?;
         self.install_math()?;
         self.install_json()?;

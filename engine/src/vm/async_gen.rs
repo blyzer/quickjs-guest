@@ -279,6 +279,29 @@ impl Vm {
 
     // ---- `for await` --------------------------------------------------------------
 
+    /// `CreateAsyncFromSyncIterator`: the wrapper object over a sync iterator and its `next`, and
+    /// the wrapper's own `next`.
+    pub(super) fn create_async_from_sync(&mut self, it: Value, next: Value) -> R<(Value, Value)> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(it);
+        self.temp_roots.push(next);
+        let r = (|| {
+            let proto = self.realm.async_from_sync_proto;
+            let o = self.heap.new_object_of(
+                Some(proto),
+                Class::Env {
+                    parent: None,
+                    vars: vec![it, next],
+                },
+            )?;
+            let w = Value::Object(o);
+            let wn = self.with_root(w, |vm| vm.get_value(w, Key::Atom(vm.atoms.next)))?;
+            Ok((w, wn))
+        })();
+        self.temp_roots.truncate(keep);
+        r
+    }
+
     /// `GetIterator(v, async)`: the async iterator and its `next`; a sync iterable is wrapped.
     pub(super) fn get_async_iterator(&mut self, v: Value) -> R<(Value, Value)> {
         let method = match v {
@@ -287,24 +310,7 @@ impl Vm {
         };
         if matches!(method, Value::Undefined | Value::Null) {
             let (it, next) = self.get_iterator(v)?;
-            let keep = self.temp_roots.len();
-            self.temp_roots.push(it);
-            self.temp_roots.push(next);
-            let r = (|| {
-                let proto = self.realm.async_from_sync_proto;
-                let o = self.heap.new_object_of(
-                    Some(proto),
-                    Class::Env {
-                        parent: None,
-                        vars: vec![it, next],
-                    },
-                )?;
-                let w = Value::Object(o);
-                let wn = self.with_root(w, |vm| vm.get_value(w, Key::Atom(vm.atoms.next)))?;
-                Ok((w, wn))
-            })();
-            self.temp_roots.truncate(keep);
-            return r;
+            return self.create_async_from_sync(it, next);
         }
         if !self.is_callable(method) {
             let what = self.describe(method);

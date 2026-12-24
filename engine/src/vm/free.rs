@@ -141,6 +141,7 @@ impl FreeCache {
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
             top.insert("%this".into());
+            top.insert("%nt".into());
         }
         let held = top.len() as u64 * cost::HIDDEN;
         if w.stops(top.len() as u64) || w.cache.meter.hold(held).is_err() {
@@ -196,6 +197,18 @@ impl FreeCache {
             out: DetSet::default(),
         };
         w.pattern(p);
+        w.out
+    }
+
+    /// The names a pattern's defaults and computed keys read (not the names it binds).
+    pub fn pattern_reads(&mut self, p: &Pattern) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: true,
+            out: DetSet::default(),
+        };
+        w.pattern_reads(p);
         w.out
     }
 
@@ -298,7 +311,7 @@ impl Walker<'_> {
 
     /// `this`, and the two hidden variables a `super.x` reads its home object from.
     fn super_refs(&mut self) {
-        for n in ["%this", "%proto", "%ctor"] {
+        for n in ["%this", "%proto", "%ctor", "%home"] {
             self.reference(&Name::from(n));
         }
     }
@@ -323,6 +336,39 @@ impl Walker<'_> {
     }
 
     /// What a pattern reads: defaults, computed keys, member targets, and the names it assigns.
+    /// Only what a pattern evaluates: defaults and computed keys, at every depth.
+    fn pattern_reads(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Name(_) => {}
+            Pattern::Target(e) => self.expr(e),
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    self.pattern_reads(&e.target);
+                    if let Some(d) = &e.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for pr in props {
+                    if let PropKey::Computed(e) = &pr.key {
+                        self.expr(e);
+                    }
+                    self.pattern_reads(&pr.target);
+                    if let Some(d) = &pr.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+        }
+    }
+
     fn pattern(&mut self, p: &Pattern) {
         match p {
             Pattern::Name(n) => self.reference(n),
@@ -530,6 +576,13 @@ impl Walker<'_> {
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
+                // A method of the literal reads the literal itself as its home object, through a
+                // hidden variable the literal declares.
+                if self.track {
+                    let mut s: DetSet<Name> = DetSet::default();
+                    s.insert("%home".into());
+                    self.scopes.push(s);
+                }
                 for p in props {
                     let key = match p {
                         Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
@@ -542,6 +595,9 @@ impl Walker<'_> {
                         Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
                         Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
+                }
+                if self.track {
+                    self.scopes.pop();
                 }
             }
             Expr::Function(f) => self.function(f, true),
@@ -583,7 +639,8 @@ impl Walker<'_> {
                 self.super_refs();
                 self.expr(e);
             }
-            Expr::NewTarget => {}
+            // An arrow reads the `new.target` of the function around it, through a hidden variable.
+            Expr::NewTarget => self.reference(&Name::from("%nt")),
             Expr::DefineField(k, v) => {
                 self.expr(k);
                 if let Some(v) = v {

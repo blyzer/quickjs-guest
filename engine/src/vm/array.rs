@@ -108,7 +108,7 @@ fn is_array(vm: &mut Vm, v: Value) -> R<bool> {
     vm.is_array(v)
 }
 
-fn is_constructor(vm: &Vm, v: Value) -> bool {
+pub(super) fn is_constructor(vm: &Vm, v: Value) -> bool {
     let Value::Object(mut h) = v else { return false };
     while let Class::Bound { target, .. } = vm.heap.class(h) {
         h = *target;
@@ -122,7 +122,7 @@ fn is_constructor(vm: &Vm, v: Value) -> bool {
 }
 
 /// `ArrayCreate(len)`.
-fn array_create(vm: &mut Vm, len: f64) -> R<Handle<Obj>> {
+pub(super) fn array_create(vm: &mut Vm, len: f64) -> R<Handle<Obj>> {
     if len > 4294967295.0 {
         return Err(vm.range_error("Invalid array length"));
     }
@@ -1346,6 +1346,7 @@ impl Vm {
             ("isArray", 1, is_array_fn as NativeFn),
             ("of", 0, array_of),
             ("from", 1, array_from),
+            ("fromAsync", 1, super::from_async::array_from_async),
         ] {
             self.method(array, name, len, f)?;
         }

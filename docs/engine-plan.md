@@ -526,7 +526,7 @@ setter takes one plain parameter.
   parameter when a closure needs it.
 - **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
   rest, which is not the number of arguments the frame copies (`nparams`).
-- **Not modelled, reported as `Unsupported`:** a default that reads itself or a later parameter (the
+- **Not modelled, reported as `Unsupported`** (a default that reads itself or a later parameter is now modelled, see "Small language gaps" below): (the
   specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
   `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
   so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
@@ -2000,6 +2000,161 @@ the same string; the element-read cost test used a constant index, which has no 
 sums to 6); both are fixed, and `corpus/speed-interplay.js` adds 21 cases written in review: frozen, sealed, non-writable and
 accessor elements through the fused read and write paths, a proxy, typed arrays, a mapped `arguments`, index edge cases, a
 collection while a fused op holds its operands, and steps and compares on non-number locals.
+
+## URI functions
+
+`encodeURI`, `encodeURIComponent`, `decodeURI` and `decodeURIComponent` (`src/vm/uri.rs`) follow the
+specification's `Encode` and `Decode` over UTF-16 units. A lone surrogate, a bad escape, an overlong
+form, a surrogate or a value above U+10FFFF throws `URIError`; `decodeURI` leaves the reserved set and
+`#` encoded as written. The input is charged with `copy_fuel`, the output by the heap, and nothing
+calls back into script after the argument is converted, so there is nothing to root.
+
+Checks: `corpus/uri.js` (30 cases against QuickJS, also in the native-vs-wasm32 check) and
+`tests/uri.rs` (cost grows with the text, a doubling string runs out of memory, a runaway loop runs
+out of fuel, a call costs the same every time). test262: 170 more tests pass, none lost. Two tests in
+`built-ins/decodeURI` and `decodeURIComponent` (`S15.1.3.*_A2.5_T1.js`) still stop at the runner's
+20,000,000-fuel limit, because they loop over every four-byte sequence in script.
+
+The spike's `reg_diff` check was failing on the branch tip before this stage (five optional-chaining
+programs used 1 to 10 more fuel in register mode than the stack machine). The cause was that a
+register swap took three moves where the stack machine's `Swap` is one instruction; the register
+lowering now emits one `Swap` for two registers trading places, and the check passes again.
+
+## Iterator chunking: `includes`, `join`, `chunks`, `windows`
+
+Four more `Iterator.prototype` methods, in `src/vm/iter_helpers.rs`. `includes(value, skipped)` and
+`join(separator)` are eager consumers; `chunks(size)` and `windows(size, undersized)` are lazy
+helpers of the existing kind, with the buffer in a heap array held by the helper's state so the
+collector sees it while the underlying iterator runs script.
+
+What the tests pin, and the differential corpus (`corpus/iterator-chunking.js`, 37 cases against
+QuickJS) checks: the receiver must be an object (no closing); every argument error closes the
+iterator and is raised before `next` is read (size: a finite integral Number, `TypeError` if not,
+`RangeError` outside 1 to 2^32 - 1; `skipped`: a Number, `NaN` and non-integers are `TypeError`,
+negative or above 2^53 - 1 is `RangeError`, `Infinity` skips everything; `undersized`: `undefined`,
+`'only-full'` or `'allow-partial'`). `join` converts the separator before reading `next` and closes
+the iterator when a conversion throws. A `chunks` or `windows` helper that finds its iterator
+exhausted never steps it again and does not forward `return`.
+
+Limits: the text `join` builds is held outside the heap, so each step checks it against the budget
+(`tests/iterator_chunking.rs`: an endless `join`, `chunks` and `includes` stop on memory or fuel; the
+same check went into the URI functions). test262: 129 more tests pass, none lost.
+
+## `Array.fromAsync`
+
+The specification writes `Array.fromAsync` as an async closure with eight places that wait, so the
+engine writes it as an async function in script (`src/vm/from_async.rs`): compiled the first time it
+is called, kept in `Realm::promise_fns[24]`, and charged like any other code (the first call carries
+the compile; later calls do not, and every call costs the same on every target). The script reaches
+the language only through eight natives handed to it when it is built (`IsConstructor`,
+`CreateDataPropertyOrThrow`, `Call`, `ToObject`, `ArrayCreate`, `LengthOfArrayLike`,
+`GetIteratorFromMethod` and a `TypeError` thrower), so a program that replaces `Array`, `Promise`,
+`Symbol` or `Reflect` cannot change what it does. This is the first built-in written this way; it
+is worth it where the specification waits several times, and not for anything that does not.
+
+Checks: `corpus/from-async.js` (31 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/from_async.rs`. The test file also pins four places where the engine follows the
+specification and QuickJS does not: an error from `next` does not close the iterator; a throwing
+`return` does not replace the first error; a result that is not an object rejects; and a negative or
+fractional `length`, an arrow function and a native function as `this` are converted and tested as the
+specification says (QuickJS rejects the first two and treats the last two as constructors).
+test262: 95 more tests pass (all of `built-ins/Array/fromAsync`), none lost.
+
+## `Iterator.concat`, `Iterator.zip` and `Iterator.zipKeyed`
+
+Three more helpers in `src/vm/iter_helpers.rs`, of the same kind as `map` and `chunks`: a state array
+behind a `%IteratorHelperPrototype%` object.
+
+`concat(...items)` checks every item in order up front (an object with a callable `@@iterator`) and
+opens the iterators one at a time as the helper reaches them. `return` closes only the iterator
+being read, and only once the helper has started.
+
+`zip(iterables, options)` and `zipKeyed(object, options)` keep their iterators in one heap array of
+`[iterator, next, padding, key]` entries, so the collector sees them while script runs. Modes are
+`shortest` (the default; closes the others when one finishes), `longest` (pads, and `padding` is read
+only for this mode) and `strict` (a length mismatch is a `TypeError` that closes the rest). An error
+closes everything still open, last first, and the carried error wins over what a `return` throws;
+`return` on a helper not yet started completes it first (so an iterator's `return` may call it
+again), and on one suspended at a yield runs it as executing (so that call is a `TypeError`).
+`zipKeyed` reads own keys in order, skips non-enumerable and `undefined` entries, and builds each
+result as a null-prototype object.
+
+Checks: `corpus/iterator-zip.js` (47 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/iterator_zip.rs` (an endless list of iterables stops on memory, endless zips stop on fuel, a
+call costs the same every time, and two places the engine follows the specification and QuickJS
+does not: a helper that threw is finished, and an element with no `next` is accepted until stepped).
+All of `built-ins/Iterator` passes. test262: 114 more tests pass (concat 40, zip and zipKeyed 77, less
+overlap), none lost.
+
+One test changed with this stage, in agreement with what it was for: `tests/async_limits.rs`
+`memory_comes_back_when_the_calls_finish` compared the peak of 2000 pending calls with the peak of 10
+against a bound of 400 bytes a call. That bound sat on where the collector's trigger falls (the real
+cost is 400 to 440 bytes), and a larger realm moved it over. It now checks the property it names:
+the peak of six batches in one session equals the peak of three (a leak would add about 800,000
+bytes a batch), and keeps a looser per-call bound (460 bytes) on the pending cost.
+
+## Small language gaps: `Object.fromEntries`, `new.target` in arrows, `delete super.x`, parameter TDZ
+
+Four constructs that used to answer `Unsupported`.
+
+- **`Object.fromEntries`** takes any iterable. It goes through the iterator protocol, closes the
+  iterator when an entry is not an object or a key conversion throws, and roots the key while the value
+  is read.
+- **`new.target` in an arrow** reads a hidden variable `%nt`, in the same way `this` reads `%this`: a
+  function that is not an arrow declares it when an arrow inside captures it, and sets it from
+  `Op::NewTarget` at entry. Nested arrows, derived constructors, `Reflect.construct`, methods and getters
+  work. (`new.target` outside any function is a SyntaxError, in the parser.)
+- **`delete super.x` and `delete super[k]`** throw a ReferenceError after `this` is read (it may be
+  unbound in a derived constructor) and, for `super[k]`, after `k` is evaluated: `Op::SuperDelete`.
+- **A parameter default that reads itself or a later parameter** is a ReferenceError. A function with
+  such a read (a default, or a default or computed key inside a parameter pattern) declares its
+  parameters, rest parameter and the names its patterns bind as `let`-like bindings that start
+  uninitialized. The argument values stay in the argument slots; each is copied into its binding as the
+  list is evaluated, so a read of a later one hits the ordinary uninitialized check. Every other
+  function keeps its parameters in the argument slots as before.
+
+Not covered (separate bugs the tests above did not ask for): a function with parameter expressions
+should have a second variable environment for the body, so a closure made in a default does not see a
+body `var` of the same name (test262 `scope-*-paramsbody-var-open`, 21 tests).
+
+Checks: `corpus/language-gaps.js` (30 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/language_gaps.rs` (an endless iterator stops on memory, an endless repeat on fuel, entries
+survive a collection, a throwing default leaves no growth). test262: 92 more tests pass, none lost.
+Two existing tests changed because what they pinned as `Unsupported` is built now:
+`tests/classes.rs` (the `new.target` line) and `tests/destructuring.rs` (a default reading a later
+pattern name is a ReferenceError).
+
+## `super` in object literals, and assignment to super properties
+
+`super.x` and `super[k]` work in object-literal methods, getters, setters, generators and async
+methods (and in arrows inside them), and a super property can be assigned.
+
+- **Home object.** A class method reads its home object from the hidden variables `%proto` (instance
+  members) and `%ctor` (static ones). An object literal whose methods use `super` declares a third,
+  `%home`, in a scope that lives only while the literal is built; it holds the literal, and a method
+  starts its lookup at the literal's prototype, read when `super` is used (so `Object.setPrototypeOf`
+  afterwards is seen, as in the specification). A literal with no `super` in its methods opens no scope
+  and costs nothing; the compiler asks the free-name analysis whether any method reads `%home`.
+- **Assignment.** `super.x = v`, `super[k] = v`, the compound and logical forms, `++` and `--`, and
+  destructuring targets (`[super.x] = ...`, `for (super.x of ...)`) all go through one shape of operand,
+  `proto this key`, and three ops: `SuperGetKeep` (read it, keep the three), `SuperSet` (the set, with
+  `this` as the receiver, through the same `[[Set]]` that `Reflect.set` uses), and `Insert3` for the
+  postfix form. A refused set is a TypeError in strict code and silent otherwise; a null prototype is a
+  TypeError. The four operands stay on the stack, and so are rooted, while a setter runs.
+- **Parser.** `super` property access in an object-literal method is no longer reported as
+  unsupported; in a plain function property or an arrow outside a method it is still a SyntaxError.
+
+Checks: `corpus/super-props.js` (33 cases against QuickJS, in the native-vs-wasm32 check) and four limit
+tests in `tests/language_gaps.rs` (no growth over 60,000 literals, a looping setter stops on fuel, the
+operands survive a collection inside a setter, the cost repeats). test262: 44 more tests pass and the
+parse ratchet gains 34, none lost. All of `language/expressions/super` that does not need direct `eval`
+passes.
+
+Not built: `super()` inside an arrow function (8 tests). The arrow would have to construct the parent
+with the enclosing constructor's `new.target` and bind `this` in that constructor's frame, which
+the frame stack does not let an arrow reach; the constructor would have to read `this` from its cell
+everywhere. Two existing tests that pinned `super` in an object literal as unsupported
+(`tests/classes.rs`, `tests/syntax.rs`) now pin the built behaviour.
 
 ## Paying for text as it is read
 

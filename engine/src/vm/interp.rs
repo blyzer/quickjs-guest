@@ -927,6 +927,11 @@ impl Vm {
                         let top = self.stack[n - 1];
                         self.stack.insert(n - 3, top);
                     }
+                    Op::Insert3 => {
+                        let n = self.stack.len();
+                        let top = self.stack[n - 1];
+                        self.stack.insert(n - 4, top);
+                    }
                     Op::This => {
                         let t = self.frames.last().expect("a frame").this;
                         self.stack.push(t);
@@ -1144,6 +1149,9 @@ impl Vm {
                     | Op::InitGlobalLex(..)
                     | Op::MakeArguments(..)
                     | Op::ConstAssign(..)
+                    | Op::SuperDelete
+                    | Op::SuperGetKeep
+                    | Op::SuperSet(..)
                     | Op::TypeofGlobal(..)
                     | Op::DeclGlobalVar(..)
                     | Op::ArrayHole
@@ -2164,6 +2172,50 @@ impl Vm {
             Op::ConstAssign(_) => {
                 let e = self.type_error("Assignment to constant variable.");
                 return Err(e);
+            }
+            Op::SuperDelete => {
+                return Err(self.reference_error("Unsupported reference to 'super'"));
+            }
+            Op::SuperGetKeep => {
+                let n = self.stack.len();
+                let (proto, this, k) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+                let key = self.to_key(k)?;
+                let r = self.super_get(proto, key, this)?;
+                self.stack.push(r);
+            }
+            Op::SuperSet(mode) => {
+                // The four values stay on the stack (rooted) while a setter may run.
+                let n = self.stack.len();
+                let (proto, this, k, v, kept) = if mode & 2 == 0 {
+                    (
+                        self.stack[n - 4],
+                        self.stack[n - 3],
+                        self.stack[n - 2],
+                        self.stack[n - 1],
+                        true,
+                    )
+                } else {
+                    (
+                        self.stack[n - 3],
+                        self.stack[n - 2],
+                        self.stack[n - 1],
+                        self.stack[n - 4],
+                        false,
+                    )
+                };
+                let key = self.to_key(k)?;
+                let Value::Object(p) = proto else {
+                    let t = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot set properties of null (setting '{t}')")));
+                };
+                if !self.set_with_receiver(p, key, v, this)? && mode & 1 != 0 {
+                    let t = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot assign to read only property '{t}' of object")));
+                }
+                self.stack.truncate(n - 4);
+                if kept {
+                    self.stack.push(v);
+                }
             }
             Op::TypeofGlobal(a) => {
                 let v = (self.global_get(a))?.unwrap_or(Value::Undefined);
