@@ -43,10 +43,12 @@ fn redeclarations_are_syntax_errors() {
         "var a; let a;",
         "function f() { let a; var a; }",
         "function f(a) { let a; }",
+        "function f({ a }) { let a; }",
         "{ let a; var a; }",
         "{ let a; let a; }",
         "switch (1) { case 1: let a; case 2: var a; }",
         "try {} catch (e) { let e; }",
+        "try {} catch ([a, b]) { let b; }",
         "for (let i;;) { let i; var i; }",
         "const a = 1; function a() {}",
     ] {

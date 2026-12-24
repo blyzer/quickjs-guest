@@ -3,6 +3,8 @@
 
 mod stack;
 
+use std::time::{Duration, Instant};
+
 use fabric_engine::budget::Trap;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
@@ -175,6 +177,12 @@ fn the_price_of_a_text_is_in_proportion_to_it() {
         ),
         ("templates in parentheses", "('(`${`${1}`}`);').repeat(n)".into()),
         ("tagged templates", "'a`b`;'.repeat(n)".into()),
+        ("variables", list("'var v' + i", ";")),
+        (
+            "variables in a block",
+            format!("'{{ let a;' + {} + '}}'", list("'var v' + i", ";")),
+        ),
+        ("variables and constants", list("'let a' + i + '; var b' + i", ";")),
         ("a long string", "'\"' + 'x'.repeat(8 * n) + '\"'".into()),
         ("a long comment", "'/*' + 'x'.repeat(8 * n) + '*/'".into()),
     ] {
@@ -182,5 +190,114 @@ fn the_price_of_a_text_is_in_proportion_to_it() {
         let (small, large) = (price(1000), price(4000));
         let ratio = large as f64 / small as f64;
         assert!((3.0..=4.5).contains(&ratio), "{what}: {small} then {large}");
+    }
+}
+
+/// Each block walks everything inside it for the variables declared there, so each pays for it.
+#[test]
+fn every_block_around_a_variable_is_paid_for() {
+    for (open, close) in [
+        ("{ let a;", "}"),
+        ("for (let a;;) {", "}"),
+        ("for (let a of []) {", "}"),
+        ("switch (1) { case 1: let a;", "}"),
+        ("try {} catch ([a]) {", "}"),
+    ] {
+        let price = |levels: u32| {
+            fuel(
+                &format!("var s = '{open}'.repeat({levels}) + 'var b;'.repeat(1000) + '{close}'.repeat({levels})"),
+                "Function(s)",
+            )
+        };
+        let (few, many) = (price(10), price(60));
+        assert!(many - few >= 50 * 2000, "{open}: {few} then {many}");
+    }
+}
+
+/// The work a text makes takes about as long as its price says, whatever its names are.
+#[test]
+fn the_time_a_text_takes_is_in_proportion_to_its_price() {
+    // The least of three, since other work on the machine only makes it longer.
+    let time = |src: &str| {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                let r = run(src, FUEL, 1 << 32);
+                value_of(&r, src);
+                start.elapsed() / (r.fuel_used / 1000) as u32
+            })
+            .min()
+            .unwrap()
+            .max(Duration::from_nanos(1))
+    };
+    let list = |n: u32, item: &str| format!("Array.from({{length: {n}}}, (_, i) => {item}).join('')");
+    // What a plain loop takes, for a thousand fuel.
+    let plain = time("for (var i = 0; i < 300000; i++); 0");
+    let many = list(8000, "'var b' + i + ';'");
+    let long = "'q'.repeat(3000)";
+    for (what, text) in [
+        ("variables", many.clone()),
+        (
+            "a pattern",
+            format!("'var {{' + {} + '}} = 1'", list(8000, "'a' + i + ','")),
+        ),
+        (
+            "variables in blocks",
+            format!("'{{ let a;'.repeat(50) + {many} + '}}'.repeat(50)"),
+        ),
+        (
+            "constants and variables",
+            format!("{} + {many}", list(8000, "'let a' + i + ';'")),
+        ),
+        (
+            "constants and functions",
+            format!(
+                "'let z' + {} + ';' + {}",
+                list(16000, "',a' + i"),
+                list(16000, "'function b' + i + '(){}'")
+            ),
+        ),
+        (
+            "a loop's names",
+            format!(
+                "'for (let [' + {} + '] of []) {{' + {many} + '}}'",
+                list(8000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "a switch's names",
+            format!(
+                "'switch (1) {{ case 1:' + {} + {many} + '}}'",
+                list(8000, "'let a' + i + ';'")
+            ),
+        ),
+        (
+            "a catch's names",
+            format!(
+                "'try {{}} catch ([' + {} + ']) {{' + {many} + '}}'",
+                list(8000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "long names in arrows",
+            format!(
+                "'a=>'.repeat(150) + '{{' + {} + '}}'",
+                list(100, &format!("{long} + i + ';'"))
+            ),
+        ),
+        (
+            "long names in classes",
+            format!(
+                "'class A {{' + {} + 'm(){{' + 'class B{{a(){{'.repeat(60) + {} + '}}}}'.repeat(60) + '}}}}'",
+                list(50, &format!("'#' + {long} + i + ';'")),
+                list(50, &format!("'this.#' + {long} + i + ';'"))
+            ),
+        ),
+    ] {
+        let took = time(&format!("Function({text}); 0"));
+        assert!(
+            took < plain * 12,
+            "{what}: {took:?} for a thousand fuel, a loop {plain:?}"
+        );
     }
 }

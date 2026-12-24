@@ -55,3 +55,11 @@ JSON.parse(t, function (k, v) { n++; return v; });
   "((o, d = o.if(8) / 2 / (1)) => d)({if: a => a})", "((o, d = o?.while(8) / 2 / (1)) => d)({while: a => a})",
   "((d = new class { #if(a) { return a } m() { return this.#if(8) / 2 / (1) } }().m()) => d)()", "((d = (8) / 2 / (1)) => d)()"
 ].map(function (t) { try { return Function("return " + t)(); } catch (e) { return e.name; } }).join();
+
+//// a slash after the brace of an expression divides in arrow parameters
+[
+  "((d = function(){} / 2, e = ')') => e)()", "((d = class{} / 2, e = ')') => e)()", "((d = {} / 2, e = ')') => e)()",
+  "((d = class extends class {} {} / 2, e = ')') => e)()", "((d = async function(){} / 2, e = ')') => e)()", "((d = () => { return {} / 2 }, e = ')') => e)()",
+  "((d = () => { x = 1 ? {} / 2 : {} / 3 }, e = ')') => e)()", "((d = () => { switch (1) { case {} / 2: case 1 ? {} / 2 : 3: } }, e = ')') => e)()",
+  "((d = [{a(){}, function(){}, class: 1, get if(){ return 1 }} / 2], e = ')') => e)()", "((d = `${{} / 2}`, e = ')') => e)()", "((d = () => { a: b = {} / 2 }, e = ')') => e)()"
+].map(function (t) { try { return Function("return " + t)(); } catch (e) { return e.name; } }).join();

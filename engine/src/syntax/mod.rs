@@ -1,5 +1,6 @@
 //! Source text to syntax tree: lexer, AST and parser.
 
+mod ahead;
 pub mod ast;
 mod lexer;
 mod parser;
@@ -7,7 +8,6 @@ mod parser;
 pub use parser::{parse_script, parse_text};
 
 use crate::budget::Trap;
-use crate::chars::DetSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrKind {
@@ -37,7 +37,7 @@ pub struct ParseContext {
     /// Inside a class field's initializer: `arguments` is a SyntaxError.
     pub in_field: bool,
     /// The private names (each with its `#`) of the classes around the text.
-    pub private_names: DetSet<ast::Name>,
+    pub private_names: ast::NameSet,
 }
 
 #[derive(Clone, Debug)]

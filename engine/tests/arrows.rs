@@ -47,6 +47,13 @@ fn parameters_follow_the_specification_where_quickjs_differs() {
 }
 
 #[test]
+fn a_name_in_a_parameter_pattern_hides_the_functions_own() {
+    // QuickJS reads `undefined`.
+    let o = run("(function f({ f }) { return f })({ f: 7 })");
+    assert!(matches!(&o, Outcome::Ok { value } if value == "7"), "{o:?}");
+}
+
+#[test]
 fn a_regular_expression_may_follow_the_head_of_a_statement_in_parameters() {
     // The `)` in the pattern does not close the parameters. QuickJS refuses all of these.
     for body in [
@@ -68,4 +75,48 @@ fn a_regular_expression_may_follow_the_head_of_a_statement_in_parameters() {
     }
     let o = run("var x = 0; ((d = async () => { for await (x of []) /[)]/.test(x) }) => typeof d)()");
     assert!(matches!(&o, Outcome::Ok { value } if value == "\"function\""), "{o:?}");
+}
+
+#[test]
+fn a_regular_expression_may_follow_a_block_in_parameters() {
+    // A `}` that ends a statement is not an operand, so the pattern's bracket or quote is no token of the
+    // parameters. QuickJS refuses all of these. (Where the `}` ends an expression a `/` divides: see
+    // `corpus/run-time-text.js`.)
+    for body in [
+        "if (x) {} /[)]/.test(x)",
+        "{} /'/.test(x)",
+        "{} /[)]/.test(x); {} /[(]/.test(x)",
+        "for (;0;) {} /\"/.test(x)",
+        "while (0) {} /[)]/.test(x)",
+        "do {} while (0) /[)]/.test(x)",
+        "if (0) ; else {} /[)]/.test(x)",
+        "try {} finally {} /[)]/.test(x)",
+        "try {} catch {} /[)]/.test(x)",
+        "try {} catch (e) {} /[)]/.test(x)",
+        "switch (x) {} /[)]/.test(x)",
+        "switch (x) { case 1: {} /[)]/.test(x) }",
+        "switch (x) { case x ? {} : 1: {} /[)]/.test(x) }",
+        "a: {} /[)]/.test(x)",
+        "function q() {} /[(]/.test(x)",
+        "async function q() {} /[)]/.test(x)",
+        "function* q() {} /[)]/.test(x)",
+        "class Q {} /[)]/.test(x)",
+        "class Q extends class {} {} /[)]/.test(x)",
+        "class Q { static {} static { {} /[)]/.test(x) } m() { {} /[)]/.test(x) } } /[)]/.test(x)",
+        "({ m() { {} /[)]/.test(x) } })",
+        "x\n{} /[)]/.test(x)",
+        "x\nfunction q() {} /[)]/.test(x)",
+        "return\n{} /[)]/.test(x)",
+        "x = () => {}\n{} /[)]/.test(x)",
+        "for (x of /[)]/.source) ;",
+    ] {
+        let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
+        assert!(
+            matches!(&o, Outcome::Ok { value } if value == "\"function\""),
+            "{body}: {o:?}"
+        );
+    }
+    // A property may have any name, and a `/` after it divides.
+    let o = run("((d = { if: 6 }.if / 2, e = ')') => d)()");
+    assert!(matches!(&o, Outcome::Ok { value } if value == "3"), "{o:?}");
 }

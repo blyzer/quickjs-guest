@@ -3,81 +3,122 @@
 //! outside themselves. A variable that no nested function references stays in a
 //! frame slot; one that does is captured and lives in a heap scope.
 
-use crate::budget::Meter;
-use crate::chars::{DetMap, DetSet};
+use crate::budget::{Meter, Trap};
+use crate::chars::DetMap;
 use crate::syntax::ast::*;
 use std::rc::Rc;
 
 /// Memo of the free names of each function, keyed by the function node.
 pub struct FreeCache {
-    memo: DetMap<*const Function, Rc<DetSet<Name>>>,
+    memo: DetMap<*const Function, Rc<NameSet>>,
     /// The walks below go over a nested block once per level around it, and copy sets of names: all of
     /// it is charged here. Once the meter has stopped they do nothing, and the compiler ends.
     meter: Meter,
 }
 
-/// `var` names declared in a statement list, not looking into nested functions.
-pub fn var_names(stmts: &[Stmt], out: &mut Vec<Name>) {
+/// Names in the order they were first added.
+#[derive(Default)]
+pub struct NameList {
+    list: Vec<Name>,
+    seen: NameSet,
+}
+
+impl NameList {
+    /// Add `n` unless it is there. The meter counts what a name takes here until `free`.
+    pub fn add(&mut self, n: &Name, meter: &Meter) {
+        if !self.seen.contains(n) && meter.hold(cost::HIDDEN).is_ok() {
+            self.seen.insert(n.clone());
+            self.list.push(n.clone());
+        }
+    }
+
+    pub fn contains(&self, n: &Name) -> bool {
+        self.seen.contains(n)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Name> {
+        self.list.iter()
+    }
+
+    /// Drop the list, and give back what the meter counts for it.
+    pub fn free(self, meter: &Meter) {
+        meter.free(self.list.len() as u64 * cost::HIDDEN);
+    }
+}
+
+/// Call `f` with each name a `var` in a statement list declares, in source order, not looking into
+/// nested functions. The list is walked again for each block around it, so every statement and name is
+/// paid for on every walk.
+pub fn each_var(stmts: &[Stmt], meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+    use std::slice::from_ref;
+    meter.step(stmts.len() as u64)?;
     for s in stmts {
-        var_names_stmt(s, out);
+        match s {
+            Stmt::Var(VarKind::Var, ds) => each_declared(ds, meter, f)?,
+            Stmt::If(arms, other) => {
+                for (_, s) in arms {
+                    each_var(from_ref(s), meter, f)?;
+                }
+                if let Some(s) = other {
+                    each_var(from_ref(s), meter, f)?;
+                }
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Var(VarKind::Var, ds)) = init {
+                    each_declared(ds, meter, f)?;
+                }
+                each_var(from_ref(body), meter, f)?;
+            }
+            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+                if let ForTarget::Var(VarKind::Var, p, _) = left {
+                    p.each_name(meter, f)?;
+                }
+                each_var(from_ref(body), meter, f)?;
+            }
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => {
+                each_var(from_ref(b), meter, f)?
+            }
+            Stmt::Try { block, catch, finally } => {
+                each_var(block, meter, f)?;
+                if let Some(c) = catch {
+                    each_var(&c.body, meter, f)?;
+                }
+                if let Some(b) = finally {
+                    each_var(b, meter, f)?;
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                meter.step(cases.len() as u64)?;
+                for c in cases {
+                    each_var(&c.body, meter, f)?;
+                }
+            }
+            Stmt::Block(b) => each_var(b, meter, f)?,
+            _ => {}
+        }
     }
+    Ok(())
 }
 
-fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
-    match s {
-        Stmt::Var(VarKind::Var, ds) => ds.iter().for_each(|d| d.target.names(out)),
-        Stmt::If(arms, other) => {
-            arms.iter().for_each(|(_, s)| var_names_stmt(s, out));
-            if let Some(s) = other {
-                var_names_stmt(s, out);
-            }
-        }
-        Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Var(VarKind::Var, ds)) = init {
-                ds.iter().for_each(|d| d.target.names(out));
-            }
-            var_names_stmt(body, out);
-        }
-        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-            if let ForTarget::Var(VarKind::Var, p, _) = left {
-                p.names(out);
-            }
-            var_names_stmt(body, out);
-        }
-        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => var_names_stmt(b, out),
-        Stmt::Try { block, catch, finally } => {
-            var_names(block, out);
-            if let Some(c) = catch {
-                var_names(&c.body, out);
-            }
-            if let Some(f) = finally {
-                var_names(f, out);
-            }
-        }
-        Stmt::Switch(_, cases) => cases.iter().for_each(|c| var_names(&c.body, out)),
-        Stmt::Block(b) => var_names(b, out),
-        _ => {}
-    }
+/// Call `f` with each name a list of declarators declares.
+pub fn each_declared(ds: &[Declarator], meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+    ds.iter().try_for_each(|d| d.target.each_name(meter, f))
 }
 
-/// `let` and `const` names declared directly in a statement list.
-pub fn lexical_names(stmts: &[Stmt]) -> Vec<(Name, VarKind)> {
+/// `let`, `const` and class names declared directly in a statement list, paid for.
+pub fn lexical_names(stmts: &[Stmt], meter: &Meter) -> Result<Vec<(Name, VarKind)>, Trap> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
             Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) => {
-                for d in ds {
-                    let mut ns = Vec::new();
-                    d.target.names(&mut ns);
-                    out.extend(ns.into_iter().map(|n| (n, *kind)));
-                }
+                each_declared(ds, meter, &mut |n| out.push((n.clone(), *kind)))?;
             }
             // A class declaration binds its name like `let`.
             Stmt::Class(c) => out.extend(c.name.iter().map(|n| (n.clone(), VarKind::Let))),
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// Function declarations directly in a statement list, in source order.
@@ -94,9 +135,9 @@ pub fn function_decls(stmts: &[Stmt]) -> Vec<Rc<Function>> {
 struct Walker<'a> {
     cache: &'a mut FreeCache,
     /// With `track`, names bound by the scopes being walked; without it, empty.
-    scopes: Vec<DetSet<Name>>,
+    scopes: Vec<NameSet>,
     track: bool,
-    out: DetSet<Name>,
+    out: NameSet,
 }
 
 impl FreeCache {
@@ -108,7 +149,7 @@ impl FreeCache {
     }
 
     /// Names `f` references that it does not declare itself.
-    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<DetSet<Name>> {
+    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<NameSet> {
         let key = Rc::as_ptr(f);
         if let Some(r) = self.memo.get(&key) {
             return r.clone();
@@ -117,21 +158,18 @@ impl FreeCache {
             cache: self,
             scopes: Vec::new(),
             track: true,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
-        let mut top: DetSet<Name> = DetSet::default();
+        let mut top = NameSet::new();
         top.extend(f.params.iter().cloned());
         top.extend(f.rest.iter().cloned());
         for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
-            let mut ns = Vec::new();
-            p.names(&mut ns);
-            top.extend(ns);
+            w.bound_by(p, &mut top);
         }
-        let mut vars = Vec::new();
-        var_names(&f.body, &mut vars);
-        top.extend(vars);
-        top.extend(function_decls(&f.body).iter().filter_map(|g| g.name.clone()));
-        top.extend(lexical_names(&f.body).into_iter().map(|(n, _)| n));
+        let _ = each_var(&f.body, &w.cache.meter, &mut |n| {
+            top.insert(n.clone());
+        });
+        w.declared_in(&f.body, &mut top);
         // A function expression's own name is visible inside it (a declaration's
         // name belongs to the enclosing scope), and `arguments` is always declared.
         if let (true, Some(n)) = (is_expr, &f.name) {
@@ -165,71 +203,71 @@ impl FreeCache {
     /// The union of the free names of every function inside `stmts` (not
     /// looking inside those functions: their free sets already include theirs).
     /// The free names of one expression (every name it reads that it does not bind itself).
-    pub fn expr_free(&mut self, e: &Expr) -> DetSet<Name> {
+    pub fn expr_free(&mut self, e: &Expr) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: true,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.expr(e);
         w.out
     }
 
     /// Like `nested_free`, for one expression: the free names of the functions inside it.
-    pub fn nested_free_expr(&mut self, e: &Expr) -> DetSet<Name> {
+    pub fn nested_free_expr(&mut self, e: &Expr) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: false,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.expr(e);
         w.out
     }
 
     /// Like `nested_free_expr`, for a pattern's defaults, computed keys and targets.
-    pub fn nested_free_pattern(&mut self, p: &Pattern) -> DetSet<Name> {
+    pub fn nested_free_pattern(&mut self, p: &Pattern) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: false,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.pattern(p);
         w.out
     }
 
     /// The names a pattern's defaults and computed keys read (not the names it binds).
-    pub fn pattern_reads(&mut self, p: &Pattern) -> DetSet<Name> {
+    pub fn pattern_reads(&mut self, p: &Pattern) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: true,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.pattern_reads(p);
         w.out
     }
 
     /// The free names of the functions inside a class: what its scope must keep in the heap.
-    pub fn nested_free_class(&mut self, c: &Rc<Class>) -> DetSet<Name> {
+    pub fn nested_free_class(&mut self, c: &Rc<Class>) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: false,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.class(c);
         w.out
     }
 
-    pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
+    pub fn nested_free(&mut self, stmts: &[Stmt]) -> NameSet {
         let mut w = Walker {
             cache: self,
             scopes: Vec::new(),
             track: false,
-            out: DetSet::default(),
+            out: NameSet::new(),
         };
         w.stmts(stmts);
         w.out
@@ -249,6 +287,22 @@ impl Walker<'_> {
         }
     }
 
+    /// Add the names `p` binds to `scope`.
+    fn bound_by(&self, p: &Pattern, scope: &mut NameSet) {
+        let _ = p.each_name(&self.cache.meter, &mut |n| {
+            scope.insert(n.clone());
+        });
+    }
+
+    /// Add the names of the declarations directly in `stmts` to `scope`: `let`, `const`, classes and
+    /// functions.
+    fn declared_in(&self, stmts: &[Stmt], scope: &mut NameSet) {
+        if let Ok(names) = lexical_names(stmts, &self.cache.meter) {
+            scope.extend(names.into_iter().map(|(n, _)| n));
+            scope.extend(function_decls(stmts).iter().filter_map(|g| g.name.clone()));
+        }
+    }
+
     fn bound(&self, n: &Name) -> bool {
         self.scopes.iter().any(|s| s.contains(n))
     }
@@ -264,14 +318,21 @@ impl Walker<'_> {
         if self.stops(free.len() as u64 * (1 + self.scopes.len() as u64 / 2)) {
             return;
         }
-        for n in free.iter() {
-            // A function that is not an arrow has its own `arguments`.
-            if !f.arrow && &**n == "arguments" {
-                continue;
-            }
-            if !self.track || !self.bound(n) {
-                self.found(n);
-            }
+        // A function that is not an arrow has its own `arguments`.
+        let new: Vec<Name> = free
+            .iter()
+            .filter(|n| f.arrow || &***n != "arguments")
+            .filter(|n| !self.out.contains(n) && !(self.track && self.bound(n)))
+            .cloned()
+            .collect();
+        if self.cache.meter.hold(new.len() as u64 * cost::HIDDEN).is_err() {
+            return;
+        }
+        // The names come in order: many are put in at once, which takes much less than one by one.
+        if new.len() > self.out.len() / 4 {
+            self.out.append(&mut new.into_iter().collect());
+        } else {
+            self.out.extend(new);
         }
     }
 
@@ -279,7 +340,7 @@ impl Walker<'_> {
     /// variables the compiler declares for it.
     fn class(&mut self, c: &Rc<Class>) {
         if self.track {
-            let mut s: DetSet<Name> = DetSet::default();
+            let mut s = NameSet::new();
             s.extend(c.name.iter().cloned());
             for h in ["%proto", "%ctor", "%init", "%sinit"] {
                 s.insert(h.into());
@@ -318,9 +379,8 @@ impl Walker<'_> {
 
     fn block(&mut self, stmts: &[Stmt]) {
         if self.track {
-            let mut s: DetSet<Name> = DetSet::default();
-            s.extend(lexical_names(stmts).into_iter().map(|(n, _)| n));
-            s.extend(function_decls(stmts).iter().filter_map(|g| g.name.clone()));
+            let mut s = NameSet::new();
+            self.declared_in(stmts, &mut s);
             self.scopes.push(s);
             self.stmts(stmts);
             self.scopes.pop();
@@ -448,12 +508,10 @@ impl Walker<'_> {
             } => {
                 let lexical = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
                 if self.track && lexical {
-                    let mut s = DetSet::default();
+                    let mut s = NameSet::new();
                     if let Some(ForInit::Var(_, ds)) = init {
                         for d in ds {
-                            let mut ns = Vec::new();
-                            d.target.names(&mut ns);
-                            s.extend(ns);
+                            self.bound_by(&d.target, &mut s);
                         }
                     }
                     self.scopes.push(s);
@@ -479,9 +537,9 @@ impl Walker<'_> {
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
                     if let ForTarget::Var(_, p, _) = left {
-                        let mut ns = Vec::new();
-                        p.names(&mut ns);
-                        self.scopes.push(DetSet::from_iter(ns));
+                        let mut s = NameSet::new();
+                        self.bound_by(p, &mut s);
+                        self.scopes.push(s);
                     }
                 }
                 match left {
@@ -511,11 +569,9 @@ impl Walker<'_> {
                 self.block(block);
                 if let Some(c) = catch {
                     if self.track {
-                        let mut s: DetSet<Name> = DetSet::default();
+                        let mut s = NameSet::new();
                         if let Some(p) = &c.param {
-                            let mut ns = Vec::new();
-                            p.names(&mut ns);
-                            s.extend(ns);
+                            self.bound_by(p, &mut s);
                         }
                         self.scopes.push(s);
                     }
@@ -534,10 +590,9 @@ impl Walker<'_> {
             Stmt::Switch(d, cases) => {
                 self.expr(d);
                 if self.track {
-                    let mut s: DetSet<Name> = DetSet::default();
+                    let mut s = NameSet::new();
                     for c in cases {
-                        s.extend(lexical_names(&c.body).into_iter().map(|(n, _)| n));
-                        s.extend(function_decls(&c.body).iter().filter_map(|g| g.name.clone()));
+                        self.declared_in(&c.body, &mut s);
                     }
                     self.scopes.push(s);
                 }
@@ -610,7 +665,7 @@ impl Walker<'_> {
                 // A method of the literal reads the literal itself as its home object, through a
                 // hidden variable the literal declares.
                 if self.track {
-                    let mut s: DetSet<Name> = DetSet::default();
+                    let mut s = NameSet::new();
                     s.insert("%home".into());
                     self.scopes.push(s);
                 }

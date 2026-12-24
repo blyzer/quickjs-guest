@@ -92,6 +92,8 @@ fn the_script_itself_nested_too_deeply_is_a_trap() {
         ("class A{x=", "1", "}"),
         ("!", "1", ""),
         ("`${", "1", "}`"),
+        ("({[", "1", "]: 1})"),
+        ("({[", "1", "](){}})"),
     ] {
         let nested = |n: usize| format!("{}{middle}{}", open.repeat(n), close.repeat(n));
         assert!(matches!(run(&nested(100)), Outcome::Ok { .. }), "{open}");

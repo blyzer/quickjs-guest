@@ -8,7 +8,7 @@ use super::{CODE_BASE_BYTES, CODE_OP_BYTES};
 use crate::atom::Atom;
 use crate::budget::{Meter, Trap};
 use crate::chars::Chars;
-use crate::chars::{DetMap, DetSet};
+use crate::chars::DetMap;
 use crate::heap::Heap;
 use crate::num::number_to_string;
 use crate::stack;
@@ -40,6 +40,10 @@ fn syntax<T>(msg: String) -> CR<T> {
     Err(CompileError::Syntax(msg))
 }
 
+fn already_declared<T>(name: &Name) -> CR<T> {
+    syntax(format!("Identifier '{name}' has already been declared"))
+}
+
 /// Most captured variables in one scope (an operand is a u16).
 const MAX_ENV: usize = 60_000;
 
@@ -67,7 +71,7 @@ struct Binding {
 }
 
 struct Scope {
-    names: DetMap<Name, Binding>,
+    names: NameMap<Binding>,
     has_env: bool,
     env_count: u16,
     /// Slot counter to restore when the scope closes.
@@ -384,13 +388,13 @@ impl Compiler<'_> {
 
     /// Open a scope declaring `decls`. Names in `captured` get a slot in a heap
     /// scope; the rest get a frame slot. Returns nothing: closing is `close_scope`.
-    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &DetSet<Name>) -> CR<()> {
+    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &NameSet) -> CR<()> {
         self.meter.step(decls.len() as u64)?;
         self.meter.hold(decls.len() as u64 * DECL_BYTES)?;
         let base_slot = self.f().next_slot;
         let mut scope = Scope {
             held: decls.len() as u64 * DECL_BYTES,
-            names: DetMap::default(),
+            names: NameMap::new(),
             has_env: false,
             env_count: 0,
             base_slot,
@@ -401,7 +405,7 @@ impl Compiler<'_> {
             if let Some(old) = scope.names.get(name) {
                 let both_var = matches!(old.kind, BKind::Var | BKind::Func) && matches!(kind, BKind::Var | BKind::Func);
                 if !both_var {
-                    return syntax(format!("Identifier '{name}' has already been declared"));
+                    return already_declared(name);
                 }
                 if *kind == BKind::Func {
                     scope.names.insert(
@@ -464,10 +468,13 @@ impl Compiler<'_> {
         }
     }
 
-    fn resolve(&self, name: &str) -> CR<Res> {
-        let mut hops: u32 = 0;
+    fn resolve(&self, name: &Name) -> CR<Res> {
+        let (mut hops, mut searched) = (0u32, 0u64);
         for (depth, func) in self.stack.iter().rev().enumerate() {
             for scope in func.scopes.iter().rev() {
+                // What the instruction costs covers the first few scopes.
+                searched += 1;
+                self.meter.step((searched & 3 == 0) as u64)?;
                 if let Some(b) = scope.names.get(name) {
                     return match b.loc {
                         Loc::Local(s) if depth == 0 => Ok(Res::Local(s, b.kind)),
@@ -1023,12 +1030,13 @@ impl Compiler<'_> {
     fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<()> {
         match left {
             ForTarget::Var(k @ (VarKind::Let | VarKind::Const), pat, _) => {
-                let mut names = Vec::new();
-                pat.names(&mut names);
+                let mut names = NameList::default();
+                pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
                 self.check_loop_var_conflict(&names, body)?;
                 let captured = self.free.nested_free(std::slice::from_ref(whole));
                 let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
-                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, kind)).collect();
+                let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), kind)).collect();
+                names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
                 self.bind_pattern(pat, Bind::Decl(*k))
             }
@@ -1144,30 +1152,34 @@ impl Compiler<'_> {
         let c = self.alloc_slot();
         self.f().completion = Some(c);
 
-        let mut vars = Vec::new();
-        var_names(&prog.body, &mut vars);
+        let mut vars = NameList::default();
+        each_var(&prog.body, &self.meter, &mut |n| vars.add(n, &self.meter))?;
         let funcs = function_decls(&prog.body);
-        let lex = lexical_names(&prog.body);
+        let lex = lexical_names(&prog.body, &self.meter)?;
         // Redeclaration within the script.
-        let mut seen: DetMap<&str, bool> = DetMap::default(); // name -> lexical?
+        let mut seen = NameSet::new();
         for (n, _) in &lex {
-            if seen.insert(n, true).is_some() {
-                return syntax(format!("Identifier '{n}' has already been declared"));
+            if !seen.insert(n.clone()) {
+                return already_declared(n);
             }
         }
-        for n in vars.iter().chain(funcs.iter().filter_map(|f| f.name.as_ref())) {
-            if seen.get(&**n) == Some(&true) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
-            }
+        if let Some(n) = vars
+            .iter()
+            .chain(funcs.iter().filter_map(|f| f.name.as_ref()))
+            .find(|n| seen.contains(n))
+        {
+            return already_declared(n);
         }
+        drop(seen);
         for (n, k) in &lex {
             let a = self.atom(n)?;
             self.emit(Op::DeclGlobalLex(a, *k == VarKind::Const));
         }
-        for n in &vars {
+        for n in vars.iter() {
             let a = self.atom(n)?;
             self.emit(Op::DeclGlobalVar(a));
         }
+        vars.free(&self.meter);
         for f in &funcs {
             let idx = self.function(f, false, None)?;
             self.emit(Op::Closure(idx));
@@ -1196,20 +1208,30 @@ impl Compiler<'_> {
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
         let mut role = std::mem::take(&mut self.role);
+        let arguments_name = Name::from("arguments");
+        // The names the function declares: its variables, those a parameter pattern binds included, its
+        // functions, and its `let`, `const` and classes.
+        let mut vars = NameList::default();
+        each_var(&func.body, &self.meter, &mut |n| vars.add(n, &self.meter))?;
+        let var_arguments = vars.contains(&arguments_name);
+        let mut pattern_names = NameSet::new();
+        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+            pat.each_name(&self.meter, &mut |n| {
+                pattern_names.insert(n.clone());
+                vars.add(n, &self.meter);
+            })?;
+        }
+        let funcs = function_decls(&func.body);
+        let lex = lexical_names(&func.body, &self.meter)?;
         // Does the function need an arguments object? Not an arrow (it sees the one around it), and
         // not when a parameter, a function declaration or a `let` of the same name hides it.
         let uses_args = !func.arrow && {
             let own = self.free.free_of(func, is_expr);
-            let mut declared: Vec<Name> = func.params.iter().cloned().chain(func.rest.iter().cloned()).collect();
-            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-                pat.names(&mut declared);
-            }
-            declared.extend(function_decls(&func.body).iter().filter_map(|g| g.name.clone()));
-            declared.extend(lexical_names(&func.body).into_iter().map(|(n, _)| n));
-            let mut vn = Vec::new();
-            var_names(&func.body, &mut vn);
-            !declared.iter().any(|n| &**n == "arguments")
-                && (own.contains("arguments") || vn.iter().any(|n| &**n == "arguments"))
+            let hidden = func.params.iter().chain(func.rest.iter()).any(|n| *n == arguments_name)
+                || pattern_names.contains(&arguments_name)
+                || funcs.iter().any(|g| g.name.as_ref() == Some(&arguments_name))
+                || lex.iter().any(|(n, _)| *n == arguments_name);
+            !hidden && (var_arguments || own.contains(&arguments_name))
         };
         let simple_params = func.defaults.iter().all(Option::is_none)
             && func.patterns.iter().all(Option::is_none)
@@ -1244,7 +1266,7 @@ impl Compiler<'_> {
             || func.rest_pattern.is_some()
         {
             // The last parameter that binds each name (a pattern binds its own names).
-            let mut last: DetMap<Name, usize> = DetMap::default();
+            let mut last: NameMap<usize> = NameMap::new();
             for (j, p) in func.params.iter().enumerate() {
                 match &func.patterns[j] {
                     Some(pat) => {
@@ -1272,7 +1294,7 @@ impl Compiler<'_> {
                 } else {
                     func.rest_pattern.as_ref()
                 };
-                let mut reads: DetSet<Name> = pattern.map(|p| self.free.pattern_reads(p)).unwrap_or_default();
+                let mut reads: NameSet = pattern.map(|p| self.free.pattern_reads(p)).unwrap_or_default();
                 if let Some(e) = func.defaults.get(i).and_then(Option::as_ref) {
                     reads.extend(self.free.expr_free(e));
                 }
@@ -1295,7 +1317,6 @@ impl Compiler<'_> {
         }
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
-        let arguments_name: Name = Name::from("arguments");
         if uses_args {
             decls.push((arguments_name.clone(), BKind::Var));
         }
@@ -1313,34 +1334,16 @@ impl Compiler<'_> {
         if capture_nt {
             decls.push((nt_name.clone(), BKind::Var));
         }
-        let mut param_slot: DetMap<Name, u32> = DetMap::default();
+        let mut param_slot: NameMap<u32> = NameMap::new();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
         }
         if let Some(r) = &func.rest {
             param_slot.insert(r.clone(), nparams);
         }
-        let mut vars = Vec::new();
-        var_names(&func.body, &mut vars);
-        // The names a parameter pattern binds are variables of the function.
-        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-            pat.names(&mut vars);
-        }
-        let funcs = function_decls(&func.body);
-        let lex = lexical_names(&func.body);
         // Parameters that are captured need a heap slot; the others are the
         // frame's own argument slots.
-        let mut names_seen: DetSet<Name> = DetSet::default();
-        let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        // The names a parameter pattern binds, which also start uninitialized in `tdz_params` mode.
-        let mut pattern_names: DetSet<Name> = DetSet::default();
-        if tdz_params {
-            let mut pn = Vec::new();
-            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-                pat.names(&mut pn);
-            }
-            pattern_names.extend(pn);
-        }
+        let mut names_seen = NameSet::new();
         for (i, p) in func
             .params
             .iter()
@@ -1357,11 +1360,12 @@ impl Compiler<'_> {
                 decls.push((p.clone(), BKind::Var));
             }
         }
-        for v in &vars {
+        for v in vars.iter() {
             if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
                 decls.push((
                     v.clone(),
-                    if pattern_names.contains(v) {
+                    // In `tdz_params` mode the names of a pattern start uninitialized too.
+                    if tdz_params && pattern_names.contains(v) {
                         BKind::Let
                     } else {
                         BKind::Var
@@ -1377,22 +1381,25 @@ impl Compiler<'_> {
                 decls.push((n, BKind::Func));
             }
         }
+        let mut taken = NameList::default();
+        funcs
+            .iter()
+            .filter_map(|g| g.name.as_ref())
+            .for_each(|n| taken.add(n, &self.meter));
         for (n, k) in &lex {
-            if param_slot.contains_key(n) || vars.contains(n) || funcs.iter().any(|g| g.name.as_ref() == Some(n)) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
+            if param_slot.contains_key(n) || vars.contains(n) || taken.contains(n) {
+                return already_declared(n);
             }
             decls.push((n.clone(), if *k == VarKind::Const { BKind::Const } else { BKind::Let }));
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
-            let taken = param_slot.contains_key(n)
-                || vars.contains(n)
-                || funcs.iter().any(|g| g.name.as_ref() == Some(n))
-                || lex.iter().any(|(l, _)| l == n);
-            if !taken {
+            let free = !param_slot.contains_key(n) && !vars.contains(n) && !taken.contains(n);
+            if free && !lex.iter().any(|(l, _)| l == n) {
                 decls.push((n.clone(), BKind::FnName));
             }
         }
-        scope_names.extend(decls.iter().cloned());
+        vars.free(&self.meter);
+        taken.free(&self.meter);
         self.open_scope(&decls, &captured)?;
         // Uncaptured parameters are frame slots named in the same scope.
         {
@@ -1530,7 +1537,6 @@ impl Compiler<'_> {
             code.is_async = true;
         }
         self.codes[idx as usize] = Some(code);
-        let _ = scope_names;
         Ok(idx)
     }
 
@@ -1545,19 +1551,21 @@ impl Compiler<'_> {
 
     /// A statement list in its own block scope.
     fn block(&mut self, stmts: &[Stmt]) -> CR<()> {
-        let lex = lexical_names(stmts);
+        let lex = lexical_names(stmts, &self.meter)?;
         let funcs = function_decls(stmts);
         if lex.is_empty() && funcs.is_empty() {
             return self.stmts(stmts);
         }
         let captured = self.free.nested_free(stmts);
-        let mut hoisted = Vec::new();
-        var_names(stmts, &mut hoisted);
-        for n in &hoisted {
-            if lex.iter().any(|(l, _)| l == n) || funcs.iter().any(|g| g.name.as_ref() == Some(n)) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
-            }
+        let mut own = NameList::default();
+        lex.iter()
+            .map(|(n, _)| n)
+            .chain(funcs.iter().filter_map(|g| g.name.as_ref()))
+            .for_each(|n| own.add(n, &self.meter));
+        if let Some(n) = self.vars_among(&own, [stmts])?.iter().next() {
+            return already_declared(n);
         }
+        own.free(&self.meter);
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         for (n, k) in &lex {
             decls.push((n.clone(), if *k == VarKind::Const { BKind::Const } else { BKind::Let }));
@@ -2007,13 +2015,12 @@ impl Compiler<'_> {
         };
         if let Some((k, ds)) = lexical {
             let captured = self.free.nested_free(std::slice::from_ref(whole));
-            let mut names: Vec<Name> = Vec::new();
-            for d in ds {
-                d.target.names(&mut names);
-            }
+            let mut names = NameList::default();
+            each_declared(ds, &self.meter, &mut |n| names.add(n, &self.meter))?;
             let bk = if k == VarKind::Const { BKind::Const } else { BKind::Let };
             let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
             self.check_loop_var_conflict(&names, body)?;
+            names.free(&self.meter);
             self.open_scope(&decls, &captured)?;
         }
         match init {
@@ -2083,12 +2090,24 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// The names in `own` that a `var` anywhere in `lists` declares as well, in the order of those.
+    fn vars_among<'a>(&self, own: &NameList, lists: impl IntoIterator<Item = &'a [Stmt]>) -> CR<NameList> {
+        let mut both = NameList::default();
+        for stmts in lists {
+            each_var(stmts, &self.meter, &mut |n| {
+                if own.contains(n) {
+                    both.add(n, &self.meter);
+                }
+            })?;
+        }
+        Ok(both)
+    }
+
     /// A `var` in a loop body may not redeclare the loop's own `let`/`const` binding.
-    fn check_loop_var_conflict(&self, names: &[Name], body: &Stmt) -> CR<()> {
-        let mut hoisted = Vec::new();
-        var_names(std::slice::from_ref(body), &mut hoisted);
-        match names.iter().find(|n| hoisted.contains(n)) {
-            Some(n) => syntax(format!("Identifier '{n}' has already been declared")),
+    fn check_loop_var_conflict(&self, names: &NameList, body: &Stmt) -> CR<()> {
+        let both = self.vars_among(names, [std::slice::from_ref(body)])?;
+        match names.iter().find(|n| both.contains(n)) {
+            Some(n) => already_declared(n),
             None => Ok(()),
         }
     }
@@ -2238,7 +2257,7 @@ impl Compiler<'_> {
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         let mut funcs = Vec::new();
         for c in cases {
-            for (n, k) in lexical_names(&c.body) {
+            for (n, k) in lexical_names(&c.body, &self.meter)? {
                 decls.push((n, if k == VarKind::Const { BKind::Const } else { BKind::Let }));
             }
             for g in function_decls(&c.body) {
@@ -2248,14 +2267,14 @@ impl Compiler<'_> {
         }
         // The discriminant stays on the stack while the tests run, then is dropped.
         let scoped = !decls.is_empty();
-        let mut hoisted = Vec::new();
-        for c in cases {
-            var_names(&c.body, &mut hoisted);
-        }
-        if let Some((n, _)) = decls.iter().find(|(n, _)| hoisted.contains(n)) {
-            return syntax(format!("Identifier '{n}' has already been declared"));
-        }
         if scoped {
+            let mut own = NameList::default();
+            decls.iter().for_each(|(n, _)| own.add(n, &self.meter));
+            let both = self.vars_among(&own, cases.iter().map(|c| &c.body[..]))?;
+            if let Some(n) = own.iter().find(|n| both.contains(n)) {
+                return already_declared(n);
+            }
+            own.free(&self.meter);
             let captured = self.free.nested_free(std::slice::from_ref(whole));
             self.open_scope(&decls, &captured)?;
             for g in &funcs {
@@ -2357,23 +2376,26 @@ impl Compiler<'_> {
         // The exception is on the stack.
         match &catch.param {
             Some(pat) => {
-                let mut names = Vec::new();
-                pat.names(&mut names);
-                let mut taken: DetSet<Name> = lexical_names(&catch.body).into_iter().map(|(n, _)| n).collect();
-                taken.extend(function_decls(&catch.body).iter().filter_map(|g| g.name.clone()));
+                let mut names = NameList::default();
+                pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
+                let mut both = NameList::default();
                 if !matches!(pat, Pattern::Name(_)) {
-                    let mut body_vars = Vec::new();
-                    var_names(&catch.body, &mut body_vars);
-                    taken.extend(body_vars);
+                    both = self.vars_among(&names, [&catch.body[..]])?;
                 }
-                for p in &names {
-                    if taken.contains(p) {
-                        return syntax(format!("Identifier '{p}' has already been declared"));
-                    }
+                let lex = lexical_names(&catch.body, &self.meter)?;
+                let funcs = function_decls(&catch.body);
+                lex.iter()
+                    .map(|(n, _)| n)
+                    .chain(funcs.iter().filter_map(|g| g.name.as_ref()))
+                    .filter(|n| names.contains(n))
+                    .for_each(|n| both.add(n, &self.meter));
+                if let Some(n) = names.iter().find(|n| both.contains(n)) {
+                    return already_declared(n);
                 }
                 let mut captured = self.free.nested_free(&catch.body);
                 captured.extend(self.free.nested_free_pattern(pat));
-                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Var)).collect();
+                let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), BKind::Var)).collect();
+                names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
                 self.block(&catch.body)?;
@@ -2778,7 +2800,7 @@ impl Compiler<'_> {
                     .any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
                 let home = has_methods && self.free.nested_free_expr(e).contains(&home_n);
                 if home {
-                    let mut cap: DetSet<Name> = DetSet::default();
+                    let mut cap = NameSet::new();
                     cap.insert(home_n.clone());
                     self.open_scope(&[(home_n.clone(), BKind::Var)], &cap)?;
                 }

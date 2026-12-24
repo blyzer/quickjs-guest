@@ -2,10 +2,88 @@
 //! compared, or thrown away without touching the engine's heap, and the
 //! compiler (M1, next) turns it into bytecode.
 
-use crate::chars::Chars;
+use crate::budget::{Meter, Trap};
+use crate::chars::{Chars, Fnv};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::hash::Hasher;
 use std::rc::Rc;
 
-pub type Name = Rc<str>;
+/// A name in the program, with the hash of its text. Names are compared and ordered by the hash first,
+/// so finding one costs the same whatever its length.
+///
+/// The hash is the first `HASH` characters of the string, 7 bits in each, and the text follows. That way
+/// a name is one block of memory and two words: the parser keeps names on the stack where it recurses.
+#[derive(Clone)]
+pub struct Name(Rc<str>);
+
+const HASH: usize = 8;
+
+/// Sets and maps of names. They are ordered, so a script cannot make them slow by choosing its names.
+pub type NameSet = BTreeSet<Name>;
+pub type NameMap<V> = BTreeMap<Name, V>;
+
+impl From<&str> for Name {
+    fn from(text: &str) -> Name {
+        let mut h = Fnv::default();
+        h.write(text.as_bytes());
+        // A character of the text changes the low bits of the hash most.
+        let h = h.finish();
+        let mut s = String::with_capacity(HASH + text.len());
+        s.extend((0..HASH).map(|i| (h >> (7 * i) & 0x7f) as u8 as char));
+        s.push_str(text);
+        Name(s.into())
+    }
+}
+
+impl From<String> for Name {
+    fn from(text: String) -> Name {
+        Name::from(text.as_str())
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0[HASH..]
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", &**self)
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Name) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    fn partial_cmp(&self, other: &Name) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Name) -> Ordering {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
 
 /// What the parts of the tree cost while it exists, in bytes: fixed numbers, never `size_of`, and not
 /// below the real sizes on a 64-bit host (a test checks). Lists are counted by capacity as they grow.
@@ -78,31 +156,34 @@ pub struct PatProp {
 }
 
 impl Pattern {
-    /// The names this pattern binds (declares), in source order.
-    pub fn names(&self, out: &mut Vec<Name>) {
-        match self {
+    /// Call `f` with every name this pattern binds, in source order, and pay for it.
+    pub fn each_name(&self, meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+        let rest = match self {
             Pattern::Name(n) => {
-                if !out.contains(n) {
-                    out.push(n.clone());
-                }
+                meter.step(1)?;
+                f(n);
+                return Ok(());
             }
-            Pattern::Target(_) => {}
+            Pattern::Target(_) => return Ok(()),
             Pattern::Array(elems, rest) => {
+                // An elision costs little.
+                meter.step(1 + (elems.len() as u64 >> 3))?;
                 for e in elems.iter().flatten() {
-                    e.target.names(out);
+                    e.target.each_name(meter, f)?;
                 }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
+                rest
             }
             Pattern::Object(props, rest) => {
+                meter.step(1)?;
                 for p in props {
-                    p.target.names(out);
+                    p.target.each_name(meter, f)?;
                 }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
+                rest
             }
+        };
+        match rest {
+            Some(r) => r.each_name(meter, f),
+            None => Ok(()),
         }
     }
 
