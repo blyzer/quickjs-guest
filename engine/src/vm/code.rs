@@ -33,6 +33,8 @@ pub enum Op {
     Insert1,
     /// `a b c -> c a b c`
     Insert2,
+    /// `a b c d -> d a b c d`.
+    Insert3,
     /// `a b c -> b c a`
     Rot3,
     This,
@@ -67,6 +69,13 @@ pub enum Op {
     CloneEnv,
     /// Assignment to a `const`: evaluates to a TypeError.
     ConstAssign(Atom),
+    /// `delete super.x`: always a ReferenceError (after `this` was checked and the key evaluated).
+    SuperDelete,
+    /// `proto this key -> proto this key current`: read `super[key]`, keeping the three.
+    SuperGetKeep,
+    /// `proto this key value -> value`, or with bit 1 set `value proto this key -> `: set `super[key]`
+    /// with `this` as the receiver. Bit 0 is strictness (a refused set is a TypeError).
+    SuperSet(u8),
     GetGlobal(Atom),
     TypeofGlobal(Atom),
     /// Store the top of the stack in a global (strict: the global must exist).

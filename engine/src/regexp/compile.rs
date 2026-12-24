@@ -6,7 +6,9 @@
 
 use super::charset::{self, Set};
 use super::parse::{ClassData, Mods, Node, INF};
-use super::{Error, Flags};
+use super::{Error, Flags, INST_BYTES, NODE_BYTES};
+use crate::budget::Meter;
+use crate::chars::DetMap;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Inst {
@@ -118,11 +120,17 @@ struct C<'a> {
     /// The `i`, `m` and `s` flags in force at the node being compiled.
     cur: Mods,
     unicode: bool,
-    names: &'a [(String, u32)],
+    /// The groups of each name.
+    names: DetMap<&'a str, Vec<u32>>,
     ncap: u32,
+    meter: &'a Meter,
 }
 
-pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) -> Result<Out, Error> {
+pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags, meter: &Meter) -> Result<Out, Error> {
+    let mut groups: DetMap<&str, Vec<u32>> = DetMap::default();
+    for (n, g) in names {
+        groups.entry(n).or_default().push(*g);
+    }
     let mut c = C {
         insts: Vec::new(),
         sets: Vec::new(),
@@ -134,11 +142,12 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
             dotall: flags.dot_all,
         },
         unicode: flags.unicode || flags.unicode_sets,
-        names,
+        names: groups,
         ncap,
+        meter,
     };
     c.emit(node, false)?;
-    c.insts.push(Inst::Match);
+    c.push(Inst::Match)?;
     Ok(Out {
         insts: c.insts,
         sets: c.sets,
@@ -148,6 +157,11 @@ pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags) ->
 }
 
 impl C<'_> {
+    fn push(&mut self, i: Inst) -> Result<(), Error> {
+        self.meter.step(1)?;
+        Ok(self.meter.push(&mut self.insts, i, INST_BYTES)?)
+    }
+
     fn pc(&self) -> u32 {
         self.insts.len() as u32
     }
@@ -171,23 +185,25 @@ impl C<'_> {
         keys.sort_unstable();
         if keys.windows(2).any(|w| w[0] == w[1]) {
             // Two alternatives that one character can start: try them in order.
+            // Copying costs less than the tree did, and it is still paid for.
+            self.meter.step(children.len() as u64)?;
             let mut alts: Vec<Node> = children.iter().map(|(_, n)| n.clone()).collect();
             alts.push(fallback.clone());
             return self.emit(&Node::Alt(alts), false);
         }
         let at = self.pc();
-        self.insts.push(Inst::Switch {
+        self.push(Inst::Switch {
             table: 0,
             fallback: 0,
             ic,
-        });
+        })?;
         let mut table = Vec::with_capacity(children.len());
         let mut jumps = Vec::with_capacity(children.len());
         for (c, node) in children {
             table.push((key(*c), self.pc()));
             self.emit(node, false)?;
             jumps.push(self.pc());
-            self.insts.push(Inst::Jmp(0));
+            self.push(Inst::Jmp(0))?;
         }
         let fb = self.pc();
         self.emit(fallback, false)?;
@@ -224,27 +240,30 @@ impl C<'_> {
                         } else {
                             charset::canon_unit(ch)
                         };
-                        self.insts.push(Inst::CharI { c: canon, back });
+                        self.push(Inst::CharI { c: canon, back })?;
                         return Ok(());
                     }
                 }
-                self.insts.push(Inst::Char { c: ch, back });
+                self.push(Inst::Char { c: ch, back })?;
             }
-            Node::Dot => self.insts.push(Inst::Any {
+            Node::Dot => self.push(Inst::Any {
                 dotall: self.cur.dotall,
                 back,
-            }),
+            })?,
             Node::Class(ClassData { set, neg }) => {
                 self.sets.push((set.clone(), *neg));
-                self.insts.push(Inst::Class {
+                self.push(Inst::Class {
                     set: self.sets.len() as u32 - 1,
                     back,
                     ic: self.cur.ic,
-                });
+                })?;
             }
             Node::Strings(singles, strings) => {
-                let tree = strings_node(singles, strings, back);
+                let before = self.meter.held();
+                let tree = strings_node(singles, strings, back, self.meter)?;
+                let made = self.meter.held() - before;
                 self.emit(&tree, back)?;
+                self.meter.free(made);
             }
             Node::Dispatch(children, fallback) => self.dispatch(children, fallback)?,
             Node::Seq(items) => {
@@ -263,13 +282,13 @@ impl C<'_> {
                 for (i, a) in alts.iter().enumerate() {
                     if i + 1 < alts.len() {
                         let split = self.pc();
-                        self.insts.push(Inst::Split {
+                        self.push(Inst::Split {
                             first: split + 1,
                             second: 0,
-                        });
+                        })?;
                         self.emit(a, back)?;
                         jumps.push(self.pc());
-                        self.insts.push(Inst::Jmp(0));
+                        self.push(Inst::Jmp(0))?;
                         let next = self.pc();
                         self.insts[split as usize] = Inst::Split {
                             first: split + 1,
@@ -286,9 +305,9 @@ impl C<'_> {
             }
             Node::Group(idx, inner) => {
                 let (open, close) = (2 * idx, 2 * idx + 1);
-                self.insts.push(Inst::Save(if back { close } else { open }));
+                self.push(Inst::Save(if back { close } else { open }))?;
                 self.emit(inner, back)?;
-                self.insts.push(Inst::Save(if back { open } else { close }));
+                self.push(Inst::Save(if back { open } else { close }))?;
             }
             Node::Quant {
                 node,
@@ -298,12 +317,12 @@ impl C<'_> {
                 first,
                 last,
             } => self.quant(node, *min, *max, *greedy, *first, *last, back)?,
-            Node::Bol => self.insts.push(Inst::Bol { multi: self.cur.multi }),
-            Node::Eol => self.insts.push(Inst::Eol { multi: self.cur.multi }),
-            Node::WordBoundary(neg) => self.insts.push(Inst::WordB {
+            Node::Bol => self.push(Inst::Bol { multi: self.cur.multi })?,
+            Node::Eol => self.push(Inst::Eol { multi: self.cur.multi })?,
+            Node::WordBoundary(neg) => self.push(Inst::WordB {
                 neg: *neg,
                 ic: self.cur.ic,
-            }),
+            })?,
             Node::Modify(mods, inner) => {
                 let outer = std::mem::replace(&mut self.cur, *mods);
                 let r = self.emit(inner, back);
@@ -314,33 +333,33 @@ impl C<'_> {
                 if *n > self.ncap {
                     return Err(Error::Syntax("invalid backreference".into()));
                 }
-                self.insts.push(Inst::BackRef {
+                self.push(Inst::BackRef {
                     group: *n,
                     back,
                     ic: self.cur.ic,
-                });
+                })?;
             }
             Node::NamedBackRef(name) => {
                 // Several groups can share a name, but at most one of them took part in the match;
                 // a reference to a group that did not take part matches the empty string, so a
                 // run of references matches the text of the one that did.
-                let groups: Vec<u32> = self.names.iter().filter(|(n, _)| n == name).map(|(_, g)| *g).collect();
+                let groups = self.names.get(name.as_str()).cloned().unwrap_or_default();
                 if groups.is_empty() {
                     return Err(Error::Syntax("invalid named capture referenced".into()));
                 }
                 for group in groups {
-                    self.insts.push(Inst::BackRef {
+                    self.push(Inst::BackRef {
                         group,
                         back,
                         ic: self.cur.ic,
-                    });
+                    })?;
                 }
             }
             Node::Look { ahead, neg, node } => {
                 let at = self.pc();
-                self.insts.push(Inst::LookStart { neg: *neg, end: 0 });
+                self.push(Inst::LookStart { neg: *neg, end: 0 })?;
                 self.emit(node, !*ahead)?;
-                self.insts.push(Inst::LookEnd);
+                self.push(Inst::LookEnd)?;
                 let end = self.pc();
                 self.insts[at as usize] = Inst::LookStart { neg: *neg, end };
             }
@@ -375,22 +394,22 @@ impl C<'_> {
         let caps = (2 * first, 2 * last);
         let body = |c: &mut C, mark: Option<u32>| -> Result<(), Error> {
             if caps.1 > caps.0 {
-                c.insts.push(Inst::ResetCaps {
+                c.push(Inst::ResetCaps {
                     from: caps.0,
                     to: caps.1,
-                });
+                })?;
             }
             if let Some(m) = mark {
-                c.insts.push(Inst::MarkPos(m));
+                c.push(Inst::MarkPos(m))?;
             }
             c.emit(node, back)
         };
         if min == 0 && max == 1 {
             let mark = self.reg();
             let split = self.pc();
-            self.insts.push(Inst::Split { first: 0, second: 0 });
+            self.push(Inst::Split { first: 0, second: 0 })?;
             body(self, Some(mark))?;
-            self.insts.push(Inst::CheckProgress(mark));
+            self.push(Inst::CheckProgress(mark))?;
             let end = self.pc();
             self.insts[split as usize] = if greedy {
                 Inst::Split {
@@ -406,10 +425,10 @@ impl C<'_> {
         } else if min == 0 && max == INF {
             let mark = self.reg();
             let head = self.pc();
-            self.insts.push(Inst::Split { first: 0, second: 0 });
+            self.push(Inst::Split { first: 0, second: 0 })?;
             body(self, Some(mark))?;
-            self.insts.push(Inst::CheckProgress(mark));
-            self.insts.push(Inst::Jmp(head));
+            self.push(Inst::CheckProgress(mark))?;
+            self.push(Inst::Jmp(head))?;
             let end = self.pc();
             self.insts[head as usize] = if greedy {
                 Inst::Split {
@@ -425,22 +444,22 @@ impl C<'_> {
         } else {
             let counter = self.reg();
             let mark = self.reg();
-            self.insts.push(Inst::SetReg { reg: counter, val: 0 });
+            self.push(Inst::SetReg { reg: counter, val: 0 })?;
             let head = self.pc();
-            self.insts.push(Inst::Loop {
+            self.push(Inst::Loop {
                 counter,
                 min,
                 max,
                 greedy,
                 exit: 0,
-            });
+            })?;
             body(self, Some(mark))?;
-            self.insts.push(Inst::Next {
+            self.push(Inst::Next {
                 counter,
                 mark,
                 head,
                 min,
-            });
+            })?;
             let exit = self.pc();
             self.insts[head as usize] = Inst::Loop {
                 counter,
@@ -458,6 +477,9 @@ impl C<'_> {
 /// huge `\q{...}` cannot make the compiler recurse as deep as the string is long.
 const MAX_TRIE_DEPTH: usize = 32;
 
+/// A place in the trie, and the nodes made from it: a search tree node has room for eleven children.
+const TRIE_BYTES: u64 = 11 * 40 + 6 * NODE_BYTES;
+
 #[derive(Default)]
 struct Trie {
     kids: std::collections::BTreeMap<u32, Trie>,
@@ -472,10 +494,14 @@ struct Trie {
 /// strings that diverge cannot both match at one position, so only the order along a path
 /// matters. Strings share their prefixes (or, matching backward, their suffixes), and the
 /// characters that end a string at the same place collapse into one class.
-fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
+fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool, meter: &Meter) -> Result<Node, Error> {
     let mut long: Vec<Vec<u32>> = Vec::new();
     let mut root = Trie::default();
     for q in strings {
+        meter.step(1 + q.len() as u64)?;
+        if q.len() > MAX_TRIE_DEPTH {
+            meter.hold((q.len() as u64 + 1) * (NODE_BYTES + 8))?;
+        }
         let q: Vec<u32> = if back {
             q.iter().rev().copied().collect()
         } else {
@@ -487,6 +513,9 @@ fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
         }
         let mut at = &mut root;
         for &c in &q {
+            if !at.kids.contains_key(&c) {
+                meter.hold(TRIE_BYTES)?;
+            }
             at = at.kids.entry(c).or_default();
         }
         at.end = true;
@@ -499,14 +528,14 @@ fn strings_node(singles: &Set, strings: &[Vec<u32>], back: bool) -> Node {
         .collect();
     // The root's children that end a string with nothing after join the single code points.
     alts.extend(trie_alts(&root, back, singles));
-    match alts.len() {
+    Ok(match alts.len() {
         0 => Node::Class(ClassData {
             set: Set::new(),
             neg: false,
         }),
         1 => alts.pop().expect("one alternative"),
         _ => Node::Alt(alts),
-    }
+    })
 }
 
 /// A node with at least this many continuing children is matched by looking at the next

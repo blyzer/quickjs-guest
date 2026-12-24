@@ -174,13 +174,11 @@ fn computed_field_keys_are_evaluated_once_at_definition() {
 
 #[test]
 fn what_is_not_built_is_unsupported_not_guessed() {
-    for src in [
-        "var o = { m() { return super.x; } }",
-        "class A extends Object { constructor() { var f = () => super(); f(); } }",
-        "class A { constructor() { var f = () => new.target; f(); } } new A()",
-    ] {
-        assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
-    }
+    // (`new.target` in an arrow function and `super` in an object literal method were in this list
+    // until they were built; corpus/language-gaps.js and corpus/super-props.js check them against
+    // QuickJS now.)
+    let src = "class A extends Object { constructor() { var f = () => super(); f(); } }";
+    assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
 }
 
 #[test]

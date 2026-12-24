@@ -636,8 +636,14 @@ fn class_syntax() {
         "class A { #p; static has(o) { return #p in o; } }",
         "class A { static { } }",
         "class A { static { var x; let y; } }",
+        // `super` in an object literal method was unsupported until it was built.
+        "x = { m() { return super.x; } }",
+        "x = { get g() { return super.x; }, set s(v) { super.x = v; }, *gen() { yield super.x; } }",
+        "x = { m() { super.x = 1; super[k] += 2; super.y++; [super.z] = [1]; } }",
     ]);
-    must_be_unsupported(&["x = { m() { return super.x; } }"]);
+    // Import is the one construct the parser still reports as unsupported.
+    must_be_unsupported(&["import('x')"]);
+    must_reject(&["x = { f: function () { return super.x; } }", "x = { m: () => super.x }"]);
 }
 
 #[test]

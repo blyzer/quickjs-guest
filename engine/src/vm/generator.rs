@@ -11,10 +11,11 @@
 //! object, and is part of a heap snapshot.
 
 use super::realm::HIDDEN;
-use super::{Argv, Ex, Frame, Handler, Key, NativeFn, Vm, MAX_FRAMES, MAX_NATIVE_DEPTH, R};
+use super::{Argv, Ex, Frame, Handler, Key, NativeFn, Vm, MAX_FRAMES, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
+use crate::stack;
 use crate::value::{Class, GenPhase, GenState, Obj, Value};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
@@ -264,7 +265,7 @@ impl Vm {
     /// `await` suspends it, or it finishes. `Some(raw)` says it yielded; `None` that it returned
     /// the value. A body that throws, and one that returns, is marked finished.
     pub(super) fn gen_run(&mut self, g: Handle<Obj>, mode: u8, v: Value) -> R<(Value, Option<bool>)> {
-        if self.native_depth >= MAX_NATIVE_DEPTH || self.frames.len() >= MAX_FRAMES {
+        if !self.may_call() || self.frames.len() >= MAX_FRAMES {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let st = self.heap.gen_take(g);
@@ -305,8 +306,10 @@ impl Vm {
         drop(st);
         self.gen_stack.push(g);
         self.native_depth += 1;
+        self.native_stack += stack::NATIVE_CALL;
         let r = self.run_loop(frames_before + 1);
         self.native_depth -= 1;
+        self.native_stack -= stack::NATIVE_CALL;
         self.gen_stack.pop();
         let yielded = self.gen_yielded.take();
         match r {

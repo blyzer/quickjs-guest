@@ -1,0 +1,183 @@
+//! What compiling a text that a script made really costs, next to what is counted for it. A counting
+//! allocator measures the first; the second is the reported peak. The engine itself has no unsafe code:
+//! the allocator lives in this test binary only.
+
+mod stack;
+
+use fabric_engine::lang::{Limits, Outcome, Report};
+use fabric_engine::vm::Vm;
+use stack::on_test_stack;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// What an allocator adds to each block, about.
+const HEADER: usize = 16;
+
+thread_local! {
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+fn add(n: usize) {
+    let _ = LIVE.try_with(|l| {
+        l.set(l.get() + n + HEADER);
+        let _ = PEAK.try_with(|p| p.set(p.get().max(l.get())));
+    });
+}
+
+fn remove(n: usize) {
+    let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n + HEADER)));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters are plain thread-local cells
+// that never allocate.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        add(l.size());
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        remove(l.size());
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        // The old and the new block both exist while the contents move.
+        add(new);
+        let q = System.realloc(p, l, new);
+        remove(l.size());
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn value(r: &Report) -> String {
+    match &r.outcome {
+        Outcome::Ok { value, .. } => value.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Run `source` and measure: the report, and the most bytes that were allocated at once.
+fn run(source: &str, fuel: u64, memory: u64) -> (Report, u64) {
+    // The counters are the thread's own.
+    on_test_stack(|| {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let r = Vm::run(source, Limits { fuel, memory });
+        (r, (PEAK.get() - before) as u64)
+    })
+}
+
+/// Texts that make the most of one kind of token, about `n` characters each.
+const MIXES: &[(&str, &str)] = &[
+    ("numbers", r#"'1;'.repeat(n/2)"#),
+    ("empty statements", r#"';'.repeat(n)"#),
+    ("one-letter names", r#"'a;'.repeat(n/2)"#),
+    ("bang", r#"'!!!!a;'.repeat(n/6)"#),
+    ("optional chains", r#"'a?.b?.c?.d;'.repeat(n/12)"#),
+    ("member chain", r#"'a.b.c.d;'.repeat(n/8)"#),
+    ("calls", r#"'f();'.repeat(n/4)"#),
+    ("sums", r#"'a+b+c;'.repeat(n/6)"#),
+    ("array holes", r#"('[' + ','.repeat(5000) + '];').repeat(n / 5003)"#),
+    ("short arrays", r#"'[1];'.repeat(n/4)"#),
+    ("nested arrays", r#"'[[[[[[1]]]]]];'.repeat(n/14)"#),
+    ("empty arrays", r#"('[' + '[],'.repeat(5000) + '];').repeat(n / 15003)"#),
+    ("object literals", r#"'({a:1});'.repeat(n/8)"#),
+    ("shorthand objects", r#"'({a,b,c});'.repeat(n/10)"#),
+    ("one object", r#"('({' + 'a,'.repeat(5000) + '});').repeat(n / 10005)"#),
+    ("arrows", r#"'a=>1;'.repeat(n/5)"#),
+    ("arrow chains", r#"'a=>a=>a=>a=>a=>1;'.repeat(n/17)"#),
+    ("functions", r#"'!function(){};'.repeat(n/14)"#),
+    (
+        "parameters",
+        r#"'!function('+Array.from({length:n/8},(_, i)=>'p'+(i+1000000)).join()+'){}'"#,
+    ),
+    ("class fields", r#"'(class{'+'a;'.repeat(n/2)+'})'"#),
+    ("class methods", r#"'(class{'+'a(){}'.repeat(n/5)+'})'"#),
+    ("empty classes", r#"'(class{});'.repeat(n/10)"#),
+    ("static blocks", r#"'(class{'+'static{}'.repeat(n/8)+'})'"#),
+    (
+        "private methods",
+        r#"'(class{'+Array.from({length:n/12},(_, i)=>'#p'+(i+1000000)+'(){}').join('')+'})'"#,
+    ),
+    ("var list", r#"'var a'+',a'.repeat(n/2)"#),
+    (
+        "distinct vars",
+        r#"'var a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')"#,
+    ),
+    (
+        "distinct globals",
+        r#"Array.from({length:n/9},(_, i)=>'b'+(i+1000000)+';').join('')"#,
+    ),
+    (
+        "let list",
+        r#"'let a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')"#,
+    ),
+    ("empty ifs", r#"'if(a);'.repeat(n/6)"#),
+    ("loops", r#"'for(;;);'.repeat(n/8)"#),
+    ("for-of", r#"'for(a of b);'.repeat(n/12)"#),
+    ("cases", r#"'switch(1){'+'case 1:'.repeat(n/7)+'}'"#),
+    ("tries", r#"'try{}finally{}'.repeat(n/14)"#),
+    ("patterns", r#"'[a,b]=c;'.repeat(n/8)"#),
+    ("object patterns", r#"'({a,b}=c);'.repeat(n/10)"#),
+    ("one long string", r#"'"'+'x'.repeat(n)+'"'"#),
+    ("one long wide string", r#"'"'+'\u4e00'.repeat(n)+'"'"#),
+    ("one long escaped string", r#"'"'+'\\n'.repeat(n/2)+'"'"#),
+    ("short strings", r#"'"a";'.repeat(n/4)"#),
+    (
+        "distinct strings",
+        r#"Array.from({length:n/11},(_, i)=>'"'+(i+1000000)+'";').join('')"#,
+    ),
+    ("string keys", r#"'({"abcdef":1,"ghijkl":2});'.repeat(n / 27)"#),
+    ("one long template", r#"'`'+'x'.repeat(n)+'`'"#),
+    ("wide template", r#"'`'+'\u4e00'.repeat(n)+'`'"#),
+    ("empty templates", r#"'``;'.repeat(n/3)"#),
+    ("substitutions", r#"'`'+'${1}'.repeat(n/4)+'`'"#),
+    ("tagged templates", r#"'a``;'.repeat(n/4)"#),
+    ("one long name", r#"'x'.repeat(n)"#),
+    ("one long wide name", r#"'\u4e00'.repeat(n)"#),
+    ("one long number", r#"'1'.repeat(n)"#),
+    ("one comment", r#"'/*'+'x'.repeat(n)+'*/'"#),
+    ("line comments", r#"'//\n'.repeat(n/3)"#),
+    ("spaces", r#"' '.repeat(n)"#),
+    ("regexps", r#"'/a/;'.repeat(n/4)"#),
+    ("one long regexp", r#"'/'+'a'.repeat(n)+'/'"#),
+    (
+        "parentheses",
+        r#"('('.repeat(300)+'1'+')'.repeat(300)+';').repeat(n/602)"#,
+    ),
+    ("blocks", r#"'{}'.repeat(n/2)"#),
+    ("let blocks", r#"'{let a}'.repeat(n/7)"#),
+    ("labels", r#"'a:;'.repeat(n/3)"#),
+];
+
+/// Every mix, accepted and refused at its last character: compiling a text allocates no more than is
+/// counted for it. What building the text alone allocates beyond its count is left out: that is the
+/// account of the heap, not of the compiler.
+#[test]
+fn the_memory_counted_for_a_text_covers_what_it_takes() {
+    let n = 300_000;
+    let mut bad = Vec::new();
+    for (name, text) in MIXES {
+        let (built, built_real) = run(&format!("var n = {n}, s = {text}; s.length"), u64::MAX, 1 << 32);
+        let base = built_real.saturating_sub(built.mem_peak);
+        for (how, end, want) in [("accepted", "", "ok"), ("refused", " + '}'", "SyntaxError")] {
+            let src = format!("var n = {n}, s = {text}{end}; try {{ Function(s); 'ok' }} catch (e) {{ e.name }}");
+            let (r, real) = run(&src, u64::MAX, 1 << 32);
+            let counted = r.mem_peak;
+            let ratio = real as f64 / counted as f64;
+            println!("{name:24} {how:9} real {real:>10} counted {counted:>10} ratio {ratio:.2}");
+            assert_eq!(value(&r), format!("{want:?}"), "{name}");
+            if real > counted + base {
+                bad.push(format!(
+                    "{name} ({how}): {real} bytes allocated, {counted} counted, {base} allowed"
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

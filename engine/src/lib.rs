@@ -19,6 +19,7 @@ pub mod numfmt;
 pub mod regexp;
 pub mod selftest;
 pub mod shape;
+pub mod stack;
 pub mod syntax;
 pub mod unicode;
 pub mod value;

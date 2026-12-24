@@ -4,14 +4,17 @@
 
 use super::code::*;
 use super::free::*;
+use super::{CODE_BASE_BYTES, CODE_OP_BYTES};
 use crate::atom::Atom;
-use crate::budget::Trap;
+use crate::budget::{Meter, Trap};
 use crate::chars::Chars;
 use crate::chars::{DetMap, DetSet};
 use crate::heap::Heap;
 use crate::num::number_to_string;
+use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Debug)]
@@ -37,8 +40,6 @@ fn syntax<T>(msg: String) -> CR<T> {
     Err(CompileError::Syntax(msg))
 }
 
-/// Nesting of the compiler's own recursion.
-const MAX_DEPTH: u32 = 900;
 /// Most captured variables in one scope (an operand is a u16).
 const MAX_ENV: usize = 60_000;
 
@@ -71,6 +72,8 @@ struct Scope {
     env_count: u16,
     /// Slot counter to restore when the scope closes.
     base_slot: u32,
+    /// Bytes the meter counts for it.
+    held: u64,
 }
 
 enum Ctl {
@@ -106,9 +109,49 @@ enum Ctl {
     Iter,
 }
 
+/// What the compiler's own data costs while it exists, in fixed bytes: a function being compiled, a
+/// jump label, a string constant (with its place in the index, on top of twice its text), a name in a
+/// table, and a declaration on its way into a scope.
+const FUNC_BYTES: u64 = 512;
+const LABEL_BYTES: u64 = 8;
+const STR_BYTES: u64 = 112;
+const ATOM_BYTES: u64 = 112;
+const DECL_BYTES: u64 = 200;
+const FIN_ACTION_BYTES: u64 = 24;
+/// Fuel for each instruction emitted: choosing it, patching its jumps, fusing it.
+const OP_FUEL: u64 = 3;
+/// Fuel for each function: the walk for its free names, and its tables.
+const FUNC_FUEL: u64 = 100;
+
+/// A string constant as a key, ordered by its units: a script cannot make a search tree slow by
+/// choosing its strings.
+struct Text(Chars);
+
+impl Ord for Text {
+    fn cmp(&self, other: &Text) -> std::cmp::Ordering {
+        self.0.cmp_units(&other.0)
+    }
+}
+
+impl PartialOrd for Text {
+    fn partial_cmp(&self, other: &Text) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Text {
+    fn eq(&self, other: &Text) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Text {}
+
 struct Func {
     ops: Vec<Op>,
     strs: Vec<Chars>,
+    /// The first place of each text in `strs`.
+    str_index: BTreeMap<Text, u32>,
     regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
     labels: Vec<Option<u32>>,
     fin_tables: Vec<Vec<FinAction>>,
@@ -154,6 +197,8 @@ enum Res {
 
 struct Compiler<'h> {
     heap: &'h mut Heap,
+    /// Shared with the parser: see `Vm::compile_source`.
+    meter: Meter,
     codes: Vec<Option<Code>>,
     stack: Vec<Func>,
     free: FreeCache,
@@ -168,12 +213,19 @@ struct Compiler<'h> {
     next_template: u32,
 }
 
+/// Compile a script with no limits: for tools, and for text the host trusts.
 pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
+    compile_program_metered(heap, prog, &Meter::unlimited())
+}
+
+/// Compile a script, charging `meter` for the work and for the memory held on the way.
+pub fn compile_program_metered(heap: &mut Heap, prog: &Program, meter: &Meter) -> CR<Module> {
     let mut c = Compiler {
         heap,
+        meter: meter.clone(),
         codes: vec![None],
         stack: Vec::new(),
-        free: FreeCache::default(),
+        free: FreeCache::new(meter),
         atoms: DetMap::default(),
         depth: 0,
         role: FnRole::default(),
@@ -181,6 +233,8 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
         next_template: 0,
     };
     c.program(prog)?;
+    // Code that could not be paid for was left out.
+    meter.check()?;
     Ok(Module {
         codes: c.codes.into_iter().map(|c| c.expect("every code is filled")).collect(),
     })
@@ -210,6 +264,8 @@ enum Prepared {
     Member(Atom),
     Index,
     PrivIndex,
+    /// `proto this key` of a `super` property.
+    Super,
 }
 
 /// A property key of an object pattern.
@@ -230,11 +286,18 @@ impl Compiler<'_> {
         self.stack.last_mut().expect("a function is being compiled")
     }
 
+    /// Append an instruction, paid for. Once the meter has stopped nothing is added: the next `enter`
+    /// ends the compilation.
     fn emit(&mut self, op: Op) {
-        self.f().ops.push(op);
+        let f = self.stack.last_mut().expect("a function is being compiled");
+        if self.meter.step(OP_FUEL).is_ok() {
+            let _ = self.meter.push(&mut f.ops, op, CODE_OP_BYTES);
+        }
     }
 
     fn label(&mut self) -> Label {
+        // Twice, for the list that grows: a label is always made, since code refers to it.
+        let _ = self.meter.hold(2 * LABEL_BYTES);
         let f = self.f();
         f.labels.push(None);
         (f.labels.len() - 1) as Label
@@ -249,6 +312,7 @@ impl Compiler<'_> {
         if let Some(a) = self.atoms.get(s) {
             return Ok(*a);
         }
+        self.meter.hold(ATOM_BYTES + 2 * s.len() as u64)?;
         let a = self.heap.intern_permanent(s)?;
         self.atoms.insert(s.to_string(), a);
         Ok(a)
@@ -267,13 +331,34 @@ impl Compiler<'_> {
         })
     }
 
+    /// The index of the string constant `c`.
     fn str_const(&mut self, c: &Chars) -> u32 {
-        let f = self.f();
-        if let Some(i) = f.strs.iter().position(|s| s.cmp_units(c) == std::cmp::Ordering::Equal) {
-            return i as u32;
+        let f = self.stack.last_mut().expect("a function is being compiled");
+        if self.meter.step(1 + (c.len() as u64 >> 3)).is_err() {
+            return 0;
         }
+        let key = Text(c.clone());
+        if let Some(&i) = f.str_index.get(&key) {
+            return i;
+        }
+        if self.meter.hold(STR_BYTES + 2 * c.byte_size()).is_err() {
+            return 0;
+        }
+        let i = f.strs.len() as u32;
+        f.str_index.insert(key, i);
         f.strs.push(c.clone());
-        (f.strs.len() - 1) as u32
+        i
+    }
+
+    /// A string at the end of the constants, for code that finds it by its place there.
+    fn str_append(&mut self, c: Chars) -> CR<()> {
+        self.meter.step(1 + (c.len() as u64 >> 3))?;
+        self.meter.hold(STR_BYTES + 2 * c.byte_size())?;
+        let f = self.f();
+        let i = f.strs.len() as u32;
+        f.str_index.entry(Text(c.clone())).or_insert(i);
+        f.strs.push(c);
+        Ok(())
     }
 
     fn alloc_slot(&mut self) -> u32 {
@@ -286,10 +371,9 @@ impl Compiler<'_> {
 
     fn enter(&mut self) -> CR<()> {
         self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(CompileError::Trap(Trap::TooDeep));
-        }
-        Ok(())
+        self.meter.check_stack(self.depth * stack::COMPILE)?;
+        // Every statement and expression passes here: a limit reached since the last one stops now.
+        Ok(self.heap.budget.settle(&self.meter)?)
     }
 
     // ---- scopes -----------------------------------------------------------
@@ -297,8 +381,11 @@ impl Compiler<'_> {
     /// Open a scope declaring `decls`. Names in `captured` get a slot in a heap
     /// scope; the rest get a frame slot. Returns nothing: closing is `close_scope`.
     fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &DetSet<Name>) -> CR<()> {
+        self.meter.step(decls.len() as u64)?;
+        self.meter.hold(decls.len() as u64 * DECL_BYTES)?;
         let base_slot = self.f().next_slot;
         let mut scope = Scope {
+            held: decls.len() as u64 * DECL_BYTES,
             names: DetMap::default(),
             has_env: false,
             env_count: 0,
@@ -367,6 +454,7 @@ impl Compiler<'_> {
         let scope = f.scopes.pop().expect("a scope is open");
         f.ctl.pop();
         f.next_slot = scope.base_slot;
+        self.meter.free(scope.held);
         if scope.has_env {
             self.emit(Op::PopEnv);
         }
@@ -499,10 +587,29 @@ impl Compiler<'_> {
         let home = match self.f().role.home {
             1 => "%proto",
             2 => "%ctor",
+            3 => "%home",
             _ => return unsupported("super outside a class member"),
         };
         self.load_name(&Name::from(home))?;
         self.emit(Op::ProtoOf);
+        Ok(())
+    }
+
+    /// `proto this key` for `super.name` or `super[expr]`, the target of a store.
+    fn super_triple(&mut self, e: &Expr) -> CR<()> {
+        self.super_base()?;
+        self.emit_this()?;
+        match e {
+            Expr::SuperMember(n) => {
+                let i = self.str_const(&Chars::from_text(n));
+                self.emit(Op::Str(i));
+            }
+            Expr::SuperIndex(k) => {
+                self.expr(k)?;
+                self.emit(Op::ToKey);
+            }
+            _ => unreachable!("a super property"),
+        }
         Ok(())
     }
 
@@ -824,6 +931,10 @@ impl Compiler<'_> {
                         Prepared::Index
                     })
                 }
+                e @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
+                    self.super_triple(e)?;
+                    Ok(Prepared::Super)
+                }
                 _ => syntax("Invalid destructuring assignment target".into()),
             },
             _ => Ok(Prepared::No),
@@ -845,6 +956,12 @@ impl Compiler<'_> {
             }
             Prepared::PrivIndex => {
                 self.emit(Op::PrivSet);
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::Super => {
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict));
                 self.emit(Op::Pop);
                 Ok(())
             }
@@ -917,9 +1034,12 @@ impl Compiler<'_> {
     // ---- functions and the program ------------------------------------------
 
     fn new_func(&mut self, strict: bool, is_program: bool, nparams: u32) {
+        let _ = self.meter.step(FUNC_FUEL);
+        let _ = self.meter.hold(FUNC_BYTES);
         self.stack.push(Func {
             ops: Vec::new(),
             strs: Vec::new(),
+            str_index: BTreeMap::new(),
             regexps: Vec::new(),
             labels: Vec::new(),
             fin_tables: Vec::new(),
@@ -942,6 +1062,10 @@ impl Compiler<'_> {
     fn finish(&mut self, name: Option<Atom>, nparams: u32, src: (u32, u32)) -> Code {
         let f = self.stack.pop().expect("a function was being compiled");
         let pc = |l: Label| f.labels[l as usize].expect("every label is bound");
+        // The code is copied, and then what it was built in goes away.
+        let _ = self.meter.hold(f.ops.len() as u64 * CODE_OP_BYTES);
+        self.meter
+            .free(FUNC_BYTES + f.ops.capacity() as u64 * CODE_OP_BYTES + f.labels.len() as u64 * 2 * LABEL_BYTES);
         let ops = f
             .ops
             .iter()
@@ -1061,7 +1185,7 @@ impl Compiler<'_> {
 
     fn function_inner(&mut self, func: &Rc<Function>, is_expr: bool, hint: Option<Atom>) -> CR<u32> {
         let idx = self.codes.len() as u32;
-        self.codes.push(None);
+        self.meter.push(&mut self.codes, None, CODE_BASE_BYTES)?;
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
         let mut role = std::mem::take(&mut self.role);
@@ -1104,24 +1228,50 @@ impl Compiler<'_> {
         self.f().role = role;
         let derived = role.class_kind == 2;
         // A default initializer may only read the parameters before it: reading itself or a later one
-        // is a ReferenceError in the specification, which this compiler does not model.
-        for (i, d) in func.defaults.iter().enumerate() {
-            if let Some(e) = d {
-                let free = self.free.expr_free(e);
-                // The names this and the later parameters bind (a pattern binds its own names).
-                let mut later: Vec<Name> = Vec::new();
-                for j in i..func.params.len() {
-                    match &func.patterns[j] {
-                        Some(pat) => pat.names(&mut later),
-                        None => later.push(func.params[j].clone()),
+        // is a ReferenceError. A function with such a read keeps every parameter in a binding that
+        // starts uninitialized (like a `let`), initialized one at a time as the list is evaluated;
+        // every other function keeps its parameters in the argument slots.
+        let mut tdz_params = false;
+        if func.defaults.iter().any(Option::is_some)
+            || func.patterns.iter().any(Option::is_some)
+            || func.rest_pattern.is_some()
+        {
+            // The last parameter that binds each name (a pattern binds its own names).
+            let mut last: DetMap<Name, usize> = DetMap::default();
+            for (j, p) in func.params.iter().enumerate() {
+                match &func.patterns[j] {
+                    Some(pat) => {
+                        let mut names = Vec::new();
+                        pat.bound(&mut names);
+                        last.extend(names.into_iter().map(|n| (n, j)));
+                    }
+                    None => {
+                        last.insert(p.clone(), j);
                     }
                 }
-                match &func.rest_pattern {
-                    Some(pat) => pat.names(&mut later),
-                    None => later.extend(func.rest.iter().cloned()),
+            }
+            let mut names: Vec<Name> = Vec::new();
+            match &func.rest_pattern {
+                Some(pat) => pat.bound(&mut names),
+                None => names.extend(func.rest.iter().cloned()),
+            }
+            last.extend(names.into_iter().map(|n| (n, usize::MAX)));
+            self.meter.step(last.len() as u64)?;
+            for i in 0..=func.params.len() {
+                // The expressions parameter `i` evaluates: its default, and the defaults and computed
+                // keys inside its pattern (the last round is the rest parameter's pattern).
+                let pattern = if i < func.params.len() {
+                    func.patterns[i].as_ref()
+                } else {
+                    func.rest_pattern.as_ref()
+                };
+                let mut reads: DetSet<Name> = pattern.map(|p| self.free.pattern_reads(p)).unwrap_or_default();
+                if let Some(e) = func.defaults.get(i).and_then(Option::as_ref) {
+                    reads.extend(self.free.expr_free(e));
                 }
-                if later.iter().any(|p| free.contains(p)) {
-                    return unsupported("a default parameter that reads itself or a later parameter");
+                if reads.iter().any(|n| last.get(n).is_some_and(|&j| j >= i)) {
+                    tdz_params = true;
+                    break;
                 }
             }
         }
@@ -1150,6 +1300,12 @@ impl Compiler<'_> {
             decls.push((this_name.clone(), if derived { BKind::Let } else { BKind::Var }));
         }
         self.f().this_cell = capture_this;
+        // And its `new.target`, the same way.
+        let nt_name: Name = Name::from("%nt");
+        let capture_nt = !func.arrow && captured.contains(&nt_name);
+        if capture_nt {
+            decls.push((nt_name.clone(), BKind::Var));
+        }
         let mut param_slot: DetMap<Name, u32> = DetMap::default();
         for (i, p) in func.params.iter().enumerate() {
             param_slot.insert(p.clone(), i as u32);
@@ -1167,18 +1323,43 @@ impl Compiler<'_> {
         let lex = lexical_names(&func.body);
         // Parameters that are captured need a heap slot; the others are the
         // frame's own argument slots.
-        let mut param_env: Vec<(Name, u32)> = Vec::new();
         let mut names_seen: DetSet<Name> = DetSet::default();
         let mut scope_names: Vec<(Name, BKind)> = Vec::new();
-        for p in func.params.iter().chain(func.rest.iter()) {
-            if captured.contains(p) && names_seen.insert(p.clone()) {
+        // The names a parameter pattern binds, which also start uninitialized in `tdz_params` mode.
+        let mut pattern_names: DetSet<Name> = DetSet::default();
+        if tdz_params {
+            let mut pn = Vec::new();
+            for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
+                pat.names(&mut pn);
+            }
+            pattern_names.extend(pn);
+        }
+        for (i, p) in func
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (Some(i), p))
+            .chain(func.rest.iter().map(|r| (None, r)))
+        {
+            if tdz_params {
+                let has_pattern = i.is_some_and(|i| func.patterns[i].is_some());
+                if !has_pattern && names_seen.insert(p.clone()) {
+                    decls.push((p.clone(), BKind::Let));
+                }
+            } else if captured.contains(p) && names_seen.insert(p.clone()) {
                 decls.push((p.clone(), BKind::Var));
-                param_env.push((p.clone(), param_slot[p]));
             }
         }
         for v in &vars {
             if !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
-                decls.push((v.clone(), BKind::Var));
+                decls.push((
+                    v.clone(),
+                    if pattern_names.contains(v) {
+                        BKind::Let
+                    } else {
+                        BKind::Var
+                    },
+                ));
             }
         }
         for g in &funcs {
@@ -1240,7 +1421,7 @@ impl Compiler<'_> {
                 // Argument `i` shares the variable of parameter `i`, unless a later parameter has the
                 // same name (the last one wins).
                 for (i, p) in func.params.iter().enumerate() {
-                    let last = func.params.iter().rposition(|q| q == p) == Some(i);
+                    let last = param_slot.get(p) == Some(&(i as u32));
                     args_map.push(match (last, self.resolve(p)?) {
                         (true, Res::Env(0, slot, _)) => u32::from(slot),
                         _ => ARG_UNMAPPED,
@@ -1272,18 +1453,17 @@ impl Compiler<'_> {
                 self.emit(Op::GetLocal(i as u32));
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
-            if let Some((_, slot)) = param_env.iter().find(|(n, _)| n == p) {
-                if *slot == i as u32 {
-                    self.emit(Op::GetLocal(*slot));
-                    self.init_name(p, VarKind::Var)?;
-                }
+            if names_seen.contains(p) && param_slot.get(p) == Some(&(i as u32)) {
+                // The value, defaulted, initializes the parameter's own binding.
+                self.emit(Op::GetLocal(i as u32));
+                self.init_name(p, VarKind::Var)?;
             }
         }
         if let Some(pat) = &func.rest_pattern {
             self.emit(Op::GetLocal(nparams));
             self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
         } else if let Some(r) = &func.rest {
-            if param_env.iter().any(|(n, _)| n == r) {
+            if names_seen.contains(r) {
                 self.emit(Op::GetLocal(nparams));
                 self.init_name(r, VarKind::Var)?;
             }
@@ -1291,6 +1471,10 @@ impl Compiler<'_> {
         if capture_this && !derived {
             self.emit(Op::This);
             self.init_name(&this_name, VarKind::Var)?;
+        }
+        if capture_nt {
+            self.emit(Op::NewTarget);
+            self.init_name(&nt_name, VarKind::Var)?;
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             if self.f().scopes.last().expect("scope").names.get(n).map(|b| b.kind) == Some(BKind::FnName) {
@@ -1542,10 +1726,12 @@ impl Compiler<'_> {
 
     /// The control entry a `break`/`continue` names.
     fn find_target(&mut self, label: Option<&Name>, is_continue: bool) -> CR<(usize, Label)> {
-        let f = self.f();
+        let f = self.stack.last().expect("a function is being compiled");
         for (i, c) in f.ctl.iter().enumerate().rev() {
+            self.meter.step((i & 7 == 0) as u64)?;
             match (c, label) {
                 (Ctl::Loop { brk, cont, labels }, l) => {
+                    self.meter.step(labels.len() as u64 >> 3)?;
                     if l.is_none_or(|l| labels.contains(l)) {
                         return Ok((i, if is_continue { *cont } else { *brk }));
                     }
@@ -1584,6 +1770,8 @@ impl Compiler<'_> {
             iter: bool,
         }
         let lo = target.map_or(0, |i| i + 1);
+        self.meter
+            .step(self.stack.last().map_or(0, |f| f.ctl.len() - lo) as u64 >> 2)?;
         let mut segs = vec![Seg::default()];
         let mut fins: Vec<(u32, Label)> = Vec::new();
         for c in self.f().ctl[lo..].iter().rev() {
@@ -1741,7 +1929,10 @@ impl Compiler<'_> {
                     keep: !last,
                 }
             };
-            let t = &mut self.f().fin_tables[*table as usize];
+            self.meter.hold(2 * FIN_ACTION_BYTES)?;
+            let f = self.stack.last_mut().expect("a function is being compiled");
+            let t = &mut f.fin_tables[*table as usize];
+            self.meter.step(is_return as u64 * (t.len() as u64 >> 3))?;
             if !(is_return && t.iter().any(|a| a.kind == KIND_RETURN)) {
                 t.push(action);
             }
@@ -1762,8 +1953,8 @@ impl Compiler<'_> {
         &mut self,
         whole: &Stmt,
         init: &Option<ForInit>,
-        test: &Option<Expr>,
-        update: &Option<Expr>,
+        test: &Option<Box<Expr>>,
+        update: &Option<Box<Expr>>,
         body: &Stmt,
         labels: Vec<Name>,
     ) -> CR<()> {
@@ -1988,7 +2179,12 @@ impl Compiler<'_> {
                 self.emit(elem_set(k));
                 self.emit(Op::Pop);
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                // value -> value proto this key
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict | 2));
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
@@ -2121,13 +2317,15 @@ impl Compiler<'_> {
             Some(pat) => {
                 let mut names = Vec::new();
                 pat.names(&mut names);
-                let mut body_vars = Vec::new();
-                var_names(&catch.body, &mut body_vars);
+                let mut taken: DetSet<Name> = lexical_names(&catch.body).into_iter().map(|(n, _)| n).collect();
+                taken.extend(function_decls(&catch.body).iter().filter_map(|g| g.name.clone()));
+                if !matches!(pat, Pattern::Name(_)) {
+                    let mut body_vars = Vec::new();
+                    var_names(&catch.body, &mut body_vars);
+                    taken.extend(body_vars);
+                }
                 for p in &names {
-                    if lexical_names(&catch.body).iter().any(|(n, _)| n == p)
-                        || function_decls(&catch.body).iter().any(|g| g.name.as_ref() == Some(p))
-                        || (!matches!(pat, Pattern::Name(_)) && body_vars.contains(p))
-                    {
+                    if taken.contains(p) {
                         return syntax(format!("Identifier '{p}' has already been declared"));
                     }
                 }
@@ -2265,6 +2463,8 @@ impl Compiler<'_> {
                 // rides on the regexp op, whose second operand marks it: a variant of its own in
                 // `Op` would move the interpreter loop's code and cost every program instructions,
                 // and a field in `Code` would charge every program for it.
+                let work = crate::bigint::text_ops(text.len() / 9 + 1);
+                self.meter.step(crate::bigint::fuel_for(work))?;
                 let Some(b) = crate::bigint::Big::parse_literal(text) else {
                     return syntax("Invalid BigInt literal".to_string());
                 };
@@ -2281,12 +2481,20 @@ impl Compiler<'_> {
                 };
                 // A literal that cannot compile is an early error of the whole script. One that
                 // can is kept: the program is built here, once, and every evaluation shares it.
-                let prog = match crate::regexp::compile(&units, fl) {
+                let before = self.meter.held();
+                let here = self.depth * stack::COMPILE;
+                self.meter.enter(here)?;
+                let compiled = crate::regexp::compile_metered(&units, fl, &self.meter);
+                self.meter.leave(here);
+                self.meter.free(self.meter.held() - before);
+                let prog = match compiled {
                     Ok(p) => p,
                     Err(crate::regexp::Error::Syntax(m)) => return syntax(format!("Invalid regular expression: {m}")),
                     Err(crate::regexp::Error::Unsupported(w)) => return unsupported(w),
+                    Err(crate::regexp::Error::Stopped(t)) => return Err(t.into()),
                 };
                 let site = {
+                    self.meter.hold(2 * prog.mem_bytes())?;
                     let f = self.f();
                     f.regexps.push(std::rc::Rc::new(prog));
                     f.regexps.len() as u32 - 1
@@ -2301,9 +2509,11 @@ impl Compiler<'_> {
             Expr::Class(c) => self.class(c, hint)?,
             Expr::NewTarget => {
                 if self.f().arrow {
-                    return unsupported("new.target in an arrow function");
+                    // The enclosing function's `new.target`; the parser rejects an arrow outside one.
+                    self.load_name(&Name::from("%nt"))?;
+                } else {
+                    self.emit(Op::NewTarget);
                 }
-                self.emit(Op::NewTarget);
             }
             Expr::SuperCall(args) => {
                 self.check_super_call()?;
@@ -2426,7 +2636,23 @@ impl Compiler<'_> {
             }
             Expr::Spread(_) => return syntax("unexpected spread element".into()),
             Expr::Object(props) => {
+                // A method that uses `super` reads the literal as its home object: the literal keeps
+                // itself in a hidden variable for as long as it is being built.
+                let home_n: Name = Name::from("%home");
+                let has_methods = props
+                    .iter()
+                    .any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
+                let home = has_methods && self.free.nested_free_expr(e).contains(&home_n);
+                if home {
+                    let mut cap: DetSet<Name> = DetSet::default();
+                    cap.insert(home_n.clone());
+                    self.open_scope(&[(home_n.clone(), BKind::Var)], &cap)?;
+                }
                 self.emit(Op::NewObject);
+                if home {
+                    self.emit(Op::Dup);
+                    self.init_name(&home_n, VarKind::Var)?;
+                }
                 for p in props {
                     match p {
                         Prop::Spread(src) => {
@@ -2453,6 +2679,10 @@ impl Compiler<'_> {
                                     None
                                 }
                                 _ => Some(self.key_atom(k)?),
+                            };
+                            self.role = FnRole {
+                                home: 3,
+                                ..FnRole::default()
                             };
                             let idx = self.function(f, true, hint)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
@@ -2488,6 +2718,10 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            self.role = FnRole {
+                                home: 3,
+                                ..FnRole::default()
+                            };
                             let idx = self.function(f, true, None)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
@@ -2503,6 +2737,9 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                }
+                if home {
+                    self.close_scope();
                 }
             }
             Expr::Function(f) => {
@@ -2576,14 +2813,13 @@ impl Compiler<'_> {
                 let flags: String = cooked.iter().map(|c| if c.is_some() { '0' } else { '1' }).collect();
                 let site = self.next_template;
                 self.next_template += 1;
-                let f = self.f();
-                let first = f.strs.len();
-                f.strs.push(Chars::from_text(&flags));
+                let first = self.f().strs.len();
+                self.str_append(Chars::from_text(&flags))?;
                 for c in cooked {
-                    f.strs.push(c.clone().unwrap_or_else(|| Chars::from_vec(Vec::new())));
+                    self.str_append(c.clone().unwrap_or_else(Chars::empty))?;
                 }
                 for r in raw {
-                    f.strs.push(r.clone());
+                    self.str_append(r.clone())?;
                 }
                 if first >= (super::code::TEMPLATE_SITE_BIT >> 1) as usize {
                     return unsupported("a function with this many strings");
@@ -2809,7 +3045,19 @@ impl Compiler<'_> {
                     }
                     _ => self.emit(Op::False),
                 },
-                Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("delete of a super property"),
+                // `this` is read first (it may be unbound), then the key is evaluated, then the error.
+                Expr::SuperMember(_) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
+                Expr::SuperIndex(k) => {
+                    self.emit_this()?;
+                    self.emit(Op::Pop);
+                    self.expr(k)?;
+                    self.emit(Op::Pop);
+                    self.emit(Op::SuperDelete);
+                }
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Pop);
@@ -2884,7 +3132,21 @@ impl Compiler<'_> {
                     self.emit(Op::Pop);
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperGetKeep);
+                if prefix {
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                } else {
+                    self.emit(Op::ToNumeric);
+                    self.emit(Op::Insert3);
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                    self.emit(Op::Pop);
+                }
+            }
             _ => return syntax("Invalid left-hand side expression in postfix operation".into()),
         }
         Ok(())
@@ -2976,7 +3238,36 @@ impl Compiler<'_> {
                     }
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                match op {
+                    AssignOp::Assign => {
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Op(b) => {
+                        self.emit(Op::SuperGetKeep);
+                        self.expr(value)?;
+                        self.emit(binary_op(b));
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Logical(l) => {
+                        self.emit(Op::SuperGetKeep);
+                        let (short, end) = (self.label(), self.label());
+                        self.emit(logical_jump(l, short));
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                        self.emit(Op::Jump(end));
+                        self.bind(short);
+                        // proto this key current -> current
+                        for _ in 0..3 {
+                            self.emit(Op::Nip(1));
+                        }
+                        self.bind(end);
+                    }
+                }
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())

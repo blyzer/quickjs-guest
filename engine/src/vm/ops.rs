@@ -147,7 +147,8 @@ impl Vm {
             Value::Number(n) => n,
             Value::String(s) => {
                 let c = self.heap.flat(s)?;
-                self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+                self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+                self.heap.budget.check_fits(3 * c.len() as u64)?;
                 string_to_number(&c.to_units())
             }
             Value::BigInt(_) => return Err(self.type_error("Cannot convert a BigInt value to a number")),

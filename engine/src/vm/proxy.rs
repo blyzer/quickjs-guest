@@ -84,7 +84,7 @@ impl Vm {
         self.temp_roots.push(Value::Object(handler));
         let atoms = self.root_keys(keys);
         self.proxy_depth += 1;
-        let r = f(self, target, handler);
+        let r = self.deeper(crate::stack::PROXY, |vm| f(vm, target, handler));
         self.proxy_depth -= 1;
         self.unroot_atoms(atoms);
         self.temp_roots.truncate(keep);

@@ -36,13 +36,24 @@ const S_COUNT: usize = 5;
 const S_REMAIN: usize = 6;
 const S_INNER: usize = 7;
 const S_INNER_NEXT: usize = 8;
-const S_LEN: usize = 9;
+const S_BUF: usize = 9;
+const S_LEN: usize = 10;
 
 const MAP: u8 = 0;
 const FILTER: u8 = 1;
 const TAKE: u8 = 2;
 const DROP: u8 = 3;
 const FLAT_MAP: u8 = 4;
+const CHUNKS: u8 = 5;
+const WINDOWS: u8 = 6;
+const CONCAT: u8 = 7;
+const ZIP: u8 = 8;
+
+/// A zip entry in the helper's `S_BUF` array: the iterator, its `next`, its padding and its key.
+const ZE: usize = 4;
+const SHORTEST: f64 = 0.0;
+const LONGEST: f64 = 1.0;
+const STRICT: f64 = 2.0;
 
 const START: f64 = 0.0;
 const YIELDED: f64 = 1.0;
@@ -413,8 +424,556 @@ fn step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             }
             vm.iterator_step(it, next)
         }
+        CONCAT => concat_step(vm, s),
+        ZIP => zip_step(vm, s),
+        CHUNKS => chunks_step(vm, s, it, next),
+        WINDOWS => windows_step(vm, s, it, next),
         _ => flat_map_step(vm, s, it, next, f),
     }
+}
+
+/// `chunks(size)`: arrays of `size` values, the last one possibly shorter. `S_BUF` holds the chunk
+/// being filled (a heap array, so the collector sees it while the iterator runs script), and
+/// `S_COUNT` is 1 once the underlying iterator has finished: it is never stepped again, and a
+/// `return` is not forwarded to it.
+fn chunks_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<Value>> {
+    if snum(vm, s, S_COUNT) == 1.0 {
+        return Ok(None);
+    }
+    let size = snum(vm, s, S_REMAIN) as usize;
+    loop {
+        let buf = match sget(vm, s, S_BUF) {
+            Value::Object(b) => b,
+            _ => {
+                let b = vm.new_array(Vec::new())?;
+                sset(vm, s, S_BUF, Value::Object(b))?;
+                b
+            }
+        };
+        match vm.iterator_step(it, next)? {
+            Some(v) => {
+                let len = vm.heap.array_len(buf);
+                vm.heap.array_set(buf, len, v)?;
+                if len + 1 == size {
+                    let fresh = vm.new_array(Vec::new())?;
+                    sset(vm, s, S_BUF, Value::Object(fresh))?;
+                    return Ok(Some(Value::Object(buf)));
+                }
+            }
+            None => {
+                sset(vm, s, S_COUNT, Value::Number(1.0))?;
+                sset(vm, s, S_BUF, Value::Undefined)?;
+                return Ok((vm.heap.array_len(buf) > 0).then_some(Value::Object(buf)));
+            }
+        }
+    }
+}
+
+/// `windows(size)`: arrays of the last `size` values, one new value at a time; nothing when the
+/// iterator ends before the first window is full. Each window is a new array.
+fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<Value>> {
+    if snum(vm, s, S_COUNT) == 1.0 {
+        return Ok(None);
+    }
+    let size = snum(vm, s, S_REMAIN) as usize;
+    let buf = match sget(vm, s, S_BUF) {
+        Value::Object(b) => b,
+        _ => {
+            let b = vm.new_array(Vec::new())?;
+            sset(vm, s, S_BUF, Value::Object(b))?;
+            b
+        }
+    };
+    let mut len = vm.heap.array_len(buf);
+    // The first window is filled; after that one value is taken in and the oldest dropped.
+    let slide = len == size;
+    let need = if slide { 1 } else { size - len };
+    for _ in 0..need {
+        let Some(v) = vm.iterator_step(it, next)? else {
+            sset(vm, s, S_COUNT, Value::Number(1.0))?;
+            sset(vm, s, S_BUF, Value::Undefined)?;
+            // `allow-partial`: a short iterator still gives one window of what it had.
+            if !slide && len > 0 && matches!(sget(vm, s, S_FN), Value::Bool(true)) {
+                let part: Vec<Value> = (0..len).map(|i| vm.heap.array_get(buf, i)).collect();
+                return Ok(Some(Value::Object(vm.new_array(part)?)));
+            }
+            return Ok(None);
+        };
+        if slide {
+            let mut vals: Vec<Value> = (1..len).map(|i| vm.heap.array_get(buf, i)).collect();
+            vals.push(v);
+            let nb = vm.with_root(v, |vm| vm.new_array(vals))?;
+            sset(vm, s, S_BUF, Value::Object(nb))?;
+            len = size;
+        } else {
+            vm.heap.array_set(buf, len, v)?;
+            len += 1;
+        }
+    }
+    let buf = match sget(vm, s, S_BUF) {
+        Value::Object(b) => b,
+        _ => unreachable!("set above"),
+    };
+    let copy: Vec<Value> = (0..size).map(|i| vm.heap.array_get(buf, i)).collect();
+    let w = vm.new_array(copy)?;
+    Ok(Some(Value::Object(w)))
+}
+
+/// The size of `chunks` and `windows`: a finite integral Number (`TypeError` otherwise) from 1 to
+/// 2^32 - 1 (`RangeError` otherwise); the receiver is closed on either error.
+fn size_arg(vm: &mut Vm, o: Value, v: Value, name: &str) -> R<f64> {
+    let bad = |vm: &mut Vm, range: bool, msg: &str| {
+        let e = if range { vm.range_error(msg) } else { vm.type_error(msg) };
+        close_err(vm, o, e)
+    };
+    let Value::Number(n) = v else {
+        return bad(vm, false, &format!("{name} size must be a number"));
+    };
+    if !n.is_finite() || n.trunc() != n {
+        return bad(vm, false, &format!("{name} size must be an integer"));
+    }
+    if !(1.0..=4_294_967_295.0).contains(&n) {
+        return bad(vm, true, &format!("{name} size is out of range"));
+    }
+    Ok(n)
+}
+
+fn sized_like(vm: &mut Vm, this: Value, args: Argv, kind: u8, name: &str) -> R<Value> {
+    let o = receiver(vm, this, name)?;
+    let size = size_arg(vm, o, vm.arg(args, 0), name)?;
+    let next = next_of(vm, o)?;
+    make_helper(vm, kind, o, next, Value::Undefined, size)
+}
+
+fn iter_chunks(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    sized_like(vm, this, args, CHUNKS, "chunks")
+}
+
+/// `windows(size, undersized)`: `undersized` is `undefined`, `'only-full'` or `'allow-partial'`,
+/// checked after the size and before `next` is read; anything else is a `TypeError` that closes
+/// the receiver.
+fn iter_windows(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let o = receiver(vm, this, "windows")?;
+    let size = size_arg(vm, o, vm.arg(args, 0), "windows")?;
+    let allow_partial = match vm.arg(args, 1) {
+        Value::Undefined => false,
+        Value::String(h) => {
+            let c = vm.heap.flat(h)?;
+            match c.to_rust_string().as_str() {
+                "only-full" => false,
+                "allow-partial" => true,
+                _ => {
+                    let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
+                    return close_err(vm, o, e);
+                }
+            }
+        }
+        _ => {
+            let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
+            return close_err(vm, o, e);
+        }
+    };
+    let next = next_of(vm, o)?;
+    let flag = if allow_partial {
+        Value::Bool(true)
+    } else {
+        Value::Undefined
+    };
+    make_helper(vm, WINDOWS, o, next, flag, size)
+}
+
+/// `Iterator.concat(...items)`: every item must be an object with an `@@iterator` method, checked
+/// in order up front; the iterators themselves are opened one at a time as the helper reaches them.
+/// `S_FN` holds the list `[iterable, method, iterable, method, ...]`, `S_COUNT` how many pairs have
+/// been opened, and `S_INNER` the iterator being read.
+fn iterator_concat(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let items = vm.args_vec(args);
+    let keep = vm.temp_roots.len();
+    let r = (|| {
+        let mut list: Vec<Value> = Vec::new();
+        for &item in &items {
+            if !matches!(item, Value::Object(_)) {
+                let what = vm.describe(item);
+                return Err(vm.type_error(&format!("Iterator.concat: {what} is not an object")));
+            }
+            let method = vm.with_root(item, |vm| vm.get_value(item, Key::Atom(vm.realm.sym.iterator)))?;
+            vm.temp_roots.push(method);
+            if matches!(method, Value::Undefined | Value::Null) || !vm.is_callable(method) {
+                return Err(vm.type_error("Iterator.concat: an item is not iterable"));
+            }
+            list.push(item);
+            list.push(method);
+        }
+        let arr = vm.new_array(list)?;
+        make_helper(vm, CONCAT, Value::Undefined, Value::Undefined, Value::Object(arr), 0.0)
+    })();
+    vm.temp_roots.truncate(keep);
+    r
+}
+
+fn concat_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
+    loop {
+        let inner = sget(vm, s, S_INNER);
+        if matches!(inner, Value::Object(_)) {
+            let inner_next = sget(vm, s, S_INNER_NEXT);
+            match vm.iterator_step(inner, inner_next)? {
+                Some(v) => return Ok(Some(v)),
+                None => {
+                    sset(vm, s, S_INNER, Value::Undefined)?;
+                    sset(vm, s, S_INNER_NEXT, Value::Undefined)?;
+                }
+            }
+        }
+        let Value::Object(list) = sget(vm, s, S_FN) else {
+            return Ok(None);
+        };
+        let idx = snum(vm, s, S_COUNT) as usize;
+        if idx * 2 >= vm.heap.array_len(list) {
+            return Ok(None);
+        }
+        sset(vm, s, S_COUNT, Value::Number((idx + 1) as f64))?;
+        let (iterable, method) = (vm.heap.array_get(list, idx * 2), vm.heap.array_get(list, idx * 2 + 1));
+        let it = vm.call_value(method, iterable, &[])?;
+        if !matches!(it, Value::Object(_)) {
+            let what = vm.describe(it);
+            return Err(vm.type_error(&format!("Iterator.concat: {what} is not an iterator")));
+        }
+        let next = vm.with_root(it, |vm| vm.get_value(it, Key::Atom(vm.atoms.next)))?;
+        sset(vm, s, S_INNER, it)?;
+        sset(vm, s, S_INNER_NEXT, next)?;
+    }
+}
+
+// ---- Iterator.zip and Iterator.zipKeyed ----------------------------------------------------
+
+/// Close every iterator of the entries array that is still open, last first, as
+/// `IteratorCloseAll` does. `comp` is the completion being carried: a throw stays the result
+/// whatever the closes do; a normal one becomes the first error a close raises. A trap or an
+/// unsupported feature ends it at once.
+fn zip_close_all(vm: &mut Vm, ents: Value, comp: R<()>) -> R<Option<Value>> {
+    let mut comp = comp;
+    if let Value::Object(e) = ents {
+        let n = vm.heap.array_len(e) / ZE;
+        for i in (0..n).rev() {
+            let it = vm.heap.array_get(e, i * ZE);
+            if !matches!(it, Value::Object(_)) {
+                continue;
+            }
+            vm.heap.array_set(e, i * ZE, Value::Undefined)?;
+            match &comp {
+                Err(Ex::Throw(exc)) => {
+                    let exc = *exc;
+                    vm.iterator_close_throw(it, exc)?;
+                }
+                Err(_) => {}
+                Ok(()) => {
+                    if let Err(x) = vm.iterator_close(it) {
+                        comp = Err(x);
+                    }
+                }
+            }
+        }
+    }
+    comp.map(|()| None)
+}
+
+/// Close the entries collected so far and then `tail` (the iterator of iterables), with `e`, and
+/// return `e`.
+fn zip_fail_with<T>(vm: &mut Vm, ents: Handle<Obj>, tail: Option<Value>, e: Ex) -> R<T> {
+    let carried = match &e {
+        Ex::Throw(v) => Some(*v),
+        _ => None,
+    };
+    // The carried error comes back out of the close; only a trap that outranks it matters here.
+    if let Err(x @ (Ex::Trap(_) | Ex::Unsupported(_))) = zip_close_all(vm, Value::Object(ents), Err(clone_ex(&e))) {
+        return Err(x);
+    }
+    if let (Some(t), Some(exc)) = (tail, carried) {
+        vm.iterator_close_throw(t, exc)?;
+    }
+    Err(e)
+}
+
+fn clone_ex(e: &Ex) -> Ex {
+    match e {
+        Ex::Throw(v) => Ex::Throw(*v),
+        Ex::Trap(t) => Ex::Trap(*t),
+        Ex::Unsupported(m) => Ex::Unsupported(m),
+    }
+}
+
+fn iterator_zip(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    zip_start(vm, args, false)
+}
+
+fn iterator_zip_keyed(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    zip_start(vm, args, true)
+}
+
+fn zip_start(vm: &mut Vm, args: Argv, keyed: bool) -> R<Value> {
+    let name = if keyed { "zipKeyed" } else { "zip" };
+    let iterables = vm.arg(args, 0);
+    if !matches!(iterables, Value::Object(_)) {
+        let what = vm.describe(iterables);
+        return Err(vm.type_error(&format!("Iterator.{name}: {what} is not an object")));
+    }
+    let options = vm.arg(args, 1);
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(iterables);
+    vm.temp_roots.push(options);
+    let atoms = vm.temp_atoms.len();
+    let r = zip_build(vm, iterables, options, keyed, name);
+    vm.unroot_atoms(atoms);
+    vm.temp_roots.truncate(keep);
+    r
+}
+
+fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &str) -> R<Value> {
+    // The options: `mode`, and `padding` only for `longest`.
+    let mut mode = SHORTEST;
+    let mut padding_opt = Value::Undefined;
+    match options {
+        Value::Undefined => {}
+        Value::Object(_) => {
+            let k = Key::Atom(vm.heap.intern("mode")?);
+            let m = vm.get_value(options, k)?;
+            match m {
+                Value::Undefined => {}
+                Value::String(h) => {
+                    mode = match vm.heap.to_rust_string(h)?.as_str() {
+                        "shortest" => SHORTEST,
+                        "longest" => LONGEST,
+                        "strict" => STRICT,
+                        _ => return Err(vm.type_error(&format!("Iterator.{name}: invalid mode"))),
+                    };
+                }
+                _ => return Err(vm.type_error(&format!("Iterator.{name}: mode must be a string"))),
+            }
+            if mode == LONGEST {
+                let k = Key::Atom(vm.heap.intern("padding")?);
+                padding_opt = vm.get_value(options, k)?;
+                if !matches!(padding_opt, Value::Undefined | Value::Object(_)) {
+                    return Err(vm.type_error(&format!("Iterator.{name}: padding must be an object")));
+                }
+            }
+        }
+        _ => return Err(vm.type_error(&format!("Iterator.{name}: options must be an object"))),
+    }
+    vm.temp_roots.push(padding_opt);
+
+    let ents = vm.new_array(Vec::new())?;
+    vm.temp_roots.push(Value::Object(ents));
+    let push = |vm: &mut Vm, it: Value, next: Value, key: Value| -> R<()> {
+        let n = vm.heap.array_len(ents);
+        vm.heap.array_set(ents, n, it)?;
+        vm.heap.array_set(ents, n + 1, next)?;
+        vm.heap.array_set(ents, n + 2, Value::Undefined)?;
+        vm.heap.array_set(ents, n + 3, key)?;
+        Ok(())
+    };
+
+    // Open the iterators.
+    if keyed {
+        let Value::Object(obj) = iterables else {
+            unreachable!("checked")
+        };
+        let keys: Vec<Key> = vm.own_keys(obj)?.into_iter().map(|(k, _)| k).collect();
+        // A getter can delete a later property: its name must stay alive, or it could become another
+        // name. `zip_start` lets go of them.
+        vm.root_keys(&keys);
+        for key in keys {
+            let own = match vm.own_prop(obj, key) {
+                Ok(o) => o,
+                Err(e) => return zip_fail_with(vm, ents, None, e),
+            };
+            let Some(prop) = own else { continue };
+            if !prop.flags.enumerable() {
+                continue;
+            }
+            let value = match vm.get_obj(obj, key, iterables) {
+                Ok(v) => v,
+                Err(e) => return zip_fail_with(vm, ents, None, e),
+            };
+            if matches!(value, Value::Undefined) {
+                continue;
+            }
+            let (it, next) = match vm.with_root(value, |vm| flattenable(vm, value, false)) {
+                Ok(p) => p,
+                Err(e) => return zip_fail_with(vm, ents, None, e),
+            };
+            vm.temp_roots.push(it);
+            vm.temp_roots.push(next);
+            let kv = vm.key_value(key)?;
+            vm.temp_roots.push(kv);
+            push(vm, it, next, kv)?;
+        }
+    } else {
+        let (input, input_next) = vm.get_iterator(iterables)?;
+        vm.temp_roots.push(input);
+        vm.temp_roots.push(input_next);
+        let tail = Some(input);
+        loop {
+            let value = match vm.iterator_step(input, input_next) {
+                Ok(Some(v)) => v,
+                Ok(None) => break,
+                Err(e) => return zip_fail_with(vm, ents, None, e),
+            };
+            let (it, next) = match vm.with_root(value, |vm| flattenable(vm, value, false)) {
+                Ok(p) => p,
+                Err(e) => return zip_fail_with(vm, ents, tail, e),
+            };
+            vm.temp_roots.push(it);
+            vm.temp_roots.push(next);
+            push(vm, it, next, Value::Undefined)?;
+        }
+    }
+    let n = vm.heap.array_len(ents) / ZE;
+
+    // Padding, for `longest` with a padding option.
+    if mode == LONGEST && !matches!(padding_opt, Value::Undefined) {
+        if keyed {
+            for i in 0..n {
+                let kv = vm.heap.array_get(ents, i * ZE + 3);
+                let key = vm.to_key(kv)?;
+                match vm.get_value(padding_opt, key) {
+                    Ok(v) => {
+                        vm.heap.array_set(ents, i * ZE + 2, v)?;
+                    }
+                    Err(e) => return zip_fail_with(vm, ents, None, e),
+                }
+            }
+        } else {
+            let (pit, pnext) = match vm.get_iterator(padding_opt) {
+                Ok(p) => p,
+                Err(e) => return zip_fail_with(vm, ents, None, e),
+            };
+            vm.temp_roots.push(pit);
+            vm.temp_roots.push(pnext);
+            let mut using = true;
+            for i in 0..n {
+                if using {
+                    match vm.iterator_step(pit, pnext) {
+                        Ok(Some(v)) => {
+                            vm.heap.array_set(ents, i * ZE + 2, v)?;
+                        }
+                        Ok(None) => using = false,
+                        Err(e) => return zip_fail_with(vm, ents, None, e),
+                    }
+                }
+            }
+            if using {
+                if let Err(e) = vm.iterator_close(pit) {
+                    return zip_fail_with(vm, ents, None, e);
+                }
+            }
+        }
+    }
+
+    let h = make_helper(vm, ZIP, Value::Undefined, Value::Undefined, Value::Bool(keyed), mode)?;
+    let Value::Object(ho) = h else {
+        unreachable!("an object")
+    };
+    if let Class::Iter {
+        target: Value::Object(st),
+        ..
+    } = vm.heap.class(ho)
+    {
+        let st = *st;
+        sset(vm, st, S_BUF, Value::Object(ents))?;
+    }
+    Ok(h)
+}
+
+fn zip_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
+    let Value::Object(ents) = sget(vm, s, S_BUF) else {
+        return Ok(None);
+    };
+    let n = vm.heap.array_len(ents) / ZE;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mode = snum(vm, s, S_REMAIN);
+    let keyed = matches!(sget(vm, s, S_FN), Value::Bool(true));
+    let res = vm.new_array(Vec::new())?;
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(Value::Object(res));
+    let r = (|| {
+        for i in 0..n {
+            let it = vm.heap.array_get(ents, i * ZE);
+            let value;
+            if matches!(it, Value::Object(_)) {
+                let next = vm.heap.array_get(ents, i * ZE + 1);
+                match vm.iterator_step(it, next) {
+                    Err(e) => {
+                        vm.heap.array_set(ents, i * ZE, Value::Undefined)?;
+                        zip_close_all(vm, Value::Object(ents), Err(e))?;
+                        unreachable!("a carried error is returned");
+                    }
+                    Ok(Some(v)) => value = v,
+                    Ok(None) => {
+                        vm.heap.array_set(ents, i * ZE, Value::Undefined)?;
+                        if mode == SHORTEST {
+                            zip_close_all(vm, Value::Object(ents), Ok(()))?;
+                            return Ok(None);
+                        }
+                        if mode == STRICT {
+                            if i != 0 {
+                                let e = vm.type_error("Iterator.zip: the iterators have different lengths");
+                                zip_close_all(vm, Value::Object(ents), Err(e))?;
+                                unreachable!("a carried error is returned");
+                            }
+                            for k in 1..n {
+                                let open = vm.heap.array_get(ents, k * ZE);
+                                let onext = vm.heap.array_get(ents, k * ZE + 1);
+                                match vm.iterator_step(open, onext) {
+                                    Err(e) => {
+                                        vm.heap.array_set(ents, k * ZE, Value::Undefined)?;
+                                        zip_close_all(vm, Value::Object(ents), Err(e))?;
+                                        unreachable!("a carried error is returned");
+                                    }
+                                    Ok(Some(_)) => {
+                                        let e = vm.type_error("Iterator.zip: the iterators have different lengths");
+                                        zip_close_all(vm, Value::Object(ents), Err(e))?;
+                                        unreachable!("a carried error is returned");
+                                    }
+                                    Ok(None) => {
+                                        vm.heap.array_set(ents, k * ZE, Value::Undefined)?;
+                                    }
+                                }
+                            }
+                            return Ok(None);
+                        }
+                        // longest: finished unless another iterator is still open.
+                        let any_open = (0..n).any(|j| matches!(vm.heap.array_get(ents, j * ZE), Value::Object(_)));
+                        if !any_open {
+                            return Ok(None);
+                        }
+                        value = vm.heap.array_get(ents, i * ZE + 2);
+                    }
+                }
+            } else {
+                value = vm.heap.array_get(ents, i * ZE + 2);
+            }
+            let len = vm.heap.array_len(res);
+            vm.heap.array_set(res, len, value)?;
+        }
+        if keyed {
+            let obj = vm.heap.new_object(None)?;
+            vm.temp_roots.push(Value::Object(obj));
+            for i in 0..n {
+                let kv = vm.heap.array_get(ents, i * ZE + 3);
+                let key = vm.to_key(kv)?;
+                let v = vm.heap.array_get(res, i);
+                vm.define_or_throw(obj, key, &Desc::data(v, PropFlags::DEFAULT))?;
+            }
+            Ok(Some(Value::Object(obj)))
+        } else {
+            let vals: Vec<Value> = (0..n).map(|i| vm.heap.array_get(res, i)).collect();
+            Ok(Some(Value::Object(vm.new_array(vals)?)))
+        }
+    })();
+    vm.temp_roots.truncate(keep);
+    r
 }
 
 /// `flatMap`: values of the inner iterator until it ends, then the next outer value is mapped.
@@ -489,7 +1048,42 @@ fn helper_return(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     if state == DONE {
         return vm.iter_result(Value::Undefined, true);
     }
+    if snum(vm, s, S_KIND) as u8 == ZIP {
+        // Closing a zip helper closes every iterator still open, last one first.
+        // Not yet started, the helper is completed before the closes run, so an iterator's `return`
+        // may call this helper's `return` again; suspended at a yield it is running meanwhile, and
+        // that call is a `TypeError`.
+        let ents = sget(vm, s, S_BUF);
+        if state == START {
+            sset(vm, s, S_STATE, Value::Number(DONE))?;
+            zip_close_all(vm, ents, Ok(()))?;
+        } else {
+            sset(vm, s, S_STATE, Value::Number(RUNNING))?;
+            let r = zip_close_all(vm, ents, Ok(()));
+            sset(vm, s, S_STATE, Value::Number(DONE))?;
+            r?;
+        }
+        return vm.iter_result(Value::Undefined, true);
+    }
+    if snum(vm, s, S_KIND) as u8 == CONCAT {
+        // Only the iterator being read is closed, and only once it has been started.
+        let inner = sget(vm, s, S_INNER);
+        sset(vm, s, S_STATE, Value::Number(RUNNING))?;
+        let r = if state == YIELDED && matches!(inner, Value::Object(_)) {
+            vm.iterator_close(inner)
+        } else {
+            Ok(())
+        };
+        sset(vm, s, S_STATE, Value::Number(DONE))?;
+        r?;
+        return vm.iter_result(Value::Undefined, true);
+    }
     let it = sget(vm, s, S_ITER);
+    if matches!(snum(vm, s, S_KIND) as u8, CHUNKS | WINDOWS) && snum(vm, s, S_COUNT) == 1.0 {
+        // The underlying iterator has finished; there is nothing left to close.
+        sset(vm, s, S_STATE, Value::Number(DONE))?;
+        return vm.iter_result(Value::Undefined, true);
+    }
     // Suspended at the start or at a yield, a return completion goes into the loop, which closes
     // the iterators it holds. It is `executing` while their `return` methods run.
     sset(vm, s, S_STATE, Value::Number(RUNNING))?;
@@ -649,6 +1243,118 @@ fn iter_find(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     )
 }
 
+/// `includes(value, skippedElements)`: whether the iterator produces `value` (SameValueZero)
+/// after the first `skippedElements` values. Closes the iterator on a match.
+fn iter_includes(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let o = receiver(vm, this, "includes")?;
+    let target = vm.arg(args, 0);
+    let skip = vm.arg(args, 1);
+    let mut skipped = match skip {
+        Value::Undefined => 0.0,
+        Value::Number(n) if n.is_nan() => {
+            let e = vm.type_error("includes: skippedElements must not be NaN");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n == f64::INFINITY => n,
+        Value::Number(n) if n == f64::NEG_INFINITY => {
+            let e = vm.range_error("includes: skippedElements must not be negative");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n.trunc() != n => {
+            let e = vm.type_error("includes: skippedElements must be an integer");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) if n < 0.0 || n > 9_007_199_254_740_991.0 => {
+            let e = vm.range_error("includes: skippedElements is out of range");
+            return close_err(vm, o, e);
+        }
+        Value::Number(n) => n,
+        _ => {
+            let e = vm.type_error("includes: skippedElements must be a number");
+            return close_err(vm, o, e);
+        }
+    };
+    let next = next_of(vm, o)?;
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(o);
+    vm.temp_roots.push(next);
+    vm.temp_roots.push(target);
+    let r = (|| {
+        while skipped > 0.0 {
+            if skipped != f64::INFINITY {
+                skipped -= 1.0;
+            }
+            if !step_not_done(vm, o, next)? {
+                return Ok(Value::Bool(false));
+            }
+        }
+        loop {
+            let Some(value) = vm.iterator_step(o, next)? else {
+                return Ok(Value::Bool(false));
+            };
+            if super::array::same_value_zero(vm, value, target)? {
+                vm.iterator_close(o)?;
+                return Ok(Value::Bool(true));
+            }
+        }
+    })();
+    vm.temp_roots.truncate(keep);
+    r
+}
+
+/// `join(separator)`: the values as text, `undefined` and `null` as nothing, joined by the
+/// separator (a comma when it is `undefined`). The separator is converted before `next` is read;
+/// a conversion that throws closes the iterator.
+fn iter_join(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    use crate::budget::Budget;
+    let o = receiver(vm, this, "join")?;
+    let sep_arg = vm.arg(args, 0);
+    let sep: Vec<u16> = if matches!(sep_arg, Value::Undefined) {
+        vec![b',' as u16]
+    } else {
+        match vm.to_string(sep_arg) {
+            Ok(h) => {
+                let c = vm.heap.flat(h)?;
+                c.to_units()
+            }
+            Err(e) => return close_err(vm, o, e),
+        }
+    };
+    let next = next_of(vm, o)?;
+    let keep = vm.temp_roots.len();
+    vm.temp_roots.push(o);
+    vm.temp_roots.push(next);
+    let r = (|| {
+        let mut out: Vec<u16> = Vec::new();
+        let mut first = true;
+        while let Some(value) = vm.iterator_step(o, next)? {
+            if !first {
+                out.extend_from_slice(&sep);
+            }
+            first = false;
+            if !matches!(value, Value::Undefined | Value::Null) {
+                let h = match vm.with_root(value, |vm| vm.to_string(value)) {
+                    Ok(h) => h,
+                    Err(e) => return close_err(vm, o, e),
+                };
+                let c = vm.heap.flat(h)?;
+                vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+                out.extend_from_slice(&c.to_units());
+            }
+            if out.len() > crate::value::MAX_STRING_LEN {
+                let e = vm.range_error("Invalid string length");
+                return close_err(vm, o, e);
+            }
+            // The text built so far is held outside the heap: it must still fit the budget.
+            vm.heap.budget.check_fits(2 * out.len() as u64)?;
+        }
+        let h = vm.heap.new_str(crate::chars::Chars::from_vec(out))?;
+        Ok(Value::String(h))
+    })();
+    vm.temp_roots.truncate(keep);
+    r
+}
+
 // ---- installation --------------------------------------------------------------------------
 
 impl Vm {
@@ -662,6 +1368,9 @@ impl Vm {
         self.heap.define(self.global, a, Value::Object(c), HIDDEN)?;
         self.realm.iterator_ctor = Value::Object(c);
         self.method(c, "from", 1, iterator_from)?;
+        self.method(c, "concat", 0, iterator_concat)?;
+        self.method(c, "zip", 1, iterator_zip)?;
+        self.method(c, "zipKeyed", 1, iterator_zip_keyed)?;
 
         // `constructor` and `@@toStringTag` are accessors whose setters write an own property of
         // the receiver instead of the prototype.
@@ -692,6 +1401,10 @@ impl Vm {
             ("take", 1, iter_take),
             ("drop", 1, iter_drop),
             ("flatMap", 1, iter_flat_map),
+            ("includes", 1, iter_includes),
+            ("join", 1, iter_join),
+            ("chunks", 1, iter_chunks),
+            ("windows", 1, iter_windows),
         ] {
             self.method(ip, name, len, f)?;
         }

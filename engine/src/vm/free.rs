@@ -3,14 +3,17 @@
 //! outside themselves. A variable that no nested function references stays in a
 //! frame slot; one that does is captured and lives in a heap scope.
 
+use crate::budget::Meter;
 use crate::chars::{DetMap, DetSet};
 use crate::syntax::ast::*;
 use std::rc::Rc;
 
 /// Memo of the free names of each function, keyed by the function node.
-#[derive(Default)]
 pub struct FreeCache {
     memo: DetMap<*const Function, Rc<DetSet<Name>>>,
+    /// The walks below go over a nested block once per level around it, and copy sets of names: all of
+    /// it is charged here. Once the meter has stopped they do nothing, and the compiler ends.
+    meter: Meter,
 }
 
 /// `var` names declared in a statement list, not looking into nested functions.
@@ -97,6 +100,13 @@ struct Walker<'a> {
 }
 
 impl FreeCache {
+    pub fn new(meter: &Meter) -> FreeCache {
+        FreeCache {
+            memo: DetMap::default(),
+            meter: meter.clone(),
+        }
+    }
+
     /// Names `f` references that it does not declare itself.
     pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<DetSet<Name>> {
         let key = Rc::as_ptr(f);
@@ -131,6 +141,11 @@ impl FreeCache {
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
             top.insert("%this".into());
+            top.insert("%nt".into());
+        }
+        let held = top.len() as u64 * cost::HIDDEN;
+        if w.stops(top.len() as u64) || w.cache.meter.hold(held).is_err() {
+            return Rc::default();
         }
         w.scopes.push(top);
         // A default initializer runs in the function's own scope, so what it reads counts too.
@@ -141,6 +156,7 @@ impl FreeCache {
             w.pattern(p);
         }
         w.stmts(&f.body);
+        w.cache.meter.free(held);
         let r = Rc::new(w.out);
         self.memo.insert(key, r.clone());
         r
@@ -184,6 +200,18 @@ impl FreeCache {
         w.out
     }
 
+    /// The names a pattern's defaults and computed keys read (not the names it binds).
+    pub fn pattern_reads(&mut self, p: &Pattern) -> DetSet<Name> {
+        let mut w = Walker {
+            cache: self,
+            scopes: Vec::new(),
+            track: true,
+            out: DetSet::default(),
+        };
+        w.pattern_reads(p);
+        w.out
+    }
+
     /// The free names of the functions inside a class: what its scope must keep in the heap.
     pub fn nested_free_class(&mut self, c: &Rc<Class>) -> DetSet<Name> {
         let mut w = Walker {
@@ -209,25 +237,40 @@ impl FreeCache {
 }
 
 impl Walker<'_> {
+    /// Pay `n` fuel for the walk; true when it has to end.
+    fn stops(&self, n: u64) -> bool {
+        self.cache.meter.step(n).is_err()
+    }
+
+    /// A name found, with its place in the set paid for.
+    fn found(&mut self, n: &Name) {
+        if !self.out.contains(n) && self.cache.meter.hold(cost::HIDDEN).is_ok() {
+            self.out.insert(n.clone());
+        }
+    }
+
     fn bound(&self, n: &Name) -> bool {
         self.scopes.iter().any(|s| s.contains(n))
     }
 
     fn reference(&mut self, n: &Name) {
-        if self.track && !self.bound(n) {
-            self.out.insert(n.clone());
+        if self.track && !self.stops(1 + (self.scopes.len() as u64 >> 1)) && !self.bound(n) {
+            self.found(n);
         }
     }
 
     fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
         let free = self.cache.free_of(f, is_expr);
+        if self.stops(free.len() as u64 * (1 + self.scopes.len() as u64 / 2)) {
+            return;
+        }
         for n in free.iter() {
             // A function that is not an arrow has its own `arguments`.
             if !f.arrow && &**n == "arguments" {
                 continue;
             }
             if !self.track || !self.bound(n) {
-                self.out.insert(n.clone());
+                self.found(n);
             }
         }
     }
@@ -268,7 +311,7 @@ impl Walker<'_> {
 
     /// `this`, and the two hidden variables a `super.x` reads its home object from.
     fn super_refs(&mut self) {
-        for n in ["%this", "%proto", "%ctor"] {
+        for n in ["%this", "%proto", "%ctor", "%home"] {
             self.reference(&Name::from(n));
         }
     }
@@ -293,6 +336,39 @@ impl Walker<'_> {
     }
 
     /// What a pattern reads: defaults, computed keys, member targets, and the names it assigns.
+    /// Only what a pattern evaluates: defaults and computed keys, at every depth.
+    fn pattern_reads(&mut self, p: &Pattern) {
+        match p {
+            Pattern::Name(_) => {}
+            Pattern::Target(e) => self.expr(e),
+            Pattern::Array(elems, rest) => {
+                for e in elems.iter().flatten() {
+                    self.pattern_reads(&e.target);
+                    if let Some(d) = &e.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+            Pattern::Object(props, rest) => {
+                for pr in props {
+                    if let PropKey::Computed(e) = &pr.key {
+                        self.expr(e);
+                    }
+                    self.pattern_reads(&pr.target);
+                    if let Some(d) = &pr.default {
+                        self.expr(d);
+                    }
+                }
+                if let Some(r) = rest {
+                    self.pattern_reads(r);
+                }
+            }
+        }
+    }
+
     fn pattern(&mut self, p: &Pattern) {
         match p {
             Pattern::Name(n) => self.reference(n),
@@ -338,6 +414,9 @@ impl Walker<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        if self.stops(1) {
+            return;
+        }
         match s {
             Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Expr(e) | Stmt::Throw(e) => self.expr(e),
@@ -477,6 +556,9 @@ impl Walker<'_> {
     }
 
     fn expr(&mut self, e: &Expr) {
+        if self.stops(1) {
+            return;
+        }
         match e {
             Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex { .. } | Expr::Bool(_) | Expr::Null => {}
             // An arrow function reads the `this` of the function around it, so `this` is a
@@ -494,6 +576,13 @@ impl Walker<'_> {
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
+                // A method of the literal reads the literal itself as its home object, through a
+                // hidden variable the literal declares.
+                if self.track {
+                    let mut s: DetSet<Name> = DetSet::default();
+                    s.insert("%home".into());
+                    self.scopes.push(s);
+                }
                 for p in props {
                     let key = match p {
                         Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
@@ -506,6 +595,9 @@ impl Walker<'_> {
                         Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
                         Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
+                }
+                if self.track {
+                    self.scopes.pop();
                 }
             }
             Expr::Function(f) => self.function(f, true),
@@ -547,7 +639,8 @@ impl Walker<'_> {
                 self.super_refs();
                 self.expr(e);
             }
-            Expr::NewTarget => {}
+            // An arrow reads the `new.target` of the function around it, through a hidden variable.
+            Expr::NewTarget => self.reference(&Name::from("%nt")),
             Expr::DefineField(k, v) => {
                 self.expr(k);
                 if let Some(v) = v {

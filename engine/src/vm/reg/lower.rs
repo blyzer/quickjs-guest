@@ -370,6 +370,11 @@ impl<'a> Lw<'a> {
                 moves.push((self.r(w + p), self.r(w + j)));
             }
         }
+        // Two registers that trade places are one instruction, as `Swap` is on the stack machine.
+        if moves.len() == 2 && moves[0].0 == moves[1].1 && moves[0].1 == moves[1].0 {
+            self.emit(RI::Swap(moves[0].0, moves[0].1));
+            moves.clear();
+        }
         let scratch = (self.nl + self.maxd) as Reg;
         while !moves.is_empty() {
             let ready = (0..moves.len()).find(|&a| !moves.iter().any(|m| m.1 == moves[a].0));
