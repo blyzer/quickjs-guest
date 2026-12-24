@@ -267,7 +267,7 @@ impl Vm {
                             tri!(self.get_value(b, key))
                         }
                         _ => {
-                            let key = tri!(self.to_key(kv));
+                            let key = tri!(self.to_key_once(kv));
                             tri!(self.get_value(b, key))
                         }
                     };
@@ -279,7 +279,7 @@ impl Vm {
                         let key = tri!(self.key_lenient(kv));
                         tri!(self.put_value(b, key, v, strict));
                     } else {
-                        let key = tri!(self.to_key(kv));
+                        let key = tri!(self.to_key_once(kv));
                         tri!(self.put_value(b, key, v, strict));
                     }
                 }
@@ -290,7 +290,7 @@ impl Vm {
                 }
                 RI::DeleteElem(d, o, k) => {
                     let (b, kv) = (reg!(o), reg!(k));
-                    let key = tri!(self.to_key(kv));
+                    let key = tri!(self.to_key_once(kv));
                     let r = tri!(self.delete_op(b, key, strict));
                     reg!(d) = Value::Bool(r);
                 }
@@ -330,7 +330,7 @@ impl Vm {
                     let Value::Object(ob) = reg!(o) else {
                         unreachable!("an object")
                     };
-                    let key = tri!(self.to_key(kv));
+                    let key = tri!(self.to_key_once(kv));
                     tri!(self.define_data(ob, key, v, PropFlags::DEFAULT));
                 }
                 RI::InitProto(o, s) => {

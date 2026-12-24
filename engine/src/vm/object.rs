@@ -3,8 +3,12 @@
 use super::desc::Desc;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
+use crate::atom::Atom;
 use crate::shape::PropFlags;
 use crate::value::{Obj, Value};
+
+/// Bytes a name on `temp_atoms` takes.
+const ATOM_BYTES: u64 = 4;
 
 impl Vm {
     /// Run `f` with `v` kept alive across any collection it triggers.
@@ -55,6 +59,26 @@ impl Vm {
         Ok(())
     }
 
+    /// Keep `a` alive until the native that script called returns, or until `unroot_atoms`. Whoever takes
+    /// an atom from the heap itself (`intern`, `atom_of_str`) and runs script before using it calls this.
+    #[inline]
+    pub(super) fn keep_atom(&mut self, a: Atom) -> R<()> {
+        self.temp_atoms.push(a);
+        // The list is Rust memory: a native that keeps very many names must have room for it.
+        if self.temp_atoms.len().is_multiple_of(1024) {
+            self.heap.budget.check_fits(ATOM_BYTES * self.temp_atoms.len() as u64)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn keep_key(&mut self, k: Key) -> R<()> {
+        match k {
+            Key::Atom(a) => self.keep_atom(a),
+            Key::Index(_) => Ok(()),
+        }
+    }
+
     /// Keep these keys' atoms alive across calls back into script, until `unroot_atoms`.
     pub(super) fn root_keys(&mut self, keys: &[Key]) -> usize {
         let mark = self.temp_atoms.len();
@@ -77,9 +101,11 @@ impl Vm {
             return Ok(());
         }
         let from = self.to_object(src)?;
-        let keys = self.own_key_list(from, false, KeyKind::All)?;
-        let atoms = self.root_keys(&keys);
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(from));
+        let atoms = self.temp_atoms.len();
         let r: R<()> = (|| {
+            let keys = self.own_key_list(from, false, KeyKind::All)?;
             for k in keys {
                 if excluded.contains(&k) {
                     continue;
@@ -94,6 +120,7 @@ impl Vm {
             Ok(())
         })();
         self.unroot_atoms(atoms);
+        self.temp_roots.truncate(keep);
         r
     }
 
@@ -137,13 +164,23 @@ impl Vm {
         })
     }
 
+    /// Read the descriptor `attributes` and run `f` on it with its values alive throughout.
+    pub(super) fn with_desc<T>(&mut self, attributes: Value, f: impl FnOnce(&mut Vm, &Desc) -> R<T>) -> R<T> {
+        let keep = self.temp_roots.len();
+        let r = self.to_desc(attributes).and_then(|d| {
+            self.temp_roots.extend(d.values());
+            f(self, &d)
+        });
+        self.temp_roots.truncate(keep);
+        r
+    }
+
     /// `ObjectDefineProperties`: validate every descriptor, then define them all.
     fn define_all(&mut self, o: Handle<Obj>, props: Value) -> R<()> {
         let p = self.to_object(props)?;
         self.with_root(Value::Object(p), |vm| {
             let keys = vm.own_key_list(p, false, KeyKind::All)?;
             let keep = vm.temp_roots.len();
-            let atoms = vm.root_keys(&keys);
             let mut descs: Vec<(Key, Desc)> = Vec::new();
             let r = (|| {
                 for k in keys {
@@ -164,7 +201,6 @@ impl Vm {
                 Ok(())
             })();
             vm.temp_roots.truncate(keep);
-            vm.unroot_atoms(atoms);
             r
         })
     }
@@ -174,10 +210,9 @@ impl Vm {
         if !self.prevent_extensions_obj(o)? {
             return Err(self.type_error("Cannot prevent extensions of this object"));
         }
-        let keys = self.own_key_list(o, false, KeyKind::All)?;
-        let atoms = self.root_keys(&keys);
+        let atoms = self.temp_atoms.len();
         let r = (|| {
-            for k in keys {
+            for k in self.own_key_list(o, false, KeyKind::All)? {
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
                     configurable: Some(false),
@@ -199,22 +234,13 @@ impl Vm {
         if self.is_extensible_obj(o)? {
             return Ok(false);
         }
-        let keys = self.own_key_list(o, false, KeyKind::All)?;
-        let atoms = self.root_keys(&keys);
-        let r = (|| {
-            for k in keys {
-                let Some(cur) = self.own_prop(o, k)? else { continue };
-                if cur.flags.configurable() {
-                    return Ok(false);
-                }
-                if frozen && !cur.accessor && cur.flags.writable() {
-                    return Ok(false);
-                }
+        for k in self.own_key_list(o, false, KeyKind::All)? {
+            let Some(cur) = self.own_prop(o, k)? else { continue };
+            if cur.flags.configurable() || (frozen && !cur.accessor && cur.flags.writable()) {
+                return Ok(false);
             }
-            Ok(true)
-        })();
-        self.unroot_atoms(atoms);
-        r
+        }
+        Ok(true)
     }
 
     /// `[[SetPrototypeOf]]`: false when the change is refused.
@@ -272,7 +298,7 @@ fn get_own_property_symbols(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Val
 
 fn get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let key = vm.to_key(vm.arg(args, 1))?;
+    let key = vm.with_root(Value::Object(o), |vm| vm.to_key(vm.arg(args, 1)))?;
     match vm.own_prop(o, key)? {
         Some(p) => vm.descriptor_object(&p),
         None => Ok(Value::Undefined),
@@ -283,19 +309,13 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
     let o = vm.to_object(vm.arg(args, 0))?;
     let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.with_root(Value::Object(result), |vm| {
-        let keys = vm.own_key_list(o, false, KeyKind::All)?;
-        let atoms = vm.root_keys(&keys);
-        let r = (|| {
-            for k in keys {
-                if let Some(p) = vm.own_prop(o, k)? {
-                    let d = vm.descriptor_object(&p)?;
-                    vm.define_data(result, k, d, PropFlags::DEFAULT)?;
-                }
+        for k in vm.own_key_list(o, false, KeyKind::All)? {
+            if let Some(p) = vm.own_prop(o, k)? {
+                let d = vm.descriptor_object(&p)?;
+                vm.define_data(result, k, d, PropFlags::DEFAULT)?;
             }
-            Ok(Value::Object(result))
-        })();
-        vm.unroot_atoms(atoms);
-        r
+        }
+        Ok(Value::Object(result))
     })
 }
 
@@ -311,37 +331,32 @@ fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     // The keys first: on a proxy that runs its `ownKeys` trap, and a collection in there would
     // free an array only this function holds.
     let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
-    let atoms = vm.root_keys(&keys);
-    let r = (|| {
-        let out = vm.new_array(Vec::new())?;
-        vm.with_root(Value::Object(out), |vm| {
-            let mut n = 0;
-            for k in keys {
-                let Some(p) = vm.own_prop(o, k)? else { continue };
-                if !p.flags.enumerable() {
-                    continue;
-                }
-                let v = vm.get_obj(o, k, Value::Object(o))?;
-                let item = if entries {
-                    let pair = vm.new_array(Vec::new())?;
-                    vm.with_root(Value::Object(pair), |vm| {
-                        let ks = vm.key_value(k)?;
-                        vm.heap.array_set(pair, 0, ks)?;
-                        vm.heap.array_set(pair, 1, v)?;
-                        Ok(())
-                    })?;
-                    Value::Object(pair)
-                } else {
-                    v
-                };
-                vm.heap.array_set(out, n, item)?;
-                n += 1;
+    let out = vm.new_array(Vec::new())?;
+    vm.with_root(Value::Object(out), |vm| {
+        let mut n = 0;
+        for k in keys {
+            let Some(p) = vm.own_prop(o, k)? else { continue };
+            if !p.flags.enumerable() {
+                continue;
             }
-            Ok(Value::Object(out))
-        })
-    })();
-    vm.unroot_atoms(atoms);
-    r
+            let v = vm.get_obj(o, k, Value::Object(o))?;
+            let item = if entries {
+                let pair = vm.new_array(Vec::new())?;
+                vm.with_root(Value::Object(pair), |vm| {
+                    let ks = vm.key_value(k)?;
+                    vm.heap.array_set(pair, 0, ks)?;
+                    vm.heap.array_set(pair, 1, v)?;
+                    Ok(())
+                })?;
+                Value::Object(pair)
+            } else {
+                v
+            };
+            vm.heap.array_set(out, n, item)?;
+            n += 1;
+        }
+        Ok(Value::Object(out))
+    })
 }
 
 fn values(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -354,7 +369,7 @@ fn entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 fn has_own(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let key = vm.to_key(vm.arg(args, 1))?;
+    let key = vm.with_root(Value::Object(o), |vm| vm.to_key(vm.arg(args, 1)))?;
     Ok(Value::Bool(vm.own_prop(o, key)?.is_some()))
 }
 
@@ -379,14 +394,7 @@ fn is(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn define_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.require_object(vm.arg(args, 0), "Object.defineProperty")?;
     let key = vm.to_key(vm.arg(args, 1))?;
-    let d = vm.to_desc(vm.arg(args, 2))?;
-    let keep = vm.temp_roots.len();
-    for x in d.values() {
-        vm.temp_roots.push(x);
-    }
-    let r = vm.define_or_throw(o, key, &d);
-    vm.temp_roots.truncate(keep);
-    r?;
+    vm.with_desc(vm.arg(args, 2), |vm, d| vm.define_or_throw(o, key, d))?;
     Ok(Value::Object(o))
 }
 
@@ -420,9 +428,12 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             continue;
         }
         let from = vm.to_object(src)?;
-        let keys = vm.own_key_list(from, false, KeyKind::All)?;
-        let atoms = vm.root_keys(&keys);
+        let keep = vm.temp_roots.len();
+        vm.temp_roots.push(t);
+        vm.temp_roots.push(Value::Object(from));
+        let atoms = vm.temp_atoms.len();
         let r: R<()> = (|| {
+            let keys = vm.own_key_list(from, false, KeyKind::All)?;
             for k in keys {
                 let Some(p) = vm.own_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
@@ -434,6 +445,7 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             Ok(())
         })();
         vm.unroot_atoms(atoms);
+        vm.temp_roots.truncate(keep);
         r?;
     }
     Ok(t)
@@ -457,7 +469,7 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 vm.with_root(k, |vm| {
                     let v = vm.get_obj(pair, Key::Index(1), item)?;
                     vm.with_root(v, |vm| {
-                        let key = vm.to_key(k)?;
+                        let key = vm.to_key_once(k)?;
                         vm.define_data(out, key, v, PropFlags::DEFAULT)
                     })
                 })
@@ -553,5 +565,66 @@ fn is_sealed(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     match vm.arg(args, 0) {
         Value::Object(h) => Ok(Value::Bool(vm.test_integrity(h, false)?)),
         _ => Ok(Value::Bool(true)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::budget::Budget;
+    use crate::lang::Outcome;
+    use crate::vm::Vm;
+
+    /// Run `src` and return its value with the largest number of names the machine had to keep.
+    fn run(src: &str) -> (String, usize) {
+        let mut vm = Vm::new(Budget::new(u64::MAX, 1 << 30)).unwrap();
+        let value = match vm.run_source(src) {
+            Outcome::Ok { value } => value,
+            other => format!("{other:?}"),
+        };
+        assert_eq!((vm.temp_atoms.len(), vm.temp_roots.len()), (0, 0), "{src}");
+        (value, vm.temp_atoms.capacity())
+    }
+
+    #[test]
+    fn one_call_that_makes_a_million_names_does_not_keep_them() {
+        let n = if cfg!(debug_assertions) { 50_000 } else { 1_000_000 };
+        let (value, kept) = run(&format!(
+            "var a = []; for (var i = 0; i < {n}; i++) a.push(['n' + i, i]);
+             var o = Object.fromEntries(a); a = 0; o['n' + {n} / 2]"
+        ));
+        assert_eq!(value, (n / 2).to_string());
+        assert!(kept < 100, "{kept}");
+        // A list of names that is still in use is kept, once.
+        let (value, kept) = run("var o = {}; for (var i = 0; i < 100000; i++) o['n' + i] = i;
+            var p = Object.assign({}, o, o, o, o, o); p.n99999");
+        assert_eq!(value, "99999");
+        assert!(kept < 300_000, "{kept}");
+    }
+
+    #[test]
+    fn names_are_dropped_on_every_way_out() {
+        for src in [
+            "var o = {}; for (var i = 0; i < 9999; i++) { 'a' + i in o; o['b' + i % 9] = delete o['c' + i]; } 1",
+            "var p = new Proxy({ a: 1, b: 2 }, {}); for (var i = 0; i < 99; i++) { for (var k in p); ({ ...p }); var { a, ...r } = p } 1",
+            "var p = new Proxy({}, { ownKeys() { return ['a', 'b', 'a'] } }), n = 0;
+             for (var i = 0; i < 99; i++) { try { for (var k in p); } catch (e) { n++ } try { ({ ...p }) } catch (e) { n++ } try { var { z, ...r } = p } catch (e) { n++ } } n === 297 ? 1 : n",
+            "var n = 0; for (var i = 0; i < 99; i++) try { Object.defineProperty({}, 'k' + i, { get value() { throw 1 } }) } catch (e) { n++ } n === 99 ? 1 : n",
+            "var n = 0; for (var i = 0; i < 99; i++) try { Reflect.get({ get x() { throw 1 } }, 'x') } catch (e) { n++ } n === 99 ? 1 : n",
+            "function f(s) { return s`a${1}b` } for (var i = 0; i < 99; i++) f(x => 1); 1",
+            "class A { ['m' + 1]() {} get ['g' + 1]() { return 1 } ['f' + 1] = 1; static ['s' + 1] = 2 } new A().g1",
+        ] {
+            let (value, kept) = run(src);
+            assert_eq!(value, "1", "{src}");
+            assert!(kept < 100, "{src}: {kept}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_names_needs_room() {
+        let mut vm = Vm::new(Budget::new(u64::MAX, 1 << 20)).unwrap();
+        let (a, room) = (vm.atoms.length, (1 << 20) - vm.heap.budget.mem_used());
+        while vm.keep_atom(a).is_ok() {}
+        let kept = vm.temp_atoms.len() as u64 * super::ATOM_BYTES;
+        assert!(kept > room && kept <= room + 4096, "{kept} {room}");
     }
 }

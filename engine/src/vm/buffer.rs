@@ -8,6 +8,8 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::bigint::Big;
+use crate::budget::Budget;
+use crate::float16;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
 use crate::value::{Buf, Class, Obj, Value, LEN_AUTO};
@@ -25,19 +27,19 @@ pub(super) const KINDS: [(&str, usize); N_KINDS] = [
     ("Float64Array", 8),
     ("BigInt64Array", 8),
     ("BigUint64Array", 8),
+    ("Float16Array", 2),
 ];
 /// How many element types there are: the length of every per-kind table.
-pub(super) const N_KINDS: usize = 11;
-/// The first kind whose elements are BigInts (`BigInt64Array` is 9, `BigUint64Array` 10).
-pub(super) const FIRST_BIG: u8 = 9;
+pub(super) const N_KINDS: usize = 12;
 
-/// Whether `kind` stores BigInts: the `[[ContentType]]` of the typed array.
+/// Whether `kind` stores BigInts (`BigInt64Array` is 9, `BigUint64Array` 10): the
+/// `[[ContentType]]` of the typed array.
 pub(super) fn is_big_kind(kind: u8) -> bool {
-    kind >= FIRST_BIG
+    matches!(kind, 9 | 10)
 }
 
 /// One element, as the algorithms that copy, reorder and compare them carry it: a Number for the
-/// nine numeric types, the signed 64-bit value for `BigInt64Array`, the unsigned one for
+/// ten numeric types, the signed 64-bit value for `BigInt64Array`, the unsigned one for
 /// `BigUint64Array`. A BigInt value is only made when script has to see one.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Raw {
@@ -63,6 +65,7 @@ pub(super) fn decode(kind: u8, b: &[u8]) -> f64 {
         5 => f64::from(i32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         6 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
         7 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        11 => float16::to_f64(u16::from_le_bytes([b[0], b[1]])),
         _ => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
     }
 }
@@ -83,7 +86,7 @@ pub(super) fn encode_raw(kind: u8, b: &mut [u8], r: Raw) {
     match (kind, r) {
         (9 | 10, Raw::I(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
         (9 | 10, Raw::U(x)) => b[..8].copy_from_slice(&x.to_le_bytes()),
-        (0..=8, Raw::N(n)) => encode(kind, b, n),
+        (0..=8 | 11, Raw::N(n)) => encode(kind, b, n),
         _ => b.fill(0),
     }
 }
@@ -100,6 +103,7 @@ pub(super) fn encode(kind: u8, b: &mut [u8], n: f64) {
             let f = if n.is_nan() { f32::NAN } else { n as f32 };
             b[..4].copy_from_slice(&f.to_le_bytes());
         }
+        11 => b[..2].copy_from_slice(&float16::from_f64(n).to_le_bytes()),
         _ => {
             let f = if n.is_nan() { f64::NAN } else { n };
             b[..8].copy_from_slice(&f.to_le_bytes());
@@ -281,19 +285,49 @@ impl Vm {
         }
     }
 
-    /// `TypedArraySetElement`: coerce first, then store if the index is still valid.
-    pub(super) fn ta_set_element(&mut self, h: Handle<Obj>, index: Option<usize>, v: Value) -> R<()> {
-        let kind = match self.ta_of(h) {
-            Some(t) => t.kind,
-            None => return Ok(()),
-        };
-        let r = self.coerce_element(kind, v)?;
-        if let (Some(i), Some(t)) = (index, self.ta_of(h)) {
-            if i < t.len {
-                self.ta_write(&t, i, r);
+    /// `TypedArraySetElement`, for a numeric key: coerce first, then store if `key` names an element.
+    /// Only the length after the coercion counts, which may have grown or shrunk the buffer.
+    pub(super) fn ta_set_element(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
+        let Some(mut t) = self.ta_of(h) else { return Ok(()) };
+        let r = match v {
+            // Nothing runs, so the length just read still holds.
+            Value::Number(n) if !is_big_kind(t.kind) => Raw::N(n),
+            _ => {
+                let r = match v {
+                    Value::Object(_) => self.coerce_rooted(h, key, t.kind, v)?,
+                    _ => self.coerce_element(t.kind, v)?,
+                };
+                t = self.ta_of(h).unwrap_or(t);
+                r
             }
+        };
+        let i = match key {
+            Key::Index(i) => i as usize,
+            Key::Atom(_) => match self.ta_key(h, key) {
+                TaKey::Index(i) => i,
+                _ => return Ok(()),
+            },
+        };
+        if i < t.len {
+            self.ta_write(&t, i, r);
         }
         Ok(())
+    }
+
+    /// `coerce_element` of an object, which runs user code: the array, the value and the key may be held by
+    /// nothing else (an assignment has already popped its operands).
+    #[inline(never)]
+    fn coerce_rooted(&mut self, h: Handle<Obj>, key: Key, kind: u8, v: Value) -> R<Raw> {
+        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        self.temp_roots.push(Value::Object(h));
+        self.temp_roots.push(v);
+        if let Key::Atom(a) = key {
+            self.temp_atoms.push(a);
+        }
+        let r = self.coerce_element(kind, v);
+        self.temp_roots.truncate(roots);
+        self.temp_atoms.truncate(atoms);
+        r
     }
 
     /// The numeric meaning of `key` for the typed array `h`.
@@ -354,6 +388,82 @@ impl Vm {
         }
     }
 
+    /// Copy all of `src` into `dst` from element `at` on; the caller has checked that it fits. Between
+    /// arrays of one element type the bytes move as they are, so a NaN keeps its bits; otherwise each
+    /// element is converted, from the source as it was before the copy.
+    pub(super) fn ta_copy(&mut self, src: &Ta, dst: &Ta, at: usize) -> R<()> {
+        let (from, to, n) = (src.offset, dst.offset + at * dst.size(), src.len * src.size());
+        if src.kind == dst.kind {
+            return self.copy_bytes(src.buf, from, dst.buf, to, n);
+        }
+        self.heap.budget.charge(src.len as u64)?;
+        // One buffer: the two ranges may overlap, so the source is read from a copy.
+        let own: Vec<u8> = if src.buf == dst.buf {
+            self.heap.budget.check_fits(n as u64)?;
+            self.buffer_bytes(src.buf)[from..from + n].to_vec()
+        } else {
+            self.take_bytes(src.buf)
+        };
+        let bytes = if src.buf == dst.buf {
+            &own[..]
+        } else {
+            &own[from..from + n]
+        };
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(dst.buf) {
+            let out = b.data[to..to + src.len * dst.size()].chunks_exact_mut(dst.size());
+            for (x, y) in bytes.chunks_exact(src.size()).zip(out) {
+                encode_raw(dst.kind, y, decode_raw(src.kind, x));
+            }
+        }
+        if src.buf != dst.buf {
+            self.put_bytes(src.buf, own);
+        }
+        Ok(())
+    }
+
+    fn buffer_bytes(&self, buf: Handle<Obj>) -> &[u8] {
+        match self.heap.class(buf) {
+            Class::ArrayBuffer(b) => &b.data,
+            _ => &[],
+        }
+    }
+
+    /// Take the bytes out of `buf`, to read them while another buffer is written. They must go back
+    /// (`put_bytes`) before anything else looks at the buffer.
+    pub(super) fn take_bytes(&mut self, buf: Handle<Obj>) -> Vec<u8> {
+        match self.heap.class_mut(buf) {
+            Class::ArrayBuffer(b) => std::mem::take(&mut b.data),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn put_bytes(&mut self, buf: Handle<Obj>, bytes: Vec<u8>) {
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(buf) {
+            b.data = bytes;
+        }
+    }
+
+    /// Copy `n` bytes from one buffer to another or within one, charged before it starts. Both ranges
+    /// must be in bounds.
+    pub(super) fn copy_bytes(&mut self, src: Handle<Obj>, from: usize, dst: Handle<Obj>, to: usize, n: usize) -> R<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.heap.budget.charge(Budget::copy_fuel(n as u64))?;
+        if src == dst {
+            if let Class::ArrayBuffer(b) = self.heap.class_mut(dst) {
+                b.data.copy_within(from..from + n, to);
+            }
+            return Ok(());
+        }
+        let bytes = self.take_bytes(src);
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(dst) {
+            b.data[to..to + n].copy_from_slice(&bytes[from..from + n]);
+        }
+        self.put_bytes(src, bytes);
+        Ok(())
+    }
+
     // ---- buffers --------------------------------------------------------------------
 
     /// A new zeroed buffer of `n` bytes.
@@ -367,11 +477,17 @@ impl Vm {
             return Err(self.range_error("Array buffer allocation failed"));
         }
         let b = Buf {
-            data: vec![0; n],
+            data: Vec::new(),
             detached: false,
             max,
         };
-        Ok(self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?)
+        // The bytes are charged before they are allocated and cleared.
+        let h = self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?;
+        if n > 0 {
+            self.heap.alloc_charge(n as u64)?;
+            self.put_bytes(h, vec![0; n]);
+        }
+        Ok(h)
     }
 
     pub(super) fn detach_buffer(&mut self, buf: Handle<Obj>) {
@@ -471,7 +587,7 @@ impl Vm {
             let k = self.heap.intern_permanent(name)?;
             self.getter(dp, Key::Atom(k), name, f)?;
         }
-        let getters: [(&str, NativeFn); 10] = [
+        let getters: [(&str, NativeFn); 11] = [
             ("getInt8", dv_get_0),
             ("getUint8", dv_get_1),
             ("getInt16", dv_get_3),
@@ -482,8 +598,9 @@ impl Vm {
             ("getFloat64", dv_get_8),
             ("getBigInt64", dv_get_9),
             ("getBigUint64", dv_get_10),
+            ("getFloat16", dv_get_11),
         ];
-        let setters: [(&str, NativeFn); 10] = [
+        let setters: [(&str, NativeFn); 11] = [
             ("setInt8", dv_set_0),
             ("setUint8", dv_set_1),
             ("setInt16", dv_set_3),
@@ -494,6 +611,7 @@ impl Vm {
             ("setFloat64", dv_set_8),
             ("setBigInt64", dv_set_9),
             ("setBigUint64", dv_set_10),
+            ("setFloat16", dv_set_11),
         ];
         for ((g, gf), (s, sf)) in getters.into_iter().zip(setters) {
             self.method(dp, g, 1, gf)?;
@@ -547,16 +665,12 @@ fn array_buffer_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Va
             max = Some(to_index(vm, m)?);
         }
     }
-    let proto = vm.proto_from_nt(nt, vm.realm.array_buffer_proto)?;
-    if let Some(m) = max {
-        if n > m {
-            return Err(vm.range_error("byteLength exceeds maxByteLength"));
-        }
-        if m > MAX_BUFFER as f64 {
-            return Err(vm.range_error("Array buffer allocation failed"));
-        }
+    // Checked before the prototype is read; whether so many bytes can be had, after.
+    if max.is_some_and(|m| n > m) {
+        return Err(vm.range_error("byteLength exceeds maxByteLength"));
     }
-    if n > MAX_BUFFER as f64 {
+    let proto = vm.proto_from_nt(nt, vm.realm.array_buffer_proto)?;
+    if n.max(max.unwrap_or(0.0)) > MAX_BUFFER as f64 {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
     Ok(Value::Object(vm.new_buffer_max(
@@ -605,13 +719,22 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Err(vm.range_error("Invalid length"));
     }
     let (cur, n) = (vm.buffer_len(o), n as usize);
+    if n == cur {
+        return Ok(Value::Undefined);
+    }
+    // The bytes that stay may have to move: the vector never holds more than it is charged for.
+    vm.heap.budget.charge(Budget::copy_fuel(n.min(cur) as u64))?;
     if n > cur {
         vm.heap.alloc_charge((n - cur) as u64)?;
     } else {
         vm.heap.budget.release((cur - n) as u64);
     }
     if let Class::ArrayBuffer(b) = vm.heap.class_mut(o) {
+        if n > cur {
+            b.data.reserve_exact(n - cur);
+        }
         b.data.resize(n, 0);
+        b.data.shrink_to_fit();
     }
     Ok(Value::Undefined)
 }
@@ -665,16 +788,7 @@ fn ab_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     }
     let cur = vm.buffer_len(o) as f64;
     let count = new_len.min((cur - first).max(0.0)) as usize;
-    if count > 0 {
-        let from = first as usize;
-        let bytes: Vec<u8> = match vm.heap.class(o) {
-            Class::ArrayBuffer(b) => b.data[from..from + count].to_vec(),
-            _ => Vec::new(),
-        };
-        if let Class::ArrayBuffer(b) = vm.heap.class_mut(n) {
-            b.data[..count].copy_from_slice(&bytes);
-        }
-    }
+    vm.copy_bytes(o, first as usize, n, 0, count)?;
     Ok(made)
 }
 
@@ -695,13 +809,7 @@ fn transfer(vm: &mut Vm, this: Value, args: Argv, keep_max: bool) -> R<Value> {
     let proto = vm.realm.array_buffer_proto;
     let n = vm.new_buffer_max(proto, new_len as usize, max)?;
     let keep = (vm.buffer_len(o)).min(new_len as usize);
-    let bytes: Vec<u8> = match vm.heap.class(o) {
-        Class::ArrayBuffer(b) => b.data[..keep].to_vec(),
-        _ => Vec::new(),
-    };
-    if let Class::ArrayBuffer(b) = vm.heap.class_mut(n) {
-        b.data[..keep].copy_from_slice(&bytes);
-    }
+    vm.copy_bytes(o, 0, n, 0, keep)?;
     vm.detach_buffer(o);
     Ok(Value::Object(n))
 }
@@ -865,4 +973,5 @@ dv_fns! {
     dv_get_8, dv_set_8, 8;
     dv_get_9, dv_set_9, 9;
     dv_get_10, dv_set_10, 10;
+    dv_get_11, dv_set_11, 11;
 }

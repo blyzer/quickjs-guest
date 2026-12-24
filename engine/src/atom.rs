@@ -41,6 +41,9 @@ pub struct AtomTable {
     /// Live atoms whose text is a canonical array index ("0", "17", never "07" or "1.5").
     /// While there are none, no ordinary object has an index-keyed property.
     index_atoms: usize,
+    /// Leave the slots of freed atoms empty (`Heap::stress_gc`): an atom has no generation, so a stale
+    /// one could otherwise name whatever took its place.
+    keep_free: bool,
 }
 
 /// The text is a canonical array index: decimal digits without a leading zero, below 2^32 - 1.
@@ -72,7 +75,12 @@ impl AtomTable {
             map: DetMap::default(),
             symbols: 0,
             index_atoms: 0,
+            keep_free: false,
         }
+    }
+
+    pub fn never_reuse(&mut self) {
+        self.keep_free = true;
     }
 
     /// True when some live atom is a canonical array index.
@@ -168,26 +176,33 @@ impl AtomTable {
     }
 
     pub fn is_private(&self, a: Atom) -> bool {
-        matches!(self.entries.get(a.0 as usize), Some(Some(e)) if e.private)
+        self.entry(a).private
     }
 
     pub fn is_symbol(&self, a: Atom) -> bool {
-        matches!(self.entries.get(a.0 as usize), Some(Some(e)) if e.symbol)
+        self.entry(a).symbol
     }
 
     /// A symbol's description, or `None` when it has none (or `a` is not a symbol).
     pub fn symbol_description(&self, a: Atom) -> Option<&Chars> {
-        match self.entries.get(a.0 as usize) {
-            Some(Some(e)) if e.symbol && e.has_description => Some(&e.chars),
-            _ => None,
-        }
+        let e = self.entry(a);
+        (e.symbol && e.has_description).then_some(&*e.chars)
     }
 
     pub fn chars(&self, a: Atom) -> &Chars {
+        &self.entry(a).chars
+    }
+
+    fn entry(&self, a: Atom) -> &Entry {
         match self.entries.get(a.0 as usize) {
-            Some(Some(e)) => &e.chars,
+            Some(Some(e)) => e,
             _ => panic!("stale atom {}", a.0),
         }
+    }
+
+    /// Every place of the table, those that are free included.
+    pub fn slot_count(&self) -> u64 {
+        self.entries.len() as u64
     }
 
     pub fn is_live(&self, a: Atom) -> bool {
@@ -226,7 +241,9 @@ impl AtomTable {
                         self.map.remove(&e.chars);
                     }
                 }
-                self.free.push(i as u32);
+                if !self.keep_free {
+                    self.free.push(i as u32);
+                }
                 freed += 1;
             }
         }

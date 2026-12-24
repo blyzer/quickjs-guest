@@ -201,6 +201,10 @@ impl Vm {
     /// `O.[[PreventExtensions]]()`: false when the object refuses.
     pub(super) fn prevent_extensions_obj(&mut self, h: Handle<Obj>) -> R<bool> {
         if !self.is_proxy(h) {
+            // A typed array over a resizable buffer may gain elements, so it stays extensible.
+            if self.ta_of(h).is_some_and(|t| self.buffer_max(t.buf).is_some()) {
+                return Ok(false);
+            }
             self.heap.set_extensible(h, false);
             return Ok(true);
         }
@@ -470,6 +474,8 @@ impl Vm {
 
     pub(super) fn proxy_set(&mut self, h: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         self.with_proxy(h, "set", &[key], |vm, target, handler| {
+            // What an assignment evaluates to (see `call_setter`); `with_proxy` drops the root.
+            vm.temp_roots.push(v);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.set)? else {
                 return vm.set_with_receiver(target, key, v, receiver);
             };
@@ -543,11 +549,11 @@ impl Vm {
                 let k = match e {
                     Value::String(s) => {
                         let a = self.heap.atom_of_str(s)?;
-                        self.temp_atoms.push(a);
+                        self.keep_atom(a)?;
                         self.key_of_atom(a)
                     }
                     Value::Symbol(a) => {
-                        self.temp_atoms.push(a);
+                        self.keep_atom(a)?;
                         Key::Atom(a)
                     }
                     _ => return Err(self.proxy_invariant("ownKeys trap result must contain only strings and symbols")),
@@ -594,49 +600,44 @@ impl Vm {
     fn check_own_keys(&mut self, target: Handle<Obj>, result: &[Key]) -> R<()> {
         let ext = self.is_extensible_obj(target)?;
         let target_keys: Vec<Key> = self.own_keys(target)?.into_iter().map(|(k, _)| k).collect();
-        let mark = self.root_keys(&target_keys);
-        let r = (|| {
-            let mut configurable: Vec<Key> = Vec::new();
-            let mut fixed: Vec<Key> = Vec::new();
-            for &k in &target_keys {
-                match self.own_prop(target, k)? {
-                    Some(p) if !p.flags.configurable() => fixed.push(k),
-                    _ => configurable.push(k),
-                }
+        let mut configurable: Vec<Key> = Vec::new();
+        let mut fixed: Vec<Key> = Vec::new();
+        for &k in &target_keys {
+            match self.own_prop(target, k)? {
+                Some(p) if !p.flags.configurable() => fixed.push(k),
+                _ => configurable.push(k),
             }
-            if ext && fixed.is_empty() {
-                return Ok(());
+        }
+        if ext && fixed.is_empty() {
+            return Ok(());
+        }
+        let mut unchecked: Vec<Key> = result.to_vec();
+        let mut take = |k: Key| match unchecked.iter().position(|x| *x == k) {
+            Some(i) => {
+                unchecked.swap_remove(i);
+                true
             }
-            let mut unchecked: Vec<Key> = result.to_vec();
-            let mut take = |k: Key| match unchecked.iter().position(|x| *x == k) {
-                Some(i) => {
-                    unchecked.swap_remove(i);
-                    true
-                }
-                None => false,
-            };
-            for k in fixed {
-                if !take(k) {
-                    return Err(self.proxy_invariant("ownKeys trap result must include every non-configurable key"));
-                }
+            None => false,
+        };
+        for k in fixed {
+            if !take(k) {
+                return Err(self.proxy_invariant("ownKeys trap result must include every non-configurable key"));
             }
-            if ext {
-                return Ok(());
+        }
+        if ext {
+            return Ok(());
+        }
+        for k in configurable {
+            if !take(k) {
+                return Err(
+                    self.proxy_invariant("ownKeys trap result must include every key of a non-extensible target")
+                );
             }
-            for k in configurable {
-                if !take(k) {
-                    return Err(
-                        self.proxy_invariant("ownKeys trap result must include every key of a non-extensible target")
-                    );
-                }
-            }
-            if !unchecked.is_empty() {
-                return Err(self.proxy_invariant("ownKeys trap result adds keys to a non-extensible target"));
-            }
-            Ok(())
-        })();
-        self.unroot_atoms(mark);
-        r
+        }
+        if !unchecked.is_empty() {
+            return Err(self.proxy_invariant("ownKeys trap result adds keys to a non-extensible target"));
+        }
+        Ok(())
     }
 
     // ---- [[Call]] / [[Construct]] ---------------------------------------------------------
@@ -758,27 +759,18 @@ impl Vm {
     /// asked for its descriptor.
     pub(super) fn proxy_enumerable_keys(&mut self, h: Handle<Obj>, kind: super::object::KeyKind) -> R<Vec<Key>> {
         use super::object::KeyKind;
-        let all: Vec<Key> = self.proxy_own_keys(h)?;
-        let mark = self.root_keys(&all);
-        let r = (|| {
-            let mut out = Vec::new();
-            for k in all {
-                let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(a));
-                let wanted = match kind {
-                    KeyKind::All => true,
-                    KeyKind::Strings => !sym,
-                    KeyKind::Symbols => sym,
-                };
-                if !wanted {
-                    continue;
-                }
-                if self.own_prop(h, k)?.is_some_and(|p| p.flags.enumerable()) {
-                    out.push(k);
-                }
+        let mut out = Vec::new();
+        for (k, _) in self.own_keys(h)? {
+            let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(a));
+            let wanted = match kind {
+                KeyKind::All => true,
+                KeyKind::Strings => !sym,
+                KeyKind::Symbols => sym,
+            };
+            if wanted && self.own_prop(h, k)?.is_some_and(|p| p.flags.enumerable()) {
+                out.push(k);
             }
-            Ok(out)
-        })();
-        self.unroot_atoms(mark);
-        r
+        }
+        Ok(out)
     }
 }

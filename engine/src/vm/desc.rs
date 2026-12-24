@@ -51,12 +51,20 @@ impl Desc {
 }
 
 impl Vm {
-    /// `ToPropertyDescriptor`.
+    /// `ToPropertyDescriptor`. The caller roots what it holds (`Desc::values`) before script runs again.
     pub fn to_desc(&mut self, v: Value) -> R<Desc> {
         let Value::Object(h) = v else {
             let what = self.describe(v);
             return Err(self.type_error(&format!("Property description must be an object: {what}")));
         };
+        // Each field may be a getter: a value read early must outlive the later ones.
+        let keep = self.temp_roots.len();
+        let d = self.read_desc(h, v);
+        self.temp_roots.truncate(keep);
+        d
+    }
+
+    fn read_desc(&mut self, h: Handle<Obj>, v: Value) -> R<Desc> {
         let mut d = Desc::default();
         let a = self.atoms;
         if self.has_property(h, Key::Atom(a.enumerable))? {
@@ -68,7 +76,9 @@ impl Vm {
             d.configurable = Some(self.to_boolean(x));
         }
         if self.has_property(h, Key::Atom(a.value))? {
-            d.value = Some(self.get_obj(h, Key::Atom(a.value), v)?);
+            let x = self.get_obj(h, Key::Atom(a.value), v)?;
+            self.temp_roots.push(x);
+            d.value = Some(x);
         }
         if self.has_property(h, Key::Atom(a.writable))? {
             let x = self.get_obj(h, Key::Atom(a.writable), v)?;
@@ -79,6 +89,7 @@ impl Vm {
             if !f.is_undefined() && !self.is_callable(f) {
                 return Err(self.type_error("Getter must be a function"));
             }
+            self.temp_roots.push(f);
             d.get = Some(f);
         }
         if self.has_property(h, Key::Atom(a.set))? {
@@ -155,7 +166,7 @@ impl Vm {
             match self.ta_key(h, key) {
                 TaKey::Ordinary => {}
                 TaKey::Invalid => return Ok(false),
-                TaKey::Index(i) => {
+                TaKey::Index(_) => {
                     if d.configurable == Some(false)
                         || d.enumerable == Some(false)
                         || d.is_accessor()
@@ -164,7 +175,7 @@ impl Vm {
                         return Ok(false);
                     }
                     if let Some(v) = d.value {
-                        self.ta_set_element(h, Some(i), v)?;
+                        self.ta_set_element(h, key, v)?;
                     }
                     return Ok(true);
                 }

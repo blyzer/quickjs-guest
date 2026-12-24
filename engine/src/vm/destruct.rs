@@ -92,7 +92,7 @@ impl Vm {
     pub(super) fn obj_rest(&mut self, from: Value, excluded: &[Value]) -> R<Value> {
         let mut keys: Vec<Key> = Vec::with_capacity(excluded.len());
         for k in excluded {
-            keys.push(self.to_key(*k)?);
+            keys.push(self.to_key_once(*k)?);
         }
         let mark = self.root_keys(&keys);
         let out = match self.heap.new_object(Some(self.realm.object_proto)) {

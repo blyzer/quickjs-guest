@@ -539,7 +539,7 @@ fn make_error_object(vm: &mut Vm, this: Value, args: Argv, construct: bool, prot
     };
     let msg = vm.arg(args, 0);
     if !msg.is_undefined() {
-        let s = vm.to_string(msg)?;
+        let s = vm.with_root(Value::Object(o), |vm| vm.to_string(msg))?;
         vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
     }
     Ok(Value::Object(o))
@@ -577,12 +577,13 @@ fn error_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     } else {
         Value::String(vm.to_string(name)?)
     };
-    let msg = vm.get_obj(h, Key::Atom(vm.atoms.message), this)?;
-    let msg = if msg.is_undefined() {
-        vm.new_str("")?
-    } else {
-        Value::String(vm.to_string(msg)?)
-    };
+    let msg = vm.with_root(name, |vm| {
+        let msg = vm.get_obj(h, Key::Atom(vm.atoms.message), this)?;
+        if msg.is_undefined() {
+            return vm.new_str("");
+        }
+        Ok(Value::String(vm.to_string(msg)?))
+    })?;
     let (Value::String(n), Value::String(m)) = (name, msg) else {
         unreachable!("strings")
     };
