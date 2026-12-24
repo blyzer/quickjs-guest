@@ -96,7 +96,7 @@ const CASES: &[(&str, &str, &str)] = &[
     (
         "binary set: every operator with a right side that is neither a constant nor a local",
         r#"function f() { function g(x) { return x; } var a = 20, b = 20, c = 20, d = 20, e = 20, h = 'x'; a += g(3); b -= g(3); c *= g(3); d /= g(8); e %= g(6); h += g(1); var arr = [3, 4]; var s = 100; s -= arr[0]; s *= arr[1]; s /= arr[0]; s %= arr[1]; return [a, b, c, d, e, h, s].join(); } f()"#,
-        r#"23,17,60,2.5,2,x1,1.3333333333333428"#,
+        r#""23,17,60,2.5,2,x1,1.3333333333333428""#,
     ),
     (
         "binary set: the old value of the variable is the left operand even when it changes in between",
@@ -243,16 +243,19 @@ fn an_inner_product_step_costs_fourteen_fuel() {
 #[test]
 fn a_read_that_misses_the_dense_part_walks_the_chain_and_costs_more_than_a_hit() {
     // A hole with an element on the prototype goes through `get_obj`, which visits the array and
-    // then its prototype; a dense hit visits one object.
+    // then its prototype; a dense hit visits one object. The index is a local, so the read is one
+    // fused op (`LocalElemL`); a constant index has no fused form and costs three more.
     let hole = |reads: u32| {
         format!(
-            "Array.prototype[1] = 'p'; function f(a, n) {{ for (var k = 0; k < n; k++) a[1]; }} f([1, , 3], {reads})"
+            "Array.prototype[1] = 'p'; function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, , 3], {reads})"
         )
     };
-    let hit = |reads: u32| format!("function f(a, n) {{ for (var k = 0; k < n; k++) a[1]; }} f([1, 2, 3], {reads})");
+    let hit = |reads: u32| {
+        format!("function f(a, n) {{ var j = 1; for (var k = 0; k < n; k++) a[j]; }} f([1, 2, 3], {reads})")
+    };
     let (hole, hit) = (per_iteration(hole, 100), per_iteration(hit, 100));
     assert_eq!(
-        hit, 5,
+        hit, 6,
         "JNotLL, the element read, its pop, the step and the jump, and the one object visited"
     );
     assert!(
