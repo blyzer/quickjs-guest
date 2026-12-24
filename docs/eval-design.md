@@ -15,6 +15,9 @@ and the engine does not, classified by scanning the sources: upper bounds, not p
 
 ## Prerequisite: run-time compilation is not metered (a defect today, through `Function`)
 
+**Fixed since this was written:** all source text is charged in fuel and memory while it is read; see "Paying for text as it is read"
+in `engine-plan.md`. Compiled code still lives as long as the machine, and counts against the memory limit.
+
 Measured natively on the current branch:
 
 | Program | Fuel charged for compiling | Time |
