@@ -222,6 +222,7 @@ const FUNCTIONS: &[(&str, u32, NativeFn)] = &[
     ("sin", 1, sin),
     ("sinh", 1, sinh),
     ("sqrt", 1, sqrt),
+    ("sumPrecise", 1, super::sum_precise::sum_precise),
     ("tan", 1, tan),
     ("tanh", 1, tanh),
     ("trunc", 1, trunc),

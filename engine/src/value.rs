@@ -92,7 +92,10 @@ pub enum Class {
         get: Option<Handle<Obj>>,
         set: Option<Handle<Obj>>,
     },
-    Error,
+    /// An error, with the text its `stack` accessor gives.
+    Error(Option<Handle<Str>>),
+    /// The object `JSON.rawJSON` makes; its text is its `rawJSON` property.
+    RawJson,
     /// A function made by `Function.prototype.bind`.
     Bound {
         target: Handle<Obj>,

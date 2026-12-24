@@ -48,7 +48,8 @@ impl Vm {
     // ---- errors -------------------------------------------------------------
 
     pub fn make_error(&mut self, proto: Handle<Obj>, msg: &str) -> R<Value> {
-        let o = self.heap.new_object_of(Some(proto), Class::Error)?;
+        let class = self.error_class()?;
+        let o = self.heap.new_object_of(Some(proto), class)?;
         if !msg.is_empty() {
             let m = self.heap.new_str_from(msg)?;
             let flags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
@@ -328,6 +329,11 @@ impl Vm {
     /// Store a plain element (writable, enumerable, configurable), which exists already or
     /// may be created. The caller has checked `length` is writable if `i` is past it.
     pub(super) fn array_store(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
+        self.array_store_as::<false>(h, i, v)
+    }
+
+    /// `array_store`; with `REDEFINE`, an element that has attributes of its own gets the plain ones.
+    fn array_store_as<const REDEFINE: bool>(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
         let iu = i as usize;
         let dense = self.heap.array_len(h);
         if iu < dense {
@@ -338,7 +344,11 @@ impl Vm {
         if sparse {
             let a = self.key_atom(Key::Index(i))?;
             if self.heap.find_own(h, a).is_some() {
-                self.heap.set(h, a, v)?;
+                if REDEFINE {
+                    self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+                } else {
+                    self.heap.set(h, a, v)?;
+                }
                 return Ok(());
             }
         }
@@ -361,7 +371,7 @@ impl Vm {
     pub(super) fn array_define_element(&mut self, h: Handle<Obj>, i: u32, slot: ElemSlot, flags: PropFlags) -> R<()> {
         if let ElemSlot::Data(v) = slot {
             if flags == PropFlags::DEFAULT {
-                return self.array_store(h, i, v);
+                return self.array_store_as::<true>(h, i, v);
             }
         }
         let iu = i as usize;

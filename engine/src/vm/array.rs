@@ -395,10 +395,8 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         if vm.is_callable(f) {
             vm.call_value(f, Value::Object(o), &[])
         } else {
-            let ts = vm.heap.intern_permanent("toString")?;
-            let proto = vm.realm.object_proto;
-            let f = vm.get_obj(proto, Key::Atom(ts), Value::Object(proto))?;
-            vm.call_value(f, Value::Object(o), &[])
+            // The intrinsic `%Object.prototype.toString%`, whatever that property holds now.
+            super::realm::object_to_string(vm, Value::Object(o), Argv { base: 0, len: 0 }, false)
         }
     })
 }
@@ -1391,6 +1389,32 @@ impl Vm {
         ] {
             self.method(ap, name, len, f)?;
         }
+        // The names a `with (array)` does not see.
+        let hidden = self.heap.new_object(None)?;
+        for name in [
+            "at",
+            "copyWithin",
+            "entries",
+            "fill",
+            "find",
+            "findIndex",
+            "findLast",
+            "findLastIndex",
+            "flat",
+            "flatMap",
+            "includes",
+            "keys",
+            "toReversed",
+            "toSorted",
+            "toSpliced",
+            "values",
+        ] {
+            let k = self.heap.intern_permanent(name)?;
+            self.heap.define(hidden, k, Value::Bool(true), PropFlags::DEFAULT)?;
+        }
+        let k = self.realm.sym.unscopables;
+        self.heap
+            .define(ap, k, Value::Object(hidden), PropFlags(PropFlags::CONFIGURABLE))?;
         Ok(())
     }
 }

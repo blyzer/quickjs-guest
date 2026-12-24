@@ -525,7 +525,26 @@ impl Vm {
         let Value::Object(n) = nt else { return Ok(default) };
         match self.get_obj(n, Key::Atom(self.atoms.prototype), nt)? {
             Value::Object(p) => Ok(p),
-            _ => Ok(default),
+            _ => self.check_function_realm(n).map(|()| default),
+        }
+    }
+
+    /// `GetFunctionRealm`, of which only the failure can be seen where there is one realm: a revoked
+    /// proxy has none.
+    pub(super) fn check_function_realm(&mut self, f: Handle<Obj>) -> R<()> {
+        let mut h = f;
+        loop {
+            self.heap.budget.charge(1)?;
+            h = match self.heap.class(h) {
+                Class::Bound { target, .. }
+                | Class::Proxy {
+                    target: Some(target), ..
+                } => *target,
+                Class::Proxy { target: None, .. } => {
+                    return Err(self.type_error("Cannot perform 'construct' on a proxy that has been revoked"))
+                }
+                _ => return Ok(()),
+            };
         }
     }
 

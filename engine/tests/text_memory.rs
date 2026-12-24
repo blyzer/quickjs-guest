@@ -181,3 +181,62 @@ fn the_memory_counted_for_a_text_covers_what_it_takes() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Data texts, with what reads them: `s` is the text, about `n` characters.
+const DATA: &[(&str, &str, &str)] = &[
+    ("revived numbers", r#"'['+'1,'.repeat(n/2)+'1]'"#, "JSON.parse(s, f)"),
+    ("revived arrays", r#"'['+'[],'.repeat(n/3)+'[]]'"#, "JSON.parse(s, f)"),
+    (
+        "revived small objects",
+        r#"'['+'{"a":1},'.repeat(n/8)+'1]'"#,
+        "JSON.parse(s, f)",
+    ),
+    (
+        "revived repeated name",
+        r#"'{'+'"a":1,'.repeat(n/6)+'"a":1}'"#,
+        "JSON.parse(s, f)",
+    ),
+    (
+        "revived names",
+        r#"'{'+Array.from({length:n/12},(_, i)=>'"p'+(i+1000000)+'":1').join()+'}'"#,
+        "JSON.parse(s, f)",
+    ),
+    ("raw JSON", r#"'"'+'x'.repeat(n)+'"'"#, "JSON.rawJSON(s)"),
+    ("base64 in", r#"'AAAA'.repeat(n/4)"#, "Uint8Array.fromBase64(s)"),
+    ("hex in", r#"'00'.repeat(n/2)"#, "Uint8Array.fromHex(s)"),
+    ("base64 out", r#"new Uint8Array(n)"#, "s.toBase64()"),
+    ("hex out", r#"new Uint8Array(n)"#, "s.toHex()"),
+];
+
+/// The same for the built-ins that read or write a text of data.
+#[test]
+fn the_memory_counted_for_data_covers_what_it_takes() {
+    let n = 300_000;
+    let mut bad = Vec::new();
+    for (name, text, read) in DATA {
+        // The reviver keeps everything and stops at once, so that the records are the peak.
+        let pre = format!("var n = {n}, f = function () {{ throw 1; }}, s = {text}; ");
+        // What the text, or the values without the reviver, take beyond their count is the heap's account.
+        let plain = if read.contains("JSON.parse") {
+            "JSON.parse(s)"
+        } else {
+            "s"
+        };
+        let (built, built_real) = run(&format!("{pre} {plain}; 1"), u64::MAX, 1 << 32);
+        let base = built_real.saturating_sub(built.mem_peak);
+        let (r, real) = run(
+            &format!("{pre} try {{ {read}; }} catch (e) {{ if (e !== 1) throw e; }} 'ok'"),
+            u64::MAX,
+            1 << 32,
+        );
+        let counted = r.mem_peak;
+        println!("{name:24} real {real:>10} counted {counted:>10} allowed {base}");
+        assert_eq!(value(&r), "\"ok\"", "{name}");
+        if real > counted + base {
+            bad.push(format!(
+                "{name}: {real} bytes allocated, {counted} counted, {base} allowed"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}

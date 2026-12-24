@@ -1056,7 +1056,7 @@ impl Heap {
                                 match &o.class {
                                     Class::Ordinary
                                     | Class::Native(_)
-                                    | Class::Error
+                                    | Class::RawJson
                                     | Class::Date(_)
                                     | Class::ArrayBuffer(_) => {}
                                     Class::Typed { buf, .. } | Class::DataView { buf, .. } => {
@@ -1073,6 +1073,11 @@ impl Heap {
                                         work.extend(set.map(Edge::Obj));
                                     }
                                     Class::Primitive(v) => push(&mut work, v),
+                                    Class::Error(trace) => {
+                                        if let Some(s) = trace {
+                                            push(&mut work, &Value::String(*s));
+                                        }
+                                    }
                                     Class::RegExp(r) => push(&mut work, &Value::String(r.source)),
                                     Class::ReIter(r) => {
                                         push(&mut work, &r.matcher);

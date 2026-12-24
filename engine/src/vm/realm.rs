@@ -167,6 +167,7 @@ impl Vm {
                 typed_protos,
                 typed_ctors: [Value::Undefined; super::buffer::N_KINDS],
                 typed_array_ctor: Value::Undefined,
+                object_ctor: Value::Undefined,
                 array_buffer_ctor: Value::Undefined,
                 set_proto,
                 map_iter_proto,
@@ -293,6 +294,8 @@ impl Vm {
         // Object
         let op = self.realm.object_proto;
         let object = self.constructor("Object", 1, object_ctor, op)?;
+        self.mark_lazy(object);
+        self.realm.object_ctor = Value::Object(object);
         self.method(op, "hasOwnProperty", 1, object_has_own)?;
         self.method(op, "toString", 0, object_to_string)?;
         self.method(op, "valueOf", 0, object_value_of)?;
@@ -394,6 +397,7 @@ impl Vm {
                 .define(proto, self.atoms.message, Value::String(empty), HIDDEN)?;
         }
         self.method(ep, "toString", 0, error_to_string)?;
+        self.install_error_extras(error)?;
         // `AggregateError` is made with the promises, before `Error` exists; link it now.
         let agg = self.heap.intern_permanent("AggregateError")?;
         if let Value::Object(c) = self.get_obj(g, Key::Atom(agg), Value::Undefined)? {
@@ -411,6 +415,15 @@ fn native_noop(_: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
 
 fn object_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
     let v = vm.arg(args, 0);
+    if construct {
+        // From a subclass the argument is ignored.
+        let nt = vm.take_new_target();
+        let own = matches!((nt, vm.realm.object_ctor), (Value::Object(a), Value::Object(b)) if a == b);
+        if !own && !nt.is_undefined() {
+            let proto = vm.proto_from_nt(nt, vm.realm.object_proto)?;
+            return Ok(Value::Object(vm.heap.new_object(Some(proto))?));
+        }
+    }
     match v {
         Value::Undefined | Value::Null => {
             if construct {
@@ -429,7 +442,7 @@ fn object_has_own(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     Ok(Value::Bool(vm.own_prop_exists(o, key)?))
 }
 
-fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     match this {
         Value::Undefined | Value::Empty => return vm.new_str("[object Undefined]"),
         Value::Null => return vm.new_str("[object Null]"),
@@ -443,7 +456,7 @@ fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             Class::Function { .. } | Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => {
                 "Function"
             }
-            Class::Error => "Error",
+            Class::Error(_) => "Error",
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
             Class::RegExp(_) => "RegExp",
@@ -531,19 +544,23 @@ fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 // ---- Errors -----------------------------------------------------------------------
 
 fn make_error_object(vm: &mut Vm, this: Value, args: Argv, construct: bool, proto: Handle<Obj>) -> R<Value> {
+    let class = vm.error_class()?;
     let o = match (construct, this) {
         (true, Value::Object(o)) => {
-            vm.heap.set_class(o, Class::Error);
+            vm.heap.set_class(o, class);
             o
         }
-        _ => vm.heap.new_object_of(Some(proto), Class::Error)?,
+        _ => vm.heap.new_object_of(Some(proto), class)?,
     };
-    let msg = vm.arg(args, 0);
-    if !msg.is_undefined() {
-        let s = vm.with_root(Value::Object(o), |vm| vm.to_string(msg))?;
-        vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
-    }
-    Ok(Value::Object(o))
+    vm.with_root(Value::Object(o), |vm| {
+        let msg = vm.arg(args, 0);
+        if !msg.is_undefined() {
+            let s = vm.to_string(msg)?;
+            vm.heap.define(o, vm.atoms.message, Value::String(s), HIDDEN)?;
+        }
+        vm.install_cause(o, vm.arg(args, 1))?;
+        Ok(Value::Object(o))
+    })
 }
 
 fn error_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
