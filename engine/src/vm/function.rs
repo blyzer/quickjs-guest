@@ -137,8 +137,14 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 ///
 /// `new.target.prototype` is read last, when the text has turned out to be a function; `default` is
 /// what the function has for a prototype already.
-pub(super) fn dynamic_function(vm: &mut Vm, args: Argv, prefix: &str, default: Handle<Obj>) -> R<Value> {
-    let nt = vm.take_new_target();
+pub(super) fn dynamic_function(
+    vm: &mut Vm,
+    args: Argv,
+    construct: bool,
+    prefix: &str,
+    default: Handle<Obj>,
+) -> R<Value> {
+    let nt = vm.take_new_target(construct);
     let n = args.len;
     let mut pieces = vec![Piece::Text("("), Piece::Text(prefix), Piece::Text(" anonymous(")];
     let keep = vm.temp_roots.len();
@@ -175,15 +181,21 @@ pub(super) fn dynamic_function(vm: &mut Vm, args: Argv, prefix: &str, default: H
     Ok(f)
 }
 
-pub(super) fn function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "function", vm.realm.function_proto)
+pub(super) fn function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "function", vm.realm.function_proto)
 }
-pub(super) fn async_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "async function", vm.realm.async_function_proto)
+pub(super) fn async_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "async function", vm.realm.async_function_proto)
 }
-pub(super) fn generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "function*", vm.realm.generator_function_proto)
+pub(super) fn generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "function*", vm.realm.generator_function_proto)
 }
-pub(super) fn async_generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "async function*", vm.realm.async_generator_function_proto)
+pub(super) fn async_generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(
+        vm,
+        args,
+        construct,
+        "async function*",
+        vm.realm.async_generator_function_proto,
+    )
 }

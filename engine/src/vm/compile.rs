@@ -192,6 +192,14 @@ struct FnRole {
     has_init: bool,
 }
 
+/// What an anonymous class is called: a name known now, or the computed key under it on the stack. The
+/// class has its name before its static fields are evaluated.
+#[derive(Clone, Copy)]
+enum Hinted {
+    Name(Option<Atom>),
+    Key,
+}
+
 /// Where a name lives, from the current position.
 enum Res {
     Local(u32, BKind),
@@ -657,7 +665,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn class(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+    fn class(&mut self, c: &Rc<Class>, hint: Hinted) -> CR<()> {
         self.enter()?;
         let r = self.class_inner(c, hint);
         self.depth -= 1;
@@ -678,7 +686,7 @@ impl Compiler<'_> {
     }
 
     /// A class definition leaves the constructor on the stack.
-    fn class_inner(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+    fn class_inner(&mut self, c: &Rc<Class>, hint: Hinted) -> CR<()> {
         let has_init = c.init.is_some();
         let (proto_n, ctor_n, init_n): (Name, Name, Name) = ("%proto".into(), "%ctor".into(), "%init".into());
         let mut decls: Vec<(Name, BKind)> = Vec::new();
@@ -714,7 +722,10 @@ impl Compiler<'_> {
         }
         let name_atom = match &c.name {
             Some(n) => Some(self.atom(n)?),
-            None => hint,
+            None => match hint {
+                Hinted::Name(hint) => hint,
+                Hinted::Key => None,
+            },
         };
         self.role = FnRole {
             home: 1,
@@ -723,6 +734,9 @@ impl Compiler<'_> {
         };
         let ci = self.function(&c.ctor, false, name_atom)?;
         self.emit(Op::ClassDef(ci, c.heritage.is_some() as u8));
+        if matches!(hint, Hinted::Key) && c.name.is_none() {
+            self.emit(Op::SetFnName(super::code::NAME_CLASS));
+        }
         // [ctor proto]: remember both for `super.x` and the members.
         self.emit(Op::Dup);
         self.init_name(&proto_n, VarKind::Var)?;
@@ -1616,7 +1630,7 @@ impl Compiler<'_> {
             Stmt::Var(kind, decls) => self.declarators(*kind, decls),
             Stmt::Function(_) => Ok(()),
             Stmt::Class(c) => {
-                self.class(c, None)?;
+                self.class(c, Hinted::Name(None))?;
                 let n = c.name.clone().expect("a class declaration is named");
                 self.init_name(&n, VarKind::Let)
             }
@@ -2490,6 +2504,20 @@ impl Compiler<'_> {
         r
     }
 
+    /// The value of a property whose computed key is on top of the stack: an anonymous function or class
+    /// gets the key for its name.
+    fn expr_named_by_key(&mut self, v: &Expr) -> CR<()> {
+        match v {
+            Expr::Function(f) if f.name.is_none() => {
+                self.expr(v)?;
+                self.emit(Op::SetFnName(0));
+                Ok(())
+            }
+            Expr::Class(c) => self.class(c, Hinted::Key),
+            _ => self.expr(v),
+        }
+    }
+
     fn expr_inner(&mut self, e: &Expr, hint: Option<Atom>) -> CR<()> {
         match e {
             Expr::AssignPattern(pat, value) => {
@@ -2551,7 +2579,7 @@ impl Compiler<'_> {
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
             Expr::This => self.emit_this()?,
-            Expr::Class(c) => self.class(c, hint)?,
+            Expr::Class(c) => self.class(c, Hinted::Name(hint))?,
             Expr::NewTarget => {
                 if self.f().arrow {
                     // The enclosing function's `new.target`; the parser rejects an arrow outside one.
@@ -2607,7 +2635,7 @@ impl Compiler<'_> {
                     None => self.emit(Op::Undef),
                     Some(v) => {
                         // A constant key names an anonymous function or class through the hint;
-                        // a computed one names a function when the field is defined.
+                        // a computed one names it when it is made.
                         let hint = match &**k {
                             Expr::Str(c) => Some(self.heap.intern_chars_permanent(c)?),
                             Expr::Num(n) => {
@@ -2616,9 +2644,9 @@ impl Compiler<'_> {
                             }
                             _ => None,
                         };
-                        self.expr_hint(v, hint)?;
-                        if hint.is_none() && matches!(&**v, Expr::Function(f) if f.name.is_none()) {
-                            self.emit(Op::SetFnName(0));
+                        match hint {
+                            Some(_) => self.expr_hint(v, hint)?,
+                            None => self.expr_named_by_key(v)?,
                         }
                     }
                 }
@@ -2711,10 +2739,7 @@ impl Compiler<'_> {
                         Prop::Init(PropKey::Computed(ke), v) => {
                             self.expr(ke)?;
                             self.emit(Op::ToKey);
-                            self.expr(v)?;
-                            if matches!(v, Expr::Function(f) if f.name.is_none()) {
-                                self.emit(Op::SetFnName(0));
-                            }
+                            self.expr_named_by_key(v)?;
                             self.emit(Op::InitElem);
                         }
                         Prop::Method(k, f) => {

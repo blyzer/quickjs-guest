@@ -627,7 +627,7 @@ impl Vm {
 
 /// `Date(...)` and `new Date(...)`.
 fn date_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         let t = vm.now_ms;
         let f = fields(t);

@@ -475,7 +475,7 @@ impl Vm {
 }
 
 fn bigint_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Value> {
-    vm.take_new_target();
+    vm.take_new_target(construct);
     if construct {
         return Err(vm.type_error("BigInt is not a constructor"));
     }

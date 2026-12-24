@@ -26,7 +26,7 @@ use crate::shape::PropFlags;
 use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES};
 
 /// How many deleted entries an iterator passes over for one fuel.
-const SKIP: usize = 16;
+const SKIP: usize = 32;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -231,6 +231,7 @@ impl Vm {
             c.entries.retain(|e| !e.key.is_empty());
             // Room for the entries this index takes, and no more: only live ones are counted now.
             c.entries.shrink_to(new_tlen / 2);
+            c.first = 0;
             if had_tombstones {
                 c.epoch = c.epoch.wrapping_add(1);
             }
@@ -310,6 +311,9 @@ impl Vm {
             c.entries[i].key = Value::Empty;
             c.entries[i].val = Value::Empty;
             c.live -= 1;
+            if i == c.first as usize {
+                c.first += 1;
+            }
             ordered = c.ordered.is_some();
         }
         if ordered {
@@ -343,6 +347,7 @@ impl Vm {
         c.table = Vec::new();
         c.ordered = None;
         c.live = 0;
+        c.first = 0;
         c.epoch = c.epoch.wrapping_add(1);
         self.heap.budget.release(bytes);
     }
@@ -355,29 +360,37 @@ impl Vm {
         hint: u32,
         epoch: u32,
     ) -> R<Option<(usize, Value, Value, u64)>> {
-        let mut i = None;
+        let Class::Collection(c) = self.heap.class(h) else {
+            return Ok(None);
+        };
+        let mut from = if c.epoch == epoch {
+            hint as usize
+        } else {
+            c.entries.partition_point(|e| e.seq < next_seq)
+        };
+        // A walk for the oldest entry begins at the first that may be live, and what it passes over no
+        // later one has to.
+        from = from.max(c.first as usize);
         loop {
-            let Class::Collection(c) = self.heap.class(h) else {
+            let Class::Collection(c) = self.heap.class_mut(h) else {
                 return Ok(None);
             };
-            let from = i.unwrap_or_else(|| {
-                if c.epoch == epoch {
-                    hint as usize
-                } else {
-                    c.entries.partition_point(|e| e.seq < next_seq)
-                }
-            });
             // Deleted entries stay in place, as many as there are live ones or more.
-            for (at, e) in c.entries.iter().enumerate().skip(from).take(SKIP) {
-                if !e.key.is_empty() && e.seq >= next_seq {
-                    return Ok(Some((at, e.key, e.val, e.seq)));
-                }
+            let wanted = |e: &CollEntry| !e.key.is_empty() && e.seq >= next_seq;
+            let found = c.entries.iter().skip(from).take(SKIP).position(wanted);
+            let at = found.map_or(c.entries.len().min(from + SKIP), |i| from + i);
+            if next_seq == 0 {
+                c.first = at as u32;
             }
-            if from + SKIP >= c.entries.len() {
+            if found.is_some() {
+                let e = &c.entries[at];
+                return Ok(Some((at, e.key, e.val, e.seq)));
+            }
+            if at == c.entries.len() {
                 return Ok(None);
             }
             self.heap.budget.charge(1)?;
-            i = Some(from + SKIP);
+            from = at;
         }
     }
 

@@ -183,7 +183,7 @@ fn flattenable(vm: &mut Vm, v: Value, strings: bool) -> R<(Value, Value)> {
 // ---- the Iterator constructor --------------------------------------------------------------
 
 fn iterator_ctor(vm: &mut Vm, _: Value, _: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor Iterator requires 'new'"));
     }

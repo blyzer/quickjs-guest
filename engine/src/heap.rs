@@ -1552,6 +1552,7 @@ impl Heap {
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());
                         c.entries.shrink_to_fit();
+                        c.first = 0;
                         c.epoch = c.epoch.wrapping_add(1);
                         c.table = table;
                         freed += before.saturating_sub(c.bytes());

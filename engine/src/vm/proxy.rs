@@ -704,7 +704,7 @@ impl Desc {
 
 fn proxy_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
     // A proxy has no prototype of its own, so `new.target.prototype` is never read.
-    vm.take_new_target();
+    vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor Proxy requires 'new'"));
     }

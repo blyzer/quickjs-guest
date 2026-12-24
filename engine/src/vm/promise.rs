@@ -556,7 +556,7 @@ impl Vm {
 // ---- the Promise constructor and its prototype ---------------------------------------------
 
 fn promise_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Promise constructor cannot be invoked without 'new'"));
     }
@@ -705,6 +705,7 @@ fn promise_try(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Err(vm.type_error("Promise.try called on a non-object"));
     }
     let f = vm.arg(args, 0);
+    vm.room_for_args(args.len)?;
     let rest: Vec<Value> = (1..args.len).map(|i| vm.arg(args, i)).collect();
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(f);

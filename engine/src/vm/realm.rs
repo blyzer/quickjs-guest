@@ -204,6 +204,7 @@ impl Vm {
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
+            stack_counted: super::interp::STACK_UNCOUNTED,
             gen_stack: Vec::new(),
             switch: super::Switch::None,
             jobs: std::collections::VecDeque::new(),
@@ -421,7 +422,7 @@ fn object_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     let v = vm.arg(args, 0);
     if construct {
         // From a subclass the argument is ignored.
-        let nt = vm.take_new_target();
+        let nt = vm.take_new_target(construct);
         let own = matches!((nt, vm.realm.object_ctor), (Value::Object(a), Value::Object(b)) if a == b);
         if !own && !nt.is_undefined() {
             let proto = vm.proto_from_nt(nt, vm.realm.object_proto)?;
@@ -514,37 +515,22 @@ impl Vm {
 // ---- Function.prototype -----------------------------------------------------------
 
 fn function_call(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    vm.room_for_args(args.len)?;
     let all = vm.args_vec(args);
     let this_arg = all.first().copied().unwrap_or(Value::Undefined);
     vm.call_value(this, this_arg, all.get(1..).unwrap_or(&[]))
 }
 
 fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    if !vm.is_callable(this) {
+        let what = vm.describe(this);
+        return Err(vm.type_error(&format!("{what} is not a function")));
+    }
     let this_arg = vm.arg(args, 0);
-    let list = vm.arg(args, 1);
-    let items = match list {
-        Value::Undefined | Value::Null => Vec::new(),
-        Value::Object(h) => {
-            let len = vm.get_obj(h, Key::Atom(vm.atoms.length), list)?;
-            let n = vm.to_number(len)?;
-            let n = if n.is_nan() || n < 0.0 {
-                0
-            } else {
-                n.min(65536.0) as u32
-            };
-            let mut v = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                v.push(vm.get_obj(h, Key::Index(i), list)?);
-            }
-            v
-        }
-        _ => return Err(vm.type_error("CreateListFromArrayLike called on non-object")),
-    };
-    let keep = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&items);
-    let r = vm.call_value(this, this_arg, &items);
-    vm.temp_roots.truncate(keep);
-    r
+    match vm.arg(args, 1) {
+        Value::Undefined | Value::Null => vm.call_value(this, this_arg, &[]),
+        list => vm.call_list(this, this_arg, list),
+    }
 }
 
 // ---- Errors -----------------------------------------------------------------------
