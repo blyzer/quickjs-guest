@@ -152,16 +152,9 @@ impl Vm {
                 }
 
                 // ---- globals
-                RI::GetGlobal(d, a) => match tri!(self.global_get(a)) {
-                    Some(v) => reg!(d) = v,
-                    None => {
-                        let n = self.atom_text(a);
-                        let e = self.reference_error(&format!("{n} is not defined"));
-                        tri!(Err::<(), Ex>(e));
-                    }
-                },
+                RI::GetGlobal(d, a) => reg!(d) = tri!(self.global_get(a)),
                 RI::TypeofGlobal(d, a) => {
-                    let v = tri!(self.global_get(a)).unwrap_or(Value::Undefined);
+                    let v = tri!(self.global_find(a)).unwrap_or(Value::Undefined);
                     let t = self.typeof_str(v);
                     reg!(d) = tri!(self.new_str(t));
                 }

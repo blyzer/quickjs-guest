@@ -544,7 +544,6 @@ impl Vm {
 
     // ---- globals ----------------------------------------------------------------------
 
-    /// A global binding: `Ok(None)` when there is none.
     /// Remember where `a` lives so the next access skips the hash lookup.
     #[inline]
     fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
@@ -563,16 +562,35 @@ impl Vm {
         };
     }
 
-    fn global_get(&mut self, a: Atom) -> R<Option<Value>> {
+    /// The value of a global binding, or a `ReferenceError` when there is none.
+    #[inline(never)]
+    fn global_get(&mut self, a: Atom) -> R<Value> {
         if let Some(e) = self.gcache.get(a.id() as usize) {
             if e.epoch == self.heap.layout_epoch {
                 let obj = if e.which == 2 { self.global_lex } else { self.global };
                 let v = self.heap.slot(obj, e.idx as usize);
                 if !v.is_empty() {
-                    return Ok(Some(v));
+                    return Ok(v);
                 }
             }
         }
+        self.global_get_slow(a)
+    }
+
+    /// `global_get` when the cache has no answer. Apart, so the common path has no registers to save.
+    #[inline(never)]
+    fn global_get_slow(&mut self, a: Atom) -> R<Value> {
+        match self.global_find(a)? {
+            Some(v) => Ok(v),
+            None => {
+                let n = self.atom_text(a);
+                Err(self.reference_error(&format!("{n} is not defined")))
+            }
+        }
+    }
+
+    /// A global binding: `Ok(None)` when there is none.
+    fn global_find(&mut self, a: Atom) -> R<Option<Value>> {
         if !self.heap.has_no_own(self.global_lex) {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 let v = self.heap.slot(self.global_lex, idx);
@@ -599,6 +617,7 @@ impl Vm {
         Ok(None)
     }
 
+    #[inline(never)]
     fn global_set(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
         if let Some(e) = self.gcache.get(a.id() as usize) {
             if e.epoch == self.heap.layout_epoch && e.writable {
@@ -610,6 +629,11 @@ impl Vm {
                 }
             }
         }
+        self.global_set_slow(a, v, strict)
+    }
+
+    #[inline(never)]
+    fn global_set_slow(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
         if !self.heap.has_no_own(self.global_lex) {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 if self.heap.slot(self.global_lex, idx).is_empty() {
@@ -1016,14 +1040,10 @@ impl Vm {
                         let c = tri!(self.heap.clone_env(e).map_err(Ex::from));
                         self.frames.last_mut().expect("a frame").env = Some(c);
                     }
-                    Op::GetGlobal(a) => match tri!(self.global_get(a)) {
-                        Some(v) => self.stack.push(v),
-                        None => {
-                            let n = self.atom_text(a);
-                            let e = self.reference_error(&format!("{n} is not defined"));
-                            tri!(Err::<(), Ex>(e));
-                        }
-                    },
+                    Op::GetGlobal(a) => {
+                        let v = tri!(self.global_get(a));
+                        self.stack.push(v);
+                    }
                     Op::SetGlobal(a, strict) => {
                         let v = *self.stack.last().expect("a value");
                         tri!(self.global_set(a, v, strict));
@@ -1557,14 +1577,7 @@ impl Vm {
                         pc += 1;
                     }
                     Op::GetGlobalProp(g, a, ic) => {
-                        let o = match tri!(self.global_get(g)) {
-                            Some(v) => v,
-                            None => {
-                                let n = self.atom_text(g);
-                                let e = self.reference_error(&format!("{n} is not defined"));
-                                tri!(Err::<Value, Ex>(e))
-                            }
-                        };
+                        let o = tri!(self.global_get(g));
                         let v = tri!(self.get_prop_ic(o, a, ic));
                         self.stack.push(v);
                         pc += 1;
@@ -2161,7 +2174,7 @@ impl Vm {
                 return Err(e);
             }
             Op::TypeofGlobal(a) => {
-                let v = (self.global_get(a))?.unwrap_or(Value::Undefined);
+                let v = self.global_find(a)?.unwrap_or(Value::Undefined);
                 let t = self.typeof_str(v);
                 let s = (self.new_str(t))?;
                 self.stack.push(s);
