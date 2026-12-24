@@ -100,9 +100,12 @@ impl EvalSite {
     }
 }
 
-/// The global names sloppy eval code declares, which the machine creates before the code runs.
+/// The global names a script or sloppy eval code declares. The machine checks that it can create all
+/// of them before it runs any of the code.
 #[derive(Debug, Default)]
-pub struct EvalDecls {
+pub struct GlobalDecls {
+    /// The `let`, `const` and class names of a script. Those of eval code are its own.
+    pub lexical: Vec<Atom>,
     pub functions: Vec<Atom>,
     /// The `var` names that are not also functions.
     pub vars: Vec<Atom>,
@@ -142,7 +145,7 @@ pub fn compile_eval(
     prog: &Program,
     meter: &Meter,
     site: Option<&EvalSite>,
-) -> CR<(Module, EvalDecls)> {
+) -> CR<(Module, GlobalDecls)> {
     let mut c = Compiler::new(heap, meter);
     if let Some(site) = site {
         c.enter_site(site)?;
@@ -304,15 +307,16 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn eval_code(&mut self, prog: &Program, site: Option<&EvalSite>) -> CR<EvalDecls> {
+    fn eval_code(&mut self, prog: &Program, site: Option<&EvalSite>) -> CR<GlobalDecls> {
         let mut vars = NameList::default();
         var_names(&prog.body, &mut vars);
         // Of two functions with one name only the last is ever seen.
-        let mut names: DetSet<Name> = DetSet::default();
-        let mut functions = function_decls(&prog.body);
-        functions.reverse();
-        functions.retain(|f| names.insert(f.name.clone().expect("declarations are named")));
-        functions.reverse();
+        let functions = function_decls(&prog.body);
+        let mut last: DetMap<Name, usize> = DetMap::default();
+        for (i, f) in functions.iter().enumerate() {
+            last.insert(f.name.clone().expect("declarations are named"), i);
+        }
+        let mut names: DetSet<Name> = last.keys().cloned().collect();
         let lex = lexical_names(&prog.body);
         if let Some((n, _)) = lex.iter().find(|(n, _)| vars.contains(n) || names.contains(n)) {
             return syntax(format!("Identifier '{n}' has already been declared"));
@@ -347,17 +351,19 @@ impl Compiler<'_> {
         let captured = self.free.nested_free(&prog.body);
         self.open_scope(&decls, &captured)?;
 
-        let mut out = EvalDecls::default();
-        let mut functions_set: DetSet<Name> = DetSet::default();
+        let mut out = GlobalDecls::default();
         if !prog.strict {
             for f in block_functions(&prog.body, &lex) {
                 self.eval_block_fn(&f, &target)?;
             }
         }
-        for f in &functions {
+        for (i, f) in functions.iter().enumerate() {
             let n = f.name.as_ref().expect("declarations are named");
-            functions_set.insert(n.clone());
+            // The others are compiled too, for the errors in them.
             let idx = self.function(f, false, None)?;
+            if last[n] != i {
+                continue;
+            }
             // Straight to the scope it is declared in: a `catch` parameter may have the same name.
             match &target {
                 VarScope::Own => {
@@ -386,7 +392,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        for n in vars.iter().filter(|n| !functions_set.contains(*n)) {
+        for n in vars.iter().filter(|n| !last.contains_key(*n)) {
             match &target {
                 VarScope::Global => out.vars.push(self.atom(n)?),
                 VarScope::Function(at, missing) if missing.contains(n) => self.add_var(n, *at)?,

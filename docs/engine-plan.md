@@ -2558,7 +2558,17 @@ set from the frame's argument slots in order. The body gets a scope inside the p
 default reads a name that only the body declares, or a closure in a default reads one that both declare. Such a `var` starts with
 the parameter's value. Every other function compiles as before. QuickJS copies parameters into the body's scope, so it differs
 when a default's closure looks at a parameter the body then assigns (`tests/params_scope.rs`); `corpus/params-scope.js` has the
-cases where the two agree.
+cases where the two agree. The other `var`s of the body are set to undefined when its scope opens, since their frame slots
+held the temporaries of the parameters' patterns.
+
+**Loop heads and `catch` patterns.** The right side of a `for (let x of ...)` or `for (let x in ...)` that reads a name the loop
+declares, in itself, in a closure or through a direct `eval`, is compiled in a scope of its own where the names are in their dead
+zone; it closes before the first iteration. The names of a pattern in a `catch` have a dead zone too, which QuickJS does not give
+them; a plain `catch (e)` cannot be read early and stays a `var`.
+
+**Global declarations.** The compiler hands over the global names a script declares, as for eval code, and the machine checks them
+all before the script runs (`check_global_decls`): a script that cannot declare one of them declares none.
+`corpus/global-decls.js` and `tests/global_decls.rs` cover it.
 
 ## Functions in blocks (Annex B.3.2)
 
@@ -2644,4 +2654,5 @@ collections. The extra op costs the workloads at most 0.15% in instructions.
 added; an assignment decides which variable it writes before its right side runs an `eval` that adds a closer one; `var e = 2` in
 a `catch (e)` writes the parameter and declares the function's `e`; class heritage and computed keys are strict; a write to a
 `const` in its dead zone is a ReferenceError; the body of a function with default values shares the parameters; the name of a
-function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError.
+function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError; an empty `catch` clause
+gives `undefined` as the completion value, not the value of the `try` block.

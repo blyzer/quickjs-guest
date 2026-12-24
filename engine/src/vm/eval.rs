@@ -2,7 +2,7 @@
 //! the global scope; a call written `eval(...)` ("direct") runs it in the scope of the call.
 
 use super::code::{Module, Op, EVAL_SPREAD};
-use super::compile::eval::{compile_eval, EvalDecls, EvalSite};
+use super::compile::eval::{compile_eval, EvalSite, GlobalDecls};
 use super::text::Piece;
 use super::{Argv, Vm, R};
 use crate::arena::Handle;
@@ -104,11 +104,19 @@ impl Vm {
         self.run_code(self.codes[first as usize].clone(), env)
     }
 
-    /// Whether the global scope can take the declarations of sloppy eval code. Nothing has been
-    /// declared yet, so an error leaves no trace.
-    fn check_global_decls(&mut self, d: &EvalDecls) -> R<()> {
-        self.heap.budget.charge((d.functions.len() + d.vars.len()) as u64)?;
+    /// Whether the global scope can take the declarations of a script or of sloppy eval code. Nothing
+    /// has been declared yet, so an error leaves no trace.
+    pub(super) fn check_global_decls(&mut self, d: &GlobalDecls) -> R<()> {
+        let names = d.lexical.len() + d.functions.len() + d.vars.len();
+        self.heap.budget.charge(names as u64)?;
         let g = self.global;
+        for &a in &d.lexical {
+            let fixed = self.heap.get_own(g, a).is_some_and(|(_, f)| !f.configurable());
+            if fixed || self.heap.get_own(self.global_lex, a).is_some() {
+                let n = self.atom_text(a);
+                return Err(self.syntax_error(&format!("Identifier '{n}' has already been declared")));
+            }
+        }
         for &a in d.functions.iter().chain(&d.vars) {
             if self.heap.get_own(self.global_lex, a).is_some() {
                 let n = self.atom_text(a);
@@ -136,7 +144,7 @@ impl Vm {
 
     /// Create the global variables of eval code, which `delete` can remove. The code itself gives the
     /// functions their values, before anything else in it runs.
-    fn make_global_decls(&mut self, d: &EvalDecls) -> R<()> {
+    fn make_global_decls(&mut self, d: &GlobalDecls) -> R<()> {
         let g = self.global;
         let define = |vm: &mut Vm, a: Atom| vm.heap.define(g, a, Value::Undefined, PropFlags::DEFAULT);
         for &a in &d.functions {

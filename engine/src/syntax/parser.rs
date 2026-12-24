@@ -2282,8 +2282,19 @@ impl Parser {
             return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
         self.check_target(&target, start)?;
+        let paren = self.prev_end == self.last_paren_end;
         self.advance()?;
-        let value = self.assign(allow_in)?;
+        let mut value = self.assign(allow_in)?;
+        // `(f) = function () {}` does not name the function: a one-element sequence says so, and
+        // stays with the value if this becomes the default of a pattern.
+        let anonymous = match &value {
+            Expr::Function(f) => f.name.is_none(),
+            Expr::Class(c) => c.name.is_none(),
+            _ => false,
+        };
+        if paren && anonymous && matches!(target, Expr::Ident(_)) {
+            value = Expr::Seq(vec![value]);
+        }
         Ok(Expr::Assign {
             op,
             target: Box::new(target),

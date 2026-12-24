@@ -721,13 +721,14 @@ impl Walker<'_> {
                 }
             }
             Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body, .. } => {
-                self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
                 if self.track && lexical {
                     if let ForTarget::Var(_, p, _) = left {
                         self.open(DetSet::from_iter(p.names()));
                     }
                 }
+                // The names are bound in the right side too: it finds them in their dead zone.
+                self.expr(right);
                 match left {
                     ForTarget::Var(_, p, init) => {
                         if let Some(init) = init {

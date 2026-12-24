@@ -206,3 +206,25 @@ fn an_eval_changes_the_code_of_the_functions_around_it_only() {
     let last = |src: &str| ops(src, 3);
     assert!(!last(&without).contains("DirectEval") && last(&with).contains("DirectEval"));
 }
+
+#[test]
+fn a_catch_clause_forgets_the_value_of_the_block() {
+    // TryStatement: the value is that of the catch clause, `undefined` if it is empty. QuickJS keeps
+    // the block's.
+    for (text, value) in [
+        ("2; try { 7; throw 1 } catch (e) { }", "undefined"),
+        ("2; try { 7; throw 1 } catch { }", "undefined"),
+        ("2; try { 7; throw [1] } catch ([e]) { var x; }", "undefined"),
+        ("2; try { 7; throw 1 } catch (e) { 8 }", "8"),
+        ("2; try { 7 } catch (e) { 8 }", "7"),
+        ("2; try { 7; throw 1 } catch (e) { } finally { 9 }", "undefined"),
+        (
+            "do { 2; try { 3; throw 1 } catch (e) { break } } while (0)",
+            "undefined",
+        ),
+        ("do { 2; try { 3; throw 1 } catch (e) { 4; continue } } while (0)", "4"),
+    ] {
+        assert_eq!(ok(&format!("String(eval({text:?}))")), format!("{value:?}"), "{text}");
+        assert_eq!(ok(text), value.replace("undefined", ""), "{text}");
+    }
+}

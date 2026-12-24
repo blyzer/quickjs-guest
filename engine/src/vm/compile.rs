@@ -14,7 +14,7 @@ use crate::num::number_to_string;
 use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
-use eval::{BlockFnVar, Found, ADDED};
+use eval::{BlockFnVar, Found, GlobalDecls, ADDED};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -261,11 +261,16 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
 
 /// Compile a script, charging `meter` for the work and for the memory held on the way.
 pub fn compile_program_metered(heap: &mut Heap, prog: &Program, meter: &Meter) -> CR<Module> {
+    Ok(compile_script(heap, prog, meter)?.0)
+}
+
+/// `compile_program_metered` for a script with declarations, which the machine checks first.
+pub fn compile_script(heap: &mut Heap, prog: &Program, meter: &Meter) -> CR<(Module, GlobalDecls)> {
     let mut c = Compiler::new(heap, meter);
-    c.program(prog)?;
+    let decls = c.program(prog)?;
     // Code that could not be paid for was left out.
     meter.check()?;
-    Ok(c.module())
+    Ok((c.module(), decls))
 }
 
 /// What an optional chain is compiled to.
@@ -686,12 +691,22 @@ impl Compiler<'_> {
 
     /// A declaration's own initialization: pops the value.
     fn init_name(&mut self, name: &Name, kind: VarKind) -> CR<()> {
-        if kind == VarKind::Var && self.may_be_added(name) {
+        if kind == VarKind::Var && (self.may_be_added(name) || self.is_catch_name(name)) {
             self.store_name(name)?;
             self.emit(Op::Pop);
             return Ok(());
         }
         self.init_own(name, kind)
+    }
+
+    /// Whether `name` is bound by the pattern of a `catch`. Only a `var` of eval code can have the name
+    /// too, and its value is an ordinary assignment to the pattern's variable.
+    fn is_catch_name(&self, name: &str) -> bool {
+        let at = self.sites.get(name).and_then(|v| v.last());
+        at.is_some_and(|&(f, s)| {
+            let scope = &self.stack[f as usize].scopes[s as usize];
+            scope.catch && scope.names[name].kind == BKind::Let
+        })
     }
 
     fn init_own(&mut self, name: &Name, kind: VarKind) -> CR<()> {
@@ -1240,6 +1255,29 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// The right side of a `for-in`/`for-of`. It is outside the scopes of the iterations, in one of its
+    /// own where the names the loop declares are in their dead zone: opened when something can tell.
+    fn for_right(&mut self, left: &ForTarget, right: &Expr) -> CR<()> {
+        let names = match left {
+            ForTarget::Var(VarKind::Let | VarKind::Const, pat, _) => pat.names(),
+            _ => Vec::new(),
+        };
+        if names.is_empty() {
+            return self.expr(right);
+        }
+        let reads = self.free.expr_free(right);
+        self.meter.step(names.len() as u64)?;
+        if !reads.contains(EVAL) && !names.iter().any(|n| reads.contains(n)) {
+            return self.expr(right);
+        }
+        let captured = self.free.nested_free_expr(right);
+        let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Let)).collect();
+        self.open_scope(&decls, &captured)?;
+        self.expr(right)?;
+        self.close_scope();
+        Ok(())
+    }
+
     /// The loop variable of a `for-in`/`for-of`: the value is on top of the stack.
     fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<()> {
         match left {
@@ -1368,7 +1406,8 @@ impl Compiler<'_> {
         }
     }
 
-    fn program(&mut self, prog: &Program) -> CR<()> {
+    fn program(&mut self, prog: &Program) -> CR<GlobalDecls> {
+        let mut out = GlobalDecls::default();
         self.new_func(prog.strict, true, 0);
         // Slot 0 holds the completion value.
         let c = self.alloc_slot();
@@ -1392,6 +1431,7 @@ impl Compiler<'_> {
         }
         for (n, k) in &lex {
             let a = self.atom(n)?;
+            out.lexical.push(a);
             self.emit(Op::DeclGlobalLex(a, *k == VarKind::Const));
         }
         if !prog.strict {
@@ -1399,14 +1439,19 @@ impl Compiler<'_> {
                 self.global_block_fn(&f, false)?;
             }
         }
+        let func_names: DetSet<&Name> = funcs.iter().filter_map(|f| f.name.as_ref()).collect();
         for n in vars.iter() {
             let a = self.atom(n)?;
+            if !func_names.contains(n) {
+                out.vars.push(a);
+            }
             self.emit(Op::DeclGlobalVar(a));
         }
         for f in &funcs {
             let idx = self.function(f, false, None)?;
             self.emit(Op::Closure(idx));
             let a = self.atom(f.name.as_ref().expect("declarations are named"))?;
+            out.functions.push(a);
             self.emit(Op::DeclGlobalFn(a));
         }
         self.stmts(&prog.body)?;
@@ -1414,7 +1459,7 @@ impl Compiler<'_> {
         self.emit(Op::Return);
         let code = self.finish(None, 0, (0, 0));
         self.codes[0] = Some(code);
-        Ok(())
+        Ok(out)
     }
 
     /// Compile a function and return its code index.
@@ -1742,6 +1787,14 @@ impl Compiler<'_> {
             self.open_scope(&body_decls, &captured)?;
             for n in copied.iter().rev() {
                 self.init_name(n, VarKind::Var)?;
+            }
+            // The other `var`s start undefined, but their frame slots hold what the parameters left there.
+            let copied: DetSet<Name> = copied.into_iter().collect();
+            for (n, _) in body_decls.iter().filter(|(n, _)| !copied.contains(n)) {
+                if let Res::Local(s, BKind::Var, _) = self.resolve(n)? {
+                    self.emit(Op::Undef);
+                    self.emit(Op::InitLocal(s));
+                }
             }
             if body_adds {
                 self.make_added()?;
@@ -2331,8 +2384,7 @@ impl Compiler<'_> {
             self.init_name(n, VarKind::Var)?;
         }
         let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
-        // The right side is evaluated outside the loop's scope.
-        self.expr(right)?;
+        self.for_right(left, right)?;
         self.emit(Op::ForInPrep);
         self.f().ctl.push(Ctl::Slot);
         let (head, end) = (self.label(), self.label());
@@ -2409,8 +2461,7 @@ impl Compiler<'_> {
     ) -> CR<()> {
         self.set_completion_undefined();
         let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
-        // The right side is evaluated outside the loop's scope.
-        self.expr(right)?;
+        self.for_right(left, right)?;
         self.emit(if is_await {
             Op::GetAsyncIterator
         } else {
@@ -2644,7 +2695,8 @@ impl Compiler<'_> {
         self.emit(Op::TryLeave);
         self.emit(Op::Jump(end));
         self.bind(handler);
-        // The exception is on the stack.
+        // The exception is on the stack. What the block left as the completion value does not count.
+        self.set_completion_undefined();
         match &catch.param {
             Some(pat) => {
                 let names = pat.names();
@@ -2661,10 +2713,15 @@ impl Compiler<'_> {
                 }
                 let mut captured = self.free.nested_free(&catch.body);
                 captured.extend(self.free.nested_free_pattern(pat));
-                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Var)).collect();
+                // A default in a pattern can read a name the pattern has not bound yet.
+                let (bkind, kind) = match pat {
+                    Pattern::Name(_) => (BKind::Var, VarKind::Var),
+                    _ => (BKind::Let, VarKind::Let),
+                };
+                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, bkind)).collect();
                 self.open_scope(&decls, &captured)?;
                 self.f().scopes.last_mut().expect("the catch's scope").catch = true;
-                self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
+                self.bind_pattern(pat, Bind::Decl(kind))?;
                 self.block(&catch.body)?;
                 self.close_scope();
             }

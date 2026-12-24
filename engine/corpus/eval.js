@@ -376,3 +376,7 @@ class A { a = 1; b = eval('this.a + 1'); c = eval('() => this.b')(); d = (() => 
 function f(a, b) { eval('a = 9; arguments[1] = 8'); return [arguments[0], b, eval('arguments.length'), (() => eval('arguments[0]'))()].join(); } function g(a) { 'use strict'; eval('a = 9'); return arguments[0] + eval('arguments.length'); } [f(1, 2), g(3)].join()
 //// iterator helpers, typed arrays and regular expressions inside eval
 (function () { var k = 3; return [eval('[1, 2, 3].values().map(x => x * k).toArray()'), eval('new Float16Array([k, 1.5]).join()'), eval('/a{2}/.exec("caab").index + k'), eval('`${k}${eval("k + 1")}`'), eval('String.raw`\\n${k}`')].join('|'); })()
+//// eval: errors in a function whose name a later one takes
+var r = []; for (var t of ['function b() { let x; var x } function b() {}', 'function b(a) { let a } function b() {}', '"use strict"; function b() { let x; var x } function b() {}', 'function b() { return 1 } function b() { return 2 } b()']) { try { r.push((0, eval)(t)); } catch (e) { r.push(e.name); } try { r.push(eval(t)); } catch (e) { r.push(e.name); } try { r.push((function () { return eval(t); })()); } catch (e) { r.push(e.name); } } r.join()
+//// eval: the last of three functions with one name, and what the scope keeps
+(function () { eval('function p() { return 1 } function q() { return p() } function p() { return 2 } var p; function p() { return 3 }'); return [p(), q(), delete p, typeof p].join(); })()

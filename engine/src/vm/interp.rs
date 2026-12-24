@@ -2393,12 +2393,8 @@ impl Vm {
                 };
                 self.stack.push(Value::Bool(r));
             }
+            // `check_global_decls` has seen that the names of these can be declared.
             Op::DeclGlobalVar(a) => {
-                if self.heap.get_own(self.global_lex, a).is_some() {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let g = self.global;
                 if self.heap.get_own(g, a).is_none() {
                     let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
@@ -2418,19 +2414,9 @@ impl Vm {
             }
             Op::DeclGlobalFn(a) => {
                 let f = self.stack.pop().expect("a value");
-                if self.heap.get_own(self.global_lex, a).is_some() {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let g = self.global;
                 let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
                 match self.heap.get_own(g, a) {
-                    Some((_, old)) if !old.configurable() && !old.writable() => {
-                        let n = self.atom_text(a);
-                        let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
-                        return Err(e);
-                    }
                     Some((_, old)) if !old.configurable() => {
                         (self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from))?;
                     }
@@ -2438,14 +2424,6 @@ impl Vm {
                 }
             }
             Op::DeclGlobalLex(a, is_const) => {
-                let g = self.global;
-                let clash = self.heap.get_own(self.global_lex, a).is_some()
-                    || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
-                if clash {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let flags = if is_const {
                     PropFlags(0)
                 } else {

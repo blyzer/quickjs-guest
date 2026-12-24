@@ -59,3 +59,7 @@ var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.na
 var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } t(function () { return (function* (a = b, b) { yield a; })().next().value; }); t(function () { return (function* (a, b = a) { yield b; })(4).next().value; }); async function af(a = b, b) { return a; } af().catch(function (e) { r.push('async:' + e.name); }); r.join()
 //// params: a call in the default sees the earlier parameter
 var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } function id(x) { return x; } t(function () { return (function (a = 1, b = id(a), c = id(d), d = 4) { return b; })(); }); t(function () { return (function (a, b = id(c), c = 3) { return b; })(); }); r.join()
+//// names: a parenthesized name does not name a function or class assigned to it
+var f, r = []; (f) = function () {}; r.push(f.name); (f) = class {}; r.push(f.name); ((f)) = () => 1; r.push(f.name); (f) &&= function () {}; r.push(f.name); f = null; (f) ??= function () {}; r.push(f.name); f = 0; (f) ||= () => 1; r.push(f.name); (f) = (function () {}); r.push(f.name); (f) = function g() {}; r.push(f.name); (f) = class { static name = 'q' }; r.push(f.name); f = (function () {}); r.push(f.name); r.join()
+//// names: the same where an eval could add the name
+(function () { var r = []; eval(''); (nn) = function () {}; r.push(nn.name); nn = null; (nn) ??= class {}; r.push(nn.name); nn = () => 1; r.push(nn.name); return r.join(); })()

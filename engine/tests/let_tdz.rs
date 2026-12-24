@@ -126,3 +126,27 @@ fn assigning_a_const_in_its_dead_zone_is_a_reference_error() {
     );
     assert_eq!(name("class X { m() { X = 1; } } new X().m();"), "\"TypeError\"");
 }
+
+#[test]
+fn the_names_of_a_catch_pattern_have_a_dead_zone() {
+    // QuickJS reads undefined. The slots hold what the blocks before left there.
+    for body in [
+        "{ let q = 5, w = 7; } try { throw []; } catch ([a = b, b]) { return a; }",
+        "try { throw 1; let q = 1, w = 2; } catch {} try { throw {}; } catch ({ a = b, b = 2 }) { return a; }",
+        "try { throw []; } catch ([a = typeof b, b]) { return a; }",
+        "try { throw []; } catch ([a = (b = 1), b]) { return b; }",
+        "try { throw []; } catch ([a = (() => b)(), b]) { return a; }",
+        "try { throw []; } catch ([a = eval('b'), b]) { return a; }",
+        // A `var` of the text has the name of the pattern's variable, and its value goes there.
+        "try { throw []; } catch ([a = eval('var b = 1'), b]) { return a; }",
+        "try { throw {}; } catch ({ [k]: a, k }) { return a; }",
+    ] {
+        let src = format!(
+            "(function () {{ try {{ return (function () {{ {body} }})(); }} catch (e) {{ return e.name; }} }})()"
+        );
+        assert_eq!(ok(&src), "\"ReferenceError\"", "{body}");
+    }
+    let src = "(function () { try { throw [1, undefined, { c: 3 }]; } catch ([a, b = a + 1, { c }]) {
+        a++; var get = () => [a, b, c].join(); b *= 5; { function c2() { return c; } } return get() + c2(); } })()";
+    assert_eq!(ok(src), "\"2,10,33\"");
+}

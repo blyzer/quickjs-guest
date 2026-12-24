@@ -527,14 +527,16 @@ impl Vm {
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
         let source: Vec<char> = source.chars().collect();
-        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
-        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
-            Ok((c, ())) => c,
+        let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
+            Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        let result = self.exec_module(compiled).and_then(|v| {
+        let result = self
+            .check_global_decls(&decls)
+            .and_then(|()| self.exec_module(compiled));
+        let result = result.and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);

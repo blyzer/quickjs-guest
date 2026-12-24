@@ -104,3 +104,17 @@ var r = []; { try { v; } catch (e) { r.push(e.name); } let v = 1; v += 2; r.push
 function f(n) { let s = 0; for (let i = 0; i < n; i++) { for (let j = i; j < n; j++) { let k = i * j; if (k % 2) continue; s += k; } } return s; } f(8)
 //// objects and strings held in a let
 function f() { let a = [1, 2, 3], t = ''; for (let i = 0; i < a.length; i++) { let v = a[i]; a[i] = v * v; t += v; } return a.join() + t; } f()
+//// for-of and for-in heads: the loop's name is in its dead zone
+let a = [1, 2]; let r = []; for (const f of [() => { for (const a of a); }, () => { for (let a of a); }, () => { for (const a in a); }, () => { for (let a in a); }, () => { for (let zz of [typeof zz]); }, () => { for (let zz of [zz = 1]); }, () => { for (var b of a); }]) { try { f(); r.push('none'); } catch (e) { r.push(e.name); } } r.join()
+//// for-of and for-in heads: names of a pattern
+let a = [[1], [2]]; let r = []; for (const f of [() => { for (const [a] of a); }, () => { for (let { x: [b, ...a] } of a); }, () => { for (const { length: a } in a); }, () => { for (const [, c = a] of a) r.push(c.length); }]) { try { f(); r.push('none'); } catch (e) { r.push(e.name); } } r.join()
+//// for-of heads: a closure in the head keeps the dead variable
+let x = 'outer', p, q, r = []; for (let x of (p = () => x, [1, 2])) { q = q || (() => x); r.push(x); try { r.push(p()); } catch (e) { r.push(e.name); } } try { r.push(p()); } catch (e) { r.push(e.name); } r.push(q(), x); r.join()
+//// for-in heads: a closure in the head keeps the dead variable
+let x = 'outer', p, r = []; for (const x in (p = () => x, { k: 1 })) { r.push(x); try { r.push(p()); } catch (e) { r.push(e.name); } } r.join()
+//// for-of heads: a direct eval in the head
+let a = [1, 2]; let r = []; for (const f of [() => { for (const a of eval('a')); }, () => { 'use strict'; for (const [a] of eval('a')); }, () => { for (let a in (() => eval('a'))()); }, () => { for (const b of eval('a')) r.push(b); }, () => { for (const b of eval('var c = 5; [c]')) r.push(b + c); }, () => { for (let b of eval('var b; [1]')); }]) { try { f(); r.push('none'); } catch (e) { r.push(e.name); } } r.join()
+//// for-of heads: a yield in a head with a scope of its own
+var r = []; function* g() { try { for (const a of [yield () => a]) r.push(a); } finally { r.push('f'); } } var i = g(), f = i.next().value; try { f(); } catch (e) { r.push(e.name); } i.next(9); i = g(); f = i.next().value; i.return(4); try { f(); } catch (e) { r.push(e.name); } r.join()
+//// for-of heads: nested loops of one name
+let r = []; for (let a of [[1, 2], [3]]) for (let b of a) r.push(b); try { for (let a of [[1]]) for (let a of a) r.push(a); } catch (e) { r.push(e.name); } r.join()
