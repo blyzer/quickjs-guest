@@ -168,6 +168,31 @@ impl Vm {
         matches!(self.heap.class(buf), Class::ArrayBuffer(b) if b.detached)
     }
 
+    /// Whether nothing may write to `buf`. Every writer of a buffer's bytes asks first.
+    pub(super) fn is_immutable(&self, buf: Handle<Obj>) -> bool {
+        matches!(self.heap.class(buf), Class::ArrayBuffer(b) if b.immutable)
+    }
+
+    fn make_immutable(&mut self, buf: Handle<Obj>) {
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(buf) {
+            b.immutable = true;
+        }
+    }
+
+    /// Whether `h` is a typed array over an immutable buffer.
+    pub(super) fn ta_immutable(&self, h: Handle<Obj>) -> bool {
+        matches!(self.heap.class(h), Class::Typed { buf, .. } if self.is_immutable(*buf))
+    }
+
+    /// `ValidateTypedArray` with write access: the array is in bounds and its buffer takes writes.
+    pub(super) fn validate_ta_write(&mut self, v: Value) -> R<Ta> {
+        let t = self.validate_ta(v)?;
+        if self.is_immutable(t.buf) {
+            return Err(self.type_error("the ArrayBuffer is immutable"));
+        }
+        Ok(t)
+    }
+
     pub(super) fn buffer_len(&self, buf: Handle<Obj>) -> usize {
         match self.heap.class(buf) {
             Class::ArrayBuffer(b) => b.data.len(),
@@ -479,6 +504,7 @@ impl Vm {
         let b = Buf {
             data: Vec::new(),
             detached: false,
+            immutable: false,
             max,
         };
         // The bytes are charged before they are allocated and cleared.
@@ -583,6 +609,7 @@ impl Vm {
             ("maxByteLength", ab_max_byte_length),
             ("resizable", ab_resizable),
             ("detached", ab_detached),
+            ("immutable", ab_immutable),
         ] {
             let k = self.heap.intern_permanent(name)?;
             self.getter(proto, Key::Atom(k), name, f)?;
@@ -591,6 +618,8 @@ impl Vm {
         self.method(proto, "resize", 1, ab_resize)?;
         self.method(proto, "transfer", 0, ab_transfer)?;
         self.method(proto, "transferToFixedLength", 0, ab_transfer_fixed)?;
+        self.method(proto, "sliceToImmutable", 2, ab_slice_to_immutable)?;
+        self.method(proto, "transferToImmutable", 0, ab_transfer_immutable)?;
         let tag = self.new_str("ArrayBuffer")?;
         self.heap.define(proto, w.to_string_tag, tag, CONFIG)?;
 
@@ -799,6 +828,9 @@ fn ab_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if n == o {
         return Err(vm.type_error("species constructor returned the same ArrayBuffer"));
     }
+    if vm.is_immutable(n) {
+        return Err(vm.type_error("species constructor returned an immutable ArrayBuffer"));
+    }
     if (vm.buffer_len(n) as f64) < new_len {
         return Err(vm.type_error("species constructor returned a too small ArrayBuffer"));
     }
@@ -811,8 +843,16 @@ fn ab_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     Ok(made)
 }
 
-/// `ArrayBufferCopyAndDetach`: `keep_max` keeps a resizable buffer resizable.
-fn transfer(vm: &mut Vm, this: Value, args: Argv, keep_max: bool) -> R<Value> {
+/// What `ArrayBufferCopyAndDetach` makes of the new buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum Transfer {
+    /// `transfer`: a resizable buffer stays resizable.
+    KeepMax,
+    Fixed,
+    Immutable,
+}
+
+fn transfer(vm: &mut Vm, this: Value, args: Argv, to: Transfer) -> R<Value> {
     let o = this_buffer(vm, this)?;
     let new_len = match vm.arg(args, 0) {
         Value::Undefined => vm.buffer_len(o) as f64,
@@ -821,7 +861,14 @@ fn transfer(vm: &mut Vm, this: Value, args: Argv, keep_max: bool) -> R<Value> {
     if vm.is_detached(o) {
         return Err(vm.type_error("the ArrayBuffer is detached"));
     }
-    let max = if keep_max { vm.buffer_max(o) } else { None };
+    if vm.is_immutable(o) {
+        return Err(vm.type_error("the ArrayBuffer is immutable"));
+    }
+    let max = if to == Transfer::KeepMax {
+        vm.buffer_max(o)
+    } else {
+        None
+    };
     if new_len > MAX_BUFFER as f64 || max.is_some_and(|m| new_len > f64::from(m)) {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
@@ -830,15 +877,50 @@ fn transfer(vm: &mut Vm, this: Value, args: Argv, keep_max: bool) -> R<Value> {
     let keep = (vm.buffer_len(o)).min(new_len as usize);
     vm.copy_bytes(o, 0, n, 0, keep)?;
     vm.detach_buffer(o);
+    if to == Transfer::Immutable {
+        vm.make_immutable(n);
+    }
     Ok(Value::Object(n))
 }
 
 fn ab_transfer(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    transfer(vm, this, args, true)
+    transfer(vm, this, args, Transfer::KeepMax)
 }
 
 fn ab_transfer_fixed(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    transfer(vm, this, args, false)
+    transfer(vm, this, args, Transfer::Fixed)
+}
+
+fn ab_transfer_immutable(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    transfer(vm, this, args, Transfer::Immutable)
+}
+
+fn ab_immutable(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
+    let b = this_buffer(vm, this)?;
+    Ok(Value::Bool(vm.is_immutable(b)))
+}
+
+fn ab_slice_to_immutable(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    let o = this_buffer(vm, this)?;
+    if vm.is_detached(o) {
+        return Err(vm.type_error("the ArrayBuffer is detached"));
+    }
+    let len = vm.buffer_len(o) as f64;
+    let first = relative(vm, vm.arg(args, 0), len, 0.0)?;
+    let fin = relative(vm, vm.arg(args, 1), len, len)?;
+    let count = (fin - first).max(0.0) as usize;
+    // The coercions ran script, which may have detached or shrunk the buffer.
+    if vm.is_detached(o) {
+        return Err(vm.type_error("the ArrayBuffer is detached"));
+    }
+    if (vm.buffer_len(o) as f64) < fin {
+        return Err(vm.range_error("the ArrayBuffer has shrunk below the end of the slice"));
+    }
+    let proto = vm.realm.array_buffer_proto;
+    let n = vm.new_buffer(proto, count)?;
+    vm.copy_bytes(o, first as usize, n, 0, count)?;
+    vm.make_immutable(n);
+    Ok(Value::Object(n))
 }
 
 // ---- DataView ----------------------------------------------------------------
@@ -947,6 +1029,9 @@ fn dv_get(vm: &mut Vm, this: Value, args: Argv, kind: u8) -> R<Value> {
 
 fn dv_set(vm: &mut Vm, this: Value, args: Argv, kind: u8) -> R<Value> {
     let (buf, _, _, _) = this_view(vm, this)?;
+    if vm.is_immutable(buf) {
+        return Err(vm.type_error("the ArrayBuffer is immutable"));
+    }
     let idx = to_index(vm, vm.arg(args, 0))?;
     let raw = vm.coerce_element(kind, vm.arg(args, 1))?;
     let little = vm.to_boolean(vm.arg(args, 2));

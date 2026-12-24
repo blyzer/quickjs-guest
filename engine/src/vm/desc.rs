@@ -166,6 +166,19 @@ impl Vm {
             match self.ta_key(h, key) {
                 TaKey::Ordinary => {}
                 TaKey::Invalid => return Ok(false),
+                TaKey::Index(i) if self.ta_immutable(h) => {
+                    // Only a descriptor that changes nothing is accepted.
+                    if d.configurable == Some(true)
+                        || d.enumerable == Some(false)
+                        || d.is_accessor()
+                        || d.writable == Some(true)
+                    {
+                        return Ok(false);
+                    }
+                    let Some(v) = d.value else { return Ok(true) };
+                    let now = self.ta_element(h, i)?;
+                    return self.same_value(v, now);
+                }
                 TaKey::Index(_) => {
                     if d.configurable == Some(false)
                         || d.enumerable == Some(false)
