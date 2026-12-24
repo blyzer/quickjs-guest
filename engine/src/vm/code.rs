@@ -337,6 +337,24 @@ pub enum Op {
     GetGlobalProp(Atom, Atom, u32),
     /// `GetLocal(s); GetProp(a)`.
     GetLocalProp(u32, Atom, u32),
+    /// `s++`, `s--`, `++s` or `--s` as a statement, on a local: `GetLocal(s); ToNumeric; Dup;
+    /// Inc; SetLocal(s); Pop; Pop` or `GetLocal(s); Inc; SetLocal(s); Pop`. The flag is true
+    /// for an increment.
+    StepLocal(u32, bool),
+    /// `GetLocal(a); GetLocal(b); Lt; JumpIfFalse(t)` and friends.
+    JNotLL(Bk, u32, u32, Label),
+    /// `GetLocal(a); GetLocal(b); op`.
+    LocalBinL(Bk, u32, u32),
+    /// `GetLocal(a); GetLocal(b)`.
+    GetLocal2(u32, u32),
+    /// `GetLocal(a); GetLocal(i); GetElem`: `-> a[i]`.
+    LocalElemL(u32, u32),
+    /// `GetLocal(i); GetElem`: `obj -> obj[i]`.
+    ElemL(u32),
+    /// `SetElem; Pop`.
+    SetElemPop,
+    /// `op; SetLocal(s); Pop` for an arithmetic `op`: `a b ->`, storing `a op b` in the local.
+    BinSetLocal(Bk, u32),
 }
 
 /// The binary operators the fused stack ops (and the spike's register ops) specialize.

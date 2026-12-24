@@ -1043,51 +1043,14 @@ impl Vm {
                     Op::GetElem => {
                         let k = pop!();
                         let base = top!();
-                        let v = match (base, k) {
-                            (Value::Object(h), Value::Number(n)) if super::ops::number_index(n).is_some() => {
-                                // A present element of a dense array is an own plain data
-                                // property: read it without a key, a shape or the prototype chain.
-                                let hit = self.heap.array_dense_get(h, n as usize);
-                                if hit.is_empty() {
-                                    tri!(self.get_obj(h, Key::Index(n as u32), base))
-                                } else {
-                                    // The one object visited, as `get_obj` would charge it.
-                                    tri!(self.heap.budget.charge(1).map_err(Ex::from));
-                                    hit
-                                }
-                            }
-                            (Value::Undefined | Value::Null | Value::Empty, _) => {
-                                let key = tri!(self.key_lenient(k));
-                                tri!(self.get_value(base, key))
-                            }
-                            _ => {
-                                let key = tri!(self.to_key(k));
-                                tri!(self.get_value(base, key))
-                            }
-                        };
+                        let v = tri!(self.elem_read(base, k));
                         set_top!(v);
                     }
                     Op::SetElem => {
                         let v = pop!();
                         let k = pop!();
                         let base = pop!();
-                        // An existing element of a dense array is a plain writable data property:
-                        // store it without building a key or walking the prototype chain.
-                        let hit = match (base, k) {
-                            (Value::Object(h), Value::Number(n)) if super::ops::number_index(n).is_some() => {
-                                self.heap.array_replace_present(h, n as usize, v)
-                            }
-                            _ => false,
-                        };
-                        if hit {
-                            tri!(self.heap.budget.charge(1).map_err(Ex::from));
-                        } else if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
-                            let key = tri!(self.key_lenient(k));
-                            tri!(self.put_value(base, key, v, strict));
-                        } else {
-                            let key = tri!(self.to_key(k));
-                            tri!(self.put_value(base, key, v, strict));
-                        }
+                        tri!(self.elem_write(base, k, v, strict));
                         self.stack.push(v);
                     }
                     Op::NewObject => {
@@ -1612,6 +1575,79 @@ impl Vm {
                         self.stack.push(v);
                         pc += 1;
                     }
+                    Op::StepLocal(s, up) => {
+                        let i = base + s as usize;
+                        let a = self.stack[i];
+                        let r = match a {
+                            Value::Number(n) => Value::Number(if up { n + 1.0 } else { n - 1.0 }),
+                            _ => tri!(self.numeric_step(a, up)),
+                        };
+                        self.stack[i] = r;
+                        // The postfix pattern (`ToNumeric` follows) is seven ops long, the prefix one four.
+                        pc += if matches!(ops[pc], Op::ToNumeric) { 6 } else { 3 };
+                    }
+                    Op::JNotLL(bk, a, b, t) => {
+                        let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
+                        let ok = match (x, y) {
+                            (Value::Number(x), Value::Number(y)) => cmp_num(bk, x, y),
+                            // Both operands stay in their local slots, so a collection that user
+                            // code triggers keeps them.
+                            _ => tri!(self.cmp_bk(bk, x, y)),
+                        };
+                        if !ok {
+                            pc = t as usize;
+                        } else {
+                            pc += 3;
+                        }
+                    }
+                    Op::LocalBinL(bk, a, b) => {
+                        let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
+                        let r = tri!(self.bin_bk(bk, x, y));
+                        self.stack.push(r);
+                        pc += 2;
+                    }
+                    Op::GetLocal2(a, b) => {
+                        let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
+                        self.stack.push(x);
+                        self.stack.push(y);
+                        pc += 1;
+                    }
+                    Op::LocalElemL(a, i) => {
+                        let (o, k) = (self.stack[base + a as usize], self.stack[base + i as usize]);
+                        let v = tri!(self.elem_read(o, k));
+                        self.stack.push(v);
+                        pc += 2;
+                    }
+                    Op::ElemL(i) => {
+                        let k = self.stack[base + i as usize];
+                        let o = top!();
+                        let v = tri!(self.elem_read(o, k));
+                        set_top!(v);
+                        pc += 1;
+                    }
+                    Op::SetElemPop => {
+                        let v = pop!();
+                        let k = pop!();
+                        let o = pop!();
+                        tri!(self.elem_write(o, k, v, strict));
+                        pc += 1;
+                    }
+                    Op::BinSetLocal(bk, s) => {
+                        let y = pop!();
+                        let x = pop!();
+                        let r = match (x, y) {
+                            (Value::Number(x), Value::Number(y)) => Value::Number(match bk {
+                                Bk::Add => x + y,
+                                Bk::Sub => x - y,
+                                Bk::Mul => x * y,
+                                Bk::Div => x / y,
+                                _ => js_rem(x, y),
+                            }),
+                            _ => tri!(self.slow_bin_rooted(bk, x, y)),
+                        };
+                        self.stack[base + s as usize] = r;
+                        pc += 2;
+                    }
                     Op::ForInNext(t) => {
                         let Some(Value::Object(it)) = self.stack.last().copied() else {
                             unreachable!("an iterator")
@@ -1661,6 +1697,76 @@ impl Vm {
         self.set_integrity(template, true)?;
         self.template_cache.insert((code.base, site), template);
         Ok(Value::Object(template))
+    }
+
+    /// `base[k]`. A present element of a dense array is an own plain data property: it is read
+    /// without a key, a shape or the prototype chain, and charged the one object `get_obj` would
+    /// visit. The operands must stay rooted (on the stack or in a local slot) while this runs.
+    #[inline(always)]
+    fn elem_read(&mut self, base: Value, k: Value) -> R<Value> {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if super::ops::number_index(n).is_some() {
+                let hit = self.heap.array_dense_get(h, n as usize);
+                if !hit.is_empty() {
+                    self.heap.budget.charge(1).map_err(Ex::from)?;
+                    return Ok(hit);
+                }
+            }
+        }
+        self.elem_read_slow(base, k)
+    }
+
+    #[inline(never)]
+    fn elem_read_slow(&mut self, base: Value, k: Value) -> R<Value> {
+        match (base, k) {
+            (Value::Object(h), Value::Number(n)) if super::ops::number_index(n).is_some() => {
+                self.get_obj(h, Key::Index(n as u32), base)
+            }
+            (Value::Undefined | Value::Null | Value::Empty, _) => {
+                let key = self.key_lenient(k)?;
+                self.get_value(base, key)
+            }
+            _ => {
+                let key = self.to_key(k)?;
+                self.get_value(base, key)
+            }
+        }
+    }
+
+    /// `base[k] = v`. An existing element of a dense array is a plain writable data property:
+    /// it is stored without building a key or walking the prototype chain.
+    #[inline(always)]
+    fn elem_write(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if super::ops::number_index(n).is_some()
+                && self.heap.array_replace_present(h, n as usize, v).map_err(Ex::from)?
+            {
+                return Ok(());
+            }
+        }
+        self.elem_write_slow(base, k, v, strict)
+    }
+
+    #[inline(never)]
+    fn elem_write_slow(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
+        let key = if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
+            self.key_lenient(k)?
+        } else {
+            self.to_key(k)?
+        };
+        self.put_value(base, key, v, strict)
+    }
+
+    /// An arithmetic operator on operands the caller already took off the stack, one of them
+    /// not a number: they go back on it while user code may run, so a collection keeps them.
+    #[inline(never)]
+    fn slow_bin_rooted(&mut self, bk: Bk, a: Value, b: Value) -> R<Value> {
+        let n = self.stack.len();
+        self.stack.push(a);
+        self.stack.push(b);
+        let r = self.bin_bk(bk, a, b);
+        self.stack.truncate(n);
+        r
     }
 
     /// The ops that are not worth inline space in `run_loop`. Returns a jump target.

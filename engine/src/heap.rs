@@ -600,19 +600,25 @@ impl Heap {
     }
 
     /// Overwrite the dense element `i` of an array when it is present (not a hole): one lookup
-    /// of the object. False, and nothing written, for anything else.
+    /// of the object. Charges the one object visited (as `get_obj` would) before the write, so a
+    /// run that runs out of fuel there has not changed the element. False, with nothing charged
+    /// or written, for anything else.
     #[inline]
-    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> bool {
-        match &mut self.obj_mut(h).class {
-            Class::Array { elems, .. } => match elems.get_mut(i) {
-                Some(slot) if !slot.is_empty() => {
+    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<bool, Trap> {
+        let o = self
+            .objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
+        if let Class::Array { elems, .. } = &mut o.class {
+            if let Some(slot) = elems.get_mut(i) {
+                if !slot.is_empty() {
+                    self.budget.charge(1)?;
                     *slot = v;
-                    true
+                    return Ok(true);
                 }
-                _ => false,
-            },
-            _ => false,
+            }
         }
+        Ok(false)
     }
 
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {

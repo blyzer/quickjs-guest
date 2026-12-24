@@ -62,6 +62,49 @@ pub fn fuse(code: &mut Code) {
     while pc < n {
         let op = code.ops[pc];
         let (new, skip) = match (op, at(pc + 1), at(pc + 2)) {
+            // `s++` / `s--` as a statement, in its postfix and prefix forms.
+            (Op::GetLocal(s), Some(Op::ToNumeric), Some(Op::Dup))
+                if (1..=6).all(|d| free(pc + d))
+                    && matches!(at(pc + 3), Some(Op::Inc | Op::Dec))
+                    && at(pc + 4) == Some(Op::SetLocal(s))
+                    && at(pc + 5) == Some(Op::Pop)
+                    && at(pc + 6) == Some(Op::Pop) =>
+            {
+                (Some(Op::StepLocal(s, at(pc + 3) == Some(Op::Inc))), 6)
+            }
+            (Op::GetLocal(s), Some(step @ (Op::Inc | Op::Dec)), Some(Op::SetLocal(s2)))
+                if s == s2 && (1..=3).all(|d| free(pc + d)) && at(pc + 3) == Some(Op::Pop) =>
+            {
+                (Some(Op::StepLocal(s, step == Op::Inc)), 3)
+            }
+            (Op::GetLocal(a), Some(Op::GetLocal(b)), Some(m))
+                if free(pc + 1)
+                    && free(pc + 2)
+                    && bk_of(m).is_some_and(is_cmp)
+                    && free(pc + 3)
+                    && matches!(at(pc + 3), Some(Op::JumpIfFalse(_))) =>
+            {
+                let Some(Op::JumpIfFalse(t)) = at(pc + 3) else {
+                    unreachable!()
+                };
+                (Some(Op::JNotLL(bk_of(m).unwrap(), a, b, t)), 3)
+            }
+            (Op::GetLocal(a), Some(Op::GetLocal(b)), Some(m))
+                if free(pc + 1) && free(pc + 2) && bk_of(m).is_some_and(|k| !is_cmp(k)) =>
+            {
+                (Some(Op::LocalBinL(bk_of(m).unwrap(), a, b)), 2)
+            }
+            (Op::GetLocal(a), Some(Op::GetLocal(i)), Some(Op::GetElem)) if free(pc + 1) && free(pc + 2) => {
+                (Some(Op::LocalElemL(a, i)), 2)
+            }
+            (Op::GetLocal(a), Some(Op::GetLocal(b)), _) if free(pc + 1) => (Some(Op::GetLocal2(a, b)), 1),
+            (Op::GetLocal(i), Some(Op::GetElem), _) if free(pc + 1) => (Some(Op::ElemL(i)), 1),
+            (Op::SetElem, Some(Op::Pop), _) if free(pc + 1) => (Some(Op::SetElemPop), 1),
+            (m, Some(Op::SetLocal(s)), Some(Op::Pop))
+                if free(pc + 1) && free(pc + 2) && bk_of(m).is_some_and(|k| !is_cmp(k)) =>
+            {
+                (Some(Op::BinSetLocal(bk_of(m).unwrap(), s)), 2)
+            }
             (Op::Num(c), Some(m), Some(Op::JumpIfFalse(t)))
                 if free(pc + 1) && free(pc + 2) && bk_of(m).is_some_and(is_cmp) =>
             {

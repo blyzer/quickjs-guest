@@ -212,7 +212,8 @@ fn effect(op: Op) -> Result<(i32, i32), Unsupported> {
         EndFinally(_) => return Err(Unsupported("finally")),
         #[cfg(feature = "spike")]
         BinK(..) | JNotK(..) | JNot(..) | LocalBinK(..) | SetGlobalPop(..) | SetLocalPop(_) | SetPropPop(..)
-        | GetGlobalProp(..) | GetLocalProp(..) => return Err(Unsupported("fused op")),
+        | GetGlobalProp(..) | GetLocalProp(..) | StepLocal(..) | JNotLL(..) | LocalBinL(..) | GetLocal2(..)
+        | LocalElemL(..) | ElemL(_) | SetElemPop | BinSetLocal(..) => return Err(Unsupported("fused op")),
         // Ops added after the spike (arrows, iterators, spread, computed keys, ...) stay on the
         // stack machine.
         _ => return Err(Unsupported("op the register lowering does not know")),
