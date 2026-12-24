@@ -1,15 +1,18 @@
 //! Text a script hands to the engine to parse or compile is paid for as it is read: both limits stop the
 //! work in the middle, what was held is given back however it ends, and the price follows the work.
 
+mod stack;
+
 use fabric_engine::budget::Trap;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
+use stack::on_test_stack;
 
 const FUEL: u64 = 1 << 40;
 const MEMORY: u64 = 64 << 20;
 
 fn run(src: &str, fuel: u64, memory: u64) -> Report {
-    Vm::run(src, Limits { fuel, memory })
+    on_test_stack(|| Vm::run(src, Limits { fuel, memory }))
 }
 
 fn value(src: &str) -> String {

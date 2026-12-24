@@ -2189,6 +2189,12 @@ mapped `arguments` shows are looked up in maps. The search also reads a regular 
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
 text is built from are the heap's account.
 
+**Compiler versions.** CI builds with the newest stable Rust. `bench/ir-baseline.json` was recorded again when 1.101 came out: it
+is `main` before this stage, built with 1.101, so the gate compares two trees and not two compilers (1.101 alone costs up to
+0.8%, on `sieve`). Against it this stage costs 0.67% on `array-pipeline`, which is the account of the stack around each callback (8
+instructions a call), and 0.14% or less elsewhere. CI also runs `tools/stack.mjs` and `cargo test --release --test nesting`,
+because a compiler that makes larger frames would not show in the debug tests, which run with a larger stack.
+
 ## One stack
 
 The parser, the compiler, the RegExp parser, JSON, `flat`, proxies, and calls that native code makes back into a script all share one

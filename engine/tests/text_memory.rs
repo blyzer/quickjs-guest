@@ -2,8 +2,11 @@
 //! allocator measures the first; the second is the reported peak. The engine itself has no unsafe code:
 //! the allocator lives in this test binary only.
 
+mod stack;
+
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
+use stack::on_test_stack;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -60,10 +63,13 @@ fn value(r: &Report) -> String {
 
 /// Run `source` and measure: the report, and the most bytes that were allocated at once.
 fn run(source: &str, fuel: u64, memory: u64) -> (Report, u64) {
-    let before = LIVE.get();
-    PEAK.set(before);
-    let r = Vm::run(source, Limits { fuel, memory });
-    (r, (PEAK.get() - before) as u64)
+    // The counters are the thread's own.
+    on_test_stack(|| {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let r = Vm::run(source, Limits { fuel, memory });
+        (r, (PEAK.get() - before) as u64)
+    })
 }
 
 /// Texts that make the most of one kind of token, about `n` characters each.

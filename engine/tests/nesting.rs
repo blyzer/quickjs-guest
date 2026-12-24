@@ -1,20 +1,20 @@
 //! Everything that recurses on something a script made counts against one stack: it ends in an error the
 //! script can catch, at the same depth on every target, whatever the recursions are and however they are
-//! stacked. `corpus/determinism/nesting.js` has every shape; these run on a test thread's 2 MiB.
+//! stacked. `corpus/determinism/nesting.js` has every shape; these run on 2 MiB in a release build.
+
+mod stack;
 
 use fabric_engine::budget::Trap;
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::vm::Vm;
+use stack::on_test_stack;
 
 fn run(src: &str) -> Outcome {
-    Vm::run(
-        src,
-        Limits {
-            fuel: 1 << 32,
-            memory: 64 << 20,
-        },
-    )
-    .outcome
+    let limits = Limits {
+        fuel: 1 << 32,
+        memory: 64 << 20,
+    };
+    on_test_stack(|| Vm::run(src, limits)).outcome
 }
 
 fn value(src: &str) -> String {

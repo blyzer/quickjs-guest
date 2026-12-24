@@ -47,6 +47,12 @@ jobs:
           cargo build --release
           (cd probe && cargo build --release --target wasm32-unknown-unknown)
           node tools/determinism.mjs
+      # The depth limits in src/stack.rs are measured on optimized code. A new compiler can make frames larger, and
+      # nothing above would notice: the debug tests run with a larger stack.
+      - name: Stack use at the depth limits, wasm32 and native release
+        run: |
+          node tools/stack.mjs
+          cargo test --release --test nesting
 
   # The same native-against-wasm check, with the engine built for wasm64. wasm64 is a tier-3 Rust target, so
   # this needs a nightly toolchain with rust-src and `-Zbuild-std`, and a browser: Node 22's V8 rejects the
