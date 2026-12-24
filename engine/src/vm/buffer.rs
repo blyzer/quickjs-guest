@@ -8,6 +8,7 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::bigint::Big;
+use crate::budget::Budget;
 use crate::float16;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
@@ -388,30 +389,79 @@ impl Vm {
     }
 
     /// Copy all of `src` into `dst` from element `at` on; the caller has checked that it fits. Between
-    /// arrays of one element type the bytes move as they are, so a NaN keeps its bits.
-    pub(super) fn ta_copy(&mut self, src: &Ta, dst: &Ta, at: usize) {
-        if src.kind != dst.kind {
-            // Read the source first: it may overlap the target.
-            let values: Vec<Raw> = (0..src.len).map(|i| self.ta_read(src, i)).collect();
-            for (i, r) in values.into_iter().enumerate() {
-                self.ta_write(dst, at + i, r);
-            }
-            return;
-        }
+    /// arrays of one element type the bytes move as they are, so a NaN keeps its bits; otherwise each
+    /// element is converted, from the source as it was before the copy.
+    pub(super) fn ta_copy(&mut self, src: &Ta, dst: &Ta, at: usize) -> R<()> {
         let (from, to, n) = (src.offset, dst.offset + at * dst.size(), src.len * src.size());
-        if src.buf == dst.buf {
-            if let Class::ArrayBuffer(b) = self.heap.class_mut(dst.buf) {
-                b.data.copy_within(from..from + n, to);
-            }
-            return;
+        if src.kind == dst.kind {
+            return self.copy_bytes(src.buf, from, dst.buf, to, n);
         }
-        let bytes = match self.heap.class(src.buf) {
-            Class::ArrayBuffer(b) => b.data[from..from + n].to_vec(),
-            _ => return,
+        self.heap.budget.charge(src.len as u64)?;
+        // One buffer: the two ranges may overlap, so the source is read from a copy.
+        let own: Vec<u8> = if src.buf == dst.buf {
+            self.heap.budget.check_fits(n as u64)?;
+            self.buffer_bytes(src.buf)[from..from + n].to_vec()
+        } else {
+            self.take_bytes(src.buf)
+        };
+        let bytes = if src.buf == dst.buf {
+            &own[..]
+        } else {
+            &own[from..from + n]
         };
         if let Class::ArrayBuffer(b) = self.heap.class_mut(dst.buf) {
-            b.data[to..to + n].copy_from_slice(&bytes);
+            let out = b.data[to..to + src.len * dst.size()].chunks_exact_mut(dst.size());
+            for (x, y) in bytes.chunks_exact(src.size()).zip(out) {
+                encode_raw(dst.kind, y, decode_raw(src.kind, x));
+            }
         }
+        if src.buf != dst.buf {
+            self.put_bytes(src.buf, own);
+        }
+        Ok(())
+    }
+
+    fn buffer_bytes(&self, buf: Handle<Obj>) -> &[u8] {
+        match self.heap.class(buf) {
+            Class::ArrayBuffer(b) => &b.data,
+            _ => &[],
+        }
+    }
+
+    /// Take the bytes out of `buf`, to read them while another buffer is written. They must go back
+    /// (`put_bytes`) before anything else looks at the buffer.
+    pub(super) fn take_bytes(&mut self, buf: Handle<Obj>) -> Vec<u8> {
+        match self.heap.class_mut(buf) {
+            Class::ArrayBuffer(b) => std::mem::take(&mut b.data),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn put_bytes(&mut self, buf: Handle<Obj>, bytes: Vec<u8>) {
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(buf) {
+            b.data = bytes;
+        }
+    }
+
+    /// Copy `n` bytes from one buffer to another or within one, charged before it starts. Both ranges
+    /// must be in bounds.
+    pub(super) fn copy_bytes(&mut self, src: Handle<Obj>, from: usize, dst: Handle<Obj>, to: usize, n: usize) -> R<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.heap.budget.charge(Budget::copy_fuel(n as u64))?;
+        if src == dst {
+            if let Class::ArrayBuffer(b) = self.heap.class_mut(dst) {
+                b.data.copy_within(from..from + n, to);
+            }
+            return Ok(());
+        }
+        let bytes = self.take_bytes(src);
+        if let Class::ArrayBuffer(b) = self.heap.class_mut(dst) {
+            b.data[to..to + n].copy_from_slice(&bytes[from..from + n]);
+        }
+        self.put_bytes(src, bytes);
+        Ok(())
     }
 
     // ---- buffers --------------------------------------------------------------------
@@ -427,11 +477,17 @@ impl Vm {
             return Err(self.range_error("Array buffer allocation failed"));
         }
         let b = Buf {
-            data: vec![0; n],
+            data: Vec::new(),
             detached: false,
             max,
         };
-        Ok(self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?)
+        // The bytes are charged before they are allocated and cleared.
+        let h = self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?;
+        if n > 0 {
+            self.heap.alloc_charge(n as u64)?;
+            self.put_bytes(h, vec![0; n]);
+        }
+        Ok(h)
     }
 
     pub(super) fn detach_buffer(&mut self, buf: Handle<Obj>) {
@@ -667,13 +723,22 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Err(vm.range_error("Invalid length"));
     }
     let (cur, n) = (vm.buffer_len(o), n as usize);
+    if n == cur {
+        return Ok(Value::Undefined);
+    }
+    // The bytes that stay may have to move: the vector never holds more than it is charged for.
+    vm.heap.budget.charge(Budget::copy_fuel(n.min(cur) as u64))?;
     if n > cur {
         vm.heap.alloc_charge((n - cur) as u64)?;
     } else {
         vm.heap.budget.release((cur - n) as u64);
     }
     if let Class::ArrayBuffer(b) = vm.heap.class_mut(o) {
+        if n > cur {
+            b.data.reserve_exact(n - cur);
+        }
         b.data.resize(n, 0);
+        b.data.shrink_to_fit();
     }
     Ok(Value::Undefined)
 }
@@ -727,16 +792,7 @@ fn ab_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     }
     let cur = vm.buffer_len(o) as f64;
     let count = new_len.min((cur - first).max(0.0)) as usize;
-    if count > 0 {
-        let from = first as usize;
-        let bytes: Vec<u8> = match vm.heap.class(o) {
-            Class::ArrayBuffer(b) => b.data[from..from + count].to_vec(),
-            _ => Vec::new(),
-        };
-        if let Class::ArrayBuffer(b) = vm.heap.class_mut(n) {
-            b.data[..count].copy_from_slice(&bytes);
-        }
-    }
+    vm.copy_bytes(o, first as usize, n, 0, count)?;
     Ok(made)
 }
 
@@ -757,13 +813,7 @@ fn transfer(vm: &mut Vm, this: Value, args: Argv, keep_max: bool) -> R<Value> {
     let proto = vm.realm.array_buffer_proto;
     let n = vm.new_buffer_max(proto, new_len as usize, max)?;
     let keep = (vm.buffer_len(o)).min(new_len as usize);
-    let bytes: Vec<u8> = match vm.heap.class(o) {
-        Class::ArrayBuffer(b) => b.data[..keep].to_vec(),
-        _ => Vec::new(),
-    };
-    if let Class::ArrayBuffer(b) = vm.heap.class_mut(n) {
-        b.data[..keep].copy_from_slice(&bytes);
-    }
+    vm.copy_bytes(o, 0, n, 0, keep)?;
     vm.detach_buffer(o);
     Ok(Value::Object(n))
 }
