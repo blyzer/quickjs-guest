@@ -251,6 +251,20 @@ fn parse_metered(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<P
     })
 }
 
+/// Whether a value can end with `t`, so that a `/` after it divides. After a `)` or a `}` that ends a
+/// statement's head or a block it does not, but only the parser proper can tell those.
+fn ends_operand(t: &Tok) -> bool {
+    match t {
+        Tok::Punct(p) => matches!(*p, ")" | "]" | "}" | "++" | "--"),
+        Tok::Name { name, escaped } => {
+            *escaped
+                || !KEYWORDS.contains(&name.as_str())
+                || matches!(name.as_str(), "this" | "super" | "null" | "true" | "false")
+        }
+        _ => true,
+    }
+}
+
 fn is_reserved_word(name: &str, strict: bool) -> bool {
     KEYWORDS.contains(&name) || (strict && STRICT_RESERVED.contains(&name))
 }
@@ -1708,7 +1722,16 @@ impl Parser {
         let mut subs: Vec<(usize, usize)> = Vec::new();
         // The `(` whose `)` is the token just read.
         let mut closed: Option<usize> = None;
-        while let Ok(t) = lex.next_token() {
+        // Whether a `/` read next divides what is before it. If not, it starts a regular expression.
+        let mut divides = false;
+        while let Ok(mut t) = lex.next_token() {
+            if !divides && matches!(t.tok, Tok::Punct("/" | "/=")) {
+                match lex.regex_from(t.start) {
+                    Ok(re) => t = re,
+                    Err(_) => break,
+                }
+            }
+            divides = ends_operand(&t.tok);
             if let Some(at) = closed.take() {
                 self.note_arrow(at, matches!(t.tok, Tok::Punct("=>")))?;
                 if stack.is_empty() {
@@ -1749,8 +1772,11 @@ impl Parser {
             // A template token does not move the lexer past its text.
             if let Some(from) = template {
                 match lex.template_chunk(from) {
-                    Ok(chunk) if chunk.tail => {}
-                    Ok(_) => self.push(&mut subs, (stack.len(), 0), OPEN_BYTES)?,
+                    Ok(chunk) if chunk.tail => divides = true,
+                    Ok(_) => {
+                        self.push(&mut subs, (stack.len(), 0), OPEN_BYTES)?;
+                        divides = false;
+                    }
                     Err(_) => break,
                 }
             }
