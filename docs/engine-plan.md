@@ -2249,9 +2249,6 @@ and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the to
 same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default there: an embedder has to set 2 MiB, as
 `probe/build.rs` does.
 
-**Not covered.** The completion value of a `try` that is left with `break` or `continue` is the one of its `finally` block:
-`a: try { 9; break a } finally { 10 }` gives 10 and should give 9. This is older than this stage.
-
 ## `Float16Array`, `getFloat16`/`setFloat16` and `Math.f16round`
 
 Element kind 11, two bytes (`KINDS`; `N_KINDS` is 12). It is appended after the two BigInt kinds, so no existing kind changes its
@@ -2534,6 +2531,9 @@ recognize; and 7 want an assignment to a call (`f() = 1`) to be a ReferenceError
 hoisted at the top of a function, script or `eval` text, and in a block it follows the rules above. The forms the grammar
 forbids are SyntaxErrors, which some were not: after a label a generator, an async function or a class, and as the body of an `if`
 or a loop a labelled function, a generator or an async function.
+
+**Completion values.** `a: try { 9; break a } finally { 10 }` gave 10. A `finally` block that ends normally now leaves the value
+that was there before it, so this gives 9 (`corpus/labels.js`).
 
 ## `eval`
 
