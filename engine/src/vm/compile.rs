@@ -159,6 +159,11 @@ struct Compiler<'h> {
     depth: u32,
     /// The role of the next function compiled.
     role: FnRole,
+    /// The label an optional chain being compiled jumps to when a `?.` finds undefined or null: the
+    /// innermost chain is the last. (A chain is compiled whole, in one function.)
+    opt_short: Vec<Label>,
+    /// The number the next tagged template in the module gets.
+    next_template: u32,
 }
 
 pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
@@ -170,11 +175,21 @@ pub fn compile_program(heap: &mut Heap, prog: &Program) -> CR<Module> {
         atoms: DetMap::default(),
         depth: 0,
         role: FnRole::default(),
+        opt_short: Vec::new(),
+        next_template: 0,
     };
     c.program(prog)?;
     Ok(Module {
         codes: c.codes.into_iter().map(|c| c.expect("every code is filled")).collect(),
     })
+}
+
+/// What an optional chain is compiled to.
+#[derive(Clone, Copy)]
+enum ChainKind {
+    Value,
+    Callee,
+    Delete,
 }
 
 /// How a pattern stores what it matches.
@@ -2118,6 +2133,86 @@ impl Compiler<'_> {
 
     // ---- expressions --------------------------------------------------------
 
+    /// Push `function this` for a call of `callee`.
+    fn push_callee(&mut self, callee: &Expr) -> CR<()> {
+        match callee {
+            Expr::Ident(n) if &**n == "eval" => return unsupported("direct eval"),
+            Expr::Member(o, n) => {
+                self.expr(o)?;
+                self.emit(Op::Dup);
+                let a = self.atom(n)?;
+                self.emit(Op::GetProp(a, 0));
+                self.emit(Op::Swap);
+            }
+            Expr::Index(o, k) => {
+                self.expr(o)?;
+                self.emit(Op::Dup);
+                self.expr(k)?;
+                self.emit(elem_get(k));
+                self.emit(Op::Swap);
+            }
+            // `super.m()` calls with the current `this`.
+            other @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
+                self.expr(other)?;
+                self.emit_this()?;
+            }
+            // `f?.()`, `o.m?.()`: the callee is tested once it is read, and when it is undefined or
+            // null the whole chain stops. A parenthesized chain, `(a?.b)()`, still calls with `this`.
+            Expr::OptBase(inner) => {
+                match &**inner {
+                    Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                        self.push_callee(inner)?;
+                    }
+                    other => {
+                        self.expr(other)?;
+                        self.emit(Op::Undef);
+                    }
+                }
+                let short = *self.opt_short.last().expect("an optional base is inside its chain");
+                let go_on = self.label();
+                // `function this`: look at the function, below the `this`.
+                self.emit(Op::Swap);
+                self.emit(Op::JumpIfNotNullishKeep(go_on));
+                self.emit(Op::Pop);
+                self.emit(Op::Jump(short));
+                self.bind(go_on);
+                self.emit(Op::Swap);
+            }
+            Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Callee)?,
+            other => {
+                self.expr(other)?;
+                self.emit(Op::Undef);
+            }
+        }
+        Ok(())
+    }
+
+    /// A whole optional chain: its value, the pair `function this` for a call, or the result of a
+    /// `delete`. When a `?.` in it stops the chain the result is `undefined` (`true` for `delete`).
+    fn opt_chain(&mut self, inner: &Expr, kind: ChainKind) -> CR<()> {
+        let (short, end) = (self.label(), self.label());
+        self.opt_short.push(short);
+        let r = match kind {
+            ChainKind::Value => self.expr(inner),
+            ChainKind::Callee => self.push_callee(inner),
+            ChainKind::Delete => self.unary(UnaryOp::Delete, inner),
+        };
+        self.opt_short.pop();
+        r?;
+        self.emit(Op::Jump(end));
+        self.bind(short);
+        match kind {
+            ChainKind::Value => self.emit(Op::Undef),
+            ChainKind::Callee => {
+                self.emit(Op::Undef);
+                self.emit(Op::Undef);
+            }
+            ChainKind::Delete => self.emit(Op::True),
+        }
+        self.bind(end);
+        Ok(())
+    }
+
     fn expr(&mut self, e: &Expr) -> CR<()> {
         self.expr_hint(e, None)
     }
@@ -2433,33 +2528,45 @@ impl Compiler<'_> {
                 self.expr(b)?;
                 self.bind(end);
             }
-            Expr::Call(callee, args) => {
-                match &**callee {
-                    Expr::Ident(n) if &**n == "eval" => return unsupported("direct eval"),
-                    Expr::Member(o, n) => {
-                        self.expr(o)?;
-                        self.emit(Op::Dup);
-                        let a = self.atom(n)?;
-                        self.emit(Op::GetProp(a, 0));
-                        self.emit(Op::Swap);
-                    }
-                    Expr::Index(o, k) => {
-                        self.expr(o)?;
-                        self.emit(Op::Dup);
-                        self.expr(k)?;
-                        self.emit(elem_get(k));
-                        self.emit(Op::Swap);
-                    }
-                    // `super.m()` calls with the current `this`.
-                    other @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
-                        self.expr(other)?;
-                        self.emit_this()?;
-                    }
-                    other => {
-                        self.expr(other)?;
-                        self.emit(Op::Undef);
-                    }
+            Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Value)?,
+            Expr::OptBase(inner) => {
+                self.expr(inner)?;
+                let short = *self.opt_short.last().expect("an optional base is inside its chain");
+                let go_on = self.label();
+                self.emit(Op::JumpIfNotNullishKeep(go_on));
+                self.emit(Op::Jump(short));
+                self.bind(go_on);
+            }
+            Expr::Tagged {
+                tag,
+                cooked,
+                raw,
+                exprs,
+            } => {
+                self.push_callee(tag)?;
+                let flags: String = cooked.iter().map(|c| if c.is_some() { '0' } else { '1' }).collect();
+                let site = self.next_template;
+                self.next_template += 1;
+                let f = self.f();
+                let first = f.strs.len();
+                f.strs.push(Chars::from_text(&flags));
+                for c in cooked {
+                    f.strs.push(c.clone().unwrap_or_else(|| Chars::from_vec(Vec::new())));
                 }
+                for r in raw {
+                    f.strs.push(r.clone());
+                }
+                if first >= (super::code::TEMPLATE_SITE_BIT >> 1) as usize {
+                    return unsupported("a function with this many strings");
+                }
+                self.emit(Op::RegExp(site, super::code::TEMPLATE_SITE_BIT | first as u32));
+                for e in exprs {
+                    self.expr(e)?;
+                }
+                self.emit(Op::Call(exprs.len() as u32 + 1));
+            }
+            Expr::Call(callee, args) => {
+                self.push_callee(callee)?;
                 if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
                     self.spread_args(args)?;
                     self.emit(Op::CallSpread);
@@ -2655,6 +2762,7 @@ impl Compiler<'_> {
                 self.emit(Op::Undef);
             }
             UnaryOp::Delete => match a {
+                Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Delete)?,
                 Expr::Member(o, n) => {
                     self.expr(o)?;
                     let at = self.atom(n)?;

@@ -275,6 +275,9 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// The template object of each tagged-template site that has run, by the module's base and the
+    /// site's number: one object per site, whatever is called.
+    pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
     /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
     pub(crate) symbol_registry: Vec<Atom>,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
@@ -550,6 +553,7 @@ impl Vm {
         roots.push(self.realm.array_buffer_ctor);
         roots.push(self.realm.promise_ctor);
         roots.push(self.realm.regexp_ctor);
+        roots.extend(self.template_cache.values().map(|&h| Value::Object(h)));
         roots.push(self.realm.regexp_exec);
         roots.extend(self.realm.promise_fns);
         for j in &self.jobs {

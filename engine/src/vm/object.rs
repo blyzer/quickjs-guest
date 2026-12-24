@@ -170,7 +170,7 @@ impl Vm {
     }
 
     /// `SetIntegrityLevel`: `frozen` also makes data properties read-only.
-    fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
+    pub(super) fn set_integrity(&mut self, o: Handle<Obj>, frozen: bool) -> R<()> {
         if !self.prevent_extensions_obj(o)? {
             return Err(self.type_error("Cannot prevent extensions of this object"));
         }

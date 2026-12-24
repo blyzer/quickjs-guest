@@ -74,8 +74,7 @@ pub fn id_part(c: char) -> bool {
 /// One piece of a template literal: see `Lexer::template_chunk`.
 pub struct TemplateChunk {
     pub cooked: Option<Vec<u16>>,
-    /// The text as written, for the `raw` strings of a tagged template (not built yet).
-    #[allow(dead_code)]
+    /// The text as written, for the `raw` strings of a tagged template.
     pub raw: Vec<u16>,
     pub tail: bool,
 }
