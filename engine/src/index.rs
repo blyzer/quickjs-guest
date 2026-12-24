@@ -28,6 +28,7 @@ impl<K: Ord + Clone> Index<K> {
         }
     }
 
+    /// The items put in, those whose key was taken away since included.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -36,14 +37,22 @@ impl<K: Ord + Clone> Index<K> {
         self.len == 0
     }
 
-    /// The number of the item with this key. `item` gives an item's hash and key.
+    /// Whether one more item makes the table grow, which looks at every item.
+    pub fn is_full(&self) -> bool {
+        self.ordered.is_none() && 2 * (self.len + 1) > self.places.len()
+    }
+
+    /// The number of the item with this key. An item is taken away by giving it a key that is
+    /// never looked for: it keeps its place until the next `rebuild`. `item` gives an item's hash and key.
     #[inline]
     pub fn find<'a>(&self, hash: u32, key: &K, item: impl Fn(u32) -> (u32, &'a K)) -> Option<u32>
     where
         K: 'a,
     {
         if self.places.is_empty() {
-            return self.ordered.as_ref()?.get(key).copied();
+            // The map can still hold an item whose key was taken away.
+            let n = *self.ordered.as_ref()?.get(key)?;
+            return (item(n).1 == key).then_some(n);
         }
         let mask = self.places.len() - 1;
         for i in 0..=REACH {
@@ -59,7 +68,8 @@ impl<K: Ord + Clone> Index<K> {
         None
     }
 
-    /// Add item `n`, whose key is not there yet.
+    /// Add item `n`, whose key is not there. When the table `is_full`, every item still has the key
+    /// it was put in with.
     pub fn insert<'a>(&mut self, n: u32, item: impl Fn(u32) -> (u32, &'a K) + Copy)
     where
         K: 'a,
@@ -82,17 +92,18 @@ impl<K: Ord + Clone> Index<K> {
         }
     }
 
-    /// Start over with these items, whose keys all differ.
+    /// Start over with these items, whose keys all differ, and room for `spare` more.
     pub fn rebuild<'a>(
         &mut self,
         items: impl ExactSizeIterator<Item = u32> + Clone,
+        spare: usize,
         item: impl Fn(u32) -> (u32, &'a K) + Copy,
     ) where
         K: 'a,
     {
         self.len = items.len();
         self.ordered = None;
-        self.places = vec![0; (2 * self.len).next_power_of_two().max(16)];
+        self.places = vec![0; (2 * (self.len + spare)).next_power_of_two().max(16)];
         self.fill(items, item);
     }
 
@@ -142,7 +153,7 @@ mod tests {
             one_by_one.insert(n, item);
         }
         let mut at_once = Index::new();
-        at_once.rebuild(0..items.len() as u32, item);
+        at_once.rebuild(0..items.len() as u32, 0, item);
         for index in [&one_by_one, &at_once] {
             assert_eq!(index.len(), items.len());
             assert_eq!(index.ordered.is_some(), ordered);
@@ -167,6 +178,31 @@ mod tests {
         check(&(0..3000).map(|n| (n << 16, n)).collect::<Vec<_>>(), true);
         // Few enough to stay in reach.
         check(&(0..100).map(|n| (7, n)).collect::<Vec<_>>(), false);
+    }
+
+    #[test]
+    fn an_item_whose_key_was_taken_away_is_not_found() {
+        for spread in [0x9e37_79b9u32, 0] {
+            const GONE: u32 = u32::MAX;
+            let mut keys: Vec<u32> = (0..1000).collect();
+            let hash = |k: u32| if k == GONE { 1 } else { k.wrapping_mul(spread) };
+            let mut index = Index::new();
+            index.rebuild(0..1000, 200, |n| (hash(keys[n as usize]), &keys[n as usize]));
+            assert_eq!(index.ordered.is_some(), spread == 0);
+            for k in 0..100 {
+                let n = index.find(hash(k), &k, |n| (hash(keys[n as usize]), &keys[n as usize]));
+                keys[n.expect("it is there") as usize] = GONE;
+                let item = |n: u32| (hash(keys[n as usize]), &keys[n as usize]);
+                assert_eq!(index.find(hash(k), &k, item), None);
+                assert_eq!(index.find(hash(k + 1), &(k + 1), item), Some(k + 1));
+                // The same key again, as a new item.
+                keys.push(k);
+                let item = |n: u32| (hash(keys[n as usize]), &keys[n as usize]);
+                assert!(!index.is_full());
+                index.insert(1000 + k, item);
+                assert_eq!(index.find(hash(k), &k, item), Some(1000 + k));
+            }
+        }
     }
 
     #[test]

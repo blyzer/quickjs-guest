@@ -14,6 +14,10 @@ use std::hash::{Hash, Hasher};
 pub struct Atom(u32);
 
 impl Atom {
+    /// No atom: what a deleted key leaves in the key list of a large object. The table never gives
+    /// it out, so no lookup finds it.
+    pub(crate) const NONE: Atom = Atom(u32::MAX);
+
     pub fn id(self) -> u32 {
         self.0
     }
@@ -236,7 +240,7 @@ impl AtomTable {
             let left: Vec<u32> = (0..self.entries.len() as u32)
                 .filter(|&i| live(&self.entries[i as usize]))
                 .collect();
-            self.texts.rebuild(left.iter().copied(), text_of(&self.entries));
+            self.texts.rebuild(left.iter().copied(), 0, text_of(&self.entries));
         }
         (freed, bytes)
     }

@@ -38,6 +38,9 @@ pub struct GcStats {
     pub freed_shapes: u64,
     pub freed_atoms: u64,
     pub freed_bytes: u64,
+    /// Keys looked at or moved to delete a key or to make room for one, which no fuel is charged
+    /// for: in proportion to the calls, whatever the size of the object. For tests.
+    pub keys_moved: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -771,7 +774,7 @@ impl Heap {
     /// True when the object has no own properties at all.
     #[inline]
     pub fn has_no_own(&self, h: Handle<Obj>) -> bool {
-        self.shape(self.obj(h).shape).keys.is_empty()
+        self.shape(self.obj(h).shape).is_empty()
     }
 
     pub fn get_own(&self, h: Handle<Obj>, a: Atom) -> Option<(Value, PropFlags)> {
@@ -860,7 +863,7 @@ impl Heap {
         self.touch_layout(h);
         let sid = self.obj(h).shape;
         let shared = self.shape(sid).shared;
-        let nkeys = self.shape(sid).keys.len();
+        let nkeys = self.shape(sid).len();
         if shared && nkeys >= DICT_THRESHOLD {
             self.make_private(h)?;
             return self.add_property(h, a, v, flags);
@@ -876,14 +879,20 @@ impl Heap {
             self.budget.charge(1)?;
             self.budget.reserve(need)?;
             let sh = self.shapes.get_mut(sid).expect("live");
+            let slots = &mut self.objs.get_mut(h).expect("live").slots;
+            if sh.must_compact_to_grow() {
+                self.stats.keys_moved += sh.keys.len() as u64;
+                sh.compact(slots);
+            }
+            let at = sh.keys.len() as u32;
             sh.keys.push((a, flags));
             if indexed_after {
                 match sh.index.as_mut() {
-                    Some(m) => m.insert(nkeys as u32, key_of(&sh.keys)),
+                    Some(m) => m.insert(at, key_of(&sh.keys)),
                     None => sh.index = Some(index_keys(&sh.keys)),
                 }
             }
-            self.objs.get_mut(h).expect("live").slots.push(v);
+            slots.push(v);
             return Ok(());
         }
         let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
@@ -897,11 +906,7 @@ impl Heap {
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
             self.alloc_charge(size + SHAPE_TRANSITION + SLOT_BYTES)?;
             let cid = self.shapes.alloc(fresh);
-            self.shapes
-                .get_mut(sid)
-                .expect("live")
-                .transitions
-                .push((a, flags, cid));
+            self.shapes.get_mut(sid).expect("live").add_transition(a, flags, cid);
             cid
         };
         let o = self.objs.get_mut(h).expect("live");
@@ -910,7 +915,9 @@ impl Heap {
         Ok(())
     }
 
-    /// `delete`: false when the property is not configurable.
+    /// `delete`: false when the property is not configurable. In a large object the key only leaves
+    /// a mark behind, and `Shape::compact` takes the marks out when there are enough of them to pay
+    /// for it, so a call costs the same whatever the size.
     pub fn delete(&mut self, h: Handle<Obj>, a: Atom) -> Result<bool, Trap> {
         self.budget.charge(1)?;
         let Some((_, flags)) = self.get_own(h, a) else {
@@ -924,30 +931,28 @@ impl Heap {
         let sid = self.obj(h).shape;
         let idx = self.shape(sid).find(a).expect("own key");
         let sh = self.shapes.get_mut(sid).expect("live");
-        sh.keys.remove(idx);
-        let freed_index = sh.index.take().map_or(0, |m| m.len() as u64);
-        if sh.keys.len() > INDEX_THRESHOLD {
-            let n = sh.keys.len() as u64;
-            sh.index = Some(index_keys(&sh.keys));
-            self.budget
-                .release((SHAPE_KEY + SLOT_BYTES).min(self.budget.mem_used()));
-            if n > freed_index {
-                self.budget.reserve(SHAPE_INDEX_ENTRY * (n - freed_index)).ok();
-            } else {
-                self.budget.release(SHAPE_INDEX_ENTRY * (freed_index - n));
+        let slots = &mut self.objs.get_mut(h).expect("live").slots;
+        let before = sh.size() + SLOT_BYTES * slots.len() as u64;
+        if sh.index.is_some() {
+            slots[idx] = Value::Undefined;
+            if sh.delete_key(idx) {
+                self.stats.keys_moved += sh.keys.len() as u64;
+                sh.compact(slots);
             }
         } else {
-            self.budget
-                .release(SHAPE_KEY + SLOT_BYTES + SHAPE_INDEX_ENTRY * freed_index);
+            self.stats.keys_moved += sh.keys.len() as u64;
+            sh.keys.remove(idx);
+            slots.remove(idx);
         }
-        self.objs.get_mut(h).expect("live").slots.remove(idx);
+        let after = sh.size() + SLOT_BYTES * slots.len() as u64;
+        self.budget.release(before - after);
         Ok(true)
     }
 
     /// Own keys in language order: array indices ascending, then the rest in
     /// insertion order.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> Result<Vec<Atom>, Trap> {
-        let keys: Vec<Atom> = self.shape(self.obj(h).shape).keys.iter().map(|(a, _)| *a).collect();
+        let keys: Vec<Atom> = self.shape(self.obj(h).shape).live_keys().collect();
         self.budget.charge(1 + Budget::copy_fuel(keys.len() as u64))?;
         let mut indices: Vec<(u32, Atom)> = Vec::new();
         let mut names: Vec<Atom> = Vec::new();
@@ -1157,8 +1162,8 @@ impl Heap {
                     Edge::Shape(h) => {
                         if self.shapes.mark(h) {
                             if let Some(sh) = self.shapes.get(h) {
-                                for (a, _) in &sh.keys {
-                                    self.atoms.mark(*a);
+                                for a in sh.live_keys() {
+                                    self.atoms.mark(a);
                                 }
                                 if let Some(p) = sh.parent {
                                     work.push(Edge::Shape(p));
@@ -1188,14 +1193,14 @@ impl Heap {
                 Some(sh) => sh
                     .transitions
                     .iter()
-                    .filter(|(_, _, c)| self.shapes.is_marked(*c))
-                    .cloned()
+                    .filter(|(_, c)| self.shapes.is_marked(*c))
+                    .copied()
                     .collect(),
                 None => continue,
             };
             if let Some(sh) = self.shapes.get_mut(h) {
                 pruned += (sh.transitions.len() - keep.len()) as u64;
-                sh.transitions = keep;
+                sh.keep_transitions(keep);
             }
         }
         let (fs, bs) = self.strs.sweep(|s| s.size());
@@ -1498,12 +1503,15 @@ impl Heap {
             }
         }
         for (hd, sh) in self.shapes.iter() {
-            for (a, _) in &sh.keys {
-                if !self.atoms.is_live(*a) {
+            if sh.live_keys().count() != sh.len() {
+                return Err(format!("shape {hd:?} miscounts its deleted keys"));
+            }
+            for a in sh.live_keys() {
+                if !self.atoms.is_live(a) {
                     return Err(format!("shape {hd:?} names a dead atom"));
                 }
             }
-            for (_, _, c) in &sh.transitions {
+            for (_, c) in &sh.transitions {
                 if self.shapes.get(*c).is_none() {
                     return Err(format!("shape {hd:?} has a dead transition"));
                 }

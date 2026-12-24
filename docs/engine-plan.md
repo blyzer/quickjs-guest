@@ -2051,5 +2051,13 @@ string handle while a later argument was converted, and `filter`, `find`, `findL
 ran. A collection there was a stale-handle panic or, for `concat`, a wrong result. All are rooted now, and
 `corpus/strings-rooting.js` collects inside each such conversion of the string and array built-ins (13 of its cases failed before).
 
-**Not covered.** `Heap::delete` rebuilds the key index of a large object on every call and does not charge for it: deleting 20,000
-keys one by one costs quadratic work for linear fuel. It was so before this stage and still is.
+**Deleting from large objects.** `delete` moved every later key and rebuilt the index, for one unit of fuel: 20,000 deletions took
+4.2 seconds of CPU for about 400,000 fuel. In a private shape with an index, a deleted key now leaves a mark in its place, and the
+marks are taken out when there are more of them than keys, or when they fill an index that has to grow. Each compaction is paid
+for by as many calls as it moves keys, so the fuel stays what it was and the work is linear. A mark costs no memory in the model,
+like the spare room of a list; there are never more marks than keys. Three more loops did work in proportion to a size for a
+fixed charge and are bounded now: finding the child of a shape with many children (indexed, same fuel), listing the elements of an
+array, a typed array or a `String` object (`copy_fuel` of the length), and the walk of `Object.setPrototypeOf` up a long chain (one
+unit for every 16 objects). `tests/delete.rs` counts the keys moved, and `corpus/delete-large.js` compares what is left with QuickJS.
+QuickJS keeps some elements past the end when `length` cuts a sparse array of a few hundred elements; this engine removes them all,
+as the specification says.
