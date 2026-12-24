@@ -1,8 +1,8 @@
 //! Deep recursion through `super(...)`, async functions and generators: what the differential
-//! corpus cannot show. `super(...)` and async functions run on the interpreter's own frame stack,
-//! so their depth is the frame limit (1000), not the native-stack budget that nested callbacks
-//! share (120). A generator that delegates to another still resumes it on the native stack, one
-//! level of that budget each, so those chains stop at 119 levels. Past a limit the answer is a
+//! corpus cannot show. `super(...)`, async functions and generators that script resumes run on the
+//! interpreter's own frame stack, so their depth is the frame limit (1000), not the native-stack
+//! budget that nested callbacks share (120); `tests/generator_frames.rs` has the generator chains
+//! up to that limit. Past a limit the answer is a
 //! `RangeError` that can be caught, and the machine goes on working: the `new.target` and
 //! generator stacks are back in step, and nothing leaks into the next call.
 
@@ -144,7 +144,7 @@ fn a_deep_async_chain_that_throws_at_the_bottom_rejects_every_level() {
     assert_eq!(value(&[src, "r"]), "bottom:701");
 }
 
-// ---- generators: `yield*` and `for-of` over a generator resume it directly, one native level a step
+// ---- generators: `yield*` and `for-of` over a generator resume it on the frame stack
 
 /// A chain of `depth` generators, each delegating to the next with `how` (`yield*` or `for-of`),
 /// as a program that defines `chain` (the top generator function).
@@ -172,7 +172,7 @@ fn a_generator_chain_past_the_budget_is_a_catchable_range_error_and_the_machine_
         let src = format!(
             "{} var r = [];
              for (var k = 0; k < 3; k++) {{
-               try {{ var c = 0; for (var x of d(400)) c++; r.push('no' + c) }} catch (e) {{ r.push(e.name) }}
+               try {{ var c = 0; for (var x of d(4000)) c++; r.push('no' + c) }} catch (e) {{ r.push(e.name) }}
              }}
              // the generator stack and the frame stack are back in step: a short chain still runs
              var c2 = 0; for (var y of d(20)) c2++; r.push(c2);

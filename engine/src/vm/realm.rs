@@ -202,6 +202,7 @@ impl Vm {
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
             gen_stack: Vec::new(),
+            switch: super::Switch::None,
             jobs: std::collections::VecDeque::new(),
             kept: Vec::new(),
             kept_set: Default::default(),
@@ -225,7 +226,7 @@ impl Vm {
         vm.heap.watch_layout(global, global_lex);
         vm.install().map_err(|e| match e {
             super::Ex::Trap(t) => t,
-            super::Ex::Throw(_) | super::Ex::Unsupported(_) => Trap::OutOfMemory,
+            _ => Trap::OutOfMemory,
         })?;
         Ok(vm)
     }

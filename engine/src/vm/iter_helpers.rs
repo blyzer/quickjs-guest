@@ -699,6 +699,7 @@ fn clone_ex(e: &Ex) -> Ex {
         Ex::Throw(v) => Ex::Throw(*v),
         Ex::Trap(t) => Ex::Trap(*t),
         Ex::Unsupported(m) => Ex::Unsupported(m),
+        Ex::Switch => unreachable!("what a native calls runs to its end"),
     }
 }
 
