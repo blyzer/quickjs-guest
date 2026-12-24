@@ -2059,3 +2059,36 @@ specification and QuickJS does not: an error from `next` does not close the iter
 fractional `length`, an arrow function and a native function as `this` are converted and tested as the
 specification says (QuickJS rejects the first two and treats the last two as constructors).
 test262: 95 more tests pass (all of `built-ins/Array/fromAsync`), none lost.
+
+## `Iterator.concat`, `Iterator.zip` and `Iterator.zipKeyed`
+
+Three more helpers in `src/vm/iter_helpers.rs`, of the same kind as `map` and `chunks`: a state array
+behind a `%IteratorHelperPrototype%` object.
+
+`concat(...items)` checks every item in order up front (an object with a callable `@@iterator`) and
+opens the iterators one at a time as the helper reaches them. `return` closes only the iterator
+being read, and only once the helper has started.
+
+`zip(iterables, options)` and `zipKeyed(object, options)` keep their iterators in one heap array of
+`[iterator, next, padding, key]` entries, so the collector sees them while script runs. Modes are
+`shortest` (the default; closes the others when one finishes), `longest` (pads, and `padding` is read
+only for this mode) and `strict` (a length mismatch is a `TypeError` that closes the rest). An error
+closes everything still open, last first, and the carried error wins over what a `return` throws;
+`return` on a helper not yet started completes it first (so an iterator's `return` may call it
+again), and on one suspended at a yield runs it as executing (so that call is a `TypeError`).
+`zipKeyed` reads own keys in order, skips non-enumerable and `undefined` entries, and builds each
+result as a null-prototype object.
+
+Checks: `corpus/iterator-zip.js` (47 cases against QuickJS, in the native-vs-wasm32 check) and
+`tests/iterator_zip.rs` (an endless list of iterables stops on memory, endless zips stop on fuel, a
+call costs the same every time, and two places the engine follows the specification and QuickJS
+does not: a helper that threw is finished, and an element with no `next` is accepted until stepped).
+All of `built-ins/Iterator` passes. test262: 114 more tests pass (concat 40, zip and zipKeyed 77, less
+overlap), none lost.
+
+One test changed with this stage, in agreement with what it was for: `tests/async_limits.rs`
+`memory_comes_back_when_the_calls_finish` compared the peak of 2000 pending calls with the peak of 10
+against a bound of 400 bytes a call. That bound sat on where the collector's trigger falls (the real
+cost is 400 to 440 bytes), and a larger realm moved it over. It now checks the property it names:
+the peak of six batches in one session equals the peak of three (a leak would add about 800,000
+bytes a batch), and keeps a looser per-call bound (460 bytes) on the pending cost.
