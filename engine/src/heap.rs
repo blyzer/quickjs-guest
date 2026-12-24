@@ -589,6 +589,38 @@ impl Heap {
         }
     }
 
+    /// The dense element `i` of an array, or `Empty` for a hole, an index past the dense part,
+    /// or an object that is not an array: one lookup of the object.
+    #[inline]
+    pub fn array_dense_get(&self, h: Handle<Obj>, i: usize) -> Value {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),
+            _ => Value::Empty,
+        }
+    }
+
+    /// Overwrite the dense element `i` of an array when it is present (not a hole): one lookup
+    /// of the object. Charges the one object visited (as `get_obj` would) before the write, so a
+    /// run that runs out of fuel there has not changed the element. False, with nothing charged
+    /// or written, for anything else.
+    #[inline]
+    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<bool, Trap> {
+        let o = self
+            .objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
+        if let Class::Array { elems, .. } = &mut o.class {
+            if let Some(slot) = elems.get_mut(i) {
+                if !slot.is_empty() {
+                    self.budget.charge(1)?;
+                    *slot = v;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
         match &self.obj(h).class {
             Class::Array { elems, .. } => elems.get(i).copied().unwrap_or(Value::Empty),

@@ -1915,3 +1915,88 @@ re-recorded); the instruction gate stays at 1.81x QuickJS. `super()` through a b
 trap leaves no new target behind for an unrelated `new`, and promise-job order and unwinding through an inline async frame
 agree with QuickJS (checked with a second step that reads the log after the jobs drain; a negative control confirmed that
 step does report a job-time difference).
+
+## Speed: loop counters, local compares and element access
+
+`matmul` (2.61x QuickJS in instructions retired) and `sieve` (2.44x) were over the 2x bar. `callgrind` on both put the time
+in dispatch, not in a slow path: the loops are `i++`, `i < n`, `a[i]`, `s += x` over function locals, and each of those was
+three to seven separate dispatches (each one charges a fuel unit, tests `should_collect`, fetches an op and matches it).
+
+**What changed**
+- **Cheaper dispatch.** `Budget::charge_one` is a wrapping add and one compare (the per-instruction case of `charge`), and a
+  dense array element read is a single lookup (`Heap::array_dense_get`) instead of the generic property path. The integer test
+  for an array index (`ops::number_index`) is a cast and a compare, where the old range test called a software `trunc`.
+- **Eight new fused ops** (`vm/fuse.rs`, same rules as the earlier ones: the fused op replaces the first op of the pattern, the
+  interpreter arm advances `pc` past the rest, and the skipped ops stay in place so a jump into the middle runs correct unfused
+  code): `StepLocal` (`i++`, `i--`, `++i`, `--i` as statements on a local), `JNotLL` (compare two locals and branch),
+  `LocalBinL` (`a op b` on two locals), `GetLocal2`, `LocalElemL` (`a[i]` on two locals), `ElemL` (`<expr>[i]` with `i` a local),
+  `SetElemPop` (`a[i] = v;` as a statement) and `BinSetLocal` (`x = <expr> op <expr>` stored to a local and popped).
+- **Element reads and writes** go through one `elem_read`/`elem_write` pair: an inlined dense fast path and an out-of-line
+  slow path with the old semantics (holes, prototype elements, accessors, frozen, sparse, typed arrays, proxies, strings).
+
+**Fuel.** A fused op costs one fuel unit, as the earlier ones do, so a counting loop (`i < n; i++`) is now 3 fuel per iteration and
+an element store loop is 8 (`tests/fused_locals.rs` pins both, and 14 for an inner-product step). That is the only fuel change in this stage; it is deterministic and identical on every target.
+The dense element paths still charge the one extra unit for the visited object that `get_obj` charges, and a store charges it
+**before** the write, so a store that runs out of fuel leaves the element unchanged (a test pins this). Fuel is lower for every
+program that runs these loops (`sieve` 26.1 M to 14.6 M, `quicksort` 12.3 M to 7.5 M); `tests/golden/fuel-exact.txt` has six new
+function-local cases and its nine earlier lines are unchanged.
+
+**Instructions against QuickJS** (`node tools/irbench.mjs`, engine's own instructions, x86-64, before and after this stage):
+
+| program | before (engine own) | after | change | ratio before | ratio after |
+|---|---|---|---|---|---|
+| `array-pipeline` | 405.8 M | 385.5 M | -5.0% | 1.52x | 1.45x |
+| `binary-trees` | 1,213.7 M | 1,194.4 M | -1.6% | 1.35x | 1.33x |
+| `closures` | 605.8 M | 594.0 M | -2.0% | 1.54x | 1.51x |
+| `interpreter` | 1,206.2 M | 1,045.6 M | -13.3% | 1.74x | 1.51x |
+| `matmul` | 366.6 M | 220.0 M | -40.0% | 2.61x | 1.57x |
+| `nbody` | 1,992.4 M | 1,748.9 M | -12.2% | 1.75x | 1.54x |
+| `objects-oop` | 802.9 M | 782.1 M | -2.6% | 1.57x | 1.52x |
+| `quicksort` | 776.4 M | 530.0 M | -31.7% | 1.78x | 1.22x |
+| `sieve` | 1,508.8 M | 947.6 M | -37.2% | 2.44x | 1.53x |
+| `string-scan` | 206.0 M | 201.2 M | -2.3% | 1.71x | 1.69x |
+| `string-sort` | 160.4 M | 158.5 M | -1.2% | 2.19x | 2.16x |
+| `text-processing` | 345.3 M | 341.6 M | -1.1% | 2.07x | 2.04x |
+| `tokenizer` | 551.5 M | 539.9 M | -2.1% | 1.67x | 1.64x |
+| `word-count` | 457.7 M | 454.9 M | -0.6% | 2.02x | 2.01x |
+
+Geometric mean over the 14 workloads: **1.82x to 1.60x**. No workload got worse. `matmul`, `sieve` and `quicksort` are the three that
+the new ops are built for; `string-sort`, `text-processing` and `word-count` stay at or just over 2x because their time is in
+strings, `sort` and `RegExp`, which this stage does not touch (`callgrind` on `word-count`: `malloc`/`free` about 16%, `global_get`
+4.5%, string hashing 2.2%, number formatting 2.1%). `bench/ir-baseline.json` was refreshed to these numbers on purpose.
+Wall-clock time (`bench/bench.mjs`, three repetitions on a shared machine) is in `bench/*.json` but is not a result of this stage:
+it moves by more than the differences above from run to run.
+
+**Checks.** The QuickJS differential is 11,774 cases, 0 mismatches (9 unsupported, 1 stopped by the budget on purpose). The new
+`corpus/speed.js` has 104 cases (holes, prototype and accessor elements, frozen and sealed arrays, sparse arrays, typed arrays,
+proxies, `null` bases, strings, `arguments`, a getter or `valueOf` that allocates while a fused op holds operands, jump targets
+inside a fused sequence, generators, `async`, `try`, `switch`, labelled loops). Native and wasm32 agree on 3,594 programs.
+test262 is unchanged: 0 newly passing and 0 lost on both ratchets. `tests/fused_locals.rs` has 6 tests: 27 programs with
+QuickJS-verified results, three fuel pins, and a check that no fused op leaves a value on the operand stack (peak memory does not
+grow with the iteration count). I also planted ten bugs by hand (a wrong skip, a reversed `Sub`, a fall-through, an operand
+order swap, a hole read as present, a store that overwrites a hole, a missing coercion, a compare that ignores a throwing
+`valueOf`, a pop that leaves a value, and fusing across a jump target) and ran the differential and the tests on each. Seven were caught by the
+differential or the tests at once; two were not at first (a reversed `Sub` with a right operand that is neither a constant nor a local, and a
+`SetElemPop` that leaves a value on the stack), and I added a corpus case and the peak-memory test for them. The tenth,
+fusing across a jump target, changes no result (the skipped ops stay in place), so no test can tell it from the original.
+
+**Not covered.** A loop counter declared with `let` inside a function is not fused: reads and writes of a `let` local go through
+`GetLocalChk`/`SetLocalChk` (the temporal-dead-zone check), which no pattern matches. `for (let i = 0; i < n; i++) {}` costs
+11 fuel per iteration and the same loop with `var` costs 3, and a `let` sum loop over an array costs 19 against 7. The workloads use
+`var`; code that uses `let` throughout gets the cheaper dispatch and the single-lookup element read but not the fused ops.
+
+**Results on the merged tree.** Measured again on top of the `WeakRef` and recursion-caps stages: the geometric mean over the 14
+workloads is **1.81x to 1.61x** in instructions retired; `matmul` 1.58x, `sieve` 1.53x, `nbody` 1.54x, and `string-sort`,
+`text-processing` and `word-count` are still at 2.02x to 2.17x (as they were: this stage does not touch string paths). The seven
+programs in `bench/programs`, which the gate does not cover, were compared with the tree before this stage under `callgrind`: none
+got worse, and `loop-sum` (-1.5%) and `prop-access` (-1.3%) got better, so the wall-clock swings in `bench/baseline.json` (a
+`loop-sum` 46% slower, for one) are noise from a shared host and not a change in the code; only fuel and peak memory are exact.
+Fuel falls only where a fused op applies (`matmul` -48%, `sieve` -44%, `quicksort` -39%, `interpreter` -19%); peak memory and
+collection counts are identical everywhere, and `fuel-exact.txt` gains the six new programs and changes no existing line.
+`bench/ir-baseline.json` is refreshed (every workload improved, so the old one would have hidden a regression of up to 1.5x the
+present level). test262 neither gains nor loses a test; the differential has no mismatch (12,671 cases) and native and wasm32 agree on
+4,511 programs. Two expectations in `tests/fused_locals.rs` were wrong as delivered (one lacked its inner quotes and QuickJS gives
+the same string; the element-read cost test used a constant index, which has no fused form, and asserted 5 where its own comment
+sums to 6); both are fixed, and `corpus/speed-interplay.js` adds 21 cases written in review: frozen, sealed, non-writable and
+accessor elements through the fused read and write paths, a proxy, typed arrays, a mapped `arguments`, index edge cases, a
+collection while a fused op holds its operands, and steps and compares on non-number locals.

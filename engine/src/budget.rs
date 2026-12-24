@@ -72,6 +72,19 @@ impl Budget {
         }
     }
 
+    /// Spend one fuel: the dispatch loop's charge for every instruction. The counter cannot
+    /// overflow in any run that could finish (2^64 instructions), so it adds without the
+    /// saturation `charge` needs for the large charges.
+    #[inline(always)]
+    pub fn charge_one(&mut self) -> Result<(), Trap> {
+        self.fuel_used = self.fuel_used.wrapping_add(1);
+        if self.fuel_used > self.fuel_limit {
+            Err(Trap::OutOfFuel)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Fuel for allocating `bytes`.
     #[inline]
     pub fn alloc_fuel(bytes: u64) -> u64 {
