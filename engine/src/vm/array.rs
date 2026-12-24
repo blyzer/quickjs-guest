@@ -12,8 +12,9 @@ use super::desc::Desc;
 use super::props::DENSE_GAP;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Str, Value};
+use crate::value::{Class, Obj, Value, SLOT_BYTES};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -175,6 +176,36 @@ fn with_this(vm: &mut Vm, this: Value, f: impl FnOnce(&mut Vm, Handle<Obj>) -> R
         vm.temp_roots.push(Value::Object(o));
         f(vm, o)
     })
+}
+
+/// A new list for values that native code collects: an array no script sees, which one root keeps until the
+/// caller's scope ends. Its bytes count as it grows, and it grows the heap, so the collections that look
+/// through it come less often the longer it is. A root for each value would do neither.
+pub(super) fn new_list(vm: &mut Vm) -> R<Handle<Obj>> {
+    let list = vm.new_array(Vec::new())?;
+    vm.temp_roots.push(Value::Object(list));
+    Ok(list)
+}
+
+/// Append to a list. A list filled this way costs what `new_array` charges for as many elements.
+pub(super) fn list_push(vm: &mut Vm, list: Handle<Obj>, v: Value) -> R<()> {
+    let bytes = SLOT_BYTES * vm.heap.array_len(list) as u64;
+    let fuel = Budget::alloc_fuel(bytes + SLOT_BYTES) - Budget::alloc_fuel(bytes);
+    vm.heap.budget.charge(fuel)?;
+    vm.heap.budget.reserve(SLOT_BYTES)?;
+    if let Class::Array { elems, len, .. } = vm.heap.class_mut(list) {
+        elems.push(v);
+        *len = elems.len() as u32;
+    }
+    Ok(())
+}
+
+/// Run `f` with `bytes` counted for what it keeps outside the heap, and give them back however it ends.
+pub(super) fn with_external<T>(vm: &mut Vm, bytes: u64, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
+    vm.heap.reserve_external(bytes)?;
+    let r = f(vm);
+    vm.heap.budget.release_external(bytes);
+    r
 }
 
 fn callback(vm: &mut Vm, args: Argv) -> R<(Value, Value)> {
@@ -1035,29 +1066,43 @@ fn comes_first(vm: &mut Vm, cmp: Value, b: Value, a: Value) -> R<bool> {
     Ok(vm.to_number(r)? > 0.0)
 }
 
-/// Sort by text, in the order of UTF-16 code units. The start of each text is compared as one
-/// number, and only a tie reads the strings, so the fuel for a tie grows with what it reads.
-fn sort_by_text(vm: &mut Vm, items: Vec<(Value, Handle<Str>)>) -> R<Vec<Value>> {
-    if items.len() < 2 {
-        return Ok(items.into_iter().map(|p| p.0).collect());
-    }
+/// Bytes of an item being sorted: a value, or the start of a text and its place in the list.
+const SORT_ITEM_BYTES: u64 = 16;
+
+/// The places of the texts in `keys` in the order of their UTF-16 code units. The start of each text is
+/// compared as one number, and only a tie reads the strings, so the fuel for a tie grows with what it reads.
+fn sort_by_text(vm: &mut Vm, keys: Handle<Obj>) -> R<Vec<(u64, u32)>> {
+    let n = vm.heap.array_len(keys);
+    let key = |vm: &Vm, i: u32| match vm.heap.array_get(keys, i as usize) {
+        Value::String(s) => s,
+        _ => unreachable!("every key is a string"),
+    };
     // Every key is compared at least once, so flattening them all first costs nothing extra.
     let mut narrow = true;
-    for (_, k) in &items {
-        narrow &= !vm.heap.flat_ref(*k)?.is_wide();
+    for i in 0..n as u32 {
+        let k = key(vm, i);
+        narrow &= !vm.heap.flat_ref(k)?.is_wide();
     }
-    let mut order: Vec<(u64, u32)> = Vec::with_capacity(items.len());
-    for (i, (_, k)) in items.iter().enumerate() {
-        order.push((vm.heap.flat_ref(*k)?.sort_prefix(narrow), i as u32));
+    let mut order: Vec<(u64, u32)> = Vec::with_capacity(n);
+    for i in 0..n as u32 {
+        let k = key(vm, i);
+        order.push((vm.heap.flat_ref(k)?.sort_prefix(narrow), i));
     }
     merge_sort(vm, &mut order, |vm, b, a| {
         if a.0 != b.0 {
             return Ok(b.0 < a.0);
         }
-        let (x, y) = (items[a.1 as usize].1, items[b.1 as usize].1);
+        let (x, y) = (key(vm, a.1), key(vm, b.1));
         Ok(x != y && vm.heap.str_cmp(x, y)? == std::cmp::Ordering::Greater)
     })?;
-    Ok(order.into_iter().map(|(_, i)| items[i as usize].0).collect())
+    Ok(order)
+}
+
+/// Put `items`, the elements of `list` in another order, in their places.
+fn replace_list(vm: &mut Vm, list: Handle<Obj>, items: &[Value]) {
+    if let Class::Array { elems, .. } = vm.heap.class_mut(list) {
+        elems.copy_from_slice(items);
+    }
 }
 
 /// A stable merge sort. `first(b, a)` says that `b`, which came later, goes strictly before `a`;
@@ -1101,36 +1146,63 @@ fn merge_sort<T: Copy>(vm: &mut Vm, items: &mut Vec<T>, mut first: impl FnMut(&m
     Ok(())
 }
 
-/// Collect the defined values (skipping holes when asked), sort them, put the undefineds last.
-/// Every value and key stays rooted until the caller's scope ends.
-fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: bool) -> R<Vec<Value>> {
-    let mut items: Vec<Value> = Vec::new();
+/// Collect the defined values (skipping holes when asked) and sort them. Returns their list, which stays
+/// rooted until the caller's scope ends, and how many undefined values belong after them.
+fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: bool) -> R<(Handle<Obj>, f64)> {
+    let list = new_list(vm)?;
+    let mut undefined = 0.0;
+    let mut strings = true;
     let mut k = 0.0;
     while k < len {
         if !skip_holes || has_i(vm, o, k)? {
             let v = get_i(vm, o, k)?;
-            vm.temp_roots.push(v);
-            items.push(v);
+            if v.is_undefined() {
+                undefined += 1.0;
+            } else {
+                strings &= matches!(v, Value::String(_));
+                list_push(vm, list, v)?;
+            }
         }
         k += 1.0;
     }
-    let found = items.len();
-    items.retain(|v| !v.is_undefined());
-    let undefined = found - items.len();
-    let mut out = if cmp.is_undefined() {
-        let mut pairs = Vec::with_capacity(items.len());
-        for v in items {
-            let s = vm.to_string(v)?;
-            vm.temp_roots.push(Value::String(s));
-            pairs.push((v, s));
+    let n = vm.heap.array_len(list);
+    if n < 2 {
+        return Ok((list, undefined));
+    }
+    if !cmp.is_undefined() {
+        // Copies to sort and to merge into: the comparator is called from a tight loop over plain values.
+        with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
+            let mut items: Vec<Value> = (0..n).map(|i| vm.heap.array_get(list, i)).collect();
+            merge_sort(vm, &mut items, |vm, b, a| comes_first(vm, cmp, b, a))?;
+            replace_list(vm, list, &items);
+            Ok(())
+        })?;
+        return Ok((list, undefined));
+    }
+    let mut keys = list;
+    if !strings {
+        keys = new_list(vm)?;
+        for i in 0..n {
+            let s = vm.to_string(vm.heap.array_get(list, i))?;
+            list_push(vm, keys, Value::String(s))?;
         }
-        sort_by_text(vm, pairs)?
+    }
+    with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
+        let order = sort_by_text(vm, keys)?;
+        let sorted: Vec<Value> = order.iter().map(|o| vm.heap.array_get(list, o.1 as usize)).collect();
+        replace_list(vm, list, &sorted);
+        Ok(())
+    })?;
+    Ok((list, undefined))
+}
+
+/// Element `j` of a sorted result: the `n` values of the list, then the undefined ones.
+fn sorted_at(vm: &Vm, sorted: Handle<Obj>, n: usize, j: f64) -> Value {
+    if j < n as f64 {
+        vm.heap.array_get(sorted, j as usize)
     } else {
-        merge_sort(vm, &mut items, |vm, b, a| comes_first(vm, cmp, b, a))?;
-        items
-    };
-    out.extend(std::iter::repeat_n(Value::Undefined, undefined));
-    Ok(out)
+        Value::Undefined
+    }
 }
 
 fn check_comparator(vm: &mut Vm, cmp: Value) -> R<()> {
@@ -1145,10 +1217,13 @@ fn sort(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     check_comparator(vm, cmp)?;
     with_this(vm, this, |vm, o| {
         let len = len_of(vm, o)?;
-        let sorted = sorted_values(vm, o, len, cmp, true)?;
+        let (sorted, undefined) = sorted_values(vm, o, len, cmp, true)?;
+        let n = vm.heap.array_len(sorted);
+        let end = n as f64 + undefined;
         let mut j = 0.0;
-        for v in &sorted {
-            set_i(vm, o, j, *v)?;
+        while j < end {
+            let v = sorted_at(vm, sorted, n, j);
+            set_i(vm, o, j, v)?;
             j += 1.0;
         }
         // The holes the sort left out are deleted, each one asked for no matter what is there.
@@ -1167,9 +1242,13 @@ fn to_sorted(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let len = len_of(vm, o)?;
         let a = array_create(vm, len)?;
         vm.temp_roots.push(Value::Object(a));
-        let sorted = sorted_values(vm, o, len, cmp, false)?;
-        for (j, v) in sorted.iter().enumerate() {
-            create_i(vm, a, j as f64, *v)?;
+        let (sorted, _) = sorted_values(vm, o, len, cmp, false)?;
+        let n = vm.heap.array_len(sorted);
+        let mut j = 0.0;
+        while j < len {
+            let v = sorted_at(vm, sorted, n, j);
+            create_i(vm, a, j, v)?;
+            j += 1.0;
         }
         Ok(Value::Object(a))
     })

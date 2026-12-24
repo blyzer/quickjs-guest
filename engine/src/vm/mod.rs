@@ -348,8 +348,7 @@ pub struct Vm {
     /// The template object of each tagged-template site that has run, by the module's base and the
     /// site's number: one object per site, whatever is called.
     pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
-    /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
-    pub(crate) symbol_registry: Vec<Atom>,
+    pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
