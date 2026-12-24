@@ -281,7 +281,7 @@ impl Walker<'_> {
 
     /// `this`, and the two hidden variables a `super.x` reads its home object from.
     fn super_refs(&mut self) {
-        for n in ["%this", "%proto", "%ctor"] {
+        for n in ["%this", "%proto", "%ctor", "%home"] {
             self.reference(&Name::from(n));
         }
     }
@@ -540,6 +540,13 @@ impl Walker<'_> {
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
             Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
+                // A method of the literal reads the literal itself as its home object, through a
+                // hidden variable the literal declares.
+                if self.track {
+                    let mut s: DetSet<Name> = DetSet::default();
+                    s.insert("%home".into());
+                    self.scopes.push(s);
+                }
                 for p in props {
                     let key = match p {
                         Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
@@ -552,6 +559,9 @@ impl Walker<'_> {
                         Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
                         Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
+                }
+                if self.track {
+                    self.scopes.pop();
                 }
             }
             Expr::Function(f) => self.function(f, true),

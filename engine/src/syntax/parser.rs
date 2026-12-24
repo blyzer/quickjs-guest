@@ -983,7 +983,9 @@ impl Parser {
                 }
                 Ok(Pattern::Name(n))
             }
-            Expr::Member(..) | Expr::Index(..) => Ok(Pattern::Target(Box::new(e))),
+            Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                Ok(Pattern::Target(Box::new(e)))
+            }
             Expr::Array(items) => {
                 let n = items.len();
                 let mut elems = Vec::new();
@@ -2351,7 +2353,6 @@ impl Parser {
         }
         match self.ctx.super_prop {
             0 => return Err(self.err("'super' property access is only valid in a method")),
-            1 => return Err(self.unsupported("super in an object literal method")),
             _ => {}
         }
         if self.eat_punct(".")? {

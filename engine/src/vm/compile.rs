@@ -210,6 +210,8 @@ enum Prepared {
     Member(Atom),
     Index,
     PrivIndex,
+    /// `proto this key` of a `super` property.
+    Super,
 }
 
 /// A property key of an object pattern.
@@ -499,10 +501,29 @@ impl Compiler<'_> {
         let home = match self.f().role.home {
             1 => "%proto",
             2 => "%ctor",
+            3 => "%home",
             _ => return unsupported("super outside a class member"),
         };
         self.load_name(&Name::from(home))?;
         self.emit(Op::ProtoOf);
+        Ok(())
+    }
+
+    /// `proto this key` for `super.name` or `super[expr]`, the target of a store.
+    fn super_triple(&mut self, e: &Expr) -> CR<()> {
+        self.super_base()?;
+        self.emit_this()?;
+        match e {
+            Expr::SuperMember(n) => {
+                let i = self.str_const(&Chars::from_text(n));
+                self.emit(Op::Str(i));
+            }
+            Expr::SuperIndex(k) => {
+                self.expr(k)?;
+                self.emit(Op::ToKey);
+            }
+            _ => unreachable!("a super property"),
+        }
         Ok(())
     }
 
@@ -824,6 +845,10 @@ impl Compiler<'_> {
                         Prepared::Index
                     })
                 }
+                e @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
+                    self.super_triple(e)?;
+                    Ok(Prepared::Super)
+                }
                 _ => syntax("Invalid destructuring assignment target".into()),
             },
             _ => Ok(Prepared::No),
@@ -845,6 +870,12 @@ impl Compiler<'_> {
             }
             Prepared::PrivIndex => {
                 self.emit(Op::PrivSet);
+                self.emit(Op::Pop);
+                Ok(())
+            }
+            Prepared::Super => {
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict));
                 self.emit(Op::Pop);
                 Ok(())
             }
@@ -2032,7 +2063,12 @@ impl Compiler<'_> {
                 self.emit(elem_set(k));
                 self.emit(Op::Pop);
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                // value -> value proto this key
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperSet(strict | 2));
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
@@ -2472,7 +2508,21 @@ impl Compiler<'_> {
             }
             Expr::Spread(_) => return syntax("unexpected spread element".into()),
             Expr::Object(props) => {
+                // A method that uses `super` reads the literal as its home object: the literal keeps
+                // itself in a hidden variable for as long as it is being built.
+                let home_n: Name = Name::from("%home");
+                let has_methods = props.iter().any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
+                let home = has_methods && self.free.nested_free_expr(e).contains(&home_n);
+                if home {
+                    let mut cap: DetSet<Name> = DetSet::default();
+                    cap.insert(home_n.clone());
+                    self.open_scope(&[(home_n.clone(), BKind::Var)], &cap)?;
+                }
                 self.emit(Op::NewObject);
+                if home {
+                    self.emit(Op::Dup);
+                    self.init_name(&home_n, VarKind::Var)?;
+                }
                 for p in props {
                     match p {
                         Prop::Spread(src) => {
@@ -2500,6 +2550,7 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            self.role = FnRole { home: 3, ..FnRole::default() };
                             let idx = self.function(f, true, hint)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
@@ -2534,6 +2585,7 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            self.role = FnRole { home: 3, ..FnRole::default() };
                             let idx = self.function(f, true, None)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
@@ -2549,6 +2601,9 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                }
+                if home {
+                    self.close_scope();
                 }
             }
             Expr::Function(f) => {
@@ -2942,7 +2997,21 @@ impl Compiler<'_> {
                     self.emit(Op::Pop);
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                self.emit(Op::SuperGetKeep);
+                if prefix {
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                } else {
+                    self.emit(Op::ToNumeric);
+                    self.emit(Op::Insert3);
+                    self.emit(step);
+                    self.emit(Op::SuperSet(strict));
+                    self.emit(Op::Pop);
+                }
+            }
             _ => return syntax("Invalid left-hand side expression in postfix operation".into()),
         }
         Ok(())
@@ -3034,7 +3103,36 @@ impl Compiler<'_> {
                     }
                 }
             }
-            Expr::SuperMember(_) | Expr::SuperIndex(_) => return unsupported("assignment to a super property"),
+            Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                self.super_triple(target)?;
+                let strict = self.strict() as u8;
+                match op {
+                    AssignOp::Assign => {
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Op(b) => {
+                        self.emit(Op::SuperGetKeep);
+                        self.expr(value)?;
+                        self.emit(binary_op(b));
+                        self.emit(Op::SuperSet(strict));
+                    }
+                    AssignOp::Logical(l) => {
+                        self.emit(Op::SuperGetKeep);
+                        let (short, end) = (self.label(), self.label());
+                        self.emit(logical_jump(l, short));
+                        self.expr(value)?;
+                        self.emit(Op::SuperSet(strict));
+                        self.emit(Op::Jump(end));
+                        self.bind(short);
+                        // proto this key current -> current
+                        for _ in 0..3 {
+                            self.emit(Op::Nip(1));
+                        }
+                        self.bind(end);
+                    }
+                }
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())

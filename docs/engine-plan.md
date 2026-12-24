@@ -2123,3 +2123,35 @@ survive a collection, a throwing default leaves no growth). test262: 92 more tes
 Two existing tests changed because what they pinned as `Unsupported` is built now:
 `tests/classes.rs` (the `new.target` line) and `tests/destructuring.rs` (a default reading a later
 pattern name is a ReferenceError).
+
+## `super` in object literals, and assignment to super properties
+
+`super.x` and `super[k]` work in object-literal methods, getters, setters, generators and async
+methods (and in arrows inside them), and a super property can be assigned.
+
+- **Home object.** A class method reads its home object from the hidden variables `%proto` (instance
+  members) and `%ctor` (static ones). An object literal whose methods use `super` declares a third,
+  `%home`, in a scope that lives only while the literal is built; it holds the literal, and a method
+  starts its lookup at the literal's prototype, read when `super` is used (so `Object.setPrototypeOf`
+  afterwards is seen, as in the specification). A literal with no `super` in its methods opens no scope
+  and costs nothing; the compiler asks the free-name analysis whether any method reads `%home`.
+- **Assignment.** `super.x = v`, `super[k] = v`, the compound and logical forms, `++` and `--`, and
+  destructuring targets (`[super.x] = ...`, `for (super.x of ...)`) all go through one shape of operand,
+  `proto this key`, and three ops: `SuperGetKeep` (read it, keep the three), `SuperSet` (the set, with
+  `this` as the receiver, through the same `[[Set]]` that `Reflect.set` uses), and `Insert3` for the
+  postfix form. A refused set is a TypeError in strict code and silent otherwise; a null prototype is a
+  TypeError. The four operands stay on the stack, and so are rooted, while a setter runs.
+- **Parser.** `super` property access in an object-literal method is no longer reported as
+  unsupported; in a plain function property or an arrow outside a method it is still a SyntaxError.
+
+Checks: `corpus/super-props.js` (33 cases against QuickJS, in the native-vs-wasm32 check) and four limit
+tests in `tests/language_gaps.rs` (no growth over 60,000 literals, a looping setter stops on fuel, the
+operands survive a collection inside a setter, the cost repeats). test262: 44 more tests pass and the
+parse ratchet gains 34, none lost. All of `language/expressions/super` that does not need direct `eval`
+passes.
+
+Not built: `super()` inside an arrow function (8 tests). The arrow would have to construct the parent
+with the enclosing constructor's `new.target` and bind `this` in that constructor's frame, which
+the frame stack does not let an arrow reach; the constructor would have to read `this` from its cell
+everywhere. Two existing tests that pinned `super` in an object literal as unsupported
+(`tests/classes.rs`, `tests/syntax.rs`) now pin the built behaviour.

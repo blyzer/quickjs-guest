@@ -87,3 +87,51 @@ fn the_error_for_an_uninitialized_parameter_names_it() {
     let v = value("try { (function (a = b, b) {})(); } catch (e) { e.name + ': ' + /b/.test(e.message) }");
     assert_eq!(v, "ReferenceError: true");
 }
+
+// ---- super in object literals and assignment to super properties ----------------------------------
+
+#[test]
+fn object_literals_with_super_methods_do_not_leak() {
+    // Each literal keeps itself in a hidden variable while it is built; the memory comes back.
+    let run = |n: u32| {
+        run_with(
+            &format!(
+                "var base = {{ v: 1 }}; var s = 0; for (var i = 0; i < {n}; i++) {{ var o = {{ __proto__: base, m() {{ return super.v; }} }}; s += o.m(); }} s"
+            ),
+            Limits::default(),
+        )
+    };
+    let (some, many) = (run(20_000), run(60_000));
+    assert!(matches!(many.outcome, Outcome::Ok { .. }), "{:?}", many.outcome);
+    assert!(many.mem_peak < some.mem_peak + 20_000, "{} vs {}", many.mem_peak, some.mem_peak);
+}
+
+#[test]
+fn a_super_setter_that_loops_runs_out_of_fuel() {
+    let r = run_with(
+        "var o = { __proto__: { set x(v) { for (;;); } }, m() { super.x = 1; } }; o.m();",
+        Limits {
+            fuel: 100_000,
+            memory: 4 << 20,
+        },
+    );
+    assert!(matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)), "{:?}", r.outcome);
+}
+
+#[test]
+fn a_super_assignment_keeps_its_values_alive_across_a_collection() {
+    // The setter allocates enough to collect while the four operands wait on the stack.
+    let v = value(
+        "var o = { __proto__: { set x(v) { var junk = []; for (var i = 0; i < 3000; i++) junk.push({i}); this.got = v.tag; } }, m() { super['x'] = { tag: 'kept' + 'value' }; return this.got; } }; o.m()",
+    );
+    assert_eq!(v, "keptvalue");
+}
+
+#[test]
+fn super_costs_the_same_every_time() {
+    let src = "var o = { __proto__: { a: 1, set b(v) {} }, m() { super.b = super.a; super.c ||= 2; return super.a++; } }; o.m()";
+    let a = run_with(src, Limits::default());
+    let b = run_with(src, Limits::default());
+    assert_eq!((a.fuel_used, a.mem_peak, a.collections), (b.fuel_used, b.mem_peak, b.collections));
+    assert!(matches!(a.outcome, Outcome::Ok { .. }), "{:?}", a.outcome);
+}
