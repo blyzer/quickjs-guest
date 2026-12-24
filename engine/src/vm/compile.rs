@@ -1622,17 +1622,22 @@ impl Compiler<'_> {
                 }
                 self.jump_out(None, 0, true)
             }
-            Stmt::If(c, a, b) => {
-                self.set_completion_undefined();
-                self.expr(c)?;
-                let else_l = self.label();
+            Stmt::If(arms, other) => {
                 let end = self.label();
-                self.emit(Op::JumpIfFalse(else_l));
-                self.stmt(a)?;
-                self.emit(Op::Jump(end));
-                self.bind(else_l);
-                if let Some(b) = b {
-                    self.stmt(b)?;
+                for (i, (test, body)) in arms.iter().enumerate() {
+                    if i > 0 {
+                        self.heap.budget.settle(&self.meter)?;
+                    }
+                    self.set_completion_undefined();
+                    self.expr(test)?;
+                    let next = self.label();
+                    self.emit(Op::JumpIfFalse(next));
+                    self.stmt(body)?;
+                    self.emit(Op::Jump(end));
+                    self.bind(next);
+                }
+                if let Some(s) = other {
+                    self.stmt(s)?;
                 }
                 self.bind(end);
                 Ok(())
@@ -1712,13 +1717,15 @@ impl Compiler<'_> {
                 ) {
                     return self.stmt_inner(body, all);
                 }
+                // `a: b: { break a }`: every label of the statement leads to its end.
                 let brk = self.label();
-                self.f().ctl.push(Ctl::Label {
-                    brk,
-                    name: name.clone(),
-                });
+                let labels = all.len();
+                for name in all {
+                    self.f().ctl.push(Ctl::Label { brk, name });
+                }
                 self.stmt(body)?;
-                self.f().ctl.pop();
+                let f = self.f();
+                f.ctl.truncate(f.ctl.len() - labels);
                 self.bind(brk);
                 Ok(())
             }
@@ -2385,59 +2392,150 @@ impl Compiler<'_> {
 
     /// Push `function this` for a call of `callee`.
     fn push_callee(&mut self, callee: &Expr) -> CR<()> {
-        match callee {
-            Expr::Ident(n) if &**n == "eval" => return unsupported("direct eval"),
-            Expr::Member(o, n) => {
-                self.expr(o)?;
-                self.emit(Op::Dup);
+        self.chain(callee, true)
+    }
+
+    /// An expression with a left operand (`Expr::left`), or any for a call's `function this` (`callee`).
+    /// A chain can be long: this goes down it in a loop, compiles the first operand and comes back up.
+    fn chain(&mut self, e: &Expr, callee: bool) -> CR<()> {
+        const NODE: u64 = 16;
+        // Each node of the chain, and whether a call wants `function this` from it.
+        let mut nodes: Vec<(&Expr, bool)> = Vec::new();
+        let (mut at, mut wants_this) = (e, callee);
+        while let Some(left) = at.left() {
+            self.meter.push(&mut nodes, (at, wants_this), NODE)?;
+            wants_this = match at {
+                Expr::Call(..) | Expr::Tagged { .. } => true,
+                // `o.m?.()`: the base of the `?.` is still a reference to `m` of `o`.
+                Expr::OptBase(_) => wants_this,
+                _ => false,
+            };
+            at = left;
+        }
+        if wants_this {
+            match at {
+                Expr::Ident(n) if &**n == "eval" && !matches!(nodes.last(), Some((Expr::OptBase(_), _))) => {
+                    return unsupported("direct eval")
+                }
+                // `super.m()` calls with the current `this`.
+                Expr::SuperMember(_) | Expr::SuperIndex(_) => {
+                    self.expr(at)?;
+                    self.emit_this()?;
+                }
+                // A parenthesized chain, `(a?.b)()`, still calls with `this`.
+                Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Callee)?,
+                other => {
+                    self.expr(other)?;
+                    self.emit(Op::Undef);
+                }
+            }
+        } else {
+            self.expr(at)?;
+        }
+        for &(node, wants_this) in nodes.iter().rev() {
+            self.heap.budget.settle(&self.meter)?;
+            self.chain_node(node, wants_this)?;
+        }
+        self.meter.free(nodes.capacity() as u64 * NODE);
+        Ok(())
+    }
+
+    /// The rest of a node of a chain, whose left operand has been compiled.
+    fn chain_node(&mut self, e: &Expr, wants_this: bool) -> CR<()> {
+        match e {
+            Expr::Member(_, n) => {
+                if wants_this {
+                    self.emit(Op::Dup);
+                }
                 let a = self.atom(n)?;
                 self.emit(Op::GetProp(a, 0));
-                self.emit(Op::Swap);
+                if wants_this {
+                    self.emit(Op::Swap);
+                }
+                return Ok(());
             }
-            Expr::Index(o, k) => {
-                self.expr(o)?;
-                self.emit(Op::Dup);
+            Expr::Index(_, k) => {
+                if wants_this {
+                    self.emit(Op::Dup);
+                }
                 self.expr(k)?;
                 self.emit(elem_get(k));
-                self.emit(Op::Swap);
-            }
-            // `super.m()` calls with the current `this`.
-            other @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
-                self.expr(other)?;
-                self.emit_this()?;
-            }
-            // `f?.()`, `o.m?.()`: the callee is tested once it is read, and when it is undefined or
-            // null the whole chain stops. A parenthesized chain, `(a?.b)()`, still calls with `this`.
-            Expr::OptBase(inner) => {
-                match &**inner {
-                    // A parenthesized chain, `(a?.b)?.()`, is still a reference to `b` of `a`.
-                    Expr::Member(..)
-                    | Expr::Index(..)
-                    | Expr::SuperMember(_)
-                    | Expr::SuperIndex(_)
-                    | Expr::OptChain(_) => {
-                        self.push_callee(inner)?;
-                    }
-                    other => {
-                        self.expr(other)?;
-                        self.emit(Op::Undef);
-                    }
+                if wants_this {
+                    self.emit(Op::Swap);
                 }
+                return Ok(());
+            }
+            // What is before a `?.`: when it is undefined or null the whole chain stops.
+            Expr::OptBase(_) => {
                 let short = *self.opt_short.last().expect("an optional base is inside its chain");
                 let go_on = self.label();
-                // `function this`: look at the function, below the `this`.
-                self.emit(Op::Swap);
-                self.emit(Op::JumpIfNotNullishKeep(go_on));
-                self.emit(Op::Pop);
+                if wants_this {
+                    // `function this`: look at the function, below the `this`.
+                    self.emit(Op::Swap);
+                    self.emit(Op::JumpIfNotNullishKeep(go_on));
+                    self.emit(Op::Pop);
+                } else {
+                    self.emit(Op::JumpIfNotNullishKeep(go_on));
+                }
                 self.emit(Op::Jump(short));
                 self.bind(go_on);
-                self.emit(Op::Swap);
+                if wants_this {
+                    self.emit(Op::Swap);
+                }
+                return Ok(());
             }
-            Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Callee)?,
-            other => {
-                self.expr(other)?;
-                self.emit(Op::Undef);
+            Expr::Binary(op, _, b) => {
+                self.expr(b)?;
+                self.emit(binary_op(*op));
             }
+            Expr::Logical(op, _, b) => {
+                let end = self.label();
+                self.emit(logical_jump(*op, end));
+                self.expr(b)?;
+                self.bind(end);
+            }
+            Expr::Call(_, args) => {
+                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
+                    self.spread_args(args)?;
+                    self.emit(Op::CallSpread);
+                } else {
+                    for a in args {
+                        self.expr(a)?;
+                    }
+                    self.emit(Op::Call(args.len() as u32));
+                }
+            }
+            Expr::Tagged {
+                tag: _,
+                cooked,
+                raw,
+                exprs,
+            } => {
+                let flags: String = cooked.iter().map(|c| if c.is_some() { '0' } else { '1' }).collect();
+                let site = self.next_template;
+                self.next_template += 1;
+                let first = self.f().strs.len();
+                self.str_append(Chars::from_text(&flags))?;
+                for c in cooked {
+                    self.str_append(c.clone().unwrap_or_else(Chars::empty))?;
+                }
+                for r in raw {
+                    self.str_append(r.clone())?;
+                }
+                if first >= (super::code::TEMPLATE_SITE_BIT >> 1) as usize {
+                    return unsupported("a function with this many strings");
+                }
+                self.emit(Op::RegExp(site, super::code::TEMPLATE_SITE_BIT | first as u32));
+                for e in exprs {
+                    self.expr(e)?;
+                }
+                self.emit(Op::Call(exprs.len() as u32 + 1));
+            }
+            _ => unreachable!("the node has a left operand"),
+        }
+        // Any other value is called with an undefined `this`.
+        if wants_this {
+            self.emit(Op::Undef);
         }
         Ok(())
     }
@@ -2803,81 +2901,31 @@ impl Compiler<'_> {
                 prefix,
                 target,
             } => self.update(*increment, *prefix, target)?,
-            Expr::Binary(op, a, b) => {
-                self.expr(a)?;
-                self.expr(b)?;
-                self.emit(binary_op(*op));
-            }
-            Expr::Logical(op, a, b) => {
-                self.expr(a)?;
-                let end = self.label();
-                self.emit(match op {
-                    LogicalOp::And => Op::JumpIfFalseKeep(end),
-                    LogicalOp::Or => Op::JumpIfTrueKeep(end),
-                    LogicalOp::Coalesce => Op::JumpIfNotNullishKeep(end),
-                });
-                self.expr(b)?;
-                self.bind(end);
-            }
+            Expr::Binary(..)
+            | Expr::Logical(..)
+            | Expr::Member(..)
+            | Expr::Index(..)
+            | Expr::Call(..)
+            | Expr::Tagged { .. }
+            | Expr::OptBase(_) => self.chain(e, false)?,
             Expr::Assign { op, target, value } => self.assign(*op, target, value)?,
-            Expr::Cond(c, a, b) => {
-                self.expr(c)?;
-                let (else_l, end) = (self.label(), self.label());
-                self.emit(Op::JumpIfFalse(else_l));
-                self.expr(a)?;
-                self.emit(Op::Jump(end));
-                self.bind(else_l);
-                self.expr(b)?;
+            Expr::Cond(arms, other) => {
+                let end = self.label();
+                for (i, (test, value)) in arms.iter().enumerate() {
+                    if i > 0 {
+                        self.heap.budget.settle(&self.meter)?;
+                    }
+                    self.expr(test)?;
+                    let next = self.label();
+                    self.emit(Op::JumpIfFalse(next));
+                    self.expr(value)?;
+                    self.emit(Op::Jump(end));
+                    self.bind(next);
+                }
+                self.expr(other)?;
                 self.bind(end);
             }
             Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Value)?,
-            Expr::OptBase(inner) => {
-                self.expr(inner)?;
-                let short = *self.opt_short.last().expect("an optional base is inside its chain");
-                let go_on = self.label();
-                self.emit(Op::JumpIfNotNullishKeep(go_on));
-                self.emit(Op::Jump(short));
-                self.bind(go_on);
-            }
-            Expr::Tagged {
-                tag,
-                cooked,
-                raw,
-                exprs,
-            } => {
-                self.push_callee(tag)?;
-                let flags: String = cooked.iter().map(|c| if c.is_some() { '0' } else { '1' }).collect();
-                let site = self.next_template;
-                self.next_template += 1;
-                let first = self.f().strs.len();
-                self.str_append(Chars::from_text(&flags))?;
-                for c in cooked {
-                    self.str_append(c.clone().unwrap_or_else(Chars::empty))?;
-                }
-                for r in raw {
-                    self.str_append(r.clone())?;
-                }
-                if first >= (super::code::TEMPLATE_SITE_BIT >> 1) as usize {
-                    return unsupported("a function with this many strings");
-                }
-                self.emit(Op::RegExp(site, super::code::TEMPLATE_SITE_BIT | first as u32));
-                for e in exprs {
-                    self.expr(e)?;
-                }
-                self.emit(Op::Call(exprs.len() as u32 + 1));
-            }
-            Expr::Call(callee, args) => {
-                self.push_callee(callee)?;
-                if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
-                    self.spread_args(args)?;
-                    self.emit(Op::CallSpread);
-                } else {
-                    for a in args {
-                        self.expr(a)?;
-                    }
-                    self.emit(Op::Call(args.len() as u32));
-                }
-            }
             Expr::New(callee, args) => {
                 self.expr(callee)?;
                 if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
@@ -2889,16 +2937,6 @@ impl Compiler<'_> {
                     }
                     self.emit(Op::New(args.len() as u32));
                 }
-            }
-            Expr::Member(o, n) => {
-                self.expr(o)?;
-                let a = self.atom(n)?;
-                self.emit(Op::GetProp(a, 0));
-            }
-            Expr::Index(o, k) => {
-                self.expr(o)?;
-                self.expr(k)?;
-                self.emit(elem_get(k));
             }
             Expr::Yield(arg, false) => {
                 match arg {

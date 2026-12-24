@@ -177,7 +177,8 @@ pub enum Stmt {
     Var(VarKind, Vec<Declarator>),
     Function(Rc<Function>),
     Return(Option<Expr>),
-    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    /// `if (a) b else if (c) d else e`: each test with its statement, then the last `else`.
+    If(Vec<(Expr, Box<Stmt>)>, Option<Box<Stmt>>),
     For {
         init: Option<ForInit>,
         test: Option<Box<Expr>>,
@@ -347,7 +348,7 @@ pub enum Expr {
     /// escape is not valid, which a tagged template allows) and `raw` the text as written;
     /// `exprs.len() + 1` of each.
     Tagged {
-        tag: Box<Expr>,
+        tag: Left,
         cooked: Vec<Option<Chars>>,
         raw: Vec<Chars>,
         exprs: Vec<Expr>,
@@ -357,25 +358,26 @@ pub enum Expr {
     /// a chain of its own, so `(a?.b).c` does not stop at the `?.`.
     OptChain(Box<Expr>),
     /// What comes before a `?.` in an `OptChain`: the base that is tested.
-    OptBase(Box<Expr>),
+    OptBase(Left),
     Unary(UnaryOp, Box<Expr>),
     Update {
         increment: bool,
         prefix: bool,
         target: Box<Expr>,
     },
-    Binary(BinaryOp, Box<Expr>, Box<Expr>),
-    Logical(LogicalOp, Box<Expr>, Box<Expr>),
+    Binary(BinaryOp, Left, Box<Expr>),
+    Logical(LogicalOp, Left, Box<Expr>),
     Assign {
         op: AssignOp,
         target: Box<Expr>,
         value: Box<Expr>,
     },
-    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    Call(Box<Expr>, Vec<Expr>),
+    /// `a ? b : c ? d : e`: each test with its value, then the last alternative.
+    Cond(Vec<(Expr, Expr)>, Box<Expr>),
+    Call(Left, Vec<Expr>),
     New(Box<Expr>, Vec<Expr>),
-    Member(Box<Expr>, Name),
-    Index(Box<Expr>, Box<Expr>),
+    Member(Left, Name),
+    Index(Left, Box<Expr>),
     Seq(Vec<Expr>),
     /// `yield`, `yield e`, and (with the flag) `yield* e`, in a generator.
     Yield(Option<Box<Expr>>, bool),
@@ -405,6 +407,64 @@ pub enum Expr {
     /// Define a private member on `this`: the name, then the value (a field's initializer) or the
     /// method, or the getter and setter of an accessor.
     PrivDefine(PrivKind, Name, Option<Box<Expr>>, Option<Box<Expr>>),
+}
+
+/// The operand on the left of a node that is evaluated first. `1+1+1` and `a.b.c()` nest there, once for
+/// each operator, and a script can be one long chain of them: whatever walks a tree goes down
+/// `Expr::left` in a loop, and so does dropping it.
+#[derive(Debug)]
+pub struct Left(Option<Box<Expr>>);
+
+impl Left {
+    pub fn new(e: Expr) -> Left {
+        Left(Some(Box::new(e)))
+    }
+}
+
+impl std::ops::Deref for Left {
+    type Target = Expr;
+
+    fn deref(&self) -> &Expr {
+        self.0.as_deref().expect("only drop takes the operand away")
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(mut e) = next {
+            next = e.left_mut().and_then(|l| l.0.take());
+        }
+    }
+}
+
+impl Expr {
+    /// The operand a chain of operators, member accesses and calls goes on in.
+    pub fn left(&self) -> Option<&Expr> {
+        match self {
+            Expr::Binary(_, l, _)
+            | Expr::Logical(_, l, _)
+            | Expr::Member(l, _)
+            | Expr::Index(l, _)
+            | Expr::Call(l, _)
+            | Expr::Tagged { tag: l, .. }
+            | Expr::OptBase(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn left_mut(&mut self) -> Option<&mut Left> {
+        match self {
+            Expr::Binary(_, l, _)
+            | Expr::Logical(_, l, _)
+            | Expr::Member(l, _)
+            | Expr::Index(l, _)
+            | Expr::Call(l, _)
+            | Expr::Tagged { tag: l, .. }
+            | Expr::OptBase(l) => Some(l),
+            _ => None,
+        }
+    }
 }
 
 /// A class declaration or expression.

@@ -389,15 +389,13 @@ fn nesting_is_a_limit_not_a_crash() {
 fn nesting_checks() {
     let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
     assert_eq!(kind(&deep), Some(ErrKind::TooDeep));
-    let chain = vec!["1"; 20000].join(" + ");
-    assert_eq!(kind(&chain), Some(ErrKind::TooDeep));
-    let members = format!("a{}", ".b".repeat(20000));
-    assert_eq!(kind(&members), Some(ErrKind::TooDeep));
     let blocks = format!("{}{}", "{".repeat(5000), "}".repeat(5000));
     assert_eq!(kind(&blocks), Some(ErrKind::TooDeep));
     must_parse(&[
         &format!("{}1{}", "(".repeat(100), ")".repeat(100)),
-        &vec!["1"; 500].join(" + "),
+        // A chain that goes on to the right is not nesting.
+        &vec!["1"; 20000].join(" + "),
+        &format!("a{}", ".b".repeat(20000)),
     ]);
 }
 

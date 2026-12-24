@@ -45,3 +45,27 @@ fn parameters_follow_the_specification_where_quickjs_differs() {
     let o = run("var o = { set s(...v) {} }");
     assert!(matches!(&o, Outcome::SyntaxError { .. }), "{o:?}");
 }
+
+#[test]
+fn a_regular_expression_may_follow_the_head_of_a_statement_in_parameters() {
+    // The `)` in the pattern does not close the parameters. QuickJS refuses all of these.
+    for body in [
+        "if (x) /[)]/.test(x)",
+        "if ((x)) /[)]/.test(x); else /[(]/.test(x)",
+        "while (x) /[)]/.test(x)",
+        "do ; while (x) /[)]/.test(x)",
+        "for (; x;) /[)]/.test(x)",
+        "for (x of [`${(1)}`]) /[)]/.test(x)",
+        "with (x) /[)]/.test(x)",
+    ] {
+        let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
+        match &o {
+            Outcome::Ok { value } => assert_eq!(value, "\"function\"", "{body}"),
+            // The look-ahead read it: `with` is refused by the compiler.
+            Outcome::Unsupported { .. } => assert!(body.starts_with("with"), "{body}"),
+            _ => panic!("{body}: {o:?}"),
+        }
+    }
+    let o = run("var x = 0; ((d = async () => { for await (x of []) /[)]/.test(x) }) => typeof d)()");
+    assert!(matches!(&o, Outcome::Ok { value } if value == "\"function\""), "{o:?}");
+}

@@ -166,17 +166,13 @@ fn a_site_that_is_never_reached_makes_no_template() {
 }
 
 #[test]
-fn a_long_chain_works_and_a_very_long_one_stops_cleanly() {
-    // Each `?.` adds two levels of nesting, so a chain reaches the nesting limit at about half
-    // the length of a plain member chain. It stops with a trap, not a crash.
-    let ok_len = format!("var o = {{}}; o.a = o; o{}.a === o", "?.a".repeat(400));
-    assert_eq!(ok(&ok_len), "true");
-    let none = format!("var u; u{}", "?.a".repeat(400));
-    assert_eq!(ok(&none), "");
-    let too_long = format!("var o = {{}}; o{}", "?.a".repeat(5000));
-    match run_with(&too_long, Limits::default()).outcome {
-        Outcome::Trap(Trap::TooDeep) => {}
-        other => panic!("{other:?}"),
+fn a_long_chain_works_and_one_nested_too_deeply_stops_cleanly() {
+    // The length of a chain is not nesting.
+    for n in [400, 5000, 50_000] {
+        let long = format!("var o = {{}}; o.a = o; o{}.a === o", "?.a".repeat(n));
+        assert_eq!(ok(&long), "true");
+        let none = format!("var u; u{}", "?.a".repeat(n));
+        assert_eq!(ok(&none), "");
     }
     // Nested chains inside each other work to a depth and then stop with the same trap.
     let nest = |n: usize| format!("{}1{}", "(null?.a ?? ".repeat(n), ")".repeat(n));

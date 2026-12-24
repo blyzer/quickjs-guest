@@ -26,10 +26,10 @@ pub fn var_names(stmts: &[Stmt], out: &mut Vec<Name>) {
 fn var_names_stmt(s: &Stmt, out: &mut Vec<Name>) {
     match s {
         Stmt::Var(VarKind::Var, ds) => ds.iter().for_each(|d| d.target.names(out)),
-        Stmt::If(_, a, b) => {
-            var_names_stmt(a, out);
-            if let Some(b) = b {
-                var_names_stmt(b, out);
+        Stmt::If(arms, other) => {
+            arms.iter().for_each(|(_, s)| var_names_stmt(s, out));
+            if let Some(s) = other {
+                var_names_stmt(s, out);
             }
         }
         Stmt::For { init, body, .. } => {
@@ -427,11 +427,17 @@ impl Walker<'_> {
                     self.expr(e);
                 }
             }
-            Stmt::If(c, a, b) => {
-                self.expr(c);
-                self.stmt(a);
-                if let Some(b) = b {
-                    self.stmt(b);
+            Stmt::If(arms, other) => {
+                for (i, (test, body)) in arms.iter().enumerate() {
+                    // Each `else if` is a statement of its own.
+                    if i > 0 && self.stops(1) {
+                        return;
+                    }
+                    self.expr(test);
+                    self.stmt(body);
+                }
+                if let Some(s) = other {
+                    self.stmt(s);
                 }
             }
             Stmt::For {
@@ -556,21 +562,46 @@ impl Walker<'_> {
     }
 
     fn expr(&mut self, e: &Expr) {
+        // Down the chain of left operands to the first, then back up through what is right of them.
+        const NODE: u64 = 8;
+        let (mut at, mut chain) = (e, Vec::new());
+        while let Some(left) = at.left() {
+            if self.stops(1) || self.cache.meter.push(&mut chain, at, NODE).is_err() {
+                return;
+            }
+            at = left;
+        }
+        self.operand(at);
+        for e in chain.iter().rev() {
+            match e {
+                Expr::Binary(_, _, b) | Expr::Logical(_, _, b) | Expr::Index(_, b) => self.expr(b),
+                Expr::Call(_, args) | Expr::Tagged { exprs: args, .. } => args.iter().for_each(|a| self.expr(a)),
+                _ => {}
+            }
+        }
+        self.cache.meter.free(chain.capacity() as u64 * NODE);
+    }
+
+    /// An expression that does not go on in a left operand.
+    fn operand(&mut self, e: &Expr) {
         if self.stops(1) {
             return;
         }
         match e {
+            Expr::Binary(..)
+            | Expr::Logical(..)
+            | Expr::Member(..)
+            | Expr::Index(..)
+            | Expr::Call(..)
+            | Expr::Tagged { .. }
+            | Expr::OptBase(_) => unreachable!("these have a left operand"),
             Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex { .. } | Expr::Bool(_) | Expr::Null => {}
             // An arrow function reads the `this` of the function around it, so `this` is a
             // reference to a hidden variable that every non-arrow function declares.
             Expr::This => self.reference(&Name::from("%this")),
             Expr::Ident(n) | Expr::PrivKey(n) => self.reference(n),
             Expr::Template { exprs, .. } => exprs.iter().for_each(|e| self.expr(e)),
-            Expr::Tagged { tag, exprs, .. } => {
-                self.expr(tag);
-                exprs.iter().for_each(|e| self.expr(e));
-            }
-            Expr::OptChain(e) | Expr::OptBase(e) => self.expr(e),
+            Expr::OptChain(e) => self.expr(e),
             Expr::Yield(a, _) => a.iter().for_each(|e| self.expr(e)),
             Expr::Await(a) => self.expr(a),
             Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
@@ -602,10 +633,6 @@ impl Walker<'_> {
             }
             Expr::Function(f) => self.function(f, true),
             Expr::Unary(_, a) | Expr::Update { target: a, .. } => self.expr(a),
-            Expr::Binary(_, a, b) | Expr::Logical(_, a, b) | Expr::Index(a, b) => {
-                self.expr(a);
-                self.expr(b);
-            }
             Expr::Assign { target, value, .. } => {
                 self.expr(target);
                 self.expr(value);
@@ -614,16 +641,21 @@ impl Walker<'_> {
                 self.pattern(p);
                 self.expr(v);
             }
-            Expr::Cond(a, b, c) => {
-                self.expr(a);
-                self.expr(b);
-                self.expr(c);
+            Expr::Cond(arms, other) => {
+                for (i, (test, value)) in arms.iter().enumerate() {
+                    // Each alternative that is a conditional is an expression of its own.
+                    if i > 0 && self.stops(1) {
+                        return;
+                    }
+                    self.expr(test);
+                    self.expr(value);
+                }
+                self.expr(other);
             }
-            Expr::Call(f, args) | Expr::New(f, args) => {
+            Expr::New(f, args) => {
                 self.expr(f);
                 args.iter().for_each(|a| self.expr(a));
             }
-            Expr::Member(o, _) => self.expr(o),
             Expr::Seq(es) => es.iter().for_each(|e| self.expr(e)),
             Expr::Class(c) => self.class(c),
             Expr::SuperCall(args) => {

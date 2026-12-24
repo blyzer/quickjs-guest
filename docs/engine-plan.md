@@ -2216,7 +2216,8 @@ through `Function`:
 | `f(f(1))` | 487 | 331 | 685 |
 | `a[a[1]]` | 498 | 331 | 685 |
 | `` `${`${1}`}` `` | 373 | 278 | 614 |
-| `!!1`, `a=a=1`, `1?1:1?1:1` | 898 | 931 | 6,929 or more |
+| `!!1`, `a=a=1`, `1**1**1` | 898 | 931 | 6,929 or more |
+| `1?1?1:1:1` | 898 | 674 | 6,929 or more |
 | `(function(){})` | 128 | 108 | 291 |
 | `function f(){}` | 740 | 560 | 1,014 |
 | `()=>{}` | 267 | 260 | 676 |
@@ -2226,7 +2227,7 @@ through `Function`:
 | `x=class{[1]=1}` | 325 | 220 | 574 |
 | `(class extends Object{})` | 273 | 173 | 541 |
 | `{}` | 415 | 608 | 1,803 |
-| `if(1)`, `while(0)` | 516, 524 | 932 | 2,704 |
+| `if(1)`, `while(0)` | 516, 524 | 853, 932 | 2,704 |
 | `for(;0;)` | 353 | 577 | 2,703 |
 | `try{}catch(e){}` | 363 | 456 | 1,803 |
 | `switch(1){case 1:}` | 389 | 543 | 2,704 |
@@ -2234,15 +2235,19 @@ through `Function`:
 | `[[a]]=1` | 418 | 280 | 255 |
 | `(a=1)=>1` | 448 | 387 | 255 |
 
+The length of a list or of a chain is not nesting: `[1,1,...]`, `1+1+...`, `a.b.b`, `f()()`, `a?.b?.b`, `else if` and
+`1?1:1?1:1` are limited by fuel and memory only, with 100,000 links as with ten (QuickJS takes 2,704 `else if`, 6,929 or more
+`?:`, and over 19,999 of the chains). The compiler and the walk for free variables go down the left operands in a loop
+(`Expr::left`), `Left` drops them in one, and an `if` or a conditional is one node with a list of arms.
+
 At the deepest native recursion (119 levels) about 37% of these depths is left: 113 parentheses or 39 functions.
 
 Real files stay far from this. In 49 bundles and minified libraries (jQuery, axios, ajv, the TypeScript compiler and others; 21 KB
 to 11 MB) functions nest at most 10 deep, arrays 11, object literals 12 and calls 60. 37 of them are scripts and were compiled here;
-none took more than 11% of the stack. 30 of the 37 compile, five use a construct the engine does not support yet, and two are
-refused for other reasons (below).
+none took more than 11% of the stack. 31 of the 37 compile, and six use a construct the engine does not support yet.
 
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
-over, from the top level and from inside other recursion, and reports the most that was used: 791,784 bytes, 75.5% of 1 MiB. It fails
+over, from the top level and from inside other recursion, and reports the most that was used: 811,164 bytes, 77.4% of 1 MiB. It fails
 above 85%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
 default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
 and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
@@ -2250,10 +2255,8 @@ and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the to
 same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default there: an embedder has to set 2 MiB, as
 `probe/build.rs` does.
 
-**Not covered.** The parser counts the elements of an array literal and the properties of an object literal as height, so a literal
-with more than about 6,000 of them is refused as too deep; two of the 49 files have one. The other file that does not compile is
-refused with "undefined label": a `break` to the first of two labels on a statement that is not a loop (`t: x: { break t }`). Both
-are older than this stage.
+**Not covered.** The completion value of a `try` that is left with `break` or `continue` is the one of its `finally` block:
+`a: try { 9; break a } finally { 10 }` gives 10 and should give 9. This is older than this stage.
 
 ## `Float16Array`, `getFloat16`/`setFloat16` and `Math.f16round`
 

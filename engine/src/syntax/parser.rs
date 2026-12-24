@@ -14,10 +14,6 @@ use std::rc::Rc;
 
 type R<T> = Result<T, ParseError>;
 
-/// Tree height: recursion (which `stack` limits) plus the links of every left-leaning chain, so the
-/// compiler and `Drop` never recurse deeper than this.
-const MAX_HEIGHT: u32 = 6000;
-
 const KEYWORDS: &[&str] = &[
     "break",
     "case",
@@ -119,7 +115,6 @@ pub struct Parser {
     prev_end: usize,
     strict: bool,
     ctx: FnCtx,
-    height: u32,
     has_regex: bool,
     last_paren_end: usize,
     last_unary_end: usize,
@@ -251,8 +246,49 @@ fn parse_metered(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<P
     })
 }
 
-/// Whether a value can end with `t`, so that a `/` after it divides. After a `)` or a `}` that ends a
-/// statement's head or a block it does not, but only the parser proper can tell those.
+/// A bracket open in a look-ahead: a `(` with its position, or a `[` or a `{`.
+enum Open {
+    Paren(usize),
+    /// The `(` of `if (x)`, `while (x)`, `for (...)` or `with (x)`.
+    Head(usize),
+    Other,
+}
+
+impl Open {
+    fn paren(&self) -> Option<usize> {
+        match self {
+            Open::Paren(at) | Open::Head(at) => Some(*at),
+            Open::Other => None,
+        }
+    }
+}
+
+/// What the last token of a look-ahead says about the next.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    /// `.`, `?.` or `#`: a name after it is a property.
+    Dot,
+    /// `if`, `while`, `for`, `with` or `for await`: a `(` after it begins the head of a statement.
+    Head,
+    Other,
+}
+
+impl Before {
+    fn then(self, t: &Tok) -> Before {
+        match t {
+            Tok::Punct("." | "?." | "#") => Before::Dot,
+            Tok::Name { name, escaped: false } if self != Before::Dot => match name.as_str() {
+                "if" | "while" | "for" | "with" => Before::Head,
+                "await" if self == Before::Head => Before::Head,
+                _ => Before::Other,
+            },
+            _ => Before::Other,
+        }
+    }
+}
+
+/// Whether a value can end with `t`, so that a `/` after it divides. After the `)` of a statement's head
+/// it does not (see `Open::Head`), nor after the `}` of a block, but only the parser proper can tell that.
 fn ends_operand(t: &Tok) -> bool {
     match t {
         Tok::Punct(p) => matches!(*p, ")" | "]" | "}" | "++" | "--"),
@@ -293,7 +329,6 @@ impl Parser {
             meter: meter.clone(),
             outer_private: outer.private_names,
             has_regex: false,
-            height: 0,
             last_paren_end: usize::MAX,
             last_unary_end: usize::MAX,
             cover_inits: 0,
@@ -435,25 +470,13 @@ impl Parser {
     }
 
     /// Go one level deeper, by a construct that takes `cost` bytes of the native stack (see `stack`).
+    #[inline(never)] // Inlined, it makes the frames of the functions that recurse larger.
     fn enter(&mut self, cost: u32) -> R<()> {
-        self.height += 1;
-        if self.height > MAX_HEIGHT || self.meter.enter(cost).is_err() {
-            return Err(self.too_deep());
-        }
-        Ok(())
+        self.meter.enter(cost).map_err(|_| self.too_deep())
     }
 
     fn leave(&mut self, cost: u32) {
         self.meter.leave(cost);
-        self.height -= 1;
-    }
-
-    fn link(&mut self) -> R<()> {
-        self.height += 1;
-        if self.height > MAX_HEIGHT {
-            return Err(self.too_deep());
-        }
-        Ok(())
     }
 
     fn is_punct(&self, p: &str) -> bool {
@@ -738,6 +761,34 @@ impl Parser {
         self.sub_statement()
     }
 
+    /// `if (test)`, apart from what recurses into its statement.
+    #[inline(never)]
+    fn if_test(&mut self) -> R<Expr> {
+        self.advance()?;
+        self.expect_punct("(")?;
+        let test = self.expression(true)?;
+        self.expect_punct(")")?;
+        Ok(test)
+    }
+
+    /// An `if` with every `else if` after it.
+    #[inline(never)]
+    fn if_statement(&mut self) -> R<Stmt> {
+        let mut arms = Vec::with_capacity(1);
+        let other = loop {
+            let test = self.if_test()?;
+            arms.push((test, Box::new(self.if_body()?)));
+            if !self.eat_word("else")? {
+                break None;
+            }
+            // `else if` goes on in this statement, however many there are.
+            if !self.is_word("if") {
+                break Some(Box::new(self.if_body()?));
+            }
+        };
+        Ok(Stmt::If(arms, other))
+    }
+
     fn statement_inner(&mut self) -> R<Stmt> {
         // Labels apply only to the statement right after them: take the count of
         // labels waiting for this statement, and mark them as loop labels when
@@ -767,17 +818,10 @@ impl Parser {
                     return Ok(Stmt::Var(VarKind::Var, decls));
                 }
                 "if" => {
-                    self.advance()?;
-                    self.expect_punct("(")?;
-                    let test = self.expression(true)?;
-                    self.expect_punct(")")?;
-                    let then = Box::new(self.if_body()?);
-                    let other = if self.eat_word("else")? {
-                        Some(Box::new(self.if_body()?))
-                    } else {
-                        None
-                    };
-                    return Ok(Stmt::If(test, then, other));
+                    self.enter(stack::IF)?;
+                    let r = self.if_statement();
+                    self.leave(stack::IF);
+                    return r;
                 }
                 "for" => return self.for_statement(),
                 "while" => {
@@ -1716,9 +1760,9 @@ impl Parser {
         }
         let mut lex = self.lex.clone();
         lex.pos = open;
-        // The brackets open at the cursor, the outermost first: the position of a `(`, or nothing for
-        // a `[` or a `{`. Any closing bracket closes the last one, whatever its kind.
-        let mut stack: Vec<Option<usize>> = Vec::new();
+        // The brackets open at the cursor, the outermost first. Any closing bracket closes the last
+        // one, whatever its kind.
+        let mut stack: Vec<Open> = Vec::new();
         // The template substitutions open: how many brackets were open before it, and how many `{`
         // are open in it. Only a `}` that closes none of those ends a substitution.
         let mut subs: Vec<(usize, usize)> = Vec::new();
@@ -1726,6 +1770,8 @@ impl Parser {
         let mut closed: Option<usize> = None;
         // Whether a `/` read next divides what is before it. If not, it starts a regular expression.
         let mut divides = false;
+        // What the token just read says about a `(` right after it.
+        let mut before = Before::Other;
         while let Ok(mut t) = lex.next_token() {
             if !divides && matches!(t.tok, Tok::Punct("/" | "/=")) {
                 match lex.regex_from(t.start) {
@@ -1734,6 +1780,8 @@ impl Parser {
                 }
             }
             divides = ends_operand(&t.tok);
+            let head = before == Before::Head;
+            before = before.then(&t.tok);
             if let Some(at) = closed.take() {
                 self.note_arrow(at, matches!(t.tok, Tok::Punct("=>")))?;
                 if stack.is_empty() {
@@ -1744,9 +1792,16 @@ impl Parser {
             match t.tok {
                 Tok::Eof => break,
                 Tok::Template => template = Some(t.start + 1),
-                Tok::Punct("(") => self.push(&mut stack, Some(t.start), OPEN_BYTES)?,
+                Tok::Punct("(") => {
+                    let open = if head {
+                        Open::Head(t.start)
+                    } else {
+                        Open::Paren(t.start)
+                    };
+                    self.push(&mut stack, open, OPEN_BYTES)?;
+                }
                 Tok::Punct(p @ ("[" | "{")) => {
-                    self.push(&mut stack, None, OPEN_BYTES)?;
+                    self.push(&mut stack, Open::Other, OPEN_BYTES)?;
                     if let ("{", Some(sub)) = (p, subs.last_mut()) {
                         sub.1 += 1;
                     }
@@ -1765,7 +1820,10 @@ impl Parser {
                             *braces -= usize::from(p == "}");
                         }
                         if stack.len() > base {
-                            closed = stack.pop().flatten();
+                            let open = stack.pop().unwrap_or(Open::Other);
+                            closed = open.paren();
+                            // A statement follows `if (x)`.
+                            divides &= !matches!(open, Open::Head(_));
                         }
                     }
                 },
@@ -1784,7 +1842,7 @@ impl Parser {
             }
         }
         // What is still open does not close, as far as can be told from here.
-        for at in stack.iter().copied().flatten().chain(closed) {
+        for at in stack.iter().filter_map(Open::paren).chain(closed) {
             self.note_arrow(at, false)?;
         }
         self.meter
@@ -2062,21 +2120,24 @@ impl Parser {
         if !self.is_punct(",") {
             return Ok(first);
         }
-        let base = self.height;
         let mut list = vec![first];
         while self.eat_punct(",")? {
-            self.link()?;
             let e = self.assign(allow_in)?;
             self.push(&mut list, e, cost::EXPR)?;
         }
-        self.height = base;
         Ok(Expr::Seq(list))
     }
 
     fn assign(&mut self, allow_in: bool) -> R<Expr> {
+        self.assign_or_test(allow_in, &mut false)
+    }
+
+    /// An AssignmentExpression. With `test` set it may also be the test of a conditional, when a `?`
+    /// follows; `test` then says whether it is.
+    fn assign_or_test(&mut self, allow_in: bool, test: &mut bool) -> R<Expr> {
         self.enter(stack::ASSIGN)?;
         let before = self.cover_inits;
-        let r = self.assign_inner(allow_in);
+        let r = self.assign_inner(allow_in, test);
         self.leave(stack::ASSIGN);
         let e = r?;
         // A `{a = 1}` that did not become part of a pattern is a syntax error. A bare array or
@@ -2148,7 +2209,8 @@ impl Parser {
         Ok(Expr::Yield(None, false))
     }
 
-    fn assign_inner(&mut self, allow_in: bool) -> R<Expr> {
+    fn assign_inner(&mut self, allow_in: bool, test: &mut bool) -> R<Expr> {
+        let may_be_test = std::mem::take(test);
         if self.is_word("yield") && (self.ctx.in_generator || self.ctx.in_gen_params) {
             return self.yield_expression(allow_in);
         }
@@ -2169,7 +2231,17 @@ impl Parser {
             return self.arrow_function(allow_in, None);
         }
         let start = self.cur.start;
-        let target = self.conditional(allow_in)?;
+        let (mut target, _) = self.binary(0, allow_in)?;
+        if self.is_punct("?") {
+            if may_be_test {
+                *test = true;
+                return Ok(target);
+            }
+            self.enter(stack::CONDITIONAL)?;
+            let r = self.conditional(&mut target, allow_in);
+            self.leave(stack::CONDITIONAL);
+            r?;
+        }
         if self.is_punct("=>") {
             return Err(self.err("unexpected '=>'"));
         }
@@ -2214,15 +2286,22 @@ impl Parser {
         }
     }
 
-    fn conditional(&mut self, allow_in: bool) -> R<Expr> {
-        let (test, _) = self.binary(0, allow_in)?;
-        if self.eat_punct("?")? {
-            let a = self.assign(true)?;
+    /// The rest of a conditional, from the `?` after its test, `e`, which becomes the whole of it.
+    #[inline(never)]
+    fn conditional(&mut self, e: &mut Expr, allow_in: bool) -> R<()> {
+        let mut arms = Vec::with_capacity(1);
+        // An alternative that is a conditional itself goes on here: `a ? b : c ? d : e`.
+        let mut more = true;
+        while more {
+            self.advance()?;
+            let value = self.assign(true)?;
             self.expect_punct(":")?;
-            let b = self.assign(allow_in)?;
-            return Ok(Expr::Cond(Box::new(test), Box::new(a), Box::new(b)));
+            arms.push((std::mem::replace(e, Expr::Null), value));
+            *e = self.assign_or_test(allow_in, &mut more)?;
         }
-        Ok(test)
+        let other = std::mem::replace(e, Expr::Null);
+        *e = Expr::Cond(arms, Box::new(other));
+        Ok(())
     }
 
     fn binary_op(&self, allow_in: bool) -> Option<(u8, BinOrLogical)> {
@@ -2268,9 +2347,7 @@ impl Parser {
     /// mixed with `&&` and `||`.
     fn binary(&mut self, min: u8, allow_in: bool) -> R<(Expr, Option<LogicalOp>)> {
         self.enter(stack::BINARY)?;
-        let base = self.height;
         let r = self.binary_inner(min, allow_in);
-        self.height = base;
         self.leave(stack::BINARY);
         r
     }
@@ -2304,7 +2381,6 @@ impl Parser {
                 return Err(self.err("an unparenthesized unary expression cannot be the base of '**'"));
             }
             self.advance()?;
-            self.link()?;
             // `**` is right associative.
             let next_min = if prec == 12 { 11 } else { prec };
             let (right, right_logical) = self.binary(next_min, allow_in)?;
@@ -2321,7 +2397,7 @@ impl Parser {
                         return Err(self.err("'??' cannot be mixed with '&&' or '||' without parentheses"));
                     }
                     left_logical = Some(l);
-                    Expr::Logical(l, Box::new(left), Box::new(right))
+                    Expr::Logical(l, Left::new(left), Box::new(right))
                 }
                 BinOrLogical::Bin(b) => {
                     left_logical = None;
@@ -2329,7 +2405,7 @@ impl Parser {
                         private_left = false;
                         Expr::PrivIn(Box::new(left), Box::new(right))
                     } else {
-                        Expr::Binary(b, Box::new(left), Box::new(right))
+                        Expr::Binary(b, Left::new(left), Box::new(right))
                     }
                 }
             };
@@ -2440,7 +2516,6 @@ impl Parser {
     }
 
     fn lhs_inner(&mut self) -> R<Expr> {
-        let base = self.height;
         let mut e = if self.is_word("new") {
             self.new_expression()?
         } else {
@@ -2456,28 +2531,23 @@ impl Parser {
                     let at = self.cur.start;
                     let n = self.private_name()?;
                     self.private_ref(&n, at)?;
-                    self.link()?;
-                    e = Expr::Index(Box::new(e), Box::new(Expr::PrivKey(n)));
+                    e = Expr::Index(Left::new(e), Box::new(Expr::PrivKey(n)));
                     continue;
                 }
                 let n = self.property_name()?;
-                self.link()?;
-                e = Expr::Member(Box::new(e), n);
+                e = Expr::Member(Left::new(e), n);
             } else if self.is_punct("[") {
                 self.advance()?;
                 let index = self.expression(true)?;
                 self.expect_punct("]")?;
-                self.link()?;
-                e = Expr::Index(Box::new(e), Box::new(index));
+                e = Expr::Index(Left::new(e), Box::new(index));
             } else if self.is_punct("(") {
                 let args = self.arguments()?;
-                self.link()?;
-                e = Expr::Call(Box::new(e), args);
+                e = Expr::Call(Left::new(e), args);
             } else if self.is_punct("?.") {
                 self.advance()?;
                 chain = true;
-                let b = Box::new(Expr::OptBase(Box::new(e)));
-                self.link()?;
+                let b = Left::new(Expr::OptBase(Left::new(e)));
                 if self.is_punct("(") {
                     let args = self.arguments()?;
                     e = Expr::Call(b, args);
@@ -2502,9 +2572,8 @@ impl Parser {
                     return Err(self.err("a tagged template cannot be part of an optional chain"));
                 }
                 let (cooked, raw, exprs) = self.template_parts(true)?;
-                self.link()?;
                 e = Expr::Tagged {
-                    tag: Box::new(e),
+                    tag: Left::new(e),
                     cooked,
                     raw,
                     exprs,
@@ -2513,7 +2582,6 @@ impl Parser {
                 break;
             }
         }
-        self.height = base;
         if chain {
             e = Expr::OptChain(Box::new(e));
         }
@@ -2542,13 +2610,11 @@ impl Parser {
                 return Err(self.err("unexpected private name after 'super'"));
             }
             let n = self.property_name()?;
-            self.link()?;
             Ok(Expr::SuperMember(n))
         } else {
             self.advance()?;
             let index = self.expression(true)?;
             self.expect_punct("]")?;
-            self.link()?;
             Ok(Expr::SuperIndex(Box::new(index)))
         }
     }
@@ -2654,7 +2720,7 @@ impl Parser {
                             start: block_start as u32,
                             end: block_end as u32,
                         });
-                        let call = Stmt::Expr(Expr::Call(Box::new(Expr::Function(f)), Vec::new()));
+                        let call = Stmt::Expr(Expr::Call(Left::new(Expr::Function(f)), Vec::new()));
                         self.push(&mut static_body, call, cost::STMT)?;
                         continue;
                     }
@@ -2992,7 +3058,6 @@ impl Parser {
             }
             return Ok(Expr::NewTarget);
         }
-        let base = self.height;
         let mut callee = if self.is_word("new") {
             self.new_expression()?
         } else {
@@ -3005,24 +3070,20 @@ impl Parser {
                     let at = self.cur.start;
                     let n = self.private_name()?;
                     self.private_ref(&n, at)?;
-                    self.link()?;
-                    callee = Expr::Index(Box::new(callee), Box::new(Expr::PrivKey(n)));
+                    callee = Expr::Index(Left::new(callee), Box::new(Expr::PrivKey(n)));
                     continue;
                 }
                 let n = self.property_name()?;
-                self.link()?;
-                callee = Expr::Member(Box::new(callee), n);
+                callee = Expr::Member(Left::new(callee), n);
             } else if self.is_punct("[") {
                 self.advance()?;
                 let index = self.expression(true)?;
                 self.expect_punct("]")?;
-                self.link()?;
-                callee = Expr::Index(Box::new(callee), Box::new(index));
+                callee = Expr::Index(Left::new(callee), Box::new(index));
             } else if matches!(self.cur.tok, Tok::Template) {
                 let (cooked, raw, exprs) = self.template_parts(true)?;
-                self.link()?;
                 callee = Expr::Tagged {
-                    tag: Box::new(callee),
+                    tag: Left::new(callee),
                     cooked,
                     raw,
                     exprs,
@@ -3033,7 +3094,6 @@ impl Parser {
                 break;
             }
         }
-        self.height = base;
         let args = if self.is_punct("(") {
             self.arguments()?
         } else {
@@ -3049,6 +3109,7 @@ impl Parser {
         r
     }
 
+    #[inline(never)]
     fn primary_inner(&mut self) -> R<Expr> {
         let t = self.cur.clone();
         match &t.tok {
@@ -3160,11 +3221,9 @@ impl Parser {
             }
             if self.is_punct(",") {
                 self.advance()?;
-                self.link()?;
                 self.push(&mut items, None, cost::EXPR)?;
                 continue;
             }
-            self.link()?;
             let spread = self.is_punct("...");
             if spread {
                 self.advance()?;
@@ -3243,7 +3302,6 @@ impl Parser {
         self.advance()?;
         let mut props: Vec<Prop> = Vec::new();
         while !self.is_punct("}") {
-            self.link()?;
             if self.is_punct("...") {
                 self.advance()?;
                 let mut e = self.assign(true)?;
