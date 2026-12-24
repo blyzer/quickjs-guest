@@ -43,7 +43,6 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "cross-realm",
     "Intl",
     "host-gc-required",
-    "resizable-arraybuffer",
     "set-methods",
     "decorators",
     "source-phase-imports",

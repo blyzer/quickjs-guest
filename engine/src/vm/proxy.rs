@@ -201,6 +201,10 @@ impl Vm {
     /// `O.[[PreventExtensions]]()`: false when the object refuses.
     pub(super) fn prevent_extensions_obj(&mut self, h: Handle<Obj>) -> R<bool> {
         if !self.is_proxy(h) {
+            // A typed array over a resizable buffer may gain elements, so it stays extensible.
+            if self.ta_of(h).is_some_and(|t| self.buffer_max(t.buf).is_some()) {
+                return Ok(false);
+            }
             self.heap.set_extensible(h, false);
             return Ok(true);
         }

@@ -44,3 +44,5 @@ var b = new ArrayBuffer(8), t = new Uint8Array(b); t.set([1, 2, 3, 4, 5, 6, 7, 8
 var t = new Uint16Array([1, 2, 3, 4, 5, 6]); t.set(t.subarray(0, 4), 2); var u = new Uint16Array([1, 2, 3, 4, 5, 6]); u.set(u.subarray(2), 0); [t.join('/'), u.join('/')].join()
 //// a copy from a view with an offset
 var s = new Uint8Array([0, 0, 1, 0, 2, 0, 3, 0]); [new Float32Array(new Uint16Array(s.buffer, 2, 3)).join('/'), new Uint16Array(new Uint16Array(s.buffer, 2)).join('/')].join()
+//// an array over a resizable buffer cannot be made non-extensible
+[new Uint8Array(new ArrayBuffer(4, { maxByteLength: 4 })), new Uint8Array(new ArrayBuffer(4, { maxByteLength: 4 }), 0, 0), new Uint8Array(new ArrayBuffer(4)), new Uint8Array(0)].map(function (t) { return ['freeze', 'seal', 'preventExtensions'].map(function (m) { try { Object[m](t); return 'ok' } catch (e) { return e.name } }).join('/') + Reflect.preventExtensions(t) + Object.isExtensible(t) + Object.isFrozen(t) }).join()
