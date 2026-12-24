@@ -1,0 +1,112 @@
+//! Source text that arrives while a script runs, and the host's own scripts: the one way from text to
+//! loaded code. Every step is charged as it goes and stops in the middle when a limit is reached, since
+//! the text can be anything a script can build.
+
+use super::compile::CompileError;
+use super::{code::Module, Ex, Vm, R, SOURCE_CHAR_BYTES};
+use crate::arena::Handle;
+use crate::budget::{Budget, Meter, Trap};
+use crate::chars::Chars;
+use crate::heap::Heap;
+use crate::syntax::ast::Program;
+use crate::syntax::{parse_text, ErrKind, ParseContext};
+use crate::value::Str;
+use std::rc::Rc;
+
+/// A part of a source text: fixed text, or a string of the script's.
+pub(super) enum Piece<'a> {
+    Text(&'a str),
+    Str(Handle<Str>),
+}
+
+/// Compiled code with the text it came from, not in the machine yet (see `Vm::load`).
+pub(super) struct Compiled {
+    pub module: Module,
+    pub source: Rc<Vec<char>>,
+}
+
+impl Vm {
+    /// The characters of `pieces`, one after another. A lone surrogate becomes U+FFFD. The copy is
+    /// charged; the bytes are counted from `compile_source` on.
+    pub(super) fn source_text(&mut self, pieces: &[Piece]) -> R<Vec<char>> {
+        let units: u64 = pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text(t) => t.len() as u64,
+                Piece::Str(h) => u64::from(self.heap.str_len(*h)),
+            })
+            .sum();
+        self.heap.budget.check_fits(units.saturating_mul(SOURCE_CHAR_BYTES))?;
+        self.heap.budget.charge(1 + Budget::copy_fuel(units))?;
+        let mut out: Vec<char> = Vec::with_capacity(units as usize);
+        for p in pieces {
+            match p {
+                Piece::Text(t) => out.extend(t.chars()),
+                Piece::Str(h) => match &*self.heap.flat(*h)? {
+                    Chars::Latin1(b) => out.extend(b.iter().map(|&c| c as char)),
+                    Chars::Utf16(u) => {
+                        out.extend(char::decode_utf16(u.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')))
+                    }
+                },
+            }
+        }
+        Ok(out)
+    }
+
+    /// Parse `source` and compile it with `compile`, which gets the heap (for atoms), the tree and the
+    /// meter to hand to the compiler, and may return something of its own next to the module. The
+    /// syntax tree and everything else held on the way are counted against the memory limit while they
+    /// exist and given back at the end, whatever the result.
+    ///
+    /// Nothing is added to the machine: `load` does that, then `run_loaded` runs it.
+    pub(super) fn compile_source<T>(
+        &mut self,
+        source: Vec<char>,
+        ctx: ParseContext,
+        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> Result<(Compiled, T), CompileError> {
+        let meter = self.heap.budget.open_meter();
+        let r = self.compile_metered(Rc::new(source), ctx, compile, &meter);
+        // A limit reached on the way decides the result, even if the code that met it went on.
+        self.heap.budget.close_meter(&meter)?;
+        r
+    }
+
+    fn compile_metered<T>(
+        &mut self,
+        source: Rc<Vec<char>>,
+        ctx: ParseContext,
+        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+        meter: &Meter,
+    ) -> Result<(Compiled, T), CompileError> {
+        meter.hold(source.len() as u64 * SOURCE_CHAR_BYTES)?;
+        let program = parse_text(source.clone(), ctx, meter).map_err(|e| match e.kind {
+            ErrKind::Syntax => CompileError::Syntax(e.msg),
+            ErrKind::Unsupported => CompileError::Unsupported(e.msg),
+            ErrKind::TooDeep => CompileError::Trap(Trap::TooDeep),
+            ErrKind::Stopped(t) => CompileError::Trap(t),
+        })?;
+        self.heap.budget.settle(meter)?;
+        let (module, extra) = compile(&mut self.heap, &program, meter)?;
+        Ok((Compiled { module, source }, extra))
+    }
+
+    /// `compile_source` for text a script hands to a built-in (`what` names it for a construct the
+    /// engine does not support): a syntax error is a `SyntaxError` the script can catch, and text
+    /// nested too deeply a `RangeError`, like calls nested too deeply. Running out of fuel or memory
+    /// still ends the run.
+    pub(super) fn compile_text<T>(
+        &mut self,
+        source: Vec<char>,
+        ctx: ParseContext,
+        what: &'static str,
+        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> R<(Compiled, T)> {
+        self.compile_source(source, ctx, compile).map_err(|e| match e {
+            CompileError::Syntax(m) => self.syntax_error(&m),
+            CompileError::Unsupported(_) => Ex::Unsupported(what),
+            CompileError::Trap(Trap::TooDeep) => self.range_error("Maximum call stack size exceeded"),
+            CompileError::Trap(t) => Ex::Trap(t),
+        })
+    }
+}

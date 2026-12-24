@@ -83,19 +83,24 @@ impl Vm {
             self.to_string(flags)?
         };
         let (pc, fc) = (self.heap.flat(p)?, self.heap.flat(f)?);
-        // Compiling is work on the pattern's text.
-        self.heap.budget.charge(1 + 4 * Budget::copy_fuel(pc.len() as u64))?;
+        // The copies below, one of the pattern as UTF-16 and one for the message of an error.
+        self.heap.budget.check_fits(4 * pc.len() as u64)?;
+        self.heap.budget.charge(1 + Budget::copy_fuel(pc.len() as u64))?;
         let punits: Vec<u16> = pc.units().collect();
         let Some(fl) = Flags::parse(&fc.units().collect::<Vec<u16>>()) else {
             return Err(self.syntax_error("Invalid regular expression flags"));
         };
-        let prog = match regexp::compile(&punits, fl) {
+        let meter = self.heap.budget.open_meter();
+        let compiled = regexp::compile_metered(&punits, fl, &meter);
+        self.heap.budget.close_meter(&meter)?;
+        let prog = match compiled {
             Ok(p) => p,
             Err(regexp::Error::Syntax(m)) => {
                 let src = String::from_utf16_lossy(&punits);
                 return Err(self.syntax_error(&format!("Invalid regular expression: /{src}/: {m}")));
             }
             Err(regexp::Error::Unsupported(w)) => return Err(Ex::Unsupported(w)),
+            Err(regexp::Error::Stopped(t)) => return Err(Ex::Trap(t)),
         };
         let bytes = prog.mem_bytes();
         let old = match self.heap.class(o) {

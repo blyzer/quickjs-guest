@@ -57,7 +57,14 @@ fn scope<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
 struct P<'a> {
     u: &'a [u16],
     i: usize,
+    /// Bytes counted for the lists of elements that are being built (see `Vm::json_elem`).
+    held: u64,
 }
+
+/// Fuel for a value or a key, on top of what the heap charges for what it makes.
+const VALUE_FUEL: u64 = 4;
+/// Bytes of an element in the list it is collected in.
+const ELEM_BYTES: u64 = 16;
 
 impl P<'_> {
     fn peek(&self) -> Option<u16> {
@@ -83,11 +90,19 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (text, reviver) = (vm.arg(args, 0), vm.arg(args, 1));
     let s = vm.to_string(text)?;
     let chars = vm.heap.flat(s)?;
-    vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-    vm.heap.budget.check_fits(2 * chars.len() as u64)?;
+    vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
+    // The text in UTF-16.
+    let text_bytes = 2 * chars.len() as u64;
+    vm.heap.budget.reserve_external(text_bytes)?;
     let units = chars.to_units();
-    let mut p = P { u: &units, i: 0 };
-    let v = vm.json_value(&mut p, 0)?;
+    let mut p = P {
+        u: &units,
+        i: 0,
+        held: text_bytes,
+    };
+    let v = vm.json_value(&mut p, 0);
+    vm.heap.budget.release_external(p.held);
+    let v = v?;
     p.skip_ws();
     if let Some(c) = p.peek() {
         return Err(vm.syntax_error(&format!(
@@ -130,6 +145,7 @@ impl Vm {
         if depth > MAX_DEPTH {
             return Err(self.too_deep());
         }
+        self.heap.budget.charge(VALUE_FUEL)?;
         p.skip_ws();
         match p.peek() {
             Some(0x7b) => self.json_object(p, depth),
@@ -202,6 +218,10 @@ impl Vm {
                 return Err(self.syntax_error("Unterminated string in JSON"));
             };
             p.i += 1;
+            if out.len() == out.capacity() && out.len() >= 1024 {
+                // It is about to double, and nothing is allocated while a string is read.
+                self.heap.budget.check_fits(6 * out.len() as u64)?;
+            }
             match c {
                 0x22 => return Ok(out),
                 0x5c => {
@@ -255,7 +275,8 @@ impl Vm {
             p.i += 1;
         } else {
             loop {
-                elems.push(self.json_value(p, depth + 1)?);
+                let v = self.json_value(p, depth + 1)?;
+                self.json_elem(p, &mut elems, v)?;
                 p.skip_ws();
                 match p.peek() {
                     Some(0x2c) => p.i += 1,
@@ -267,7 +288,25 @@ impl Vm {
                 }
             }
         }
-        Ok(Value::Object(self.new_array(elems)?))
+        let held = elems.capacity() as u64 * ELEM_BYTES;
+        let array = self.new_array(elems)?;
+        self.heap.budget.release_external(held);
+        p.held -= held;
+        Ok(Value::Object(array))
+    }
+
+    /// Collect an element of an array: the list doubles, and both copies count while it does.
+    fn json_elem(&mut self, p: &mut P, elems: &mut Vec<Value>, v: Value) -> R<()> {
+        if elems.len() == elems.capacity() {
+            let old = elems.capacity();
+            let new = (2 * old).max(4);
+            self.heap.budget.reserve_external(new as u64 * ELEM_BYTES)?;
+            elems.reserve_exact(new - old);
+            self.heap.budget.release_external(old as u64 * ELEM_BYTES);
+            p.held += (new - old) as u64 * ELEM_BYTES;
+        }
+        elems.push(v);
+        Ok(())
     }
 
     fn json_object(&mut self, p: &mut P, depth: usize) -> R<Value> {
@@ -283,6 +322,7 @@ impl Vm {
             if p.peek() != Some(0x22) {
                 return Err(self.json_unexpected(p));
             }
+            self.heap.budget.charge(VALUE_FUEL)?;
             let name = self.json_string(p)?;
             p.skip_ws();
             if p.peek() != Some(0x3a) {

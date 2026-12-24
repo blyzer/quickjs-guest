@@ -7,6 +7,33 @@ use std::rc::Rc;
 
 pub type Name = Rc<str>;
 
+/// What the parts of the tree cost while it exists, in bytes: fixed numbers, never `size_of`, and not
+/// below the real sizes on a 64-bit host (a test checks). Lists are counted by capacity as they grow.
+pub mod cost {
+    /// Every token: the boxed node it can make, and the block of its name or text, with what an
+    /// allocator adds.
+    pub const TOKEN: u64 = 128;
+    /// The tokens that make no node: `)`, `]`, `}`, `,` and `;`.
+    pub const SEPARATOR: u64 = 16;
+    pub const NAME: u64 = 16;
+    pub const CHARS: u64 = 24;
+    pub const EXPR: u64 = 80;
+    pub const STMT: u64 = 120;
+    pub const PATTERN_ELEM: u64 = 120;
+    pub const PATTERN_PROP: u64 = 144;
+    pub const PROP: u64 = 104;
+    pub const DECLARATOR: u64 = 120;
+    pub const CASE: u64 = 104;
+    pub const MEMBER: u64 = 96;
+    /// A function, and each of its parameters: a name, a default and a pattern.
+    pub const FUNCTION: u64 = 296;
+    pub const PARAM: u64 = 136;
+    /// A class with the constructor and the two initializer functions the parser may make for it.
+    pub const CLASS: u64 = 1024;
+    /// A name made by the parser (`%pf0`), or an entry of a set or map of names.
+    pub const HIDDEN: u64 = 64;
+}
+
 #[derive(Debug)]
 pub struct Program {
     pub body: Vec<Stmt>,
@@ -118,7 +145,7 @@ pub struct Declarator {
 #[derive(Debug)]
 pub enum ForInit {
     Var(VarKind, Vec<Declarator>),
-    Expr(Expr),
+    Expr(Box<Expr>),
 }
 
 /// The left side of `for (... in ...)`.
@@ -153,18 +180,18 @@ pub enum Stmt {
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     For {
         init: Option<ForInit>,
-        test: Option<Expr>,
-        update: Option<Expr>,
+        test: Option<Box<Expr>>,
+        update: Option<Box<Expr>>,
         body: Box<Stmt>,
     },
     ForIn {
         left: ForTarget,
-        right: Expr,
+        right: Box<Expr>,
         body: Box<Stmt>,
     },
     ForOf {
         left: ForTarget,
-        right: Expr,
+        right: Box<Expr>,
         body: Box<Stmt>,
         /// `for await (… of …)`: the iterator is an async one and each step is awaited.
         is_await: bool,
@@ -427,4 +454,40 @@ pub enum MemberKind {
     /// A field. A computed key is evaluated with the other computed keys, in order, and kept in
     /// this hidden variable for the initializer function.
     Field(Option<Name>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn the_tree_costs_are_not_under_estimates() {
+        for (what, real, counted) in [
+            ("Expr", size_of::<Option<Expr>>(), cost::EXPR),
+            ("Expr in a box", size_of::<Expr>() + 16, cost::TOKEN),
+            ("Name", size_of::<Name>(), cost::NAME),
+            ("Chars", size_of::<Option<Chars>>(), cost::CHARS),
+            ("Stmt", size_of::<Stmt>(), cost::STMT),
+            ("PatElem", size_of::<Option<PatElem>>(), cost::PATTERN_ELEM),
+            ("PatProp", size_of::<PatProp>(), cost::PATTERN_PROP),
+            ("Prop", size_of::<Prop>(), cost::PROP),
+            ("Declarator", size_of::<Declarator>(), cost::DECLARATOR),
+            ("Case", size_of::<Case>(), cost::CASE),
+            ("ClassMember", size_of::<ClassMember>(), cost::MEMBER),
+            ("Function", size_of::<Function>() + 32, cost::FUNCTION),
+            (
+                "a parameter",
+                size_of::<Name>() + size_of::<Option<Expr>>() + size_of::<Option<Pattern>>(),
+                cost::PARAM,
+            ),
+            (
+                "Class",
+                size_of::<Class>() + 3 * (size_of::<Function>() + 32) + 32,
+                cost::CLASS,
+            ),
+        ] {
+            assert!(real as u64 <= counted, "{what} is {real} bytes, counted as {counted}");
+        }
+    }
 }

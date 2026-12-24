@@ -128,7 +128,7 @@ pub extern "C" fn probe_parse(ptr: *const u8, len: usize) -> u32 {
         Err(e) => match e.kind {
             fabric_engine::syntax::ErrKind::Syntax => 1,
             fabric_engine::syntax::ErrKind::Unsupported => 2,
-            fabric_engine::syntax::ErrKind::TooDeep => 3,
+            fabric_engine::syntax::ErrKind::TooDeep | fabric_engine::syntax::ErrKind::Stopped(_) => 3,
         },
     }
 }

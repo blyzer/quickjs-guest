@@ -8,8 +8,10 @@
 use super::ops::Hint;
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
+use crate::arena::Handle;
+use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Value};
+use crate::value::{Class, Str, Value};
 
 const MS_PER_DAY: f64 = 86_400_000.0;
 /// Largest magnitude of a time value, in milliseconds.
@@ -365,17 +367,21 @@ fn parse_legacy(s: &str) -> f64 {
             let n = b[i..].iter().take_while(|x| x.is_ascii_alphabetic()).count();
             let w = s[i..i + n].to_ascii_lowercase();
             i += n;
+            let starts = |names: &[&str]| {
+                names
+                    .iter()
+                    .position(|m| w.len() >= 3 && m.eq_ignore_ascii_case(&w[..3]))
+            };
             if matches!(w.as_str(), "gmt" | "utc" | "ut" | "z") {
                 zone_word = true;
             } else if w == "am" || w == "pm" {
                 pm = Some(w == "pm");
-            } else if w.len() >= 3 && MONTHS.iter().any(|m| m.to_ascii_lowercase() == w[..3]) {
+            } else if let Some(k) = starts(&MONTHS) {
                 if month.is_some() {
                     return NAN;
                 }
-                let k = MONTHS.iter().position(|m| m.to_ascii_lowercase() == w[..3]).unwrap();
                 month = Some(k as f64 + 1.0);
-            } else if w.len() >= 3 && DAYS.iter().any(|d| d.to_ascii_lowercase() == w[..3]) {
+            } else if starts(&DAYS).is_some() {
                 // The weekday is read and ignored.
             } else {
                 return NAN;
@@ -508,6 +514,16 @@ fn parse_date(s: &str) -> f64 {
     }
 }
 
+/// `parse_date` of a string of the script's, paid for.
+fn date_of_text(vm: &mut Vm, s: Handle<Str>) -> R<f64> {
+    let len = u64::from(vm.heap.str_len(s));
+    vm.heap.budget.charge(Budget::read_fuel(len))?;
+    // In UTF-8, and a word of it in lower case.
+    vm.heap.budget.check_fits(4 * len)?;
+    let s = vm.heap.to_rust_string(s)?;
+    Ok(parse_date(&s))
+}
+
 // ---- the object ------------------------------------------------------------------
 
 /// The time value of `this`, which must be a Date.
@@ -631,10 +647,7 @@ fn date_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> 
                 None => {
                     let p = vm.to_primitive(v, Hint::Default)?;
                     match p {
-                        Value::String(s) => {
-                            let s = vm.heap.to_rust_string(s)?;
-                            parse_date(&s)
-                        }
+                        Value::String(s) => date_of_text(vm, s)?,
                         _ => time_clip(vm.to_number(p)?),
                     }
                 }
@@ -682,8 +695,7 @@ fn date_now(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
 
 fn date_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let s = vm.to_string(vm.arg(args, 0))?;
-    let s = vm.heap.to_rust_string(s)?;
-    Ok(Value::Number(parse_date(&s)))
+    Ok(Value::Number(date_of_text(vm, s)?))
 }
 
 fn date_utc(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

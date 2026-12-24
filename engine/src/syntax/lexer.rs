@@ -2,6 +2,7 @@
 //! as a regular expression when the grammar says an expression may start there.
 
 use super::{ErrKind, ParseError};
+use crate::budget::{Meter, Trap};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,11 +39,47 @@ pub struct Token {
     pub end: usize,
 }
 
-const PUNCT: &[&str] = &[
-    ">>>=", "===", "!==", "**=", "<<=", ">>=", ">>>", "...", "&&=", "||=", "??=", "==", "!=", "<=", ">=", "&&", "||",
-    "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=>", "**", "<<", ">>", "{", "}", "(", ")",
-    "[", "]", ";", ",", "<", ">", "+", "-", "*", "/", "%", "&", "|", "^", "!", "~", "?", ":", "=", ".", "@", "#",
-];
+/// The punctuators that start with `c`, longest first.
+fn puncts(c: char) -> &'static [&'static str] {
+    match c {
+        '{' => &["{"],
+        '}' => &["}"],
+        '(' => &["("],
+        ')' => &[")"],
+        '[' => &["["],
+        ']' => &["]"],
+        ';' => &[";"],
+        ',' => &[","],
+        ':' => &[":"],
+        '~' => &["~"],
+        '@' => &["@"],
+        '#' => &["#"],
+        '.' => &["...", "."],
+        '=' => &["===", "=>", "==", "="],
+        '!' => &["!==", "!=", "!"],
+        '<' => &["<<=", "<=", "<<", "<"],
+        '>' => &[">>>=", ">>>", ">>=", ">=", ">>", ">"],
+        '&' => &["&&=", "&&", "&=", "&"],
+        '|' => &["||=", "||", "|=", "|"],
+        '?' => &["??=", "??", "?.", "?"],
+        '*' => &["**=", "**", "*=", "*"],
+        '+' => &["++", "+=", "+"],
+        '-' => &["--", "-=", "-"],
+        '/' => &["/=", "/"],
+        '%' => &["%=", "%"],
+        '^' => &["^=", "^"],
+        _ => &[],
+    }
+}
+
+/// Fuel for reading one token, and for every 4 characters read, spaces and comments included.
+const TOKEN_FUEL: u64 = 5;
+const CHAR_FUEL_SHIFT: u32 = 2;
+/// A token longer than this is paid for in blocks of this many characters while it is read.
+const BLOCK: usize = 1024;
+/// While a token is read, its text exists several times over: in the buffer that grows, in the token,
+/// in the copy the parser takes and in the tree. Bytes counted for each byte of a block.
+const TEXT_COPIES: u64 = 6;
 
 pub fn is_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
@@ -79,11 +116,36 @@ pub struct TemplateChunk {
     pub tail: bool,
 }
 
-#[derive(Clone)]
 pub struct Lexer {
     chars: Rc<Vec<char>>,
+    /// Shared by every copy, so text a look-ahead reads is paid for too.
+    meter: Meter,
     pub pos: usize,
     emitted: bool,
+    /// The characters before this one are paid for.
+    paid: usize,
+    /// Bytes counted for the text of the token read last (only a long one's).
+    text_held: u64,
+}
+
+/// A look-ahead copy: it holds nothing yet, and gives back what it comes to hold.
+impl Clone for Lexer {
+    fn clone(&self) -> Lexer {
+        Lexer {
+            chars: self.chars.clone(),
+            meter: self.meter.clone(),
+            pos: self.pos,
+            emitted: self.emitted,
+            paid: self.pos,
+            text_held: 0,
+        }
+    }
+}
+
+impl Drop for Lexer {
+    fn drop(&mut self) {
+        self.meter.free(self.text_held);
+    }
 }
 
 type R<T> = Result<T, ParseError>;
@@ -96,17 +158,31 @@ fn syntax(msg: impl Into<String>, pos: usize) -> ParseError {
     }
 }
 
+/// The error for a meter that stopped.
+pub fn stopped(t: Trap, pos: usize) -> ParseError {
+    ParseError {
+        kind: ErrKind::Stopped(t),
+        msg: t.name().into(),
+        pos,
+    }
+}
+
+impl From<Trap> for ParseError {
+    fn from(t: Trap) -> ParseError {
+        stopped(t, 0)
+    }
+}
+
 impl Lexer {
-    pub fn new(src: &str) -> Lexer {
+    pub fn new(chars: Rc<Vec<char>>, meter: Meter) -> Lexer {
         Lexer {
-            chars: Rc::new(src.chars().collect()),
+            chars,
+            meter,
             pos: 0,
             emitted: false,
+            paid: 0,
+            text_held: 0,
         }
-    }
-
-    pub fn source(&self) -> Rc<Vec<char>> {
-        self.chars.clone()
     }
 
     fn at(&self, i: usize) -> Option<char> {
@@ -117,29 +193,73 @@ impl Lexer {
         s.chars().enumerate().all(|(k, c)| self.at(self.pos + k) == Some(c))
     }
 
+    /// Start reading at `from`: the text of the token before is not needed any more.
+    fn begin(&mut self, from: usize) {
+        self.pos = from;
+        self.paid = from;
+        self.meter.free(self.text_held);
+        self.text_held = 0;
+    }
+
+    /// Pay for the characters read since the last time.
+    fn pay(&mut self, extra: u64) -> R<()> {
+        let n = self.pos.saturating_sub(self.paid) as u64;
+        self.paid = self.pos;
+        Ok(self.meter.step(extra + (n >> CHAR_FUEL_SHIFT))?)
+    }
+
+    /// Called for every character of a run with no other limit: stops in the middle of a long one.
+    #[inline]
+    fn tick(&mut self) -> R<()> {
+        if self.pos - self.paid >= BLOCK {
+            self.pay(0)?;
+        }
+        Ok(())
+    }
+
+    /// `tick` inside a token that has made `bytes` bytes of text so far.
+    #[inline]
+    fn tick_text(&mut self, bytes: usize) -> R<()> {
+        if self.pos - self.paid >= BLOCK {
+            // Text is copied, not only read.
+            self.pay(BLOCK as u64)?;
+            let want = (bytes + 4 * BLOCK) as u64 * TEXT_COPIES;
+            if want > self.text_held {
+                self.meter.hold(want - self.text_held)?;
+                self.text_held = want;
+            }
+        }
+        Ok(())
+    }
+
+    /// Skip to the end of the line.
+    fn skip_line(&mut self) -> R<()> {
+        while self.at(self.pos).is_some_and(|c| !is_line_terminator(c)) {
+            self.pos += 1;
+            self.tick()?;
+        }
+        Ok(())
+    }
+
     /// Skip whitespace and comments. Returns whether a line terminator was seen.
     fn trivia(&mut self) -> R<bool> {
         let mut nl = false;
         if self.pos == 0 && self.starts("#!") {
-            while self.at(self.pos).is_some_and(|c| !is_line_terminator(c)) {
-                self.pos += 1;
-            }
+            self.skip_line()?;
         }
         loop {
+            self.tick()?;
             let Some(c) = self.at(self.pos) else { return Ok(nl) };
             if is_line_terminator(c) {
                 nl = true;
                 self.pos += 1;
             } else if is_whitespace(c) {
                 self.pos += 1;
-            } else if self.starts("//") || self.starts("<!--") || (self.starts("-->") && (nl || !self.emitted)) {
-                while self.at(self.pos).is_some_and(|c| !is_line_terminator(c)) {
-                    self.pos += 1;
-                }
-            } else if self.starts("/*") {
+            } else if c == '/' && self.at(self.pos + 1) == Some('*') {
                 let begin = self.pos;
                 self.pos += 2;
                 loop {
+                    self.tick()?;
                     match self.at(self.pos) {
                         None => return Err(syntax("unterminated comment", begin)),
                         Some('*') if self.at(self.pos + 1) == Some('/') => {
@@ -154,6 +274,13 @@ impl Lexer {
                         }
                     }
                 }
+            } else if match c {
+                '/' => self.starts("//"),
+                '<' => self.starts("<!--"),
+                '-' => self.starts("-->") && (nl || !self.emitted),
+                _ => false,
+            } {
+                self.skip_line()?;
             } else {
                 return Ok(nl);
             }
@@ -161,9 +288,11 @@ impl Lexer {
     }
 
     pub fn next_token(&mut self) -> R<Token> {
+        self.begin(self.pos);
         let nl = self.trivia()?;
         let start = self.pos;
         let tok = self.scan(start)?;
+        self.pay(TOKEN_FUEL)?;
         self.emitted = true;
         Ok(Token {
             tok,
@@ -190,12 +319,12 @@ impl Lexer {
             let (name, escaped) = self.identifier()?;
             return Ok(Tok::Name { name, escaped });
         }
-        for p in PUNCT {
+        for p in puncts(c) {
             if self.starts(p) {
                 if *p == "?." && self.at(self.pos + 2).is_some_and(|d| d.is_ascii_digit()) {
                     continue;
                 }
-                self.pos += p.chars().count();
+                self.pos += p.len();
                 return Ok(Tok::Punct(p));
             }
         }
@@ -228,6 +357,7 @@ impl Lexer {
             };
             out.push(ch);
             first = false;
+            self.tick_text(out.len())?;
         }
         Ok((out, escaped))
     }
@@ -249,6 +379,7 @@ impl Lexer {
                 }
                 n += 1;
                 self.pos += 1;
+                self.tick()?;
             }
             if n == 0 || self.at(self.pos) != Some('}') {
                 return Err(syntax("bad \\u{} escape", at));
@@ -273,6 +404,7 @@ impl Lexer {
         let mut out = Vec::new();
         let mut last_sep = false;
         loop {
+            self.tick_text(3 * out.len())?;
             match self.at(self.pos) {
                 Some('_') => {
                     if out.is_empty() || last_sep {
@@ -331,6 +463,7 @@ impl Lexer {
             let begin = self.pos;
             while self.at(self.pos).is_some_and(|d| d.is_ascii_digit()) {
                 self.pos += 1;
+                self.tick_text(self.pos - begin)?;
             }
             if self.at(self.pos) == Some('_') {
                 return Err(syntax("numeric separator in a legacy octal literal", at));
@@ -354,6 +487,7 @@ impl Lexer {
                     while self.at(self.pos).is_some_and(|d| d.is_ascii_digit()) {
                         s.push(self.at(self.pos).unwrap_or('0'));
                         self.pos += 1;
+                        self.tick_text(s.len())?;
                     }
                 }
                 self.exponent(&mut s, at)?;
@@ -436,6 +570,7 @@ impl Lexer {
             let Some(c) = self.at(self.pos) else {
                 return Err(syntax("unterminated string", at));
             };
+            self.tick_text(2 * out.len())?;
             self.pos += 1;
             if c == quote {
                 return Ok(Tok::Str { value: out, octal });
@@ -522,7 +657,7 @@ impl Lexer {
     /// line breaks normalised to `\n`.
     pub fn template_chunk(&mut self, from: usize) -> R<TemplateChunk> {
         let at = from.saturating_sub(1);
-        self.pos = from;
+        self.begin(from);
         let mut cooked: Vec<u16> = Vec::new();
         let mut raw: Vec<u16> = Vec::new();
         let mut valid = true;
@@ -534,17 +669,20 @@ impl Lexer {
             let Some(c) = self.at(self.pos) else {
                 return Err(syntax("unterminated template literal", at));
             };
+            self.tick_text(2 * (cooked.len() + raw.len()))?;
             self.pos += 1;
             match c {
                 '`' => {
+                    self.pay(TOKEN_FUEL)?;
                     return Ok(TemplateChunk {
                         cooked: valid.then_some(cooked),
                         raw,
                         tail: true,
-                    })
+                    });
                 }
                 '$' if self.at(self.pos) == Some('{') => {
                     self.pos += 1;
+                    self.pay(TOKEN_FUEL)?;
                     return Ok(TemplateChunk {
                         cooked: valid.then_some(cooked),
                         raw,
@@ -626,7 +764,7 @@ impl Lexer {
 
     /// Re-scan from `start` (a `/` or `/=` token) as a regular expression literal.
     pub fn regex_from(&mut self, start: usize) -> R<Token> {
-        self.pos = start + 1;
+        self.begin(start + 1);
         let mut in_class = false;
         let mut body = String::new();
         loop {
@@ -636,6 +774,7 @@ impl Lexer {
             if is_line_terminator(c) {
                 return Err(syntax("line break in a regular expression", start));
             }
+            self.tick_text(body.len())?;
             self.pos += 1;
             match c {
                 '\\' => {
@@ -670,7 +809,9 @@ impl Lexer {
             }
             flags.push(c);
             self.pos += 1;
+            self.tick_text(body.len() + flags.len())?;
         }
+        self.pay(TOKEN_FUEL)?;
         self.emitted = true;
         Ok(Token {
             tok: Tok::Regex { pattern: body, flags },

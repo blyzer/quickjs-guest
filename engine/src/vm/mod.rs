@@ -35,6 +35,7 @@ mod reflect;
 mod regexp;
 mod string;
 mod symbol;
+mod text;
 mod typed;
 mod weakref;
 #[cfg(feature = "spike")]
@@ -437,6 +438,7 @@ impl Vm {
                     ErrKind::Syntax => Outcome::SyntaxError { message: e.msg },
                     ErrKind::Unsupported => Outcome::Unsupported { what: e.msg },
                     ErrKind::TooDeep => Outcome::Trap(Trap::TooDeep),
+                    ErrKind::Stopped(t) => Outcome::Trap(t),
                 }
             }
         };
@@ -447,7 +449,9 @@ impl Vm {
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
         drop(program);
-        let result = self.exec_module(module, source).and_then(|v| {
+        let source = Rc::new(source.chars().collect());
+        let compiled = text::Compiled { module, source };
+        let result = self.exec_module(compiled).and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -469,8 +473,10 @@ impl Vm {
         }
     }
 
-    /// Add the module's code to the table and run its script.
-    pub fn exec_module(&mut self, module: code::Module, source: &str) -> R<Value> {
+    /// Add a compiled text's code to the table, and return the index of its first code: the text
+    /// itself, whose functions follow it. Code and text stay for the life of the machine.
+    fn load(&mut self, compiled: text::Compiled) -> R<u32> {
+        let text::Compiled { module, source } = compiled;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
         // Source text and compiled code live as long as the machine; count them.
@@ -487,12 +493,11 @@ impl Vm {
             })
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
-        let source_chars: Vec<char> = source.chars().collect();
-        let source_bytes = source_chars.len() as u64 * SOURCE_CHAR_BYTES;
+        let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
         self.heap
             .budget
             .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
-        self.sources.push(Rc::new(source_chars));
+        self.sources.push(source);
         for mut c in module.codes {
             c.base = base;
             ic::assign(&mut c, &mut self.ics);
@@ -515,8 +520,19 @@ impl Vm {
             c.source = source_id;
             self.codes.push(Rc::new(c));
         }
-        let code = self.codes[base as usize].clone();
+        Ok(base)
+    }
+
+    /// Run a loaded text as a script, in the global scope.
+    fn run_loaded(&mut self, first: u32) -> R<Value> {
+        let code = self.codes[first as usize].clone();
         self.run_code(code)
+    }
+
+    /// `load` and `run_loaded` together.
+    fn exec_module(&mut self, compiled: text::Compiled) -> R<Value> {
+        let first = self.load(compiled)?;
+        self.run_loaded(first)
     }
 
     /// Everything the collector must keep.

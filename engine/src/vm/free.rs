@@ -3,14 +3,17 @@
 //! outside themselves. A variable that no nested function references stays in a
 //! frame slot; one that does is captured and lives in a heap scope.
 
+use crate::budget::Meter;
 use crate::chars::{DetMap, DetSet};
 use crate::syntax::ast::*;
 use std::rc::Rc;
 
 /// Memo of the free names of each function, keyed by the function node.
-#[derive(Default)]
 pub struct FreeCache {
     memo: DetMap<*const Function, Rc<DetSet<Name>>>,
+    /// The walks below go over a nested block once per level around it, and copy sets of names: all of
+    /// it is charged here. Once the meter has stopped they do nothing, and the compiler ends.
+    meter: Meter,
 }
 
 /// `var` names declared in a statement list, not looking into nested functions.
@@ -97,6 +100,13 @@ struct Walker<'a> {
 }
 
 impl FreeCache {
+    pub fn new(meter: &Meter) -> FreeCache {
+        FreeCache {
+            memo: DetMap::default(),
+            meter: meter.clone(),
+        }
+    }
+
     /// Names `f` references that it does not declare itself.
     pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<DetSet<Name>> {
         let key = Rc::as_ptr(f);
@@ -132,6 +142,10 @@ impl FreeCache {
         if !f.arrow {
             top.insert("%this".into());
         }
+        let held = top.len() as u64 * cost::HIDDEN;
+        if w.stops(top.len() as u64) || w.cache.meter.hold(held).is_err() {
+            return Rc::default();
+        }
         w.scopes.push(top);
         // A default initializer runs in the function's own scope, so what it reads counts too.
         for e in f.defaults.iter().flatten() {
@@ -141,6 +155,7 @@ impl FreeCache {
             w.pattern(p);
         }
         w.stmts(&f.body);
+        w.cache.meter.free(held);
         let r = Rc::new(w.out);
         self.memo.insert(key, r.clone());
         r
@@ -209,25 +224,40 @@ impl FreeCache {
 }
 
 impl Walker<'_> {
+    /// Pay `n` fuel for the walk; true when it has to end.
+    fn stops(&self, n: u64) -> bool {
+        self.cache.meter.step(n).is_err()
+    }
+
+    /// A name found, with its place in the set paid for.
+    fn found(&mut self, n: &Name) {
+        if !self.out.contains(n) && self.cache.meter.hold(cost::HIDDEN).is_ok() {
+            self.out.insert(n.clone());
+        }
+    }
+
     fn bound(&self, n: &Name) -> bool {
         self.scopes.iter().any(|s| s.contains(n))
     }
 
     fn reference(&mut self, n: &Name) {
-        if self.track && !self.bound(n) {
-            self.out.insert(n.clone());
+        if self.track && !self.stops(1 + (self.scopes.len() as u64 >> 1)) && !self.bound(n) {
+            self.found(n);
         }
     }
 
     fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
         let free = self.cache.free_of(f, is_expr);
+        if self.stops(free.len() as u64 * (1 + self.scopes.len() as u64 / 2)) {
+            return;
+        }
         for n in free.iter() {
             // A function that is not an arrow has its own `arguments`.
             if !f.arrow && &**n == "arguments" {
                 continue;
             }
             if !self.track || !self.bound(n) {
-                self.out.insert(n.clone());
+                self.found(n);
             }
         }
     }
@@ -338,6 +368,9 @@ impl Walker<'_> {
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        if self.stops(1) {
+            return;
+        }
         match s {
             Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) => {}
             Stmt::Expr(e) | Stmt::Throw(e) => self.expr(e),
@@ -477,6 +510,9 @@ impl Walker<'_> {
     }
 
     fn expr(&mut self, e: &Expr) {
+        if self.stops(1) {
+            return;
+        }
         match e {
             Expr::Num(_) | Expr::Str(_) | Expr::BigInt(_) | Expr::Regex { .. } | Expr::Bool(_) | Expr::Null => {}
             // An arrow function reads the `this` of the function around it, so `this` is a
