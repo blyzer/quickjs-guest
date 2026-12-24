@@ -289,6 +289,22 @@ fn fuel_limit_stops_allocation() {
 }
 
 #[test]
+fn a_long_list_of_roots_is_paid_for_at_every_collection() {
+    // Native code can hold the same names or values many times over, next to a tiny heap.
+    let mut h = heap();
+    let a = h.intern("name").unwrap();
+    let mut cost = |roots: usize, atoms: usize| {
+        let before = h.budget.fuel_used();
+        h.collect(&vec![Value::Null; roots], &vec![a; atoms]);
+        h.budget.fuel_used() - before
+    };
+    assert_eq!((cost(0, 0), cost(2000, 2000)), (0, 0));
+    for (roots, atoms) in [(1 << 20, 0), (0, 1 << 20), (1 << 19, 1 << 19)] {
+        assert!(cost(roots, atoms) >= 1 << 15, "{roots} {atoms}");
+    }
+}
+
+#[test]
 fn accounting_stays_exact_through_a_churn() {
     let mut h = heap();
     let root = h.new_object(None).unwrap();

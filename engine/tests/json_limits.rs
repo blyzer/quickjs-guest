@@ -133,6 +133,13 @@ const NESTED: &[(&str, &str)] = &[
          for (var i = 1; i < 10000; i++) o['k' + i] = 1; try { JSON.stringify(o) } catch (e) { 'caught' }",
     ),
     (
+        "names a trap gives",
+        "var a = [], d = 0; for (var i = 0; i < 10000; i++) a.push('k' + i);
+         var p = new Proxy({}, { ownKeys() { return a } });
+         Object.defineProperty(a, 10000, { get() { if (d++ < 60) JSON.stringify(p); throw 1; } });
+         try { JSON.stringify(p) } catch (e) { 'caught' }",
+    ),
+    (
         "names of the replacer",
         "var a = []; for (var i = 0; i < 10000; i++) a.push('k' + i);
          var d = 0, o = { get k0() { if (d++ < 60) JSON.stringify(o, a); throw 1; } };
@@ -146,6 +153,62 @@ const NESTED: &[(&str, &str)] = &[
          try { go() } catch (e) { 'caught' }",
     ),
 ];
+
+#[test]
+fn results_of_ten_million_characters_fit_in_the_default_memory() {
+    // The text while it is made and the result take twice its size, whatever the size: no more is
+    // needed because a buffer grows. A slow build does one large value for many small ones.
+    let rows = if cfg!(debug_assertions) { 4_000 } else { 65_000 };
+    let pad = if rows == 4_000 { 32 } else { 1 };
+    for (src, want) in [
+        (
+            format!(
+                "var a = []; for (var i = 0; i < {rows}; i++) a.push({{ id: i, name: 'User ' + i,
+                 email: ('user' + i + '@example.com').repeat({pad}), active: true,
+                 text: 'lorem ipsum dolor sit amet consectetur adipiscing elit sed do '.repeat({pad}) + i }});
+                 JSON.stringify(a).length > 8400000"
+            ),
+            "true",
+        ),
+        ("JSON.stringify({ a: 'a'.repeat(1e7) }).length".into(), "10000008"),
+        ("JSON.stringify('a'.repeat(2e7)).length".into(), "20000002"),
+        (
+            "var a = new Array(3e6).fill(1); JSON.stringify(a).length".into(),
+            "6000001",
+        ),
+        ("JSON.stringify(new Uint8Array(1e6)).length".into(), "10888891"),
+        (
+            r#"JSON.parse('["\\n' + 'a'.repeat(8e6) + '\\nb"]')[0].length"#.into(),
+            "8000003",
+        ),
+        // All in UTF-16, for its last unit.
+        (
+            r"JSON.stringify({ a: 'a'.repeat(9e6), b: '\u4e00' }).length".into(),
+            "9000016",
+        ),
+    ] {
+        let (r, real) = run(&src, FUEL, 64 << 20);
+        assert_eq!(value_of(&r, &src), want, "{src}");
+        // What an array takes while it grows is the heap's account.
+        if !src.starts_with("var a") {
+            assert!(
+                real < r.mem_peak + r.mem_peak / 8 + 2 * MB,
+                "{src}: {real} of {}",
+                r.mem_peak
+            );
+        }
+    }
+}
+
+#[test]
+fn the_text_does_not_live_on_uncounted_while_a_reviver_runs() {
+    // Only `parse` has the text, and a collection in the reviver frees the string.
+    let src = r"var d = 0; var f = () => JSON.parse({ toString() { return '[' + d + ',\x22\u4e00\x22,' + ' '.repeat(2.2e6) + '0]' } },
+        function (k, v) { if (k === '0') { var z = []; for (var i = 0; i < 3e5; i++) z = [i]; if (d++ < 8) f(); } return 0 }); f(); d";
+    let (r, real) = run(src, FUEL, 64 * MB);
+    assert_eq!(value_of(&r, src), "9");
+    assert!(real < r.mem_peak + 10 * MB, "{real} of {}", r.mem_peak);
+}
 
 #[test]
 fn what_nested_calls_hold_is_counted() {

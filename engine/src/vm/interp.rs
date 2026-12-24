@@ -15,6 +15,7 @@ use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::chars::DetSet;
+use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
 use crate::value::{Class, Obj, Value};
@@ -230,7 +231,7 @@ impl Vm {
                     self.pending_nt = Value::Undefined;
                 }
                 // The keys the native made are roots until it is done, whichever way it ends.
-                let atoms = self.temp_atoms.len();
+                let keys = self.key_mark();
                 let r = f(
                     self,
                     this,
@@ -240,7 +241,7 @@ impl Vm {
                     },
                     construct.is_some(),
                 );
-                self.temp_atoms.truncate(atoms);
+                self.unroot_atoms(keys);
                 let r = r?;
                 match (construct, r) {
                     (Some(_), Value::Object(_)) => Ok(r),
@@ -822,7 +823,7 @@ impl Vm {
         }
         // A proxy's traps run script, and a collection in there must not free what this walk
         // holds: the iterator being filled, the objects on the chain, and the names seen.
-        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        let (roots, atoms) = (self.temp_roots.len(), self.key_mark());
         self.temp_roots.push(Value::Object(it));
         self.temp_roots.push(v);
         let r: R<()> = (|| {
@@ -835,10 +836,14 @@ impl Vm {
                 self.temp_roots.push(Value::Object(o));
                 let proxy = self.is_proxy(o);
                 let keys = self.own_keys(o)?;
+                // Each one goes into `seen`, those of a built-in prototype for free.
+                self.heap.budget.charge(list_fuel(keys.len().saturating_sub(64)))?;
                 for (k, enumerable) in keys {
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;
+                        // The text of an index is made and hashed, and for an enumerable one the string pays.
+                        self.heap.budget.charge(2 * u64::from(!enumerable))?;
                     }
                     if self.heap.atoms.is_symbol(a) {
                         continue;
@@ -862,7 +867,7 @@ impl Vm {
             Ok(())
         })();
         self.temp_roots.truncate(roots);
-        self.temp_atoms.truncate(atoms);
+        self.unroot_atoms(atoms);
         r?;
         Ok(Value::Object(it))
     }
@@ -2357,7 +2362,7 @@ impl Vm {
                     )
                 };
                 // The name is needed for the message after a proxy's trap has run.
-                let atoms = self.temp_atoms.len();
+                let atoms = self.key_mark();
                 let done = self.super_set(proto, this, k, v, mode & 1 != 0);
                 self.unroot_atoms(atoms);
                 done?;

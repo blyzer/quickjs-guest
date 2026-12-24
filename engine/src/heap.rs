@@ -30,6 +30,11 @@ pub const GC_MIN_SOFT: u64 = 256 * 1024;
 const GC_SLOT_FUEL: u64 = 1;
 /// Values and words of objects that it marks for one fuel.
 const GC_VALUES_PER_FUEL: u64 = 8;
+/// Roots that any collection marks for free. A deep stack or a long list of names that native code keeps
+/// has more of them, which are walked again each time.
+const GC_FREE_ROOTS: u64 = 4096;
+/// Roots beyond those that it marks for one fuel. Most were marked already, or need no mark.
+const GC_ROOTS_PER_FUEL: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootId(u32);
@@ -307,7 +312,7 @@ impl Heap {
             }
             loop {
                 match &strs.get(n).expect("live rope child").repr {
-                    StrRepr::Flat(c) => return Some(c),
+                    StrRepr::Flat(c) => return Some(c.view()),
                     StrRepr::Rope { left, right } => {
                         stack.push(*left);
                         n = *right;
@@ -1105,7 +1110,8 @@ impl Heap {
     /// Free everything not reachable from `roots`, `atom_roots`, the persistent
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
-        if self.charge_early_collection().is_err() {
+        let walked = (roots.len() + atom_roots.len()) as u64;
+        if self.charge_collection(walked).is_err() {
             // Out of fuel: the next instruction stops the run.
             return;
         }
@@ -1360,10 +1366,16 @@ impl Heap {
 
     /// A collection costs about what is alive. The allocations since the last one paid for it when they
     /// added as much as was alive then, which is so as long as the limit is far away. Near the limit
-    /// collections come sooner, and the part that was not paid for is charged here.
-    fn charge_early_collection(&mut self) -> Result<(), Trap> {
+    /// collections come sooner, and the part that was not paid for is charged here. So are the `roots` that
+    /// are walked, however soon.
+    fn charge_collection(&mut self, roots: u64) -> Result<(), Trap> {
+        if self.stress {
+            return Ok(());
+        }
+        self.budget
+            .charge(roots.saturating_sub(GC_FREE_ROOTS) / GC_ROOTS_PER_FUEL)?;
         let missing = self.live.saturating_mul(2).saturating_sub(self.budget.mem_used());
-        if missing == 0 || !self.due_early || self.stress {
+        if missing == 0 || !self.due_early {
             return Ok(());
         }
         let slots = [

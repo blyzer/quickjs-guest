@@ -91,3 +91,17 @@ var r = []; for (var t of ['"', '"a', '"\\', '"\\"', '"\\u00', '"\\u00g0"', '"\\
 var o = {}; var p = o; for (var i = 0; i < 100; i++) p = p.a = {}; p.a = o; var r; try { JSON.stringify(o); } catch (e) { r = e.name; } r
 //// the same object twice side by side
 var s = { x: 1 }; var o = { a: s, b: [s, s] }; for (var i = 0; i < 40; i++) o = { o }; JSON.stringify(o).length
+//// output around the places where a chunk of it ends, in both widths
+var out = []; for (var n of [29, 30, 31, 32, 33, 61, 62, 63, 64, 65, 127, 4095, 65503, 65504, 65535, 65536, 65537, 131072, 200000]) for (var c of ['a', '\xff', '\u0100', '\n', '\x01', '"\u4e00', '\ud83d\ude00', '\ud83d']) { var s = 'b'.repeat(n) + c + 'd'.repeat(3), t = JSON.stringify([s, 1, s]); if (JSON.parse(t)[0] !== s || JSON.parse(t)[2] !== s) out.push(n); out.push(t.length); } out.join()
+//// output that becomes UTF-16 at every place of a chunk
+var bad = 0; for (var n = 0; n < 140; n++) { var o = {}; o['k'.repeat(n)] = '\u4e00'; o.z = ['\xe9'.repeat(n), n]; var t = JSON.stringify(o, null, 1), w = '{\n "' + 'k'.repeat(n) + '": "\u4e00",\n "z": [\n  "' + '\xe9'.repeat(n) + '",\n  ' + n + '\n ]\n}'; if (t !== w || t.charCodeAt(n + 7) !== 0x4e00) bad++; } bad
+//// output that is Latin-1 equals the same text made another way, as a key too
+var s = JSON.stringify(['\xff'.repeat(100), 1]), m = new Map([[s, 1]]), o = {}; o[s] = 2; var w = '["' + '\xff'.repeat(100) + '",1]'; [s === w, m.get(w), o[w], s.length].join()
+//// wide indentation, raw text and names after narrow ones
+JSON.stringify({ a: 'x'.repeat(40), b: { c: [1, 2], '\u4e00': 'y'.repeat(40) } }, null, '\u2003')
+//// parse: strings with escapes around the places where a chunk ends
+var bad = 0; for (var n of [0, 1, 30, 31, 32, 33, 63, 64, 65, 65535, 65536, 65537]) for (var e of [['\\n', '\n'], ['\\u00ff', '\xff'], ['\\u4e00', '\u4e00'], ['\u4e00\\t', '\u4e00\t']]) { var p = 'a'.repeat(n); if (JSON.parse('"' + p + e[0] + p + e[0] + '"') !== p + e[1] + p + e[1]) bad++; } bad
+//// parse: the text is garbage while the reviver runs
+var log = []; JSON.parse({ toString() { return '[1.50,"' + 'a'.repeat(30) + '\\n",{"b":' + 2e1 + '}]'; } }, function (k, v, c) { var z = []; for (var i = 0; i < 20; i++) z.push([i, 's' + i]); log.push(k + ':' + (typeof v === 'object' ? 'o' : v)); return v; }); log.join()
+//// large typed arrays, String objects and indices as names
+[JSON.stringify(new Uint8Array(300)).length, JSON.stringify({ a: 1, 4294967295: 2, 4294967294: 3, 7: 4 }), JSON.stringify(Object.assign({ x: 1 }, 'abc')), JSON.stringify(Object.assign(new String('abc'), { 9: 1 }))].join()

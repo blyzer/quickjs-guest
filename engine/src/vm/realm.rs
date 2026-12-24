@@ -194,6 +194,7 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
+            listed_indices: 0,
             template_cache: Default::default(),
             symbol_registry: Default::default(),
             rng: Vm::default_rng(),

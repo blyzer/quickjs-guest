@@ -779,12 +779,13 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
         };
         let keys: Vec<Key> = vm.own_keys(obj)?.into_iter().map(|(k, _)| k).collect();
         for key in keys {
-            let own = match vm.own_prop(obj, key) {
+            let own = match vm.listed_prop(obj, key) {
                 Ok(o) => o,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
             };
             let Some(prop) = own else { continue };
             if !prop.flags.enumerable() {
+                vm.heap.budget.charge(1)?;
                 continue;
             }
             let value = match vm.get_obj(obj, key, iterables) {

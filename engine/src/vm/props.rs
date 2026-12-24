@@ -3,7 +3,7 @@
 
 use super::buffer::TaKey;
 use super::desc::Desc;
-use super::object::KeyKind;
+use super::object::{look_fuel, KeyKind};
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -678,6 +678,7 @@ impl Vm {
         let (elements, has_length) = match self.heap.class(h) {
             _ if !strings => (0, false),
             Class::Array { elems, .. } => (elems.len(), true),
+            Class::Primitive(Value::String(_)) if matches!(kind, KeyKind::Changeable) => (0, true),
             Class::Primitive(Value::String(s)) => (self.heap.str_len(*s) as usize, true),
             Class::Typed { .. } => (self.ta_of(h).map_or(0, |t| t.len), false),
             _ => (0, false),
@@ -704,19 +705,55 @@ impl Vm {
         Ok(out)
     }
 
-    /// Keep the atoms of `keys` alive, all but the first `skip`. Those take a place too: `temp_atoms` is
-    /// then as long as all the lists now held, by calls inside calls too, and `room_for_keys` sees them all.
-    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) {
-        self.temp_atoms.resize(self.temp_atoms.len() + skip, Atom::NONE);
-        self.temp_atoms.extend(keys[skip..].iter().map(|(k, _)| match k {
-            Key::Atom(a) => *a,
-            Key::Index(_) => Atom::NONE,
-        }));
+    /// `own_prop` of a key that `own_keys` listed. An index that is not an element is found by its text,
+    /// which has to be made and hashed, and that costs more than the read that follows is charged.
+    pub(super) fn listed_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
+        if let Key::Index(i) = key {
+            let element = match self.heap.class(h) {
+                Class::Array { elems, .. } => (i as usize) < elems.len(),
+                Class::Typed { .. } | Class::Primitive(Value::String(_)) | Class::Proxy { .. } => true,
+                _ => false,
+            };
+            if !element {
+                self.heap.budget.charge(look_fuel(key) - 1)?;
+            }
+        }
+        self.own_prop(h, key)
     }
 
-    /// Whether a list of `n` more keys would fit in memory next to those held now.
+    /// Whether an array or a typed array has an element that is configurable: as every one is that is not a
+    /// property. The price is that of a look at all the elements, as there can be any number of holes in
+    /// front, and of a String object's characters, none of which is configurable.
+    pub(super) fn has_plain_element(&mut self, h: Handle<Obj>) -> R<bool> {
+        let n = match self.heap.class(h) {
+            Class::Array { elems, .. } => elems.len(),
+            Class::Typed { .. } => self.ta_of(h).map_or(0, |t| t.len),
+            Class::Primitive(Value::String(s)) => self.heap.str_len(*s) as usize,
+            _ => 0,
+        };
+        self.heap.budget.charge(n as u64 / ELEMENTS_PER_FUEL)?;
+        Ok(match self.heap.class(h) {
+            Class::Array { elems, .. } => elems.iter().any(|v| !v.is_empty()),
+            Class::Typed { .. } => n > 0,
+            _ => false,
+        })
+    }
+
+    /// Keep the atoms of `keys` alive, and count the indices. The first `skip` keys are indices, or `length`,
+    /// whose atom is permanent.
+    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) {
+        let before = self.temp_atoms.len();
+        self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
+            Key::Atom(a) => Some(*a),
+            Key::Index(_) => None,
+        }));
+        self.listed_indices += keys.len() - (self.temp_atoms.len() - before);
+    }
+
+    /// Whether a list of `n` more keys would fit in memory next to those held now, by calls around this
+    /// one too.
     fn room_for_keys(&self, n: usize) -> R<()> {
-        let all = self.temp_atoms.len() as u64 + n as u64;
+        let all = self.temp_atoms.len() as u64 + self.listed_indices as u64 + n as u64;
         Ok(self.heap.budget.check_fits(KEY_BYTES * all)?)
     }
 
