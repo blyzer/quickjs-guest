@@ -665,16 +665,12 @@ fn array_buffer_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Va
             max = Some(to_index(vm, m)?);
         }
     }
-    let proto = vm.proto_from_nt(nt, vm.realm.array_buffer_proto)?;
-    if let Some(m) = max {
-        if n > m {
-            return Err(vm.range_error("byteLength exceeds maxByteLength"));
-        }
-        if m > MAX_BUFFER as f64 {
-            return Err(vm.range_error("Array buffer allocation failed"));
-        }
+    // Checked before the prototype is read; whether so many bytes can be had, after.
+    if max.is_some_and(|m| n > m) {
+        return Err(vm.range_error("byteLength exceeds maxByteLength"));
     }
-    if n > MAX_BUFFER as f64 {
+    let proto = vm.proto_from_nt(nt, vm.realm.array_buffer_proto)?;
+    if n.max(max.unwrap_or(0.0)) > MAX_BUFFER as f64 {
         return Err(vm.range_error("Array buffer allocation failed"));
     }
     Ok(Value::Object(vm.new_buffer_max(

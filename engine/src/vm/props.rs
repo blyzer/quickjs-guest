@@ -454,7 +454,7 @@ impl Vm {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
-                            self.call_value(Value::Object(s), Value::Object(h), &[v])?;
+                            self.call_setter(s, Value::Object(h), v)?;
                             Ok(true)
                         }
                         None => Ok(false),
@@ -491,6 +491,14 @@ impl Vm {
         }
         self.create_own(h, key, v)?;
         Ok(true)
+    }
+
+    /// Call a setter. The value stays rooted: it is what an assignment evaluates to, the interpreter has
+    /// taken it off its stack, and the setter may give its parameter another value.
+    #[inline(never)]
+    pub(super) fn call_setter(&mut self, setter: Handle<Obj>, receiver: Value, v: Value) -> R<()> {
+        self.with_root(v, |vm| vm.call_value(Value::Object(setter), receiver, &[v]))?;
+        Ok(())
     }
 
     fn create_own(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {

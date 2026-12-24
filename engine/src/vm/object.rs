@@ -77,9 +77,12 @@ impl Vm {
             return Ok(());
         }
         let from = self.to_object(src)?;
-        let keys = self.own_key_list(from, false, KeyKind::All)?;
-        let atoms = self.root_keys(&keys);
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(from));
+        let atoms = self.temp_atoms.len();
         let r: R<()> = (|| {
+            let keys = self.own_key_list(from, false, KeyKind::All)?;
+            self.root_keys(&keys);
             for k in keys {
                 if excluded.contains(&k) {
                     continue;
@@ -94,6 +97,7 @@ impl Vm {
             Ok(())
         })();
         self.unroot_atoms(atoms);
+        self.temp_roots.truncate(keep);
         r
     }
 
@@ -135,6 +139,20 @@ impl Vm {
             }
             Ok(Value::Object(arr))
         })
+    }
+
+    /// Read the descriptor `attributes` and run `f` on it, with its values and `key`, which only the caller's
+    /// local may hold, alive throughout.
+    pub(super) fn with_desc<T>(&mut self, key: Key, attributes: Value, f: impl FnOnce(&mut Vm, &Desc) -> R<T>) -> R<T> {
+        let atoms = self.root_keys(&[key]);
+        let keep = self.temp_roots.len();
+        let r = self.to_desc(attributes).and_then(|d| {
+            self.temp_roots.extend(d.values());
+            f(self, &d)
+        });
+        self.temp_roots.truncate(keep);
+        self.unroot_atoms(atoms);
+        r
     }
 
     /// `ObjectDefineProperties`: validate every descriptor, then define them all.
@@ -379,14 +397,7 @@ fn is(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn define_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.require_object(vm.arg(args, 0), "Object.defineProperty")?;
     let key = vm.to_key(vm.arg(args, 1))?;
-    let d = vm.to_desc(vm.arg(args, 2))?;
-    let keep = vm.temp_roots.len();
-    for x in d.values() {
-        vm.temp_roots.push(x);
-    }
-    let r = vm.define_or_throw(o, key, &d);
-    vm.temp_roots.truncate(keep);
-    r?;
+    vm.with_desc(key, vm.arg(args, 2), |vm, d| vm.define_or_throw(o, key, d))?;
     Ok(Value::Object(o))
 }
 
@@ -420,9 +431,13 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             continue;
         }
         let from = vm.to_object(src)?;
-        let keys = vm.own_key_list(from, false, KeyKind::All)?;
-        let atoms = vm.root_keys(&keys);
+        let keep = vm.temp_roots.len();
+        vm.temp_roots.push(t);
+        vm.temp_roots.push(Value::Object(from));
+        let atoms = vm.temp_atoms.len();
         let r: R<()> = (|| {
+            let keys = vm.own_key_list(from, false, KeyKind::All)?;
+            vm.root_keys(&keys);
             for k in keys {
                 let Some(p) = vm.own_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
@@ -434,6 +449,7 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             Ok(())
         })();
         vm.unroot_atoms(atoms);
+        vm.temp_roots.truncate(keep);
         r?;
     }
     Ok(t)

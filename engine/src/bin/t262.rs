@@ -24,7 +24,7 @@
 
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::{parse_script, ErrKind};
-use fabric_engine::vm::{run, Vm};
+use fabric_engine::vm::Vm;
 use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -191,6 +191,7 @@ struct Config {
     skip_features: Vec<String>,
     verbose: bool,
     parse_only: bool,
+    stress: bool,
 }
 
 fn read_harness(root: &Path, name: &str) -> String {
@@ -264,9 +265,9 @@ fn judge(cfg: &Config, fuel: u64, memory: u64, src: &str, meta: &Meta, strict: b
     let is_async = meta.flags.iter().any(|f| f == "async");
     let outcome = match catch_unwind(AssertUnwindSafe(|| {
         if is_async {
-            Vm::run_steps(&[&source, "__out"], limits)
+            Vm::run_steps_with(&[&source, "__out"], limits, cfg.stress)
         } else {
-            run(&source, limits)
+            Vm::run_steps_with(&[&source], limits, cfg.stress)
         }
     })) {
         Ok(r) => r.outcome,
@@ -529,6 +530,8 @@ fn main() {
     let mut verbose = false;
     let mut parse_only = false;
     let mut passing_only = false;
+    let mut stress = false;
+    let mut shard = (0usize, 1usize);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--dir" => dirs.extend(args.next()),
@@ -554,6 +557,19 @@ fn main() {
             "--verbose" => verbose = true,
             "--parse-only" => parse_only = true,
             "--passing-only" => passing_only = true,
+            // Collect wherever a collection may run: no result may change but the time and fuel.
+            "--stress-gc" => stress = true,
+            // `--shard 2/8`: every eighth file, starting with the third.
+            "--shard" => {
+                let v = args.next().unwrap_or_default();
+                match v.split_once('/').map(|(i, n)| (i.parse(), n.parse())) {
+                    Some((Ok(i), Ok(n))) if i < n => shard = (i, n),
+                    _ => {
+                        eprintln!("t262: --shard I/N, with I from 0 to N - 1");
+                        std::process::exit(64);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 eprintln!("usage: t262 [--dir D] [--jobs N] [--fuel N] [--save F] [--baseline F] [--parse-only] [--verbose] <test262-root> [filter...]");
                 return;
@@ -576,6 +592,13 @@ fn main() {
     if !filters.is_empty() {
         files.retain(|f| filters.iter().any(|s| f.to_string_lossy().contains(s.as_str())));
     }
+    if shard.1 > 1 {
+        let mut i = 0;
+        files.retain(|_| {
+            i += 1;
+            (i - 1) % shard.1 == shard.0
+        });
+    }
     if files.is_empty() {
         eprintln!("t262: no tests found under {} (dirs: {:?})", root.display(), dirs);
         std::process::exit(64);
@@ -588,6 +611,7 @@ fn main() {
         skip_features,
         verbose,
         parse_only,
+        stress,
     };
 
     std::panic::set_hook(Box::new(|_| {}));

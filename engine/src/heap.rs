@@ -74,6 +74,8 @@ pub struct Heap {
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
     soft_limit: u64,
+    /// Collect at every point where a collection may run (`stress_gc`).
+    stress: bool,
     /// Registries a collection found a dead cell in (see `take_dead_registries`).
     dead_registries: Vec<Handle<Obj>>,
 }
@@ -99,6 +101,7 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            stress: false,
             dead_registries: Vec::new(),
         }
     }
@@ -176,7 +179,10 @@ impl Heap {
     }
 
     pub fn str_len(&self, h: Handle<Str>) -> u32 {
-        self.strs.get(h).map_or(0, |s| s.len)
+        self.strs
+            .get(h)
+            .unwrap_or_else(|| panic!("stale string handle {h:?}"))
+            .len
     }
 
     /// The flat contents of `h`, flattening a rope in place the first time.
@@ -961,6 +967,15 @@ impl Heap {
 
     // ---- collection ----------------------------------------------------
 
+    /// For tests: from now on collect at every point where a collection may run, and never use the slot of
+    /// a freed atom again. A value that native code holds without a root is then gone the next time script
+    /// runs, instead of once in a while. Only `collect` looks at the setting, so a normal run pays nothing.
+    pub fn stress_gc(&mut self) {
+        self.stress = true;
+        self.soft_limit = 0;
+        self.atoms.never_reuse();
+    }
+
     pub fn should_collect(&self) -> bool {
         self.budget.mem_used() >= self.soft_limit
     }
@@ -1185,6 +1200,9 @@ impl Heap {
         // Room for the heap is what the limit leaves after the bytes held outside it.
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
         self.soft_limit = (live.saturating_mul(2)).max(GC_MIN_SOFT).min(room);
+        if self.stress {
+            self.soft_limit = 0;
+        }
     }
 
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only

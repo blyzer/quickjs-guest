@@ -4,6 +4,7 @@
 //!   jsr file.js             run a file
 //!   jsr --json ...          print one JSON object (what the differential runner reads)
 //!   jsr --fuel N --memory B set the limits
+//!   jsr --stress-gc ...     collect wherever a collection may run (finds values held without a root)
 //!
 //! Exit status is 0 for a value, 1 for a thrown error or syntax error, 2 for
 //! unsupported, 3 for a resource trap.
@@ -33,6 +34,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mut source: Option<String> = None;
     let mut json = false;
+    let mut stress = false;
     let mut limits = Limits::default();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -47,6 +49,7 @@ fn main() {
             }
             "-e" => source = args.next(),
             "--json" => json = true,
+            "--stress-gc" => stress = true,
             "--fuel" => limits.fuel = args.next().and_then(|v| v.parse().ok()).unwrap_or(limits.fuel),
             "--memory" => limits.memory = args.next().and_then(|v| v.parse().ok()).unwrap_or(limits.memory),
             "-" => {
@@ -69,7 +72,7 @@ fn main() {
     };
     // A line `//@@` splits the program into steps run one after another on one machine.
     let steps: Vec<&str> = source.split("\n//@@\n").collect();
-    let report = Vm::run_steps(&steps, limits);
+    let report = Vm::run_steps_with(&steps, limits, stress);
     let (status, code) = match &report.outcome {
         Outcome::Ok { .. } => ("ok", 0),
         Outcome::Error { .. } | Outcome::SyntaxError { .. } => ("error", 1),

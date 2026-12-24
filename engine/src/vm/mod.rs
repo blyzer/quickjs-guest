@@ -396,6 +396,12 @@ impl Vm {
     /// another does: the jobs a script queued run before the next starts. The report is that of
     /// the last step run (the first that does not succeed ends the run).
     pub fn run_steps(sources: &[&str], limits: Limits) -> Report {
+        Vm::run_steps_with(sources, limits, false)
+    }
+
+    /// `run_steps`; with `stress` a collection runs wherever one may (`Heap::stress_gc`), which must
+    /// change nothing but the fuel, the memory and the number of collections.
+    pub fn run_steps_with(sources: &[&str], limits: Limits, stress: bool) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -409,9 +415,16 @@ impl Vm {
                 }
             }
         };
+        if stress {
+            vm.heap.stress_gc();
+        }
         let mut outcome = Outcome::Ok { value: String::new() };
         for source in sources {
             outcome = vm.run_source(source);
+            if stress {
+                // Nothing that survived may point at something that was freed.
+                vm.heap.verify().expect("a consistent heap");
+            }
             if !matches!(outcome, Outcome::Ok { .. }) {
                 break;
             }

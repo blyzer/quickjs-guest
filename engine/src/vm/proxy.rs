@@ -474,6 +474,8 @@ impl Vm {
 
     pub(super) fn proxy_set(&mut self, h: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         self.with_proxy(h, "set", &[key], |vm, target, handler| {
+            // What an assignment evaluates to (see `call_setter`); `with_proxy` drops the root.
+            vm.temp_roots.push(v);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.set)? else {
                 return vm.set_with_receiver(target, key, v, receiver);
             };

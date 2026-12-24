@@ -108,7 +108,7 @@ impl Vm {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
-                            self.call_value(Value::Object(s), receiver, &[v])?;
+                            self.call_setter(s, receiver, v)?;
                             Ok(true)
                         }
                         None => Ok(false),
@@ -204,12 +204,8 @@ fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 fn reflect_define_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.reflect_target(vm.arg(args, 0), "defineProperty")?;
     let key = vm.to_key(vm.arg(args, 1))?;
-    let d = vm.to_desc(vm.arg(args, 2))?;
-    let keep = vm.temp_roots.len();
-    vm.temp_roots.extend(d.values());
-    let r = vm.define_own_property(o, key, &d);
-    vm.temp_roots.truncate(keep);
-    Ok(Value::Bool(r?))
+    let r = vm.with_desc(key, vm.arg(args, 2), |vm, d| vm.define_own_property(o, key, d))?;
+    Ok(Value::Bool(r))
 }
 
 fn reflect_delete_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

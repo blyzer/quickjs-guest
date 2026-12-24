@@ -1749,12 +1749,23 @@ impl Vm {
 
     #[inline(never)]
     fn elem_write_slow(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
-        let key = if matches!(base, Value::Undefined | Value::Null | Value::Empty) {
-            self.key_lenient(k)?
-        } else {
-            self.to_key(k)?
+        let key = match (base, k) {
+            (Value::Undefined | Value::Null | Value::Empty, _) => self.key_lenient(k)?,
+            (_, Value::Object(_)) => self.to_key_rooted(k, &[base, v])?,
+            _ => self.to_key(k)?,
         };
         self.put_value(base, key, v, strict)
+    }
+
+    /// `to_key` of an object, whose conversion runs script, for an operator that took its operands off the
+    /// stack and still needs those in `live` afterwards.
+    #[inline(never)]
+    fn to_key_rooted(&mut self, k: Value, live: &[Value]) -> R<Key> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(live);
+        let key = self.to_key(k);
+        self.temp_roots.truncate(keep);
+        key
     }
 
     /// An arithmetic operator on operands the caller already took off the stack, one of them
@@ -2247,7 +2258,7 @@ impl Vm {
                 let strict = self.frames.last().expect("a frame").code.strict;
                 let k = self.stack.pop().expect("a value");
                 let base = self.stack.pop().expect("a value");
-                let key = (self.to_key(k))?;
+                let key = self.to_key_rooted(k, &[base])?;
                 let r = (self.delete_op(base, key, strict))?;
                 self.stack.push(Value::Bool(r));
             }
@@ -2469,7 +2480,7 @@ impl Vm {
         };
         if flags.accessor() {
             return match self.heap.accessor_of(h, a) {
-                Some((_, Some(setter))) => self.call_value(Value::Object(setter), base, &[v]).map(|_| ()),
+                Some((_, Some(setter))) => self.call_setter(setter, base, v),
                 _ => Err(self.type_error(&format!("'{name}' was defined without a setter"))),
             };
         }
