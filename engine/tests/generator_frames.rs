@@ -15,9 +15,13 @@ const BIG: Limits = Limits {
 /// Run on a 2 MiB native stack: a chain that still used native stack for each level would overflow
 /// it long before the depths below.
 fn steps(srcs: &[&str], limits: Limits) -> Report {
+    steps_on(2 << 20, srcs, limits)
+}
+
+fn steps_on(native_stack: usize, srcs: &[&str], limits: Limits) -> Report {
     let owned: Vec<String> = srcs.iter().map(|s| s.to_string()).collect();
     std::thread::Builder::new()
-        .stack_size(2 << 20)
+        .stack_size(native_stack)
         .spawn(move || {
             let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
             Vm::run_steps(&refs, limits)
@@ -127,6 +131,8 @@ fn return_throw_and_break_close_the_deepest_chains() {
 #[test]
 fn a_native_between_two_generators_still_costs_a_native_level() {
     // `Array.from` runs the generator in a nested loop: that recursion keeps the native-depth cap.
+    // The frames of a debug build are large, so this one test gets a large native stack.
+    let value = |src: &str| text(steps_on(64 << 20, &[src], BIG));
     let d = "function* d(n) { if (n) yield Array.from(d(n - 1))[0]; else yield 0 }";
     assert_eq!(value(&format!("{d} d(100).next().value")), "0");
     let src = format!(

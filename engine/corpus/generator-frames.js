@@ -625,3 +625,43 @@ try { d(0).next().catch(e => r.push(e instanceof Error)) } catch (e) { r.push(e 
 z(0).next().catch(e => r.push('w' + (e instanceof Error)));
 //@@
 function* ok(n) { if (n) yield* ok(n - 1); else yield 'on' } r.push(ok(300).next().value); r.sort().join()
+//// return through nested finally with loops and yields
+var log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('i'); yield 'fi'; log.push('i2'); } } function* g() { for (var k of [1, 2]) { try { for (var v of inner()) yield v; } finally { log.push('o' + k); if (k === 1) continue; } } return 'end'; } var it = g(), r = []; r.push(it.next().value, JSON.stringify(it.return('R')), JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.next()), JSON.stringify(it.return('S')), JSON.stringify(it.next())); r.join() + '|' + log.join()
+//// yield inside an expression with many operands, then return
+var closed = 0; var src = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed++; return {}; } }; } }; function* g() { for (var x of src) { var a = [1, 2, ...[3], f(4, yield x, 5)]; } } function f() { return 0; } var it = g(); it.next(); it.next(); JSON.stringify(it.return(7)) + closed
+//// yield in a pattern default closes the pattern's iterator
+var log = []; function mk(n) { return { [Symbol.iterator]() { return { i: 0, next() { return { value: undefined, done: false }; }, return() { log.push(n); return {}; } }; } }; } function* g() { var [a = yield 1, [b = yield 2] = mk('in')] = mk('out'); return 'x'; } var i1 = g(); i1.next(); i1.return(); var i2 = g(); i2.next(); i2.next(); i2.return(); var i3 = g(); i3.next(); i3.next(); try { i3.throw(new Error('t')); } catch (e) { log.push(e.message); } log.join()
+//// return method that throws while closing for a throw
+function* g() { try { yield 1; } finally { throw new Error('from finally'); } } var r = []; try { for (var x of g()) throw new Error('body'); } catch (e) { r.push(e.message); } try { for (var x of g()) break; } catch (e) { r.push(e.message); } try { var [a] = g(); } catch (e) { r.push(e.message); } r.join()
+//// a finally that yields while a for-of is broken out of
+var log = []; function* g() { try { yield 1; } finally { log.push('a'); yield 'ignored'; log.push('b'); } } for (var x of g()) break; var it = g(); it.next(); log.push(JSON.stringify(it.return(5)), JSON.stringify(it.next()), JSON.stringify(it.next())); log.join()
+//// yield star over yield star over a hand-written iterator
+var log = []; var h = { [Symbol.iterator]() { return this; }, next(v) { log.push('n' + v); return { value: v, done: v === 3 }; }, return(v) { log.push('r' + v); return { value: v + 1, done: true }; }, throw(e) { log.push('t' + e); return { value: 'T', done: false }; } }; function* a() { return yield* h; } function* b() { var x = yield* a(); log.push('x' + x); return x; } function* c() { yield* b(); yield 'after'; } var it = c(); var o = [it.next(1), it.next(2), it.throw('E'), it.next(3), it.return(8)]; var i2 = c(); i2.next(0); o.push(i2.return(10)); JSON.stringify(o) + log.join()
+//// raw results pass through yield star untouched
+var res = { value: 1, done: false, extra: 'kept' }; function* g() { yield* { [Symbol.iterator]() { return { next() { return res; } }; } }; } function* o() { yield* g(); } o().next() === res
+//// reentry
+var it; function* g() { try { it.next(); } catch (e) { yield e.name; } yield* { [Symbol.iterator]() { return { next() { try { it.return(); } catch (e) { return { value: 'in ' + e.name, done: false }; } } }; } }; } it = g(); [it.next().value, it.next().value].join()
+//// recursion through bound functions
+function f(n) { return n === 0 ? 0 : 1 + f.bind(null, n - 1)(); } var B = function (n) { this.n = n; if (n > 0) this.k = new (B.bind(null, n - 1))(); }; f(100) + ',' + new B(3).k.k.n + ',' + (new (B.bind(null, 1))() instanceof B)
+//// bound new.target and derived constructors
+class A { constructor() { this.t = new.target.name; } } class D extends A { constructor(...a) { super(...a); this.a = a.join(); } } var b = D.bind(null, 1, 2); var x = new b(3); class E extends b {} var r = []; r.push(x.t, x.a); try { r.push(new E(4).a); } catch (e) { r.push(e.name); } r.push(Reflect.construct(b, [5], A).t); r.join()
+//// bound generator functions and methods
+function* g(a, b) { yield a; yield b; yield this.z; } var o = { z: 9 }; var bg = g.bind(o, 1); var n = bg(2); var nx = n.next.bind(n); [nx().value, nx().value, [...n].join(), nx().done].join()
+//// next called through call, apply, Reflect and a proxy
+function* g() { var x = 0; while (x < 9) x += yield x; } var it = g(); var P = new Proxy(it.next, {}); [it.next.call(it).value, it.next.apply(it, [1]).value, Reflect.apply(it.next, it, [2]).value, P.call(it, 3).value, [4].map(it.next, it)[0].value].join()
+//// spread of generators into calls, arrays, constructors with errors halfway
+function* g(n) { for (var i = 0; i < n; i++) { if (i === 3) throw new RangeError('at' + i); yield i; } } var r = [Math.max(...g(3), ...g(2), 7), [...g(2), ...g(3)].join(), new Array(...g(3)).length]; try { [...g(2), ...g(9)]; } catch (e) { r.push(e.message); } try { Math.max(1, ...g(5)); } catch (e) { r.push(e.message); } r.join()
+//// rest patterns pulling from generators
+function* g(n) { while (n) yield n--; } var [a, ...[b, ...c]] = g(5), { length: L, ...q } = [...g(2)]; function f([x, ...y], ...[z, ...w]) { return [x, y, z, w].join('/'); } a + ',' + b + ',' + c + ',' + L + JSON.stringify(q) + f(g(3), ...g(4))
+//// async function awaiting inside generator loops
+var out = []; async function f() { function* g() { try { yield 1; yield 2; } finally { out.push('fin'); } } for (var x of g()) { out.push(await x); if (x === 1) await null; else break; } var [y] = g(); return y; } async function top() { out.push(await f()); return out.join(); } top()
+//// throw into a generator suspended under catch in a loop
+function* g() { var n = 0; while (true) { try { yield n; } catch (e) { n += e; if (n > 5) return 'done' + n; } finally { n++; } } } var it = g(); it.next(); [it.throw(2).value, it.next().value, it.throw(3).value, it.next().done].join()
+//// deep chain of delegations, thrown from the bottom
+function* d(n) { if (n) { try { yield* d(n - 1); } finally { cnt++; } } else { yield 1; throw new Error('bottom'); } } var cnt = 0, it = d(300), r = it.next().value; try { it.next(); } catch (e) { r += e.message; } r + cnt
+//// labels, switch and finally around yields
+function* g() { outer: for (var i = 0; i < 3; i++) { switch (i) { case 0: try { yield 'a'; continue outer; } finally { yield 'b'; } case 1: with1: { try { yield 'c'; break with1; } finally { yield 'd'; } } yield 'e'; break; default: try { return yield 'f'; } finally { try { yield 'g'; } finally { break outer; } } } } yield 'h'; } var a = [...g()].join(''); var it = g(), s = ''; for (var k = 0; k < 6; k++) s += it.next().value; a + s + JSON.stringify(it.return(1)) + JSON.stringify(it.return(2)) + JSON.stringify(it.next())
+//// tagged template and optional call with yields as operands
+function* g() { var t = (s, ...v) => s.join('_') + v.join(); var o = { m(...a) { return a.join('+'); } }; return [t`x${yield 1}y${yield 2}z`, o?.m?.(yield 3, ...[yield 4]), `${yield 5}`, { [yield 6]: yield 7 }]; } var it = g(), v = it.next(), i = 0; while (!v.done) v = it.next('v' + i++); JSON.stringify(v.value)
+//// return resumes in the middle of a super call, class and object literal
+function* g() { class A { constructor(x) { this.x = x; } [yield 'k']() { return 1; } static s = 2; } var o = { a: 1, b: [yield 'arr', 2], ...(yield 'sp') }; return new A(o); } var i = g(); i.next(); var r = [JSON.stringify(i.return('early'))]; i = g(); i.next(); i.next('mm'); i.next(5); var v = i.next({ c: 3 }).value; r.push(v.mm(), JSON.stringify(v)); r.join()
