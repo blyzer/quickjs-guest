@@ -68,3 +68,37 @@ var s = 'h\u00e9\u4e00'; [s.charCodeAt(0), s.charCodeAt(-0), s.charCodeAt(1.9), 
 var r = []; try { missingName; } catch (e) { r.push(e.name + ': ' + e.message); } try { missingName.p; } catch (e) { r.push(e.name + ': ' + e.message); } r.push(typeof missingName); try { lateLet; } catch (e) { r.push(e.name); } let lateLet = 5; globalThis.missingName = 7; r.push(missingName, lateLet, delete globalThis.missingName, typeof missingName); r.join()
 //// globals: a getter on the global object
 var n = 0; Object.defineProperty(globalThis, 'counted', {get: function () { return ++n; }, configurable: true}); [counted, counted, typeof counted, counted + counted, n]
+//// a large object with deleted keys, then everything that lists or changes it
+var o = {}, i; for (i = 0; i < 60; i++) o['k' + i] = i; for (i = 0; i < 25; i++) delete o['k' + (i * 2)]; var s = Symbol('s'); o[s] = 1; o[7] = 'i'; var r = [Object.keys(o).length, Object.entries(o)[1].join(), JSON.stringify(o).length, Object.getOwnPropertyNames(o)[0]]; var c = 0; for (var k in o) c++; r.push(c, Reflect.ownKeys(o).length, 'k0' in o, o.k0, o.hasOwnProperty('k2'), Object.keys({ ...o }).join('').length, Object.keys(Object.assign({}, o)).length); r.join('|')
+//// freeze, seal and preventExtensions with deleted keys
+var r = []; for (var f of ['freeze', 'seal', 'preventExtensions']) { var o = {}; for (var i = 0; i < 40; i++) o['x' + i] = i; for (i = 0; i < 15; i++) delete o['x' + i]; Object[f](o); o.x20 = 'n'; o.x3 = 'new'; r.push(f, Object.isFrozen(o), Object.isSealed(o), o.x20, 'x3' in o, delete o.x21, Object.keys(o).length, JSON.stringify(Object.getOwnPropertyDescriptor(o, 'x39'))); } r.join()
+//// delete and add again keeps insertion order
+var o = {}, i; for (i = 0; i < 50; i++) o['a' + i] = i; for (var n = 0; n < 200; n++) { var k = 'a' + (n * 7 % 50); delete o[k]; o[k] = n; } Object.keys(o).join() + Object.values(o).join()
+//// accessors and defineProperty on a private shape
+var o = {}, i; for (i = 0; i < 40; i++) o['p' + i] = i; delete o.p5; delete o.p6; Object.defineProperty(o, 'p5', { get() { return this.p7 * 2; }, configurable: true, enumerable: false }); Object.defineProperty(o, 'p8', { writable: false }); o.p8 = 99; o.p9 = 'nine'; delete o.p7; var a = o.p5; o.p7 = 4; [a, o.p5, o.p8, o.p9, Object.keys(o).length, Object.keys(o).at(-1)].join()
+//// inline caches on an object that is deleted from between reads
+function get(o) { return o.k30; } var o = {}, i, r = []; for (i = 0; i < 40; i++) o['k' + i] = i; for (i = 0; i < 30; i++) { r.push(get(o)); delete o['k' + i]; } o.k30 = 'z'; r.push(get(o)); delete o.k30; r.push(get(o)); o.k30 = 1; r.push(get(o)); r.join()
+//// deleting while for-in runs
+var o = {}, i, seen = []; for (i = 0; i < 40; i++) o['f' + i] = i; for (var k in o) { seen.push(k); delete o['f' + (seen.length * 3)]; if (seen.length === 5) o.late = 1; } seen.join()
+//// globals deleted and added
+for (var i = 0; i < 50; i++) globalThis['g' + i] = i; var r = []; for (i = 0; i < 45; i++) delete globalThis['g' + i]; r.push(typeof g3, g47); g3 = 'again'; r.push(g3, typeof g4); try { g4; } catch (e) { r.push(e.message); } r.join()
+//// class instances and prototypes with many deleted methods
+class A {} for (var i = 0; i < 40; i++) A.prototype['m' + i] = function () { return i; }; class B extends A {} var b = new B, r = [b.m3()]; for (i = 0; i < 39; i++) delete A.prototype['m' + i]; r.push(typeof b.m3, typeof b.m39); A.prototype.m3 = 1; r.push(b.m3); r.join()
+//// key text at the inline limit and wide keys
+var o = {}, r = []; for (var n = 18; n < 28; n++) { var a = 'q'.repeat(n), b = 'q'.repeat(n - 1) + 'q', w = 'q'.repeat(n - 1) + '\u4e00'; o[a] = n; o[w] = -n; r.push(o[b], o[w], a === b, a < w, (a + 'z').length, o[('q' + w).slice(1)]); } r.join()
+//// sort with many ties, prefixes and widths
+var w = []; for (var i = 0; i < 300; i++) { var n = i * 7919 % 97; w.push(['aaaaaaaa', 'aaaaaaaab', 'aaaaaaaa\u0000', '\u00ff', '\u4e00a', '\ud800', '\udfff\ud800', 'a'][n % 8] + (n % 5 ? '' : n)); } var s = w.slice().sort(), t = w.slice().sort((a, b) => a < b ? -1 : a > b ? 1 : 0); [s.join() === t.join(), s.length, JSON.stringify(s.join().slice(-200))].join()
+//// numbers, holes, undefined and objects in the default sort
+var a = [10, 9, , undefined, 1, -1, -10, 1e21, 0.1, null, true, { toString() { return '5'; } }, [3, 2], 'b', 'B', undefined]; a.sort(); [a.length, 14 in a, 15 in a, a.map(String).join('|')].join()
+//// number to string round trips
+var r = []; for (var x of [5e-324, 1.7976931348623157e308, 2 ** -25, 2 ** 53, 2 ** 53 + 2, 2 ** 63, 2 ** 64, 1e20, 1e21, 123456789012345680000, 1.5e-6, 1.5e-7, 0.000001, 1 / 3, 100, -0, -1e-7, 4.35, 0.1 + 0.2, 9007199254740993, 1e300 * 10]) r.push(String(x), Number(String(x)) === x); r.join()
+//// searches that repeat
+var a = 'a'.repeat(5000), h = a + 'b' + a; [h.indexOf(a + 'b'), h.lastIndexOf('b' + a), h.indexOf('a'.repeat(4999) + 'ba'), h.lastIndexOf(a), h.indexOf(a + 'c'), h.includes('ab' + 'a'.repeat(10)), h.split('ab').length, h.replaceAll('aaaa', 'x').length, h.lastIndexOf('a', 3), h.lastIndexOf('', 99999), h.indexOf('', 99999)].join()
+//// charCodeAt with odd positions
+var s = 'h\u00e9\u4e00'; [s.charCodeAt(0), s.charCodeAt(2), s.charCodeAt(3), s.charCodeAt(-0), s.charCodeAt(1.9), s.charCodeAt(NaN), s.charCodeAt(4294967296), s.charCodeAt(4294967297), s.charCodeAt(-1), s.charCodeAt('1'), s.charCodeAt()].join()
+//// a string key used after its string changed owners
+var o = {}, r = []; for (var i = 0; i < 100; i++) { var k = 'key' + (i % 3); if (k in o) o[k] = o[k] + 1; else o[k] = 1; r.push(Object.keys(o).length); } JSON.stringify(o) + r.at(-1)
+//// Symbol.for, descriptions and registry with long text
+var t = 'n'.repeat(40); [Symbol.for(t) === Symbol.for('n'.repeat(39) + 'n'), Symbol.keyFor(Symbol.for(t)).length, Symbol(t).description === t, String(Symbol('\u4e00'))].join()
+//// setPrototypeOf on a long chain
+var a = {}, top = a; for (var i = 0; i < 500; i++) a = Object.create(a); var r; try { Object.setPrototypeOf(top, a); } catch (e) { r = e.name; } a.zz = 1; r + (a.toString === Object.prototype.toString)

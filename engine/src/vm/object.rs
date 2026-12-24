@@ -44,11 +44,16 @@ impl Vm {
             ("is", 2, is),
             ("hasOwn", 2, has_own),
             ("fromEntries", 1, from_entries),
+            ("groupBy", 2, group_by),
         ] {
             self.method(object, name, len, f)?;
         }
         self.method(op, "propertyIsEnumerable", 1, property_is_enumerable)?;
         self.method(op, "toLocaleString", 0, to_locale_string)?;
+        self.method(op, "__defineGetter__", 2, legacy_define_getter)?;
+        self.method(op, "__defineSetter__", 2, legacy_define_setter)?;
+        self.method(op, "__lookupGetter__", 1, legacy_lookup_getter)?;
+        self.method(op, "__lookupSetter__", 1, legacy_lookup_setter)?;
 
         // `__proto__`: an accessor on Object.prototype.
         let getter = self.native("get __proto__", 0, proto_get, false)?;
@@ -389,6 +394,73 @@ fn to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     vm.call_value(f, this, &[])
 }
 
+// ---- the accessor methods of Annex B ------------------------------------------------------------
+
+fn legacy_define(vm: &mut Vm, this: Value, args: Argv, name: &str, desc: fn(Value) -> Desc) -> R<Value> {
+    let o = vm.to_object(this)?;
+    let f = vm.arg(args, 1);
+    if !vm.is_callable(f) {
+        return Err(vm.type_error(&format!("Object.prototype.{name}: the accessor is not a function")));
+    }
+    vm.with_root(Value::Object(o), |vm| {
+        let key = vm.to_key(vm.arg(args, 0))?;
+        vm.define_or_throw(o, key, &desc(f))?;
+        Ok(Value::Undefined)
+    })
+}
+
+/// `Object.prototype.__defineGetter__(name, getter)`.
+fn legacy_define_getter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_define(vm, this, args, "__defineGetter__", |f| Desc {
+        get: Some(f),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Desc::default()
+    })
+}
+
+/// `Object.prototype.__defineSetter__(name, setter)`.
+fn legacy_define_setter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_define(vm, this, args, "__defineSetter__", |f| Desc {
+        set: Some(f),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..Desc::default()
+    })
+}
+
+/// The accessor half of the nearest property of that name, or `undefined` if it is a data property.
+fn legacy_lookup(vm: &mut Vm, this: Value, args: Argv, getter: bool) -> R<Value> {
+    let o = vm.to_object(this)?;
+    vm.with_root(Value::Object(o), |vm| {
+        let key = vm.to_key(vm.arg(args, 0))?;
+        let mut cur = o;
+        loop {
+            vm.heap.budget.charge(1)?;
+            // A proxy's traps can drop the last reference to what they returned.
+            let next = vm.with_root(Value::Object(cur), |vm| match vm.own_prop(cur, key)? {
+                Some(p) => Ok(Err(if getter { p.getter } else { p.setter })),
+                None => vm.get_prototype_of(cur).map(Ok),
+            })?;
+            match next {
+                Ok(Some(p)) => cur = p,
+                Ok(None) | Err(None) => return Ok(Value::Undefined),
+                Err(Some(f)) => return Ok(Value::Object(f)),
+            }
+        }
+    })
+}
+
+/// `Object.prototype.__lookupGetter__(name)`.
+fn legacy_lookup_getter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_lookup(vm, this, args, true)
+}
+
+/// `Object.prototype.__lookupSetter__(name)`.
+fn legacy_lookup_setter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    legacy_lookup(vm, this, args, false)
+}
+
 fn is(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (a, b) = (vm.arg(args, 0), vm.arg(args, 1));
     Ok(Value::Bool(vm.same_value(a, b)?))
@@ -481,6 +553,43 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             })?;
             Ok(Value::Object(out))
         })
+    })
+}
+
+/// `Object.groupBy(items, callback)`.
+fn group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let (items, cb) = (vm.arg(args, 0), vm.arg(args, 1));
+    if matches!(items, Value::Undefined | Value::Null) {
+        let what = vm.describe(items);
+        return Err(vm.type_error(&format!("{what} is not iterable")));
+    }
+    if !vm.is_callable(cb) {
+        let what = vm.describe(cb);
+        return Err(vm.type_error(&format!("{what} is not a function")));
+    }
+    // Script never sees this object before it is returned, and it has no prototype, so its own
+    // properties can hold the groups while they grow.
+    let out = vm.heap.new_object(None)?;
+    vm.with_root(Value::Object(out), |vm| {
+        let mut k = 0f64;
+        vm.iterate(items, |vm, item| {
+            let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
+            k += 1.0;
+            // No script runs until the key is a name of `out`, which keeps it.
+            let key = vm.with_root(key, |vm| vm.to_key_once(key))?;
+            let group = match vm.get_obj(out, key, Value::Object(out))? {
+                Value::Object(g) => g,
+                _ => {
+                    let g = vm.new_array(Vec::new())?;
+                    vm.define_data(out, key, Value::Object(g), PropFlags::DEFAULT)?;
+                    g
+                }
+            };
+            let n = vm.heap.array_len(group);
+            vm.heap.array_set(group, n, item)?;
+            Ok(())
+        })?;
+        Ok(Value::Object(out))
     })
 }
 

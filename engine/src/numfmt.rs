@@ -292,6 +292,14 @@ fn significant(x: f64, p: u32) -> (String, i32) {
         } else if n.cmp(&lo) == Ordering::Less {
             e -= 1;
         } else {
+            // Exactly 10^(p-1) can also mean that `x` is just below 10^e and was rounded up to it;
+            // one exponent lower there is a digit more to say so with.
+            if n.cmp(&lo) == Ordering::Equal {
+                let finer = scaled_round(x, p as i32 - e);
+                if finer.cmp(&hi) == Ordering::Less {
+                    return (finer.to_decimal(), e - 1);
+                }
+            }
             return (n.to_decimal(), e);
         }
     }
