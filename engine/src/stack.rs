@@ -7,6 +7,8 @@
 //! and nesting each construct (`corpus/determinism/nesting.js` has the shapes), and rounded up by a tenth
 //! or so. A wasm engine keeps part of each frame on a stack of its own, about as large; where that part
 //! was the larger one (JSON), the number is for it. x86-64 needs 1.5 MiB for what fits here.
+//! wasm64 needs 1.3 MiB, more than its default stack, so an embedder has to give it 2 (`probe/build.rs`).
+//! `tools/stack.mjs` measures the worst case again.
 //!
 //! [`LIMIT`] leaves a fifth of the stack for what is not counted: the frames around the machine, the
 //! functions called at the bottom, and the change in frame sizes from one build to the next.
