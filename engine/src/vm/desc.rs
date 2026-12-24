@@ -155,7 +155,7 @@ impl Vm {
             match self.ta_key(h, key) {
                 TaKey::Ordinary => {}
                 TaKey::Invalid => return Ok(false),
-                TaKey::Index(i) => {
+                TaKey::Index(_) => {
                     if d.configurable == Some(false)
                         || d.enumerable == Some(false)
                         || d.is_accessor()
@@ -164,7 +164,7 @@ impl Vm {
                         return Ok(false);
                     }
                     if let Some(v) = d.value {
-                        self.ta_set_element(h, Some(i), v)?;
+                        self.ta_set_element(h, key, v)?;
                     }
                     return Ok(true);
                 }

@@ -284,19 +284,49 @@ impl Vm {
         }
     }
 
-    /// `TypedArraySetElement`: coerce first, then store if the index is still valid.
-    pub(super) fn ta_set_element(&mut self, h: Handle<Obj>, index: Option<usize>, v: Value) -> R<()> {
-        let kind = match self.ta_of(h) {
-            Some(t) => t.kind,
-            None => return Ok(()),
-        };
-        let r = self.coerce_element(kind, v)?;
-        if let (Some(i), Some(t)) = (index, self.ta_of(h)) {
-            if i < t.len {
-                self.ta_write(&t, i, r);
+    /// `TypedArraySetElement`, for a numeric key: coerce first, then store if `key` names an element.
+    /// Only the length after the coercion counts, which may have grown or shrunk the buffer.
+    pub(super) fn ta_set_element(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<()> {
+        let Some(mut t) = self.ta_of(h) else { return Ok(()) };
+        let r = match v {
+            // Nothing runs, so the length just read still holds.
+            Value::Number(n) if !is_big_kind(t.kind) => Raw::N(n),
+            _ => {
+                let r = match v {
+                    Value::Object(_) => self.coerce_rooted(h, key, t.kind, v)?,
+                    _ => self.coerce_element(t.kind, v)?,
+                };
+                t = self.ta_of(h).unwrap_or(t);
+                r
             }
+        };
+        let i = match key {
+            Key::Index(i) => i as usize,
+            Key::Atom(_) => match self.ta_key(h, key) {
+                TaKey::Index(i) => i,
+                _ => return Ok(()),
+            },
+        };
+        if i < t.len {
+            self.ta_write(&t, i, r);
         }
         Ok(())
+    }
+
+    /// `coerce_element` of an object, which runs user code: the array, the value and the key may be held by
+    /// nothing else (an assignment has already popped its operands).
+    #[inline(never)]
+    fn coerce_rooted(&mut self, h: Handle<Obj>, key: Key, kind: u8, v: Value) -> R<Raw> {
+        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        self.temp_roots.push(Value::Object(h));
+        self.temp_roots.push(v);
+        if let Key::Atom(a) = key {
+            self.temp_atoms.push(a);
+        }
+        let r = self.coerce_element(kind, v);
+        self.temp_roots.truncate(roots);
+        self.temp_atoms.truncate(atoms);
+        r
     }
 
     /// The numeric meaning of `key` for the typed array `h`.

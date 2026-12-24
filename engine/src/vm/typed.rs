@@ -280,7 +280,7 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
         let t = vm.make_typed(kind, values.len(), Some(proto))?;
         vm.temp_roots.push(Value::Object(t.obj));
         for (i, v) in values.into_iter().enumerate() {
-            vm.ta_set_element(t.obj, Some(i), v)?;
+            vm.ta_set_element(t.obj, Key::Index(i as u32), v)?;
         }
         Ok(Value::Object(t.obj))
     })();
@@ -861,7 +861,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         for k in 0..len as usize {
             let v = get_i(vm, src, k as f64)?;
-            vm.ta_set_element(target.obj, Some(offset as usize + k), v)?;
+            vm.ta_set_element(target.obj, Key::Index((offset as usize + k) as u32), v)?;
         }
         Ok(Value::Undefined)
     })();

@@ -434,16 +434,20 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
+                if cur == h && matches!(key, Key::Index(_)) {
+                    self.ta_set_element(h, key, v)?;
+                    return Ok(true);
+                }
                 match self.ta_key(cur, key) {
                     TaKey::Ordinary => {}
-                    // Found on a prototype: an ordinary set, which makes a property on `h`.
-                    TaKey::Index(_) if cur != h => {}
-                    k if cur == h => {
-                        let index = if let TaKey::Index(i) = k { Some(i) } else { None };
-                        self.ta_set_element(h, index, v)?;
+                    // The value is converted before the index is checked, so that is done there.
+                    _ if cur == h => {
+                        self.ta_set_element(h, key, v)?;
                         return Ok(true);
                     }
-                    _ => return Ok(true),
+                    // Found on a prototype: an ordinary set, which makes a property on `h`.
+                    TaKey::Index(_) => {}
+                    TaKey::Invalid => return Ok(true),
                 }
             }
             match self.own_prop_ordinary(cur, key)? {

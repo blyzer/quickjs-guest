@@ -93,14 +93,12 @@ impl Vm {
             if let Class::Typed { .. } = self.heap.class(cur) {
                 match self.ta_key(cur, key) {
                     TaKey::Ordinary => {}
-                    TaKey::Index(_) if !matches!(receiver, Value::Object(r) if r == cur) => {}
-                    k => {
-                        if matches!(receiver, Value::Object(r) if r == cur) {
-                            let index = if let TaKey::Index(i) = k { Some(i) } else { None };
-                            self.ta_set_element(cur, index, v)?;
-                        }
+                    _ if matches!(receiver, Value::Object(r) if r == cur) => {
+                        self.ta_set_element(cur, key, v)?;
                         return Ok(true);
                     }
+                    TaKey::Index(_) => {}
+                    TaKey::Invalid => return Ok(true),
                 }
             }
             if self.is_proxy(cur) {
