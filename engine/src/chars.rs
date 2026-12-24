@@ -268,7 +268,7 @@ impl Chars {
         }
     }
 
-    /// The first index `>= from` where `pat` occurs, if any.
+    /// The first index `>= from` where `pat` occurs, if any. Linear in the lengths.
     pub fn find(&self, pat: &Chars, from: usize) -> Option<usize> {
         let (n, m) = (self.len(), pat.len());
         if from > n || m > n - from {
@@ -277,34 +277,27 @@ impl Chars {
         if m == 0 {
             return Some(from);
         }
-        let first = pat.unit(0);
-        let last = n - m;
-        let mut i = from;
-        while i <= last {
-            if self.unit(i) == first && (1..m).all(|j| self.unit(i + j) == pat.unit(j)) {
-                return Some(i);
-            }
-            i += 1;
+        match (self.view(), pat.view()) {
+            (Units::Latin1(h), Units::Latin1(p)) => find_latin1(&h[from..], p),
+            (Units::Utf16(h), Units::Utf16(p)) => find_units(&h[from..], |i| p[i], m),
+            (Units::Utf16(h), Units::Latin1(p)) => find_units(&h[from..], |i| p[i] as u16, m),
+            // A unit above 255 cannot occur in Latin-1 text.
+            (Units::Latin1(_), Units::Utf16(_)) => None,
         }
-        None
+        .map(|i| from + i)
     }
 
-    /// The last index `<= from` where `pat` occurs, if any.
+    /// The last index `<= from` where `pat` occurs, if any. Linear in the lengths.
     pub fn rfind(&self, pat: &Chars, from: usize) -> Option<usize> {
         let (n, m) = (self.len(), pat.len());
         if m > n {
             return None;
         }
-        let mut i = from.min(n - m);
-        loop {
-            if (0..m).all(|j| self.unit(i + j) == pat.unit(j)) {
-                return Some(i);
-            }
-            if i == 0 {
-                return None;
-            }
-            i -= 1;
-        }
+        // The first occurrence of the reversed pattern in the reversed text.
+        let end = from.min(n - m) + m;
+        let hay = |i: usize| self.unit(end - 1 - i);
+        let needle = |i: usize| pat.unit(m - 1 - i);
+        search(hay, end, needle, m).map(|i| end - i - m)
     }
 
     /// Lossy conversion: a lone surrogate becomes U+FFFD.
@@ -410,6 +403,131 @@ pub(crate) fn index_of_digits(b: &[u8]) -> Option<u32> {
         v = v * 10 + (c - b'0') as u64;
     }
     (v < u32::MAX as u64).then_some(v as u32)
+}
+
+// ---- searching ----------------------------------------------------------------------------
+
+/// The position of the first byte `b` in `h`, eight bytes at a time.
+#[inline]
+fn position_of(h: &[u8], b: u8) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let same = LOW * b as u64;
+    let (chunks, rest) = h.as_chunks::<8>();
+    for (i, c) in chunks.iter().enumerate() {
+        let x = u64::from_le_bytes(*c) ^ same;
+        // The lowest set high bit marks the first zero byte of `x`: a match.
+        let zero = x.wrapping_sub(LOW) & !x & (LOW << 7);
+        if zero != 0 {
+            return Some(8 * i + (zero.trailing_zeros() / 8) as usize);
+        }
+    }
+    rest.iter().position(|&x| x == b).map(|i| h.len() - rest.len() + i)
+}
+
+/// How many units the plain search may compare at false starts, beyond four per unit it moved,
+/// before it hands the rest to the search that is linear for every input.
+const PATIENCE: usize = 64;
+
+fn find_latin1(h: &[u8], p: &[u8]) -> Option<usize> {
+    let (n, m) = (h.len(), p.len());
+    let last = n - m;
+    let (mut i, mut wasted) = (0, 0);
+    while i <= last {
+        i += position_of(&h[i..=last], p[0])?;
+        let same = h[i..i + m].iter().zip(p).take_while(|(a, b)| a == b).count();
+        if same == m {
+            return Some(i);
+        }
+        i += 1;
+        wasted += same;
+        if wasted > PATIENCE + 4 * i {
+            return search(|j| h[i + j], n - i, |j| p[j], m).map(|j| i + j);
+        }
+    }
+    None
+}
+
+fn find_units(h: &[u16], p: impl Fn(usize) -> u16 + Copy, m: usize) -> Option<usize> {
+    let (n, first) = (h.len(), p(0));
+    let last = n - m;
+    let (mut i, mut wasted) = (0, 0);
+    while i <= last {
+        i += h[i..=last].iter().position(|&u| u == first)?;
+        let same = (0..m).take_while(|&j| h[i + j] == p(j)).count();
+        if same == m {
+            return Some(i);
+        }
+        i += 1;
+        wasted += same;
+        if wasted > PATIENCE + 4 * i {
+            return search(|j| h[i + j], n - i, p, m).map(|j| i + j);
+        }
+    }
+    None
+}
+
+/// The first place the `m` units of `p` occur in the `n` units of `h`: the two-way algorithm of
+/// Crochemore and Perrin, linear in `n + m` with no table. The plain search is faster on ordinary
+/// text but quadratic on text like "aaaa...", and a script pays fuel for a linear one.
+fn search<T: Ord + Copy>(h: impl Fn(usize) -> T, n: usize, p: impl Fn(usize) -> T, m: usize) -> Option<usize> {
+    if m == 0 {
+        return Some(0);
+    }
+    if m > n {
+        return None;
+    }
+    // The critical factorization: the later of the greatest suffixes under both orders.
+    let suffix = |reversed: bool| {
+        let (mut start, mut at, mut k, mut period) = (0usize, 1usize, 0usize, 1usize);
+        while at + k < m {
+            let (a, b) = (p(at + k), p(start + k));
+            if a == b {
+                if k + 1 == period {
+                    at += period;
+                    k = 0;
+                } else {
+                    k += 1;
+                }
+            } else if (a < b) != reversed {
+                at += k + 1;
+                k = 0;
+                period = at - start;
+            } else {
+                start = at;
+                at += 1;
+                k = 0;
+                period = 1;
+            }
+        }
+        (start, period)
+    };
+    let (a, b) = (suffix(false), suffix(true));
+    let (cut, period) = if a.0 > b.0 { a } else { b };
+    let periodic = cut + period <= m && (0..cut).all(|i| p(i) == p(i + period));
+    // When the pattern repeats, how much of its start the last shift is known to have matched.
+    let shift = if periodic { period } else { cut.max(m - cut) + 1 };
+    let (mut pos, mut known) = (0, 0);
+    while pos <= n - m {
+        let mut i = cut.max(known);
+        while i < m && p(i) == h(pos + i) {
+            i += 1;
+        }
+        if i < m {
+            pos += i - cut + 1;
+            known = 0;
+            continue;
+        }
+        let mut j = cut;
+        while j > known && p(j - 1) == h(pos + j - 1) {
+            j -= 1;
+        }
+        if j <= known {
+            return Some(pos);
+        }
+        pos += shift;
+        known = if periodic { m - period } else { 0 };
+    }
+    None
 }
 
 /// FNV-1a. Fixed seed, so hash tables behave the same in every run.
@@ -530,6 +648,51 @@ mod tests {
                 assert_eq!(x.cmp_units(&y), a.cmp(b));
                 assert_eq!(x == y, a == b);
             }
+        }
+    }
+
+    #[test]
+    fn searching_finds_what_a_plain_loop_finds() {
+        let mut next = numbers();
+        for round in 0..6000 {
+            // Two or three different units, so that partial matches and periods are common.
+            let units: &[u16] = [&[97, 98][..], &[97, 98, 0xe9], &[97, 0x4e00], &[97, 97, 97, 98]][round % 4];
+            let mut text = |n: u32| -> Vec<u16> { (0..n).map(|_| units[next(units.len() as u32) as usize]).collect() };
+            let mut hay = text(70);
+            hay.truncate(round % 71);
+            let mut pat = text(1 + round as u32 % 9);
+            if round % 5 == 0 {
+                pat = pat.repeat(3);
+            }
+            let (h, p) = (Chars::from_units(&hay), Chars::from_units(&pat));
+            let at = |i: usize| hay[i..].starts_with(&pat);
+            for from in [0, 1, hay.len() / 2, hay.len()] {
+                let forward = (from..=hay.len()).find(|&i| at(i));
+                assert_eq!(h.find(&p, from), forward, "{hay:?} {pat:?} {from}");
+                let back = (0..=from.min(hay.len())).rev().find(|&i| at(i));
+                assert_eq!(h.rfind(&p, from), back, "{hay:?} {pat:?} {from}");
+                // The linear search by itself, which the plain one only falls back on.
+                if from <= hay.len() {
+                    let linear = search(|i| hay[from + i], hay.len() - from, |i| pat[i], pat.len());
+                    assert_eq!(linear.map(|i| from + i), forward, "{hay:?} {pat:?} {from}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repetitive_text_is_searched_in_linear_time() {
+        // A plain search compares 2.5e11 units here: this test ends only when the search is linear.
+        let n = 1_000_000;
+        let hay = Chars::from_units(&vec![97; n]);
+        let wide = Chars::from_units(&vec![0x4e00; n]);
+        for (h, u, other) in [(&hay, 97, 98), (&wide, 0x4e00, 98)] {
+            let mut p = vec![u; n / 2];
+            p.push(other);
+            assert_eq!(h.find(&Chars::from_units(&p), 0), None);
+            p.reverse();
+            assert_eq!(h.find(&Chars::from_units(&p), 0), None);
+            assert_eq!(h.rfind(&Chars::from_units(&p), n), None);
         }
     }
 
