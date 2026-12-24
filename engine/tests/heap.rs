@@ -1,7 +1,7 @@
 //! Heap, collector, atoms, strings, shapes and accounting.
 
 use fabric_engine::budget::{Budget, Trap};
-use fabric_engine::chars::Chars;
+use fabric_engine::chars::{Chars, Units};
 use fabric_engine::heap::{Heap, SetResult, DICT_THRESHOLD};
 use fabric_engine::shape::PropFlags;
 use fabric_engine::value::Value;
@@ -108,9 +108,9 @@ fn atoms_are_interned_and_collected() {
 
 #[test]
 fn latin1_and_utf16_are_canonical() {
-    assert!(matches!(Chars::from_text("abc"), Chars::Latin1(_)));
-    assert!(matches!(Chars::from_text("caf\u{e9}"), Chars::Latin1(_)));
-    assert!(matches!(Chars::from_text("\u{20ac}"), Chars::Utf16(_)));
+    assert!(matches!(Chars::from_text("abc").view(), Units::Latin1(_)));
+    assert!(matches!(Chars::from_text("caf\u{e9}").view(), Units::Latin1(_)));
+    assert!(matches!(Chars::from_text("\u{20ac}").view(), Units::Utf16(_)));
     assert_eq!(Chars::from_units(&[0x61, 0x62]), Chars::from_text("ab"));
     let mut h = heap();
     let a = h.intern("\u{e9}").unwrap();
@@ -146,7 +146,7 @@ fn ropes_widen_when_a_leaf_is_utf16() {
     let b = h.new_str_from("\u{20ac}\u{20ac}").unwrap();
     let s = h.concat(a, b).unwrap();
     let flat = h.flat(s).unwrap();
-    assert!(matches!(*flat, Chars::Utf16(_)));
+    assert!(matches!(flat.view(), Units::Utf16(_)));
     assert_eq!(flat.len(), 34);
     assert_eq!(flat.unit(32), 0x20ac);
     check(&h);

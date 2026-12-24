@@ -6,7 +6,7 @@ use super::compile::CompileError;
 use super::{code::Module, Ex, Vm, R, SOURCE_CHAR_BYTES};
 use crate::arena::Handle;
 use crate::budget::{Budget, Meter, Trap};
-use crate::chars::Chars;
+use crate::chars::Units;
 use crate::heap::Heap;
 use crate::syntax::ast::Program;
 use crate::syntax::{parse_text, ErrKind, ParseContext};
@@ -42,9 +42,9 @@ impl Vm {
         for p in pieces {
             match p {
                 Piece::Text(t) => out.extend(t.chars()),
-                Piece::Str(h) => match &*self.heap.flat(*h)? {
-                    Chars::Latin1(b) => out.extend(b.iter().map(|&c| c as char)),
-                    Chars::Utf16(u) => {
+                Piece::Str(h) => match self.heap.flat(*h)?.view() {
+                    Units::Latin1(b) => out.extend(b.iter().map(|&c| c as char)),
+                    Units::Utf16(u) => {
                         out.extend(char::decode_utf16(u.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')))
                     }
                 },
