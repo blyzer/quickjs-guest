@@ -56,7 +56,7 @@ impl Vm {
 
     /// `IteratorStep` + `IteratorValue`: the next value, or None when the iterator is done.
     pub(crate) fn iterator_step(&mut self, it: Value, next: Value) -> R<Option<Value>> {
-        let r = self.call_value(next, it, &[])?;
+        let r = self.call_iter_method(next, it, &[])?;
         let Value::Object(ro) = r else {
             let what = self.describe(r);
             return Err(self.type_error(&format!("iterator result {what} is not an object")));

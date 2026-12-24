@@ -128,6 +128,8 @@ struct Func {
     this_cell: bool,
     /// An async generator: `yield` and `return` await their operand.
     async_gen: bool,
+    /// A plain async function: every return settles its promise first (`Op::AsyncDone`).
+    async_fn: bool,
 }
 
 /// What a function is to the class it belongs to, set by the class compiler just before it
@@ -933,6 +935,7 @@ impl Compiler<'_> {
             role: FnRole::default(),
             this_cell: false,
             async_gen: false,
+            async_fn: false,
         });
     }
 
@@ -1092,6 +1095,7 @@ impl Compiler<'_> {
         let args_slot = uses_args.then(|| nparams + rest_slot.is_some() as u32);
         self.f().arrow = func.arrow;
         self.f().async_gen = func.generator && func.is_async;
+        self.f().async_fn = func.is_async && !func.generator;
         if func.arrow {
             // An arrow's `super` is the one of the function around it.
             let outer = self.stack.len() - 2;
@@ -1305,7 +1309,7 @@ impl Compiler<'_> {
         }
         self.stmts(&func.body)?;
         self.emit(Op::Undef);
-        self.emit(Op::Return);
+        self.emit_return();
         let name = match &func.name {
             Some(n) => Some(self.atom(n)?),
             None => hint,
@@ -1672,7 +1676,11 @@ impl Compiler<'_> {
             }
         }
         if fins.is_empty() {
-            self.emit(if is_return { Op::Return } else { Op::Jump(label) });
+            if is_return {
+                self.emit_return();
+            } else {
+                self.emit(Op::Jump(label));
+            }
             return Ok(());
         }
         let kind = if is_return {
@@ -1703,7 +1711,7 @@ impl Compiler<'_> {
                     self.emit(Op::Jump(fins[i + 1].1));
                 } else if is_return {
                     self.emit(Op::Pop);
-                    self.emit(Op::Return);
+                    self.emit_return();
                 } else {
                     self.emit(Op::Pop);
                     self.emit(Op::Pop);
@@ -1739,6 +1747,15 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `Return`, preceded in a plain async function by the op that settles its promise. The
+    /// settling is an op of its own so that `Return` itself, which every call runs, stays as it is.
+    fn emit_return(&mut self) {
+        if self.f().async_fn {
+            self.emit(Op::AsyncDone);
+        }
+        self.emit(Op::Return);
     }
 
     fn for_stmt(
@@ -2290,21 +2307,28 @@ impl Compiler<'_> {
             }
             Expr::SuperCall(args) => {
                 self.check_super_call()?;
+                self.emit(Op::SuperPrep);
                 if args.iter().any(|a| matches!(a, Expr::Spread(_))) {
                     self.spread_args(args)?;
-                    self.emit(Op::SuperCallSpread);
+                    self.emit(Op::SuperNt(1));
+                    self.emit(Op::NewSpread);
                 } else {
                     for a in args {
                         self.expr(a)?;
                     }
-                    self.emit(Op::SuperCall(args.len() as u32));
+                    self.emit(Op::SuperNt(args.len() as u32));
+                    self.emit(Op::New(args.len() as u32));
                 }
+                self.emit(Op::SuperBind);
                 self.after_super_call()?;
             }
             Expr::SuperForward(rest) => {
                 self.check_super_call()?;
+                self.emit(Op::SuperPrep);
                 self.expr(rest)?;
-                self.emit(Op::SuperCallSpread);
+                self.emit(Op::SuperNt(1));
+                self.emit(Op::NewSpread);
+                self.emit(Op::SuperBind);
                 self.after_super_call()?;
             }
             Expr::SuperMember(n) => {

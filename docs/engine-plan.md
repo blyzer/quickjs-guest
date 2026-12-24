@@ -672,8 +672,8 @@ new target (a built-in parent makes its own object, which then gets the new targ
 object is used, `undefined` gives `this`, anything else is a TypeError. Arrow functions read `this` through the
 hidden `%this` cell as before; in a derived constructor that cell is a `let`, initialized right after `super`
 returns and before the fields are defined, since a field initializer may call such an arrow. Calling a class
-without `new` is a TypeError. `super(...)` runs the parent through the native stack, so a very long chain of
-derived classes ends in a RangeError (the native-depth limit) instead of overflowing it. The register spike
+without `new` is a TypeError. `super(...)` pushes the parent's frame on the interpreter's frame stack, as `new`
+does (see "Recursion caps" below), so a chain of derived classes goes as deep as plain calls. The register spike
 declines a derived constructor.
 
 **Also fixed, because test262's class tests found them:** `Function.prototype.caller` and `.arguments` are
@@ -689,12 +689,9 @@ more than a few fields; `corpus/classes.js` now has a case with ten.
 **Differences from QuickJS:** none in the corpus. Two places follow the specification and QuickJS happens to
 agree today; they are covered by `tests/classes.rs`.
 
-**Known limit:** `super(...)` runs the parent constructor through a nested interpreter loop, so a chain of
-derived classes shares the 120-deep native cap (`MAX_NATIVE_DEPTH`). Constructing the 120th-or-deeper class of a chain
-throws a `RangeError`; QuickJS runs chains of several hundred (a 250-class chain is the smallest case I tried that
-differs). `corpus/classes.js` accepts either outcome for a 400-class chain, so the difference is documented rather
-than hidden. The fix is to push the parent's frame inline for script parents, as `new` does, and bind `this` when
-it returns; built-in parents would keep the nested call.
+**Resolved (see "Recursion caps"):** `super(...)` used to run the parent constructor through a nested interpreter loop,
+so a chain of derived classes shared the 120-deep native cap and the 120th class threw a `RangeError`. It is now an
+ordinary construct frame and a chain goes as deep as plain calls (998 on every target).
 
 **Verification.** `corpus/classes.js` has 84 cases (inheritance, fields, computed keys, symbols, accessors, new.target,
 `super` in arrows and static members, derived-constructor returns, built-in parents, a 400-class chain,
@@ -851,20 +848,21 @@ leaves through the enclosing `finally` blocks like any other. `yield*` is one op
 forwards the received value, `throw` or `return` to the delegate and, while the delegate is not done, hands
 the delegate's own result object out unwrapped, as the specification requires.
 
-**Resources.** Resuming runs one nested loop, so it shares the native-depth limit (120) with `super(...)` and
-callbacks; deep recursion through generators ends in a `RangeError`, never a crash. Saving and restoring a
+**Resources.** Resuming runs one nested loop, so it shares the native-depth limit (120) with callbacks; deep
+recursion through generators ends in a `RangeError`, never a crash. Saving and restoring a
 frame is charged fuel in proportion to the slice (`copy_fuel`), and a finished generator drops its slice and
 gives the bytes back. A generator that resumes itself is a `TypeError`.
 
 **Not built in this stage:** async generators, `for await` and the `GeneratorFunction` constructor; stage 6c has them.
 
-**Known limit: recursion through generators is about 59 levels deep.** Resuming a generator runs a nested
-interpreter loop, and a `yield*` to another generator or a `for-of` over one costs two levels of the native-depth
-cap (120), so `function* d(n) { if (n) yield* d(n - 1); }` throws a `RangeError` at about `d(60)` where QuickJS runs
-hundreds of levels. It ends in an error, not a crash (`tests/generators.rs` pins that). The fix is the one `new`
+**Known limit: recursion through generators is 119 levels deep.** Resuming a generator runs a nested interpreter
+loop. A `yield*` to another generator or a `for-of` over one now resumes it directly (see "Recursion caps"), one
+level of the native-depth cap each, so `function* d(n) { if (n) yield* d(n - 1); }` throws a `RangeError` at
+`d(120)` where QuickJS runs 454 levels for `yield*` and 908 for `for-of`. It ends in an error, not a crash
+(`tests/generators.rs` and `tests/recursion.rs` pin that). The fix that would remove the limit is the one `new`
 already uses: when the callee is the intrinsic `next` and the receiver is a suspended generator, push its frame
 on the interpreter's own frame stack and let `yield` and `return` deliver the iterator result to the caller's
-frame, in `do_call`, `IterNext` and `YieldStar`. That is a stage of its own.
+frame, in `IterNext` and `YieldStar`. That is a stage of its own.
 
 **Verification.** `corpus/generators.js` has 73 cases: next, return and throw before the start, while
 suspended and after the end; `finally` that yields or overrides during `return`; `yield*` forwarding of all
@@ -917,9 +915,10 @@ defaults run inside the promise, so an error there rejects it instead of throwin
 not constructors, have no `prototype`, and their `[[Prototype]]` is `%AsyncFunction.prototype%` (its
 `@@toStringTag` is "AsyncFunction"). The code is `vm/async_fn.rs`.
 
-**Resources.** Each async call and each resume runs a nested interpreter loop, so recursion through async functions
-shares the native-depth cap: `async function f(n) { if (n) await f(n - 1); }` works to about 118 levels and then
-throws a `RangeError` (QuickJS runs hundreds), an error and not a crash. A call suspended on a promise that never
+**Resources.** An async function called from script runs its first segment on the caller's frame stack (see
+"Recursion caps"), so `async function f(n) { if (n) await f(n - 1); }` works to 998 levels and then rejects with a
+`RangeError` (QuickJS runs 467), an error and not a crash. An async function called from a native (a `then`
+callback, `Array.prototype.map`) still runs a nested loop and shares the native-depth cap. A call suspended on a promise that never
 settles stays in memory until the session ends.
 
 **Not built:** async generators, `for await` and top-level `await` (stage 6c), the `AsyncFunction` and
@@ -1842,3 +1841,77 @@ specification's order, in which cells leave the list one at a time: a cell that 
 of quadratic work (22.5 on the old loop, about 4 now); two more tests pin the `unregister` and `register` cases.
 
 **Next:** the same collector hook is what a host `gc()` would need, if a harness wants one; `Array.fromAsync` and indirect `eval`.
+
+## Recursion caps
+
+Three recursion patterns used to nest on the native stack through `run_loop` and stop at the shared native-depth cap
+(`MAX_NATIVE_DEPTH`, 120). The native stack is the scarce resource: the wasm shadow stack is 1 MiB by default, and a
+nested level costs 2.4 KB to 3.9 KB of it. Measured with the cap lifted, the probe traps ("memory access out of
+bounds") at these depths:
+
+| pattern | wasm32 trap | wasm64 trap (Chromium) | QuickJS 0.18 limit |
+|---|---:|---:|---:|
+| `super()` chain, nested (before) | 285 | | 861 |
+| async call chain, nested (before) | 430 | | 467 |
+| generator `yield*` chain, nested (before) | 423 | | 454 |
+| generator `yield*` chain, direct resume | 444 | 389 | 454 |
+| generator `for-of` chain, direct resume | 269 | 265 | 908 |
+| native callbacks (`[0].map(f)`), unchanged | 433 | 377 | 277 |
+
+The cap is a counter (`native_depth`, `frames.len()`), never a stack address, so a program fails the same way on every
+target. Raising the cap alone cannot reach QuickJS's depth, so the three patterns were handled differently.
+
+**`super(...)` and async calls now cost no native stack.** They run on the interpreter's own frame stack, which is
+bounded by `MAX_FRAMES` (1000): 998 levels for a `super()` chain and for every form of async recursion (`await f()`,
+`return f()`, `return await f()`), on wasm32, wasm64 and native.
+
+- `super(a, b)` compiles to `SuperPrep`, the arguments, `SuperNt(n)`, the existing `New` (or `NewSpread`), and
+  `SuperBind`. `SuperPrep` pushes the parent (the active function's `[[Prototype]]`) twice. `SuperNt` checks that it
+  is a constructor, after the arguments are evaluated as the specification orders, and sets `pending_nt` to the
+  running frame's `new.target`. `New` then pushes an ordinary construct frame that takes `pending_nt` for its
+  `new.target`, and `new_this_for` reads it for the object's prototype. `SuperBind` binds the result as `this` (a
+  second `super()` is a `ReferenceError`). A built-in parent (`Array`, `Error`, `Promise`) makes its own object, and
+  `SuperBind` gives it the new target's prototype. All three ops are out of line (`rare_op`).
+- An async function called from script keeps running where it is, with its frame marked `FK_ASYNC`. Its hidden
+  generator state object and its promise sit on `gen_stack` (promise below state, both roots). The first `await`
+  saves the body (`gen_suspend`), hands the promise to the caller and goes on in the caller's frame; a throw before
+  the first `await` rejects the promise. A call from a native (an entry frame) keeps the old nested path.
+- **Why `AsyncDone` is a separate op.** The first version put the async check in `Op::Return`'s macro. That cost
+  1.3% to 1.9% in instructions on `matmul`, `nbody`, `quicksort` and `sieve`, which never return from an async
+  function: `run_loop` is one function and any added branch there moves its register allocation, whatever the branch
+  does. Three shapes of the check inside the macro (a three-way split, an extra branch on the construct side, and
+  the whole construct side moved into an out-of-line call) all cost the same +1.3%, and only an unchanged `Return`
+  cost 0%. So the compiler emits `AsyncDone` before every
+  `Return` of a plain async function (`emit_return`, and `FinEnd`'s deferred return calls the same helper). It
+  settles the promise, pops the state object and promise, and makes the frame an ordinary one, so `Op::Return`
+  itself is exactly what it was. Programs that never use these paths cost what they cost before: all 14 benchmark
+  programs are within +0.21% of the previous build and the geometric mean stays at 1.82x QuickJS.
+- `Frame.kind` replaces `Frame.construct`. Bit 0 (`FK_NEW`) is still the one test the return path makes: every frame
+  that is not a plain call sets it, and `fk_construct(kind)` tells a constructor frame from an async one.
+
+**Generators go 119 levels.** A `yield*` to another generator, a `for-of` over one, spread and destructuring now
+call `gen_resume` directly (`call_iter_method`) when the method is the intrinsic generator `next`, `return` or
+`throw` (compared by native function pointer). That is what the native would have run, so results and errors are
+identical, and it skips `call_value`, `call_at` and the native: one level of the native budget instead of two, and
+about a third less native stack. A replaced `next`, or the intrinsic `next` on something that is not a generator,
+takes the ordinary call. The cap stays 120, which leaves the `for-of` chain (the heaviest) 2.2x of headroom on both
+wasm32 (269) and wasm64 (265); the old `super()` cap had 2.4x and native callbacks have 3.1x (377 on wasm64). Reaching QuickJS's
+454/908 needs inline generator frames, described under "Known limit" above, and was not built: it needs hooks in the
+resume path, `yield`, `return` and `unwind`, and `run_loop` leaves no room for another branch.
+
+**Tests.** `corpus/recursion.js` (55 cases, all agree with QuickJS, in the determinism list), `tests/recursion.rs`
+(15 tests: chains to the limit, a catchable `RangeError` past it, survival with the machine still working, collections
+in the middle of a chain, an error at the bottom reaching every level, `return` and `throw` down a delegation chain,
+a replaced `next`). Ten of the fifteen fail on the previous build.
+
+**Differences from QuickJS, kept on purpose.** `super()` and async chains go deeper than QuickJS's own limits (it
+stops at 861 and 467; the engine stops at the 1000-frame limit). Generators stop at 119 where QuickJS reaches 454
+(`yield*`) and 908 (`for-of`).
+
+**Results.** Verified on top of the `WeakRef` stage: test262 is unchanged (a depth change gains no test and loses none, for the
+run and the parse-only layer); the differential (12,524 cases) and the determinism run (4,364 programs, native and wasm32)
+have no mismatch; the fuel golden and both bench baselines hold exactly (only wall-clock columns move, and are not
+re-recorded); the instruction gate stays at 1.81x QuickJS. `super()` through a bound class and through a proxy's `construct`
+trap leaves no new target behind for an unrelated `new`, and promise-job order and unwinding through an inline async frame
+agree with QuickJS (checked with a second step that reads the log after the jobs drain; a negative control confirmed that
+step does report a job-time difference).

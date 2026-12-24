@@ -422,7 +422,7 @@ impl Vm {
                 RI::Return(s) => {
                     let v = reg!(s);
                     let f = self.frames.pop().expect("a frame");
-                    let v = if f.construct && !matches!(v, Value::Object(_)) {
+                    let v = if super::super::fk_construct(f.kind) && !matches!(v, Value::Object(_)) {
                         f.this
                     } else {
                         v

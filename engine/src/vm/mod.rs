@@ -242,6 +242,25 @@ pub(crate) struct Handler {
     pub env: Option<Handle<Obj>>,
 }
 
+/// Frame kinds (`Frame::kind`). A frame with a kind of 0 is a plain call, and that is the only test
+/// the hot return path makes: every other frame sets bit 0 (`FK_NEW`) and sorts itself out on the
+/// cold path.
+///
+/// Called with `new`: a non-object result is replaced by `this`, and the frame owns an entry of
+/// `nt_stack`.
+pub(crate) const FK_NEW: u8 = 1;
+/// The bit that tells an async frame from a constructor frame.
+pub(crate) const FK_ASYNC_BIT: u8 = 4;
+/// The first segment of an async function, run on the caller's frame stack: the call's value is
+/// the function's promise, and the body is saved into its state object at the first `await`.
+pub(crate) const FK_ASYNC: u8 = FK_NEW | FK_ASYNC_BIT;
+
+/// A frame that was called with `new` (and owns an entry of `nt_stack`).
+#[inline(always)]
+pub(crate) const fn fk_construct(kind: u8) -> bool {
+    kind & (FK_NEW | FK_ASYNC_BIT) == FK_NEW
+}
+
 pub(crate) struct Frame {
     pub code: Rc<Code>,
     pub pc: usize,
@@ -253,8 +272,9 @@ pub(crate) struct Frame {
     pub this: Value,
     pub callee: Value,
     pub handlers: Vec<Handler>,
-    /// Called with `new`: a non-object result is replaced by `this`.
-    pub construct: bool,
+    /// What this frame does when it finishes besides handing back a value: 0 for a plain call,
+    /// else a combination of the `FK_*` bits. One byte, tested once on the hot return path.
+    pub kind: u8,
     /// The register code this frame runs, when the spike lowered its function.
     #[cfg(feature = "spike")]
     pub reg: Option<Rc<reg::RegCode>>,
@@ -299,6 +319,7 @@ pub struct Vm {
     pub(crate) nt_stack: Vec<Value>,
     /// The generators whose bodies are running, innermost last.
     pub(crate) gen_stack: Vec<Handle<Obj>>,
+
     /// Promise jobs waiting to run, oldest first (`vm::promise`).
     pub(crate) jobs: std::collections::VecDeque<promise::Job>,
     /// Objects a `WeakRef` was made over or dereferenced since the last `ClearKeptObjects`, in the

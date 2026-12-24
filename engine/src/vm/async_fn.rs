@@ -8,10 +8,10 @@
 //! effects is therefore the order of the job queue in `promise.rs`, by construction, and nothing
 //! here is a Rust closure or a native stack: a suspended async function is plain heap data.
 
-use super::{Argv, Ex, NativeFn, Vm, R};
+use super::{Argv, Ex, NativeFn, Vm, FK_ASYNC, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, GenState, Obj, Value};
 
 /// Indices into `Realm::promise_fns` after the ones `promise.rs` uses.
 pub(super) const F_ASYNC_OK: usize = 11;
@@ -49,6 +49,105 @@ impl Vm {
         })();
         self.temp_roots.truncate(keep);
         Ok((r?, ret_sp))
+    }
+
+    /// The call of an async function from a frame of the same interpreter loop: instead of
+    /// copying the frame into a state object and running it again in a nested loop, the body
+    /// keeps running where it is, marked `FK_ASYNC`. It gets its state object (empty for now) and
+    /// its promise, both kept on the VM's stacks while it runs. The first `await` saves the frame
+    /// into the state object (`async_inline_await`), a `return` resolves the promise
+    /// (`async_inline_done`) and a throw rejects it (`async_inline_threw`); in each case the caller
+    /// sees the promise as the call's value. Nothing here uses native stack, so a chain of async
+    /// calls is as deep as the frame stack allows.
+    #[inline(never)]
+    pub(super) fn async_inline_begin(&mut self) -> R<()> {
+        let proto = self.realm.generator_proto;
+        let g = self
+            .heap
+            .new_object_of(Some(proto), Class::Generator(Box::new(GenState::running())))?;
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(g));
+        let p = self.new_promise();
+        self.temp_roots.truncate(keep);
+        let p = p?;
+        // The promise goes under the state object: `gen_stack.last()` stays the state object, which
+        // is what `gen_suspend` looks for, and both are roots.
+        self.gen_stack.push(p);
+        self.gen_stack.push(g);
+        self.frames.last_mut().expect("a frame").kind |= FK_ASYNC;
+        Ok(())
+    }
+
+    /// `await v` in an inline async frame (its `pc` is saved and `v` popped): save the body into
+    /// its state object, make `v` a promise whose settling resumes it from the job queue, and
+    /// hand the function's promise to the caller.
+    #[inline(never)]
+    pub(super) fn async_inline_await(&mut self, v: Value) -> R<()> {
+        let n = self.gen_stack.len();
+        let (g, p) = (self.gen_stack[n - 1], self.gen_stack[n - 2]);
+        let ret_sp = self.frames.last().expect("a frame").ret_sp;
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(v);
+        let r = self.async_inline_await_in(g, p, v, ret_sp);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn async_inline_await_in(&mut self, g: Handle<Obj>, p: Handle<Obj>, v: Value, ret_sp: usize) -> R<()> {
+        self.gen_suspend(false)?;
+        // The frame is saved and gone; this suspension is not a `yield` for anyone to collect.
+        self.gen_yielded = None;
+        // Both stay reachable through the roots below while the reaction is made.
+        self.temp_roots.push(Value::Object(g));
+        self.temp_roots.push(Value::Object(p));
+        self.gen_stack.pop();
+        self.gen_stack.pop();
+        match self.async_await(g, p, v) {
+            Ok(()) => {}
+            // `PromiseResolve` threw: the `await` throws it into the body, which runs on from there.
+            Err(Ex::Throw(e)) => {
+                self.temp_roots.push(e);
+                self.async_step(g, p, 1, e)?;
+            }
+            Err(e) => return Err(e),
+        }
+        self.deliver(ret_sp, Value::Object(p));
+        Ok(())
+    }
+
+    /// An inline async frame returned `v` (the frame is popped): resolve its promise with it. The
+    /// value the caller gets is the promise.
+    #[inline(never)]
+    pub(super) fn async_inline_done(&mut self, v: Value) -> R<Value> {
+        let n = self.gen_stack.len();
+        let (g, p) = (self.gen_stack[n - 1], self.gen_stack[n - 2]);
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(v);
+        self.gen_finish(g);
+        let r = self.resolve_promise(p, v);
+        self.temp_roots.truncate(keep);
+        self.gen_stack.pop();
+        self.gen_stack.pop();
+        r?;
+        Ok(Value::Object(p))
+    }
+
+    /// An inline async frame threw `e` and nothing in it caught it (the frame is popped and the
+    /// stack is back at `ret_sp`): reject its promise and hand it to the caller as the call's value.
+    #[inline(never)]
+    pub(super) fn async_inline_threw(&mut self, ret_sp: usize, e: Value) -> R<()> {
+        let n = self.gen_stack.len();
+        let (g, p) = (self.gen_stack[n - 1], self.gen_stack[n - 2]);
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(e);
+        self.gen_finish(g);
+        let r = self.settle(p, 2, e);
+        self.temp_roots.truncate(keep);
+        self.gen_stack.pop();
+        self.gen_stack.pop();
+        r?;
+        self.deliver(ret_sp, Value::Object(p));
+        Ok(())
     }
 
     /// Run an async function's body from where it stopped (`mode` 0 hands it `v`, 1 throws it)
