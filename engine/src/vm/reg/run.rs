@@ -76,6 +76,11 @@ impl Vm {
                 }
                 RI::Empty(d) => reg!(d) = Value::Empty,
                 RI::Mov(d, s) => reg!(d) = reg!(s),
+                RI::Swap(a, b) => {
+                    let t = reg!(a);
+                    reg!(a) = reg!(b);
+                    reg!(b) = t;
+                }
                 RI::This(d) => {
                     let t = self.frames.last().expect("a frame").this;
                     reg!(d) = t;

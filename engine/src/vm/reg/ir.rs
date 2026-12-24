@@ -47,6 +47,8 @@ pub enum RI {
     /// The uninitialized marker of a `let` slot.
     Empty(Reg),
     Mov(Reg, Reg),
+    /// Exchange two registers: one instruction, as the stack machine's `Swap` is one.
+    Swap(Reg, Reg),
     This(Reg),
     Callee(Reg),
     /// `dst = src`, ReferenceError if `src` is uninitialized.

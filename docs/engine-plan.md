@@ -2000,3 +2000,22 @@ the same string; the element-read cost test used a constant index, which has no 
 sums to 6); both are fixed, and `corpus/speed-interplay.js` adds 21 cases written in review: frozen, sealed, non-writable and
 accessor elements through the fused read and write paths, a proxy, typed arrays, a mapped `arguments`, index edge cases, a
 collection while a fused op holds its operands, and steps and compares on non-number locals.
+
+## URI functions
+
+`encodeURI`, `encodeURIComponent`, `decodeURI` and `decodeURIComponent` (`src/vm/uri.rs`) follow the
+specification's `Encode` and `Decode` over UTF-16 units. A lone surrogate, a bad escape, an overlong
+form, a surrogate or a value above U+10FFFF throws `URIError`; `decodeURI` leaves the reserved set and
+`#` encoded as written. The input is charged with `copy_fuel`, the output by the heap, and nothing
+calls back into script after the argument is converted, so there is nothing to root.
+
+Checks: `corpus/uri.js` (30 cases against QuickJS, also in the native-vs-wasm32 check) and
+`tests/uri.rs` (cost grows with the text, a doubling string runs out of memory, a runaway loop runs
+out of fuel, a call costs the same every time). test262: 170 more tests pass, none lost. Two tests in
+`built-ins/decodeURI` and `decodeURIComponent` (`S15.1.3.*_A2.5_T1.js`) still stop at the runner's
+20,000,000-fuel limit, because they loop over every four-byte sequence in script.
+
+The spike's `reg_diff` check was failing on the branch tip before this stage (five optional-chaining
+programs used 1 to 10 more fuel in register mode than the stack machine). The cause was that a
+register swap took three moves where the stack machine's `Swap` is one instruction; the register
+lowering now emits one `Swap` for two registers trading places, and the check passes again.

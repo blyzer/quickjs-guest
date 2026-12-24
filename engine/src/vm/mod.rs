@@ -36,6 +36,7 @@ mod regexp;
 mod string;
 mod symbol;
 mod typed;
+mod uri;
 mod weakref;
 #[cfg(feature = "spike")]
 pub use interp::reg;
