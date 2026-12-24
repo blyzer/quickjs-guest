@@ -19,6 +19,7 @@ use crate::arena::Handle;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
+use std::collections::BTreeSet;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -603,6 +604,7 @@ impl Vm {
         let mut configurable: Vec<Key> = Vec::new();
         let mut fixed: Vec<Key> = Vec::new();
         for &k in &target_keys {
+            self.heap.budget.charge(1)?;
             match self.own_prop(target, k)? {
                 Some(p) if !p.flags.configurable() => fixed.push(k),
                 _ => configurable.push(k),
@@ -611,16 +613,9 @@ impl Vm {
         if ext && fixed.is_empty() {
             return Ok(());
         }
-        let mut unchecked: Vec<Key> = result.to_vec();
-        let mut take = |k: Key| match unchecked.iter().position(|x| *x == k) {
-            Some(i) => {
-                unchecked.swap_remove(i);
-                true
-            }
-            None => false,
-        };
+        let mut unchecked: BTreeSet<Key> = result.iter().copied().collect();
         for k in fixed {
-            if !take(k) {
+            if !unchecked.remove(&k) {
                 return Err(self.proxy_invariant("ownKeys trap result must include every non-configurable key"));
             }
         }
@@ -628,7 +623,7 @@ impl Vm {
             return Ok(());
         }
         for k in configurable {
-            if !take(k) {
+            if !unchecked.remove(&k) {
                 return Err(
                     self.proxy_invariant("ownKeys trap result must include every key of a non-extensible target")
                 );

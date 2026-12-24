@@ -3,11 +3,11 @@
 
 use super::buffer::TaKey;
 use super::desc::Desc;
+use super::object::KeyKind;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::Budget;
-use crate::heap::SetResult;
+use crate::heap::{list_fuel, SetResult};
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
 
@@ -37,6 +37,12 @@ pub const MAX_DENSE_LEN: usize = 1 << 24;
 /// An element this far past the dense part is stored as a property instead, and a fresh
 /// `new Array(n)` of at most this many is materialized as holes.
 pub const DENSE_GAP: usize = 1 << 12;
+
+/// Bytes a listed key takes: in the list, and to keep it alive.
+const KEY_BYTES: u64 = 16;
+/// Array elements, typed array elements and characters of a string that are listed for one fuel.
+/// They are not looked up, unlike the keys of a shape.
+const ELEMENTS_PER_FUEL: u64 = 8;
 
 /// What an array element holds when it is defined with attributes.
 #[derive(Clone, Copy)]
@@ -646,66 +652,65 @@ impl Vm {
     /// each with whether it is enumerable. The names stay alive as those of `to_key` do; an operator, or a
     /// loop over many objects, drops them with `unroot_atoms`.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
+        self.own_keys_of(h, KeyKind::All)
+    }
+
+    /// `own_keys`, of one kind. A proxy gives every key, whatever the kind.
+    pub(super) fn own_keys_of(&mut self, h: Handle<Obj>, kind: KeyKind) -> R<Vec<(Key, bool)>> {
         // A proxy answers in its trap's order, and enumerability is asked of the property.
         if self.is_proxy(h) {
             let keys = self.proxy_own_keys(h)?;
-            for k in &keys {
-                self.keep_key(*k)?;
-            }
-            return Ok(keys.into_iter().map(|k| (k, true)).collect());
+            self.heap.budget.charge(list_fuel(keys.len()))?;
+            self.room_for_keys(keys.len())?;
+            let keys: Vec<(Key, bool)> = keys.into_iter().map(|k| (k, true)).collect();
+            self.keep_listed(0, &keys);
+            return Ok(keys);
         }
-        // The named keys are charged for in `Heap::own_keys`; the elements are listed here.
-        let elements = match self.heap.class(h) {
-            Class::Array { elems, .. } => elems.len(),
-            Class::Primitive(Value::String(s)) => self.heap.str_len(*s) as usize,
-            Class::Typed { .. } => self.ta_of(h).map_or(0, |t| t.len),
-            _ => 0,
+        let strings = !matches!(kind, KeyKind::Symbols);
+        let symbols = !matches!(kind, KeyKind::Strings);
+        let (elements, has_length) = match self.heap.class(h) {
+            _ if !strings => (0, false),
+            Class::Array { elems, .. } => (elems.len(), true),
+            Class::Primitive(Value::String(s)) => (self.heap.str_len(*s) as usize, true),
+            Class::Typed { .. } => (self.ta_of(h).map_or(0, |t| t.len), false),
+            _ => (0, false),
         };
-        self.heap.budget.charge(Budget::copy_fuel(elements as u64))?;
-        let mut out: Vec<(Key, bool)> = Vec::new();
+        // The keys of the shape are charged for in `list_keys`.
+        self.heap.budget.charge(elements as u64 / ELEMENTS_PER_FUEL)?;
+        let named = self.heap.shape(self.heap.shape_of(h)).len();
+        self.room_for_keys(elements + named)?;
+        let keys = self.heap.list_keys(h, strings, symbols)?;
+        let mut out: Vec<(Key, bool)> = Vec::with_capacity(elements + keys.indices.len() + keys.named.len() + 1);
         match self.heap.class(h) {
-            Class::Array { elems, .. } => {
-                for (i, v) in elems.iter().enumerate() {
-                    if !v.is_empty() {
-                        out.push((Key::Index(i as u32), true));
-                    }
-                }
+            Class::Array { elems, .. } if strings => {
+                let present = elems.iter().enumerate().filter(|(_, v)| !v.is_empty());
+                out.extend(present.map(|(i, _)| (Key::Index(i as u32), true)));
             }
-            Class::Primitive(Value::String(s)) => {
-                for i in 0..self.heap.str_len(*s) {
-                    out.push((Key::Index(i), true));
-                }
-            }
-            Class::Typed { .. } => {
-                for i in 0..self.ta_of(h).map_or(0, |t| t.len) {
-                    out.push((Key::Index(i as u32), true));
-                }
-            }
-            _ => {}
+            _ => out.extend((0..elements as u32).map(|i| (Key::Index(i), true))),
         }
-        let is_array = matches!(self.heap.class(h), Class::Array { .. });
-        let is_string = matches!(self.heap.class(h), Class::Primitive(Value::String(_)));
-        let atoms = self.heap.own_keys(h)?;
-        let mut indexed: Vec<(u32, Atom)> = Vec::new();
-        let mut named: Vec<Atom> = Vec::new();
-        for a in atoms {
-            match self.key_of_atom(a) {
-                Key::Index(i) => indexed.push((i, a)),
-                Key::Atom(_) => named.push(a),
-            }
-        }
-        indexed.sort_by_key(|(i, _)| *i);
-        for (i, a) in indexed {
-            out.push((Key::Index(i), self.heap.is_enumerable(h, a)));
-        }
-        if is_array || is_string {
+        out.extend(keys.indices.iter().map(|&(i, _, e)| (Key::Index(i), e)));
+        if has_length {
             out.push((Key::Atom(self.atoms.length), false));
         }
-        for a in named {
-            self.keep_atom(a)?;
-            out.push((Key::Atom(a), self.heap.is_enumerable(h, a)));
-        }
+        out.extend(keys.named.iter().map(|&(a, e)| (Key::Atom(a), e)));
+        self.keep_listed(out.len() - keys.named.len(), &out);
         Ok(out)
+    }
+
+    /// Keep the atoms of `keys` alive, all but the first `skip`. Those take a place too: `temp_atoms` is
+    /// then as long as all the lists now held, by calls inside calls too, and `room_for_keys` sees them all.
+    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) {
+        self.temp_atoms.resize(self.temp_atoms.len() + skip, Atom::NONE);
+        self.temp_atoms.extend(keys[skip..].iter().map(|(k, _)| match k {
+            Key::Atom(a) => *a,
+            Key::Index(_) => Atom::NONE,
+        }));
+    }
+
+    /// Whether a list of `n` more keys would fit in memory next to those held now.
+    fn room_for_keys(&self, n: usize) -> R<()> {
+        let all = self.temp_atoms.len() as u64 + n as u64;
+        Ok(self.heap.budget.check_fits(KEY_BYTES * all)?)
     }
 
     // ---- constructing -------------------------------------------------------------

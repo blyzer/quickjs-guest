@@ -16,7 +16,8 @@ use crate::shape::{
 };
 use crate::value::{
     big_size, AgData, AgReq, Class, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES, COLL_EMPTY,
-    COLL_ENTRY_BYTES, COLL_SLOT_BYTES, MAX_STRING_LEN, OBJ_BASE, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE, REACTION_BYTES,
+    ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 
@@ -60,6 +61,39 @@ enum Edge {
     Big(Handle<Big>),
     Obj(Handle<Obj>),
     Shape(Handle<Shape>),
+}
+
+/// The own keys of an object, each with whether it is enumerable. `Heap::list_keys` makes it.
+pub struct OwnKeys {
+    /// The array indices, ascending.
+    pub indices: Vec<(u32, Atom, bool)>,
+    /// The other names in the order they were added, then the symbols.
+    pub named: Vec<(Atom, bool)>,
+}
+
+/// Keys that a call lists for the price of the call.
+const FREE_KEYS: u64 = 16;
+
+/// Fuel of listing `n` keys, beyond the call: one for four keys. What the caller makes of each key
+/// has its own price.
+pub(crate) fn list_fuel(n: usize) -> u64 {
+    (n as u64).saturating_sub(FREE_KEYS) / 4
+}
+
+/// Give storage back once a list uses less than a quarter of it. Storage is counted by the length
+/// of the list, so what an emptied one held on to would escape the memory limit. Room for as many
+/// items again is left, so adding and removing in turn moves a constant number of items a call.
+#[inline]
+pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
+    // Rare, and out of the way of the callers, which are hot.
+    #[cold]
+    #[inline(never)]
+    fn shrink<T>(list: &mut Vec<T>) {
+        list.shrink_to(2 * list.len());
+    }
+    if list.len() < list.capacity() / 4 {
+        shrink(list);
+    }
 }
 
 /// The getter and setter of an accessor property.
@@ -186,8 +220,10 @@ impl Heap {
     }
 
     /// A new `BigInt` cell. The caller has checked the size against `bigint::MAX_BITS`.
-    pub fn new_big(&mut self, b: Big) -> Result<Handle<Big>, Trap> {
+    pub fn new_big(&mut self, mut b: Big) -> Result<Handle<Big>, Trap> {
         self.alloc_charge(big_size(&b))?;
+        // The difference of two long numbers can be a short one in a long buffer.
+        b.shrink();
         Ok(self.bigs.alloc(b))
     }
 
@@ -523,7 +559,12 @@ impl Heap {
 
     /// Take the request at the front, giving its bytes back.
     pub fn ag_dequeue(&mut self, h: Handle<Obj>) -> Option<AgReq> {
-        let r = self.ag_mut(h)?.queue.pop_front();
+        let queue = &mut self.ag_mut(h)?.queue;
+        let r = queue.pop_front();
+        // As `shrink_spare` does for a list.
+        if queue.len() < queue.capacity() / 4 {
+            queue.shrink_to(2 * queue.len());
+        }
         if r.is_some() {
             self.budget.release(AGREQ_BYTES);
         }
@@ -689,7 +730,11 @@ impl Heap {
     /// Remove and return the dense elements from `from` on, releasing their cost.
     pub fn array_split_off(&mut self, h: Handle<Obj>, from: usize) -> Vec<Value> {
         let tail = match &mut self.obj_mut(h).class {
-            Class::Array { elems, .. } if from < elems.len() => elems.split_off(from),
+            Class::Array { elems, .. } if from < elems.len() => {
+                let tail = elems.split_off(from);
+                shrink_spare(elems);
+                tail
+            }
             _ => Vec::new(),
         };
         self.budget.release(SLOT_BYTES * tail.len() as u64);
@@ -706,13 +751,16 @@ impl Heap {
             self.alloc_charge(bytes)?;
         }
         if let Class::Array { elems, len, .. } = &mut self.obj_mut(h).class {
+            if n < old {
+                elems.truncate(n);
+                shrink_spare(elems);
+                self.budget.release(SLOT_BYTES * (old - n) as u64);
+                return Ok(());
+            }
             elems.resize(n, Value::Empty);
             if n > *len as usize {
                 *len = n as u32;
             }
-        }
-        if n < old {
-            self.budget.release(SLOT_BYTES * (old - n) as u64);
         }
         Ok(())
     }
@@ -915,7 +963,8 @@ impl Heap {
             self.budget.reserve(SLOT_BYTES)?;
             c
         } else {
-            let mut keys = self.shape(sid).keys.clone();
+            let mut keys = Vec::with_capacity(nkeys + 1);
+            keys.extend_from_slice(&self.shape(sid).keys);
             keys.push((a, flags));
             let fresh = Shape::with_keys(keys, Some(sid), true);
             let size = fresh.size();
@@ -959,41 +1008,53 @@ impl Heap {
             self.stats.keys_moved += sh.keys.len() as u64;
             sh.keys.remove(idx);
             slots.remove(idx);
+            shrink_spare(&mut sh.keys);
+            shrink_spare(slots);
         }
         let after = sh.size() + SLOT_BYTES * slots.len() as u64;
         self.budget.release(before - after);
         Ok(true)
     }
 
-    /// Own keys in language order: array indices ascending, then the rest in
-    /// insertion order.
-    pub fn own_keys(&mut self, h: Handle<Obj>) -> Result<Vec<Atom>, Trap> {
-        let keys: Vec<Atom> = self.shape(self.obj(h).shape).live_keys().collect();
-        self.budget.charge(1 + Budget::copy_fuel(keys.len() as u64))?;
-        let mut indices: Vec<(u32, Atom)> = Vec::new();
-        let mut names: Vec<Atom> = Vec::new();
-        let mut symbols: Vec<Atom> = Vec::new();
-        for a in keys {
+    /// The keys a script can list, in the language's order, with their flags: one walk of the
+    /// shape. Fuel is spent before the list is built, and before the indices are sorted.
+    pub fn list_keys(&mut self, h: Handle<Obj>, strings: bool, symbols: bool) -> Result<OwnKeys, Trap> {
+        let sid = self.obj(h).shape;
+        let n = self.shape(sid).len();
+        self.budget.charge(1 + Budget::copy_fuel(n as u64) + list_fuel(n))?;
+        let mut out = OwnKeys {
+            indices: Vec::new(),
+            named: Vec::with_capacity(if strings { n } else { 0 }),
+        };
+        let mut syms: Vec<(Atom, bool)> = Vec::new();
+        let sh = self.shapes.get(sid).expect("live");
+        for &(a, flags) in sh.keys.iter().filter(|(a, _)| *a != Atom::NONE) {
             if self.atoms.is_symbol(a) {
                 // A private name is a key of the object, but never one a script can list.
-                if !self.atoms.is_private(a) {
-                    symbols.push(a);
+                if symbols && !self.atoms.is_private(a) {
+                    syms.push((a, flags.enumerable()));
                 }
-                continue;
-            }
-            match self.atoms.chars(a).array_index() {
-                Some(i) => indices.push((i, a)),
-                None => names.push(a),
+            } else if strings {
+                match self.atoms.chars(a).array_index() {
+                    Some(i) => out.indices.push((i, a, flags.enumerable())),
+                    None => out.named.push((a, flags.enumerable())),
+                }
             }
         }
-        indices.sort_by_key(|(i, _)| *i);
-        // The language's order: indices, then names, then symbols.
-        Ok(indices
-            .into_iter()
-            .map(|(_, a)| a)
-            .chain(names)
-            .chain(symbols)
-            .collect())
+        if !out.indices.is_sorted_by_key(|x| x.0) {
+            self.budget.charge(4 * list_fuel(out.indices.len()))?;
+            out.indices.sort_unstable_by_key(|x| x.0);
+        }
+        out.named.append(&mut syms);
+        Ok(out)
+    }
+
+    /// Own keys in language order: array indices ascending, then the rest in
+    /// insertion order, the symbols last.
+    pub fn own_keys(&mut self, h: Handle<Obj>) -> Result<Vec<Atom>, Trap> {
+        let keys = self.list_keys(h, true, true)?;
+        let indices = keys.indices.into_iter().map(|(_, a, _)| a);
+        Ok(indices.chain(keys.named.into_iter().map(|(a, _)| a)).collect())
     }
 
     pub fn is_enumerable(&self, h: Handle<Obj>, a: Atom) -> bool {
@@ -1500,6 +1561,40 @@ impl Heap {
         let o: u64 = self.objs.iter().map(|(_, o)| o.size()).sum();
         let h: u64 = self.shapes.iter().map(|(_, s)| s.size()).sum();
         s + g + o + h + self.atoms.total_bytes()
+    }
+
+    /// Bytes of storage that lists hold beyond their length, at the prices of the cost model, which
+    /// does not count them. Differs between targets, so for tests only: it must stay in proportion
+    /// to what is counted.
+    pub fn spare_storage(&self) -> u64 {
+        fn spare<T>(v: &Vec<T>, each: u64) -> u64 {
+            each * (v.capacity() - v.len()) as u64
+        }
+        let of_class = |c: &Class| match c {
+            Class::Array { elems, .. } => spare(elems, SLOT_BYTES),
+            Class::Env { vars, .. } => spare(vars, SLOT_BYTES),
+            Class::Bound { args, .. } => spare(args, SLOT_BYTES),
+            Class::Arguments { map, .. } => spare(map, 4),
+            Class::ArrayBuffer(b) => spare(&b.data, 1),
+            Class::Collection(c) => spare(&c.entries, COLL_ENTRY_BYTES) + spare(&c.table, COLL_SLOT_BYTES),
+            Class::Promise(p) => spare(&p.fulfill, REACTION_BYTES) + spare(&p.reject, REACTION_BYTES),
+            Class::FinReg(f) => spare(&f.cells, FIN_CELL_BYTES),
+            Class::Generator(g) => {
+                let queue = g.ag.as_ref().map_or(0, |a| a.queue.capacity() - a.queue.len());
+                spare(&g.stack, SLOT_BYTES) + spare(&g.handlers, HANDLER_BYTES) + AGREQ_BYTES * queue as u64
+            }
+            _ => 0,
+        };
+        let objs = self
+            .objs
+            .iter()
+            .map(|(_, o)| spare(&o.slots, SLOT_BYTES) + of_class(&o.class));
+        let shapes = self
+            .shapes
+            .iter()
+            .map(|(_, s)| spare(&s.keys, SHAPE_KEY) + spare(&s.transitions, SHAPE_TRANSITION));
+        let bigs = self.bigs.iter().map(|(_, b)| 4 * b.spare() as u64);
+        objs.chain(shapes).chain(bigs).sum()
     }
 
     /// A hash of observable heap state. Two runs of the same program give the

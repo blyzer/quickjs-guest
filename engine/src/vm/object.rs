@@ -10,6 +10,12 @@ use crate::value::{Obj, Value};
 /// Bytes a name on `temp_atoms` takes.
 const ATOM_BYTES: u64 = 4;
 
+/// Fuel of looking at a property to test or change its attributes. The text of an index has to be
+/// made and hashed to find it.
+fn look_fuel(k: Key) -> u64 {
+    1 + 2 * u64::from(matches!(k, Key::Index(_)))
+}
+
 impl Vm {
     /// Run `f` with `v` kept alive across any collection it triggers.
     pub(super) fn with_root<T>(&mut self, v: Value, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -117,6 +123,7 @@ impl Vm {
                 }
                 let Some(p) = self.own_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
+                    self.heap.budget.charge(1)?;
                     continue;
                 }
                 let v = self.get_obj(from, k, Value::Object(from))?;
@@ -134,19 +141,15 @@ impl Vm {
         if only_enumerable && self.is_proxy(h) {
             return self.proxy_enumerable_keys(h, kind);
         }
-        let all = self.own_keys(h)?;
+        let all = self.own_keys_of(h, kind)?;
+        // Only a proxy gives keys of another kind.
+        let sift = self.is_proxy(h) && !matches!(kind, KeyKind::All);
+        let symbols = matches!(kind, KeyKind::Symbols);
         Ok(all
             .into_iter()
             .filter(|(_, e)| *e || !only_enumerable)
             .map(|(k, _)| k)
-            .filter(|k| {
-                let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(*a));
-                match kind {
-                    KeyKind::All => true,
-                    KeyKind::Strings => !sym,
-                    KeyKind::Symbols => sym,
-                }
-            })
+            .filter(|k| !sift || symbols == matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(*a)))
             .collect())
     }
 
@@ -191,6 +194,7 @@ impl Vm {
                 for k in keys {
                     let Some(own) = vm.own_prop(p, k)? else { continue };
                     if !own.flags.enumerable() {
+                        vm.heap.budget.charge(1)?;
                         continue;
                     }
                     let v = vm.get_obj(p, k, Value::Object(p))?;
@@ -218,6 +222,7 @@ impl Vm {
         let atoms = self.temp_atoms.len();
         let r = (|| {
             for k in self.own_key_list(o, false, KeyKind::All)? {
+                self.heap.budget.charge(look_fuel(k))?;
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
                     configurable: Some(false),
@@ -240,6 +245,7 @@ impl Vm {
             return Ok(false);
         }
         for k in self.own_key_list(o, false, KeyKind::All)? {
+            self.heap.budget.charge(look_fuel(k))?;
             let Some(cur) = self.own_prop(o, k)? else { continue };
             if cur.flags.configurable() || (frozen && !cur.accessor && cur.flags.writable()) {
                 return Ok(false);
@@ -347,6 +353,7 @@ fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
         for k in keys {
             let Some(p) = vm.own_prop(o, k)? else { continue };
             if !p.flags.enumerable() {
+                vm.heap.budget.charge(1)?;
                 continue;
             }
             let v = vm.get_obj(o, k, Value::Object(o))?;
@@ -514,6 +521,7 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             for k in keys {
                 let Some(p) = vm.own_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
+                    vm.heap.budget.charge(1)?;
                     continue;
                 }
                 let v = vm.get_obj(from, k, Value::Object(from))?;
