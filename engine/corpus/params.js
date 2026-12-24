@@ -128,9 +128,9 @@ function f(...r) { var n = r.length; return n; } f(1, 2)
 function f(...r) { function g() { return r.length; } return g(); } f(1, 2, 3)
 //// rest and defaults together in an arrow
 var f = (a = 1, ...r) => a + r.length; f(undefined, 1, 2)
-//// a default that reads a later parameter is not built yet
+//// a default that reads a later parameter
 function f(a = b, b) { return a; } f()
-//// a default that reads itself is not built yet
+//// a default that reads itself
 function f(a = a) { return a; } f()
 //// duplicate parameters with a default are a SyntaxError
 function f(a, a, b = 1) {}

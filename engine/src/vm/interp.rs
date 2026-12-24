@@ -27,8 +27,8 @@ pub mod reg;
 impl Vm {
     // ---- entry points -----------------------------------------------------------
 
-    /// Run a program's top-level code.
-    pub(super) fn run_code(&mut self, code: Rc<Code>) -> R<Value> {
+    /// Run a program's top-level code, or eval code in the scope `env`.
+    pub(super) fn run_code(&mut self, code: Rc<Code>, env: Option<Handle<Obj>>) -> R<Value> {
         let base = self.stack.len();
         #[cfg(feature = "spike")]
         let reg = self.rcodes.get(code.base as usize).and_then(|r| r.clone());
@@ -43,7 +43,7 @@ impl Vm {
             pc: 0,
             base,
             ret_sp: base,
-            env: None,
+            env,
             this: Value::Object(self.global),
             callee: Value::Undefined,
             handlers: Vec::new(),
@@ -413,14 +413,32 @@ impl Vm {
     fn derived_result(&mut self, f: &Frame, v: Value) -> R<Value> {
         match v {
             Value::Object(_) => Ok(v),
-            Value::Undefined => {
-                if matches!(f.this, Value::Empty) {
-                    Err(self.no_super_call())
-                } else {
-                    Ok(f.this)
-                }
-            }
+            Value::Undefined => match if f.code.this_cell { self.cell_this(f) } else { f.this } {
+                Value::Empty => Err(self.no_super_call()),
+                this => Ok(this),
+            },
             _ => Err(self.type_error("Derived constructors may only return object or undefined")),
+        }
+    }
+
+    /// The `this` of a constructor that keeps it in its scope (`Code::this_cell`): slot 0 of the
+    /// scope right inside the one its closure was made in.
+    #[cold]
+    #[inline(never)]
+    fn cell_this(&self, f: &Frame) -> Value {
+        let outer = match f.callee {
+            Value::Object(c) => match self.heap.class(c) {
+                Class::Function { env, .. } => *env,
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut e = f.env.expect("the constructor's scope");
+        loop {
+            match self.heap.env_parent(e) {
+                Some(p) if Some(p) != outer => e = p,
+                _ => return self.heap.env_get(e, 0),
+            }
         }
     }
 
@@ -773,7 +791,7 @@ impl Vm {
         self.put_value(Value::Object(g), key, v, strict)
     }
 
-    fn atom_text(&self, a: Atom) -> String {
+    pub(super) fn atom_text(&self, a: Atom) -> String {
         self.heap.atom_chars(a).to_rust_string()
     }
 
@@ -1268,6 +1286,7 @@ impl Vm {
                     | Op::SuperNt(_)
                     | Op::SuperBind
                     | Op::BodyDone
+                    | Op::DirectEval(..)
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -1289,6 +1308,7 @@ impl Vm {
                     | Op::SuperSet(..)
                     | Op::TypeofGlobal(..)
                     | Op::DeclGlobalVar(..)
+                    | Op::DeclBlockFn(..)
                     | Op::ArrayHole
                     | Op::DeclGlobalLex(..)
                     | Op::DeclGlobalFn(..)
@@ -1942,6 +1962,10 @@ impl Vm {
                 let r = self.regexp_from_program(prog, code.strs[p as usize].clone())?;
                 self.stack.push(r);
             }
+            Op::DirectEval(argc, site) => {
+                let done = self.direct_eval(argc, site)?;
+                self.stack.push(Value::Bool(done));
+            }
             Op::GetAsyncIterator => {
                 let v = self.stack.pop().expect("a value");
                 let (it, next) = self.get_async_iterator(v)?;
@@ -2272,7 +2296,7 @@ impl Vm {
                 self.stack.push(r);
             }
             Op::SuperPrep => self.super_prep(),
-            Op::SuperNt(n) => self.super_nt(n as usize)?,
+            Op::SuperNt(n) => self.super_nt(n)?,
             Op::SuperBind => self.super_bind()?,
             Op::BodyDone => {
                 let v = self.stack.pop().expect("a value");
@@ -2372,6 +2396,17 @@ impl Vm {
                     let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
                     (self.heap.define(g, a, Value::Undefined, flags).map_err(Ex::from))?;
                 }
+            }
+            Op::DeclBlockFn(a, deletable) => {
+                let g = self.global;
+                let there = self.heap.get_own(g, a).is_some();
+                let ok = self.heap.get_own(self.global_lex, a).is_none() && (there || self.heap.is_extensible(g));
+                if ok && !there {
+                    let fixed = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
+                    let flags = if deletable { PropFlags::DEFAULT } else { fixed };
+                    self.heap.define(g, a, Value::Undefined, flags)?;
+                }
+                self.stack.push(Value::Bool(ok));
             }
             Op::DeclGlobalFn(a) => {
                 let f = self.stack.pop().expect("a value");
@@ -2563,12 +2598,48 @@ impl Vm {
     /// `SuperNt(n)`: the parent (with `n` values above it) must be a constructor; the `New` that
     /// follows constructs it with this frame's `new.target`, passed on through `pending_nt`.
     #[inline(never)]
-    fn super_nt(&mut self, n: usize) -> R<()> {
-        let at = self.stack.len() - n - 1;
+    fn super_nt(&mut self, n: u32) -> R<()> {
+        if n & SUPER_CELL_BIND != 0 {
+            return self.super_cell_bind(n as u16);
+        }
+        let at = self.stack.len() - (n & !SUPER_CELL) as usize - 1;
         if !matches!(self.stack[at], Value::Object(h) if self.is_constructor(h)) {
             return Err(self.type_error("Super constructor is not a constructor"));
         }
-        self.pending_nt = self.frame_new_target();
+        self.pending_nt = if n & SUPER_CELL != 0 {
+            self.stack[at - 2]
+        } else {
+            self.frame_new_target()
+        };
+        Ok(())
+    }
+
+    /// The end of a `super(...)` that binds the `this` in the constructor's scope, `hops` up.
+    #[inline(never)]
+    fn super_cell_bind(&mut self, hops: u16) -> R<()> {
+        self.pending_nt = Value::Undefined;
+        let n = self.stack.len();
+        let (nt, parent, r) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
+        self.super_native_proto(nt, parent, r)?;
+        let env = self.env_at(self.frames.last().expect("a frame").env, hops);
+        if !self.heap.env_get(env, 0).is_empty() {
+            return Err(self.reference_error("Super constructor may only be called once"));
+        }
+        self.heap.env_set(env, 0, r);
+        self.stack.truncate(n - 3);
+        self.stack.push(r);
+        Ok(())
+    }
+
+    /// A built-in parent makes its own object: give it the new target's prototype.
+    fn super_native_proto(&mut self, nt: Value, parent: Value, r: Value) -> R<()> {
+        if let (Value::Object(o), Value::Object(nto), Value::Object(p)) = (r, nt, parent) {
+            if matches!(self.heap.class(p), Class::Native(_)) {
+                if let Value::Object(proto) = self.get_obj(nto, Key::Atom(self.atoms.prototype), nt)? {
+                    self.heap.set_proto(o, Some(proto));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2579,15 +2650,8 @@ impl Vm {
         self.pending_nt = Value::Undefined;
         let n = self.stack.len();
         let (parent, r) = (self.stack[n - 2], self.stack[n - 1]);
-        // A built-in parent makes its own object: give it the new target's prototype.
         let nt = self.frame_new_target();
-        if let (Value::Object(o), Value::Object(nto), Value::Object(p)) = (r, nt, parent) {
-            if matches!(self.heap.class(p), Class::Native(_)) {
-                if let Value::Object(proto) = self.get_obj(nto, Key::Atom(self.atoms.prototype), nt)? {
-                    self.heap.set_proto(o, Some(proto));
-                }
-            }
-        }
+        self.super_native_proto(nt, parent, r)?;
         if !matches!(self.frames.last().expect("a frame").this, Value::Empty) {
             return Err(self.reference_error("Super constructor may only be called once"));
         }

@@ -173,12 +173,67 @@ fn computed_field_keys_are_evaluated_once_at_definition() {
 }
 
 #[test]
-fn what_is_not_built_is_unsupported_not_guessed() {
-    // (`new.target` in an arrow function and `super` in an object literal method were in this list
-    // until they were built; corpus/language-gaps.js and corpus/super-props.js check them against
-    // QuickJS now.)
-    let src = "class A extends Object { constructor() { var f = () => super(); f(); } }";
-    assert!(err(src).starts_with("Unsupported"), "{src}: {}", err(src));
+fn super_in_an_arrow_names_this_in_its_errors() {
+    let src = "class A {} class B extends A { constructor() { var f = () => super(); this.x = 1; } } new B()";
+    assert_eq!(
+        (err(src), message(src)),
+        ("ReferenceError".into(), "this is not initialized".into())
+    );
+    let src = "class A {} class B extends A { constructor() { var f = () => super(); f(); f(); } } new B()";
+    assert_eq!(message(src), "Super constructor may only be called once");
+    let src = "class A {} class B extends A { constructor() { var f = () => super(); } } new B()";
+    assert!(
+        message(src).starts_with("Must call super constructor"),
+        "{}",
+        message(src)
+    );
+}
+
+#[test]
+fn super_in_an_arrow_survives_collections() {
+    // The parent, its arguments, the new object and the constructor's scope are only on the operand
+    // stack or in the scope while the parent and the field initializers allocate and collect.
+    let src = "class A { constructor(a, b) { this.pad = new Array(200).fill(a); this.b = b; } } \
+               class B extends A { f = [this.b.length, new Array(200).fill(1).length]; \
+                 constructor(i) { let s = (x) => super({ i: x }, 'b' + x); s(i); (() => { this.i = this.pad[199].i; })(); } } \
+               var keep = [], sum = 0; for (var i = 0; i < 2000; i++) { var o = new B(i); sum += o.i + o.f[1]; if (i % 400 == 0) keep.push(o); } \
+               [sum, keep.map(o => o.pad[0].i + o.b + (o instanceof B)).join()].join()";
+    let limits = Limits {
+        memory: 1_500_000,
+        ..Limits::default()
+    };
+    let r = run_with(src, limits);
+    assert!(r.collections > 3, "{} collections", r.collections);
+    let Outcome::Ok { value } = r.outcome else {
+        panic!("{:?}", r.outcome)
+    };
+    assert_eq!(
+        value,
+        "\"2399000,0b0true,400b400true,800b800true,1200b1200true,1600b1600true\""
+    );
+}
+
+#[test]
+fn a_constructor_without_a_super_arrow_keeps_its_code() {
+    // Only a `super(...)` in an arrow moves `this` to the scope: an arrow that just reads `this`
+    // leaves the constructor's own accesses on the frame.
+    use fabric_engine::syntax::parse_script;
+    use fabric_engine::vm::{code::Op, compile::compile_program};
+    let mut heap = fabric_engine::heap::Heap::new(fabric_engine::budget::Budget::unlimited());
+    let mut ops = |src: &str| -> Vec<Op> {
+        let m = compile_program(&mut heap, &parse_script(src, false).unwrap()).unwrap();
+        m.codes.into_iter().find(|c| c.class_kind == 2).unwrap().ops
+    };
+    let plain = ops("class B extends Object { constructor() { super(); this.f = () => this; } }");
+    assert!(
+        plain.contains(&Op::SuperPrep) && plain.contains(&Op::ThisChecked),
+        "{plain:?}"
+    );
+    let cell = ops("class B extends Object { constructor() { (() => super())(); this.f = 1; } }");
+    assert!(
+        !cell.contains(&Op::SuperPrep) && !cell.contains(&Op::ThisChecked),
+        "{cell:?}"
+    );
 }
 
 #[test]

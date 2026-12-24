@@ -732,8 +732,18 @@ impl Parser {
         r
     }
 
+    /// A statement in a body position, where nothing can be declared.
     fn sub_statement(&mut self) -> R<Stmt> {
-        // A body position: no declarations (Annex B allows a function in `if`).
+        self.no_declaration()?;
+        let s = self.statement()?;
+        if s.declared_function().is_some() {
+            return Err(self.err("a labelled function is not allowed here"));
+        }
+        Ok(s)
+    }
+
+    /// Reject what starts a declaration (Annex B allows a function in `if` and after a label).
+    fn no_declaration(&mut self) -> R<()> {
         if self.is_word("class") || self.is_word("const") {
             return Err(self.err("a declaration is not allowed here"));
         }
@@ -749,12 +759,27 @@ impl Parser {
         if self.is_word("function") {
             return Err(self.err("a function declaration is not allowed here"));
         }
-        self.statement()
+        if self.is_word("async") {
+            let next = self.peek()?;
+            if matches!(&next.tok, Tok::Name { name, escaped: false } if name == "function") && !next.nl_before {
+                return Err(self.err("an async function declaration is not allowed here"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A function where Annex B allows one: not a generator.
+    fn plain_function(&mut self) -> R<Rc<Function>> {
+        let f = self.function(true)?;
+        if f.generator {
+            return Err(self.err("a generator declaration is not allowed here"));
+        }
+        Ok(f)
     }
 
     fn if_body(&mut self) -> R<Stmt> {
         if self.is_word("function") && !self.strict {
-            let f = self.function(true)?;
+            let f = self.plain_function()?;
             self.meter.hold(cost::STMT)?;
             return Ok(Stmt::Block(vec![Stmt::Function(f)]));
         }
@@ -1178,9 +1203,10 @@ impl Parser {
             if self.strict {
                 return Err(self.err("a labelled function is not allowed in strict code"));
             }
-            Stmt::Function(self.function(true)?)
+            Stmt::Function(self.plain_function()?)
         } else {
-            self.sub_statement()?
+            self.no_declaration()?;
+            self.statement()?
         };
         self.ctx.labels.pop();
         self.ctx.pending_labels = 0;

@@ -2,7 +2,7 @@
 //! compared, or thrown away without touching the engine's heap, and the
 //! compiler (M1, next) turns it into bytecode.
 
-use crate::chars::Chars;
+use crate::chars::{Chars, DetSet};
 use std::rc::Rc;
 
 pub type Name = Rc<str>;
@@ -77,33 +77,67 @@ pub struct PatProp {
     pub default: Option<Expr>,
 }
 
-impl Pattern {
-    /// The names this pattern binds (declares), in source order.
-    pub fn names(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => {
-                if !out.contains(n) {
-                    out.push(n.clone());
-                }
-            }
-            Pattern::Target(_) => {}
-            Pattern::Array(elems, rest) => {
-                for e in elems.iter().flatten() {
-                    e.target.names(out);
-                }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
-            }
-            Pattern::Object(props, rest) => {
-                for p in props {
-                    p.target.names(out);
-                }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
+/// Names in the order they were first added, each once. A script chooses how many there are, so
+/// adding one takes the same time however many it holds.
+#[derive(Default)]
+pub struct NameList {
+    list: Vec<Name>,
+    seen: DetSet<Name>,
+}
+
+impl Stmt {
+    /// The function this statement declares in the list it is in. Labels change nothing (Annex B.3.1).
+    pub fn declared_function(&self) -> Option<&Rc<Function>> {
+        let mut s = self;
+        loop {
+            match s {
+                Stmt::Function(f) => return Some(f),
+                Stmt::Labeled(_, body) => s = body,
+                _ => return None,
             }
         }
+    }
+}
+
+impl NameList {
+    pub fn add(&mut self, n: &Name) {
+        if self.seen.insert(n.clone()) {
+            self.list.push(n.clone());
+        }
+    }
+
+    /// The names `p` binds.
+    pub fn add_pattern(&mut self, p: &Pattern) {
+        if let Pattern::Name(n) = p {
+            return self.add(n);
+        }
+        let mut all = Vec::new();
+        p.bound(&mut all);
+        all.iter().for_each(|n| self.add(n));
+    }
+
+    pub fn contains(&self, n: &str) -> bool {
+        self.seen.contains(n)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Name> {
+        self.list.iter()
+    }
+
+    pub fn into_vec(self) -> Vec<Name> {
+        self.list
+    }
+}
+
+impl Pattern {
+    /// The names this pattern binds (declares), in source order, each once.
+    pub fn names(&self) -> Vec<Name> {
+        if let Pattern::Name(n) = self {
+            return vec![n.clone()];
+        }
+        let mut out = NameList::default();
+        out.add_pattern(self);
+        out.into_vec()
     }
 
     /// Every binding the pattern makes, in source order, a repeated name repeated.
