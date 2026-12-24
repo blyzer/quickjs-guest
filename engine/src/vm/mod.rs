@@ -51,7 +51,7 @@ use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
-use crate::syntax::{parse_script, ErrKind};
+use crate::syntax::ParseContext;
 use crate::value::{Obj, Value};
 use code::Code;
 use std::rc::Rc;
@@ -431,26 +431,14 @@ impl Vm {
     }
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
-        let program = match parse_script(source, false) {
-            Ok(p) => p,
-            Err(e) => {
-                return match e.kind {
-                    ErrKind::Syntax => Outcome::SyntaxError { message: e.msg },
-                    ErrKind::Unsupported => Outcome::Unsupported { what: e.msg },
-                    ErrKind::TooDeep => Outcome::Trap(Trap::TooDeep),
-                    ErrKind::Stopped(t) => Outcome::Trap(t),
-                }
-            }
-        };
-        let module = match compile::compile_program(&mut self.heap, &program) {
-            Ok(m) => m,
+        let source: Vec<char> = source.chars().collect();
+        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
+        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
+            Ok((c, ())) => c,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        drop(program);
-        let source = Rc::new(source.chars().collect());
-        let compiled = text::Compiled { module, source };
         let result = self.exec_module(compiled).and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);

@@ -517,7 +517,7 @@ fn parse_date(s: &str) -> f64 {
 /// `parse_date` of a string of the script's, paid for.
 fn date_of_text(vm: &mut Vm, s: Handle<Str>) -> R<f64> {
     let len = u64::from(vm.heap.str_len(s));
-    vm.heap.budget.charge(Budget::read_fuel(len))?;
+    vm.heap.budget.charge(2 * Budget::read_fuel(len))?;
     // In UTF-8, and a word of it in lower case.
     vm.heap.budget.check_fits(4 * len)?;
     let s = vm.heap.to_rust_string(s)?;

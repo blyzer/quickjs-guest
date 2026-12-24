@@ -155,8 +155,12 @@ fn a_site_allocates_its_template_once_not_per_evaluation() {
 
 #[test]
 fn a_site_that_is_never_reached_makes_no_template() {
-    let base = run_with("function t(s) { return s; } 1", Limits::default()).mem_peak;
-    let site = run_with("function t(s) { return s; } if (false) t`x${1}y`; 1", Limits::default()).mem_peak;
+    // The padding is made at run time, so the peak is there and not in the compiler.
+    let peak = |dead: &str| {
+        let src = format!("function t(s) {{ return s; }} {dead} 'x'.repeat(100000).length");
+        run_with(&src, Limits::default()).mem_peak
+    };
+    let (base, site) = (peak(""), peak("if (false) t`x${1}y`;"));
     // The only difference is the code and the strings of the dead site.
     assert!(site - base < 2000, "{base} -> {site}");
 }
