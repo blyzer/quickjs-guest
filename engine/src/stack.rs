@@ -5,8 +5,9 @@
 //! The bytes are fixed numbers, never a real stack address, so every target stops at the same depth.
 //! They were measured on wasm32, whose default stack is 1 MiB, by painting the stack of the probe
 //! and nesting each construct (`corpus/determinism/nesting.js` has the shapes), and rounded up by a tenth
-//! or so. A wasm engine keeps part of each frame on a stack of its own, about as large; where that part
-//! was the larger one (JSON), the number is for it. x86-64 needs 1.5 MiB for what fits here.
+//! or so. A wasm engine keeps part of each frame on a stack of its own, about as large, and how large depends
+//! on its version; where that part was the larger one (JSON, `flat`, static blocks), the number is for the worst of
+//! Node 20, 22 and 24 with everything optimized. x86-64 needs 1.5 MiB for what fits here.
 //! wasm64 needs 1.3 MiB, more than its default stack, so an embedder has to give it 2 (`probe/build.rs`).
 //! `tools/stack.mjs` measures the worst case again.
 //!
@@ -22,9 +23,9 @@ pub const INDIRECT_CALL: u32 = 2700;
 /// An operation on a proxy whose target may be another proxy.
 pub const PROXY: u32 = 600;
 /// A level of `Array.prototype.flat`.
-pub const FLATTEN: u32 = 250;
+pub const FLATTEN: u32 = 370;
 /// An object or array inside another in `JSON.parse` and `JSON.stringify`.
-pub const JSON_VALUE: u32 = 420;
+pub const JSON_VALUE: u32 = 600;
 
 // The parser. An expression in parentheses is an assignment, a binary expression, a unary one, an operand
 // and a primary expression, 2,690 bytes in all; the others stand for what each construct adds.
@@ -35,6 +36,8 @@ pub const TRY: u32 = 460;
 pub const SWITCH: u32 = 160;
 pub const FUNCTION: u32 = 1000;
 pub const CLASS: u32 = 1100;
+/// A `static { }` block, on top of its class.
+pub const STATIC_BLOCK: u32 = 900;
 pub const PATTERN: u32 = 840;
 pub const ASSIGN: u32 = 840;
 pub const BINARY: u32 = 390;

@@ -2627,7 +2627,9 @@ impl Parser {
                             },
                         );
                         let saved_paren = self.last_paren_end;
+                        self.enter(stack::STATIC_BLOCK)?;
                         let r = self.body(false);
+                        self.leave(stack::STATIC_BLOCK);
                         self.last_paren_end = saved_paren;
                         self.ctx = saved;
                         let (stmts, _) = r?;

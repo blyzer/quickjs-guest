@@ -2244,7 +2244,9 @@ refused for other reasons (below).
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
 over, from the top level and from inside other recursion, and reports the most that was used: 791,784 bytes, 75.5% of 1 MiB. It fails
 above 85%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
-default of 984 KiB to 800, with either of V8's compilers. Run the tool after any change to a function that recurses. On x86-64 the
+default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
+and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
+and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the tool after any change to a function that recurses. On x86-64 the
 same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default there: an embedder has to set 2 MiB, as
 `probe/build.rs` does.
 
