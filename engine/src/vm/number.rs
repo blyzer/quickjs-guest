@@ -4,7 +4,7 @@
 use super::array::to_integer;
 use super::{Argv, NativeFn, Vm, R};
 use crate::budget::Budget;
-use crate::num::number_to_string;
+use crate::num::{digits_fuel, number_to_string, text_fuel};
 use crate::numfmt;
 use crate::shape::PropFlags;
 use crate::value::{Class, Value};
@@ -27,6 +27,7 @@ impl Vm {
 
         // Number
         let number = self.constructor("Number", 1, number_ctor, np)?;
+        self.mark_lazy(number);
         for (name, v) in [
             ("EPSILON", f64::EPSILON),
             ("MAX_SAFE_INTEGER", 9007199254740991.0),
@@ -110,6 +111,7 @@ fn boolean_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 // ---- Number ----------------------------------------------------------------------------
 
 fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target(construct);
     let n = if args.len == 0 {
         0.0
     } else {
@@ -122,6 +124,7 @@ fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     };
     if construct {
         if let Value::Object(o) = this {
+            vm.proto_from_nt_for(o, nt, vm.realm.number_proto)?;
             vm.heap.set_class(o, Class::Primitive(Value::Number(n)));
             return Ok(this);
         }
@@ -155,6 +158,7 @@ fn number_to_string_method(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<V
         return Err(vm.range_error("toString() radix must be between 2 and 36"));
     }
     if radix == 10.0 {
+        vm.heap.budget.charge(text_fuel(x))?;
         return vm.new_str(&number_to_string(x));
     }
     vm.heap.budget.charge(FORMAT_FUEL)?;
@@ -196,6 +200,7 @@ fn to_precision(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let x = this_number(vm, this)?;
     let pv = vm.arg(args, 0);
     if pv.is_undefined() {
+        vm.heap.budget.charge(text_fuel(x))?;
         return vm.new_str(&number_to_string(x));
     }
     let p = to_integer(vm, pv)?;
@@ -248,7 +253,9 @@ fn global_parse_float(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let c = vm.heap.flat(h)?;
     vm.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
     vm.heap.budget.check_fits(3 * c.len() as u64)?;
-    Ok(Value::Number(numfmt::parse_float(&c.to_units())))
+    let units = c.to_units();
+    vm.heap.budget.charge(digits_fuel(&units))?;
+    Ok(Value::Number(numfmt::parse_float(&units)))
 }
 
 fn global_parse_int(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

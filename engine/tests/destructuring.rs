@@ -84,3 +84,12 @@ fn a_lexical_declaration_may_not_reuse_a_pattern_parameter_name() {
     assert_eq!(ok("var r; try { throw 1; } catch (e) { var e = 2; r = e } r"), "2");
     assert_eq!(err("try { throw [1]; } catch ([a]) { var a = 2; }"), "SyntaxError");
 }
+
+#[test]
+fn a_parenthesized_target_does_not_name_its_default() {
+    // IsIdentifierRef of the target is false. QuickJS names these.
+    let src = "var f, r = []; [(f) = function () {}] = []; r.push(f.name); ({ a: (f) = () => 1 } = {}); r.push(f.name);
+        for ([(f) = class {}] of [[]]) r.push(f.name); [f = function () {}] = []; r.push(f.name);
+        ({ f = class {} } = {}); r.push(f.name); r.join()";
+    assert_eq!(ok(src), "\",,,f,f\"");
+}

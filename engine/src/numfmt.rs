@@ -4,7 +4,7 @@
 //! The digit-producing functions use exact big-integer arithmetic on the binary value, so
 //! their results do not depend on the platform's floating-point formatting.
 
-use crate::num::{is_js_space, number_to_string};
+use crate::num::{is_js_space, number_to_string, shortest};
 use std::cmp::Ordering;
 
 // ---- a small unsigned big integer --------------------------------------------------------
@@ -322,9 +322,8 @@ pub fn to_exponential(x: f64, f: Option<u32>) -> String {
         _ if ax == 0.0 => ("0".repeat(f.unwrap_or(0) as usize + 1), 0),
         Some(f) => significant(ax, f + 1),
         None => {
-            let sci = format!("{ax:e}");
-            let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-            (mant.replace('.', ""), exp.parse().unwrap_or(0))
+            let (digits, e) = shortest(ax);
+            (String::from_utf8_lossy(digits.as_bytes()).into_owned(), e)
         }
     };
     let mut s = String::new();

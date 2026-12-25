@@ -58,3 +58,5 @@ var o = {}; o[1.5] = 'a'; o[1e21] = 'b'; o[-0] = 'c'; o[0.1 + 0.2] = 'd'; Object
 var d = Object.getOwnPropertyDescriptor(Number.prototype, 'toFixed'); [d.writable, d.enumerable, d.configurable, Number.prototype.toFixed.length, Number.prototype.toString.length, Number.length, Number.name, Boolean.length].join()
 //// sort with numbers
 [10, 9, 1, 100, 5].sort().join() + '|' + [10, 9, 1, 100, 5].sort(function (a, b) { return a - b }).join()
+//// texts of numbers halfway between two shortest ones
+[2**-25,3*2**-25,5*2**-24,0.5,1.5,2.5,1048576.5,4503599627370497.5,4503599627370496.5,2251799813685248.25,1125899906842624.125,7*2**-25,-(2**-25),281474976710656.03125,2**-25*(2**52+1)].map(String).join()

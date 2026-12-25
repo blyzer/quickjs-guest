@@ -365,6 +365,20 @@ pub struct PatProp {
     pub default: Option<Expr>,
 }
 
+impl Stmt {
+    /// The function this statement declares in the list it is in. Labels change nothing (Annex B.3.1).
+    pub fn declared_function(&self) -> Option<&Rc<Function>> {
+        let mut s = self;
+        loop {
+            match s {
+                Stmt::Function(f) => return Some(f),
+                Stmt::Labeled(_, body) => s = body,
+                _ => return None,
+            }
+        }
+    }
+}
+
 impl Pattern {
     /// Call `f` with every name this pattern binds, in source order, and pay for it.
     pub fn each_name(&self, meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
@@ -397,28 +411,29 @@ impl Pattern {
         }
     }
 
-    /// Every binding the pattern makes, in source order, a repeated name repeated.
-    pub fn bound(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => out.push(n.clone()),
-            Pattern::Target(_) => {}
+    /// Whether binding it evaluates an expression: a default value or a computed key.
+    pub fn has_expression(&self) -> bool {
+        let rest = match self {
+            Pattern::Name(_) => return false,
+            Pattern::Target(_) => return true,
             Pattern::Array(elems, rest) => {
-                for e in elems.iter().flatten() {
-                    e.target.bound(out);
+                let elem = |e: &PatElem| e.default.is_some() || e.target.has_expression();
+                if elems.iter().flatten().any(elem) {
+                    return true;
                 }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                rest
             }
             Pattern::Object(props, rest) => {
-                for p in props {
-                    p.target.bound(out);
+                let prop = |p: &PatProp| {
+                    matches!(p.key, PropKey::Computed(_)) || p.default.is_some() || p.target.has_expression()
+                };
+                if props.iter().any(prop) {
+                    return true;
                 }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                rest
             }
-        }
+        };
+        rest.as_ref().is_some_and(|r| r.has_expression())
     }
 
     /// Just a name: no destructuring.

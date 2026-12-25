@@ -217,18 +217,11 @@ fn every_block_around_a_variable_is_paid_for() {
 /// The work a text makes takes about as long as its price says, whatever its names are.
 #[test]
 fn the_time_a_text_takes_is_in_proportion_to_its_price() {
-    // The least of three, since other work on the machine only makes it longer.
     let time = |src: &str| {
-        (0..3)
-            .map(|_| {
-                let start = Instant::now();
-                let r = run(src, FUEL, 1 << 32);
-                value_of(&r, src);
-                start.elapsed() / (r.fuel_used / 1000) as u32
-            })
-            .min()
-            .unwrap()
-            .max(Duration::from_nanos(1))
+        let start = Instant::now();
+        let r = run(src, FUEL, 1 << 32);
+        value_of(&r, src);
+        start.elapsed() / (r.fuel_used / 1000) as u32
     };
     let list = |n: u32, item: &str| format!("Array.from({{length: {n}}}, (_, i) => {item}).join('')");
     let many = list(8000, "'var b' + i + ';'");
@@ -246,6 +239,14 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
         (
             "variables in blocks",
             format!("'{{ let a;'.repeat(50) + {many} + '}}'.repeat(50)"),
+        ),
+        (
+            "a long variable in blocks",
+            "'{ let a;'.repeat(400) + 'var ' + 'q'.repeat(1e6) + '}'.repeat(400)".into(),
+        ),
+        (
+            "a long name used in blocks with functions",
+            "'{ function f() {} '.repeat(300) + '() => ' + 'q'.repeat(1e6) + '}'.repeat(300)".into(),
         ),
         (
             "constants and variables",
@@ -338,9 +339,12 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
             "'(a = () => {' + 'b ? c => d ? 1 : e : { f: 2 }\\n'.repeat(10000) + '}) => 1'".into(),
         ),
     ] {
-        // What a plain loop takes for a thousand fuel, measured each time: the machine may do other work.
-        let plain = time("for (var i = 0; i < 300000; i++); 0");
-        let took = time(&format!("Function({text}); 0"));
+        // Next to what a plain loop takes for a thousand fuel. In turns, and the least of each, since the
+        // machine may do other work, which only makes them longer.
+        let text = format!("Function({text}); 0");
+        let turns = (0..5).map(|_| (time("for (var i = 0; i < 300000; i++); 0"), time(&text)));
+        let least = |a: (Duration, Duration), b: (Duration, Duration)| (a.0.min(b.0), a.1.min(b.1));
+        let (plain, took) = turns.reduce(least).unwrap();
         assert!(
             took < plain * 9,
             "{what}: {took:?} for a thousand fuel, a loop {plain:?}"

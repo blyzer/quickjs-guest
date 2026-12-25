@@ -306,3 +306,11 @@ sum;
 
 //// an unlabelled break inside labelled statements
 var log = []; a: b: for (;;) { c: d: { e: switch (1) { case 1: break; } log.push(1); break; } log.push(2); } log.push(3); log.join();
+//// completion of a try left with break, whose finally ends normally
+a: try { 9; break a } finally { 10 }
+//// completion of a try left with continue
+do { 1; try { 2; continue } finally { 3 } } while (0)
+//// completion of a finally left with break
+a: try { 9 } finally { 10; break a }
+//// completion of a finally with nothing in it left with break
+1; a: try { 9 } finally { break a }

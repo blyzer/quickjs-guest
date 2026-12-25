@@ -251,6 +251,12 @@ fn is_reserved_word(name: &str, strict: bool) -> bool {
     KEYWORDS.contains(&name) || (strict && STRICT_RESERVED.contains(&name))
 }
 
+/// Out of `primary_inner`, whose frame every level of nesting has on the stack (`tools/stack.mjs`).
+#[inline(never)]
+fn string_literal(value: &[u16]) -> Expr {
+    Expr::Str(Chars::from_units(value))
+}
+
 impl Parser {
     fn new(source: Rc<Vec<char>>, outer: ParseContext, meter: &Meter) -> R<Parser> {
         let mut lex = Lexer::new(source.clone(), meter.clone());
@@ -680,8 +686,18 @@ impl Parser {
         r
     }
 
+    /// A statement in a body position, where nothing can be declared.
     fn sub_statement(&mut self) -> R<Stmt> {
-        // A body position: no declarations (Annex B allows a function in `if`).
+        self.no_declaration()?;
+        let s = self.statement()?;
+        if s.declared_function().is_some() {
+            return Err(self.err("a labelled function is not allowed here"));
+        }
+        Ok(s)
+    }
+
+    /// Reject what starts a declaration (Annex B allows a function in `if` and after a label).
+    fn no_declaration(&mut self) -> R<()> {
         if self.is_word("class") || self.is_word("const") {
             return Err(self.err("a declaration is not allowed here"));
         }
@@ -697,12 +713,27 @@ impl Parser {
         if self.is_word("function") {
             return Err(self.err("a function declaration is not allowed here"));
         }
-        self.statement()
+        if self.is_word("async") {
+            let next = self.peek()?;
+            if matches!(&next.tok, Tok::Name { name, escaped: false } if name == "function") && !next.nl_before {
+                return Err(self.err("an async function declaration is not allowed here"));
+            }
+        }
+        Ok(())
+    }
+
+    /// A function where Annex B allows one: not a generator.
+    fn plain_function(&mut self) -> R<Rc<Function>> {
+        let f = self.function(true)?;
+        if f.generator {
+            return Err(self.err("a generator declaration is not allowed here"));
+        }
+        Ok(f)
     }
 
     fn if_body(&mut self) -> R<Stmt> {
         if self.is_word("function") && !self.strict {
-            let f = self.function(true)?;
+            let f = self.plain_function()?;
             self.meter.hold(cost::STMT)?;
             return Ok(Stmt::Block(vec![Stmt::Function(f)]));
         }
@@ -858,7 +889,7 @@ impl Parser {
     /// A lexical pattern (`let`, `const`, a `catch` parameter) may not bind a name twice.
     fn check_unique(&self, p: &Pattern) -> R<()> {
         let mut all = Vec::new();
-        p.bound(&mut all);
+        p.each_name(&self.meter, &mut |n| all.push(n.clone()))?;
         let mut seen = self.name_set(all.len())?;
         for n in &all {
             if !seen.insert(n.clone()) {
@@ -1126,9 +1157,10 @@ impl Parser {
             if self.strict {
                 return Err(self.err("a labelled function is not allowed in strict code"));
             }
-            Stmt::Function(self.function(true)?)
+            Stmt::Function(self.plain_function()?)
         } else {
-            self.sub_statement()?
+            self.no_declaration()?;
+            self.statement()?
         };
         self.ctx.labels.pop();
         self.ctx.pending_labels = 0;
@@ -1152,9 +1184,10 @@ impl Parser {
 
     fn loop_body(&mut self) -> R<Stmt> {
         self.ctx.iteration += 1;
-        let r = self.sub_statement();
+        // After an error the context can be that of a function inside.
+        let body = self.sub_statement()?;
         self.ctx.iteration -= 1;
-        r
+        Ok(body)
     }
 
     fn jump(&mut self, kind: &str) -> R<Stmt> {
@@ -1612,21 +1645,13 @@ impl Parser {
         let mut all: Vec<(Name, usize)> = Vec::new();
         for it in &params.items {
             match &it.pattern {
-                Some(p) => {
-                    let mut ns = Vec::new();
-                    p.bound(&mut ns);
-                    all.extend(ns.into_iter().map(|n| (n, it.at)));
-                }
+                Some(p) => p.each_name(&self.meter, &mut |n| all.push((n.clone(), it.at)))?,
                 None => all.push((it.name.clone(), it.at)),
             }
         }
         if let Some((r, at, pat)) = &params.rest {
             match pat {
-                Some(p) => {
-                    let mut ns = Vec::new();
-                    p.bound(&mut ns);
-                    all.extend(ns.into_iter().map(|n| (n, *at)));
-                }
+                Some(p) => p.each_name(&self.meter, &mut |n| all.push((n.clone(), *at)))?,
                 None => all.push((r.clone(), *at)),
             }
         }
@@ -2166,8 +2191,19 @@ impl Parser {
             return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
         self.check_target(&target, start)?;
+        let paren = self.prev_end == self.last_paren_end;
         self.advance()?;
-        let value = self.assign(allow_in)?;
+        let mut value = self.assign(allow_in)?;
+        // `(f) = function () {}` does not name the function: a one-element sequence says so, and
+        // stays with the value if this becomes the default of a pattern.
+        let anonymous = match &value {
+            Expr::Function(f) => f.name.is_none(),
+            Expr::Class(c) => c.name.is_none(),
+            _ => false,
+        };
+        if paren && anonymous && matches!(target, Expr::Ident(_)) {
+            value = Expr::Seq(vec![value]);
+        }
         Ok(Expr::Assign {
             op,
             target: Box::new(target),
@@ -3042,7 +3078,7 @@ impl Parser {
                     return Err(self.err("octal escape sequences are not allowed in strict code"));
                 }
                 self.advance()?;
-                Ok(Expr::Str(Chars::from_vec(value.clone())))
+                Ok(string_literal(value))
             }
             Tok::Template => self.template_literal(),
             Tok::Punct("/") | Tok::Punct("/=") => {

@@ -20,6 +20,7 @@ mod date;
 mod desc;
 mod destruct;
 mod error;
+mod eval;
 mod free;
 mod from_async;
 mod function;
@@ -54,10 +55,11 @@ mod render;
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
+use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{Obj, Value};
+use crate::value::{Obj, Str, Value};
 use code::Code;
 use std::rc::Rc;
 
@@ -111,7 +113,7 @@ impl From<Trap> for Ex {
 pub type R<T> = Result<T, Ex>;
 
 /// A property key: an array index, or an atom for everything else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Atom(Atom),
     Index(u32),
@@ -209,6 +211,8 @@ pub struct Realm {
     /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
     pub thrower: Value,
     pub array_values: Value,
+    /// The intrinsic `eval`: a call of it by that name is a direct one.
+    pub eval: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -272,6 +276,9 @@ pub struct Realm {
     pub iterator_ctor: Value,
     pub iterator_helper_proto: Value,
     pub wrap_iter_proto: Value,
+    /// `%WeakRef.prototype%` and `%FinalizationRegistry.prototype%`.
+    pub weak_ref_proto: Value,
+    pub fin_reg_proto: Value,
 }
 
 pub(crate) struct Handler {
@@ -326,10 +333,19 @@ pub(crate) struct Frame {
     pub reg: Option<Rc<reg::RegCode>>,
 }
 
+/// The keys native code holds, as they were: the length of `temp_atoms`, and `listed_indices`.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyMark {
+    atoms: usize,
+    indices: usize,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) codes: Vec<Rc<Code>>,
     pub(crate) stack: Vec<Value>,
+    /// How many values `stack` has room for that is counted as memory (`stack_room`).
+    pub(crate) stack_counted: usize,
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
@@ -342,11 +358,16 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
+    /// no atom, but its place in a list takes memory too.
+    pub(crate) listed_indices: usize,
+    /// The last name that started like a number, and the number it spells, if any (`Vm::ta_key`). Forgotten by
+    /// every collection: the atom may go.
+    pub(crate) numeric_name: Option<(Atom, Option<f64>)>,
     /// The template object of each tagged-template site that has run, by the module's base and the
     /// site's number: one object per site, whatever is called.
     pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
-    /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
-    pub(crate) symbol_registry: Vec<Atom>,
+    pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
@@ -354,6 +375,8 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
     pub(crate) native_stack: u32,
+    /// Calls that native code has made so far, wrapping around: whether script can have run since some moment.
+    pub(crate) native_calls: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -401,6 +424,8 @@ pub struct Vm {
     pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
     pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    /// The place of each direct call of `eval` in the loaded code (`vm::eval`).
+    pub(crate) eval_sites: Vec<Rc<compile::eval::EvalSite>>,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
@@ -500,7 +525,8 @@ impl Vm {
                 vm.heap.verify().expect("a consistent heap");
                 // And nothing may stay a root once the script is done.
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
-                    assert_eq!((vm.temp_roots.len(), vm.temp_atoms.len()), (0, 0), "roots left behind");
+                    let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);
+                    assert_eq!(left, (0, 0, 0), "roots left behind");
                 }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {
@@ -522,14 +548,16 @@ impl Vm {
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
         let source: Vec<char> = source.chars().collect();
-        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
-        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
-            Ok((c, ())) => c,
+        let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
+            Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        let result = self.exec_module(compiled).and_then(|v| {
+        let result = self
+            .check_global_decls(&decls)
+            .and_then(|()| self.exec_module(compiled));
+        let result = result.and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -560,7 +588,8 @@ impl Vm {
     /// Add a compiled text's code to the table, and return the index of its first code: the text
     /// itself, whose functions follow it. Code and text stay for the life of the machine.
     fn load(&mut self, compiled: text::Compiled) -> R<u32> {
-        let text::Compiled { module, source } = compiled;
+        let text::Compiled { mut module, source } = compiled;
+        self.load_eval_sites(&mut module)?;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
         // Source text and compiled code live as long as the machine; count them.
@@ -601,6 +630,7 @@ impl Vm {
                 }
             }
             c.source = source_id;
+            c.rare_entry |= c.nlocals >= interp::MANY_LOCALS;
             self.codes.push(Rc::new(c));
         }
         Ok(base)
@@ -609,7 +639,7 @@ impl Vm {
     /// Run a loaded text as a script, in the global scope.
     fn run_loaded(&mut self, first: u32) -> R<Value> {
         let code = self.codes[first as usize].clone();
-        self.run_code(code)
+        self.run_code(code, None)
     }
 
     /// `load` and `run_loaded` together.
@@ -619,12 +649,16 @@ impl Vm {
     }
 
     /// Run the collector on everything it must keep.
+    #[inline(never)]
     pub(crate) fn collect(&mut self) {
+        self.numeric_name = None;
+        self.shrink_stack();
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
         roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
+        roots.extend([self.pending_nt, self.lazy_nt]);
         for f in &self.frames {
             roots.push(f.this);
             roots.push(f.callee);
@@ -691,15 +725,42 @@ impl Vm {
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
+        roots.push(self.realm.eval);
         roots.push(self.realm.proxy_revoke);
         roots.push(self.realm.iterator_ctor);
         roots.push(self.realm.iterator_helper_proto);
         roots.push(self.realm.wrap_iter_proto);
+        roots.push(self.realm.weak_ref_proto);
+        roots.push(self.realm.fin_reg_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list of names; its room is not kept for the next.
         if self.temp_atoms.capacity() > 4096 && self.temp_atoms.len() < 1024 {
             self.temp_atoms.shrink_to(1024);
+        }
+    }
+
+    /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
+    /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides.
+    /// Only where script could run as well: what the caller goes on with has to be rooted.
+    #[inline]
+    pub(crate) fn make_room(&mut self, bytes: u64) {
+        if self.heap.budget.check_fits(bytes).is_err() {
+            self.collect();
+        }
+    }
+
+    /// `Heap::flat` where script could run as well (see `make_room`): the text of a rope is made with the
+    /// garbage out of the way if it does not fit otherwise.
+    pub(crate) fn flat_in_room(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        match self.heap.flat(h) {
+            Err(Trap::OutOfMemory) => {
+                self.temp_roots.push(Value::String(h));
+                self.collect();
+                self.temp_roots.pop();
+                self.heap.flat(h)
+            }
+            r => r,
         }
     }
 

@@ -183,7 +183,7 @@ fn flattenable(vm: &mut Vm, v: Value, strings: bool) -> R<(Value, Value)> {
 // ---- the Iterator constructor --------------------------------------------------------------
 
 fn iterator_ctor(vm: &mut Vm, _: Value, _: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor Iterator requires 'new'"));
     }
@@ -249,6 +249,7 @@ fn iterator_from(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         };
         let target = vm.realm.iterator_proto;
         loop {
+            vm.heap.budget.charge(1)?;
             match vm.get_prototype_of(cur)? {
                 Some(p) if p == target => return Ok(it),
                 Some(p) => cur = p,
@@ -762,6 +763,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
 
     let ents = vm.new_array(Vec::new())?;
     vm.temp_roots.push(Value::Object(ents));
+    // What is in `ents` needs no root of its own, and there can be any number of iterators.
     let push = |vm: &mut Vm, it: Value, next: Value, key: Value| -> R<()> {
         let n = vm.heap.array_len(ents);
         vm.heap.array_set(ents, n, it)?;
@@ -778,12 +780,13 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
         };
         let keys: Vec<Key> = vm.own_keys(obj)?.into_iter().map(|(k, _)| k).collect();
         for key in keys {
-            let own = match vm.own_prop(obj, key) {
+            let own = match vm.listed_prop(obj, key) {
                 Ok(o) => o,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
             };
             let Some(prop) = own else { continue };
             if !prop.flags.enumerable() {
+                vm.heap.budget.charge(1)?;
                 continue;
             }
             let value = match vm.get_obj(obj, key, iterables) {
@@ -797,10 +800,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
                 Ok(p) => p,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
             };
-            vm.temp_roots.push(it);
-            vm.temp_roots.push(next);
             let kv = vm.key_value(key)?;
-            vm.temp_roots.push(kv);
             push(vm, it, next, kv)?;
         }
     } else {
@@ -818,8 +818,6 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
                 Ok(p) => p,
                 Err(e) => return zip_fail_with(vm, ents, tail, e),
             };
-            vm.temp_roots.push(it);
-            vm.temp_roots.push(next);
             push(vm, it, next, Value::Undefined)?;
         }
     }

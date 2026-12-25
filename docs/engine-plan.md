@@ -526,11 +526,8 @@ setter takes one plain parameter.
   parameter when a closure needs it.
 - **`length`** is now its own field on the code (`Code.length`): the parameters before the first default or
   rest, which is not the number of arguments the frame copies (`nparams`).
-- **Not modelled, reported as `Unsupported`** (a default that reads itself or a later parameter is now modelled, see "Small language gaps" below): (the
-  specification makes that a ReferenceError from a temporal dead zone for parameters; the compiler would read
-  `undefined`), found by a free-name walk of the initializer. The parameter list and the body share one scope,
-  so a body `var` with a parameter's name, or an `eval` in a default, differs from the specification's separate
-  environments in ways the corpus does not reach; none of the 80 cases do.
+- A default that reads itself or a later parameter, and a scope of its own for the body, came later: see
+  "Scopes: `super()` in arrows, `let` without checks, parameters".
 
 **Deliberate differences from QuickJS** (`tests/arrows.rs`): `function f(a, g = () => a) { a = 99; return g(); }`
 returns 99, as the specification says (the body has no `var a`, so the assignment is to the parameter that the
@@ -619,8 +616,8 @@ itself does not close the iterator, while an error from a default or a store doe
   spread. `Object.assign` agrees with the specification in both.
 - `function f([a]) { let a; }` and `catch ([a]) { let a; }` are SyntaxErrors here, as the specification says;
   QuickJS accepts both.
-- A default that reads the name of its own or a later parameter, including one a pattern binds, is
-  `Unsupported`: the temporal dead zone of parameters is not modelled.
+- A default that reads the name of its own or a later parameter, including one a pattern binds, was
+  `Unsupported` in this stage; it is a ReferenceError now.
 
 **Verification.** `corpus/destructuring.js` has 111 cases, all agreeing with QuickJS (iterator closing on every
 path, getter order, defaults, nested patterns, member targets, `for` heads, closures per iteration, early
@@ -1980,10 +1977,8 @@ differential or the tests at once; two were not at first (a reversed `Sub` with 
 `SetElemPop` that leaves a value on the stack), and I added a corpus case and the peak-memory test for them. The tenth,
 fusing across a jump target, changes no result (the skipped ops stay in place), so no test can tell it from the original.
 
-**Not covered.** A loop counter declared with `let` inside a function is not fused: reads and writes of a `let` local go through
-`GetLocalChk`/`SetLocalChk` (the temporal-dead-zone check), which no pattern matches. `for (let i = 0; i < n; i++) {}` costs
-11 fuel per iteration and the same loop with `var` costs 3, and a `let` sum loop over an array costs 19 against 7. The workloads use
-`var`; code that uses `let` throughout gets the cheaper dispatch and the single-lookup element read but not the fused ops.
+**Not covered in this stage.** A loop counter declared with `let` was not fused, because its reads and writes went through the
+temporal-dead-zone check, which no pattern matches: 11 fuel per iteration against 3 with `var`. The next section removes that.
 
 **Results on the merged tree.** Measured again on top of the `WeakRef` and recursion-caps stages: the geometric mean over the 14
 workloads is **1.81x to 1.61x** in instructions retired; `matmul` 1.58x, `sieve` 1.53x, `nbody` 1.54x, and `string-sort`,
@@ -2113,9 +2108,8 @@ Four constructs that used to answer `Unsupported`.
   list is evaluated, so a read of a later one hits the ordinary uninitialized check. Every other
   function keeps its parameters in the argument slots as before.
 
-Not covered (separate bugs the tests above did not ask for): a function with parameter expressions
-should have a second variable environment for the body, so a closure made in a default does not see a
-body `var` of the same name (test262 `scope-*-paramsbody-var-open`, 21 tests).
+The scope of its own that the body needs then, and the form this check has now, came with
+"Scopes: `super()` in arrows, `let` without checks, parameters".
 
 Checks: `corpus/language-gaps.js` (30 cases against QuickJS, in the native-vs-wasm32 check) and
 `tests/language_gaps.rs` (an endless iterator stops on memory, an endless repeat on fuel, entries
@@ -2191,20 +2185,28 @@ reads the text only of the name it finds. They are ordered, and the hash is SipH
 slow by choosing names that collide. The names a scope declares and the check that none is declared twice use them, one lookup for each
 name. A block, a loop, a `switch` and a `catch` each walk everything inside for the `var`s declared there, so nested ones walk it again:
 every walk pays 1 for each statement and each name it passes (`free::each_var`), and stops where the meter does. A text of 10,000
-variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On the 21 benchmark programs the names add 7 to 71 fuel.
+variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On the 21 benchmark programs all of this adds 8 to 134 fuel.
 
 **What a name means.** The compiler has one table for all the open scopes, from a name to its innermost declaration; a scope that
 closes puts back what it hid (`Compiler::names`). The walk for the names a function uses has one too (`Walker::bound`). So finding a name
 is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
 characters. 300 blocks with 100 names each around 100,000 uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take
-0.16 s, 20 ns.
+0.16 s, 20 ns. A scope keeps for each name the declaration it hides, so a rule that asks what a name meant further out (where the `var`
+of an `eval` goes, which `super` a computed key sees) follows those (`Compiler::bindings`) and does not search again. The private names
+that a class heritage cannot see are taken out of the table for that time (`hide_privates`).
 
 **Which variables go to the heap.** Every scope that declares something is walked for the functions inside that use its names, and
 nested scopes walk the same functions again. Such a walk (`free::Walker` with `among`) looks for the names of its own scope only, pays 2
 for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. It used to collect
-every free name of every function: 160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take
+every free name of every function: a function that uses 60,000 names, in 400 blocks, had 255 MB counted, the limit, where 28 were used,
+and has 41 now. What a walk returns is counted until the scope it is for is open, and nothing with as many names as the text
+stays while the code inside is compiled. 160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take
 0.01 s for 0.58M, 20 ns. Of 126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native
 and on wasm32; a plain loop takes 7.
+
+**Object patterns.** `var {a, b} = x` made a string constant for each key, which only a rest element reads (`{a, ...r}` leaves the keys
+out). It took a fifth of the time and was not in the price. It is made only for a rest element now. The test that compares time with
+price measures a text and a plain loop in turns, so that other work on the machine meets both.
 
 **A `/` in the search for an arrow.** Whether it divides or starts a regular expression depends, after a `}`, on what the `{` began.
 `syntax/ahead.rs` follows where statements start to tell a block or a declaration from an object, a function expression or a class
@@ -2295,9 +2297,6 @@ and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the to
 same depth needs 1.5 MiB, and on wasm64 1.3 MiB, which is more than the default there: an embedder has to set 2 MiB, as
 `probe/build.rs` does.
 
-**Not covered.** The completion value of a `try` that is left with `break` or `continue` is the one of its `finally` block:
-`a: try { 9; break a } finally { 10 }` gives 10 and should give 9. This is older than this stage.
-
 ## `Float16Array`, `getFloat16`/`setFloat16` and `Math.f16round`
 
 Element kind 11, two bytes (`KINDS`; `N_KINDS` is 12). It is appended after the two BigInt kinds, so no existing kind changes its
@@ -2355,6 +2354,7 @@ list of iterated values is kept in an array, or built with `iterator_step`.
 
 **Names root themselves.** A freed atom's number is used again, so a name without a root could turn into another name. `to_key` and
 `own_keys` therefore put every name on `temp_atoms`, and `call_at` cuts the list back when the native ends, whichever way it ends.
+An index has no atom: `listed_indices` counts those that lists hold, and is cut back with the names (`key_mark`, `unroot_atoms`).
 Two rules remain:
 - The interpreter's operators have no native return behind them, and a long native loop would collect every name it met. They use
   `to_key_once`, for a key that goes straight to one operation on an object (which keeps it if it runs script), or they cut the
@@ -2381,8 +2381,8 @@ instruction, so the point must lie below the limit. Bytes held outside the heap 
 the point forward.
 
 Collections are free as long as as much is allocated between two of them as was alive. Near the limit they come sooner, and the
-missing part is charged when one starts (`charge_early_collection`): one fuel for each slot of the arenas and for every 8 words of the
-objects. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
+missing part is charged when one starts (`charge_collection`): one fuel for each slot of the arenas and for every 8 words of the
+objects. Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
 125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
 
 Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
@@ -2582,3 +2582,132 @@ array, a typed array or a `String` object (`copy_fuel` of the length), and the w
 unit for every 16 objects). `tests/delete.rs` counts the keys moved, and `corpus/delete-large.js` compares what is left with QuickJS.
 QuickJS keeps some elements past the end when `length` cuts a sparse array of a few hundred elements; this engine removes them all,
 as the specification says.
+
+## Scopes: `super()` in arrows, `let` without checks, parameters
+
+**`super()` in an arrow function.** A derived constructor whose arrows (at any depth) call `super()` or read `this` keeps three
+hidden variables in its scope: `%this`, in its dead zone until `super()` returns, `%nt` and `%func`. The arrow calls the parent
+with them and initializes `%this`; a second `super()` finds it initialized and throws. A constructor without such an arrow
+compiles as before. `corpus/super-arrow.js` compares it with QuickJS.
+
+**`let` and `const` without needless checks.** A read or write of a frame-slot variable skips the dead-zone check when the
+compiler can see that the declaration has run: it is earlier in the same function's code, and no jump goes from before it to after
+it. Only a `switch` has such jumps (a `case` can skip a declaration in an earlier one), so each `case` starts by forgetting what
+is known about the switch's scope. Captured variables are always checked, because a closure can run at any time. The unchecked
+ops are those of `var`, so the fused forms apply: `for (let i = 0; i < n; i++) {}` costs 3 fuel per iteration, like `var`; it
+was 11. `corpus/let-tdz.js` and `tests/let_tdz.rs` cover it.
+
+**Name lookup in constant time.** The compiler and the free-name walk searched every open scope, and lists of `var` names, for
+each name, so compile time grew with the square of the text. The compiler keeps an index from each name to the open scopes that
+declare it, the walk counts the scopes that bind it, and the lists are sets that keep their order. `tests/scaling.rs` checks that
+four times the text takes about four times the work.
+
+**Parameters.** A list where a default can read its own parameter or a later one makes its parameters variables with a dead zone,
+set from the frame's argument slots in order. The body gets a scope inside the parameters' only when one scope would show: when a
+default reads a name that only the body declares, or a closure in a default reads one that both declare. Such a `var` starts with
+the parameter's value. Every other function compiles as before. QuickJS copies parameters into the body's scope, so it differs
+when a default's closure looks at a parameter the body then assigns (`tests/params_scope.rs`); `corpus/params-scope.js` has the
+cases where the two agree. The other `var`s of the body are set to undefined when its scope opens, since their frame slots
+held the temporaries of the parameters' patterns.
+
+**Loop heads and `catch` patterns.** The right side of a `for (let x of ...)` or `for (let x in ...)` that reads a name the loop
+declares, in itself, in a closure or through a direct `eval`, is compiled in a scope of its own where the names are in their dead
+zone; it closes before the first iteration. The names of a pattern in a `catch` have a dead zone too, which QuickJS does not give
+them; a plain `catch (e)` cannot be read early and stays a `var`.
+
+**Global declarations.** The compiler hands over the global names a script declares, as for eval code, and the machine checks them
+all before the script runs (`check_global_decls`): a script that cannot declare one of them declares none.
+`corpus/global-decls.js` and `tests/global_decls.rs` cover it.
+
+## Functions in blocks (Annex B.3.2)
+
+In sloppy code a function declared in a block is also a variable of the function or script around the block, which old scripts rely
+on: `if (x) { function f() {} } f()`. This was silently wrong (`typeof f` gave `"undefined"`). `free.rs` (`block_functions`) finds
+the functions for which a `var` in their place would not be a SyntaxError: no block between, loop head, `catch` pattern or top
+level declares the name with `let`, `const`, `class` or a block function. A parameter of the name and the `arguments` object keep
+their value, and async functions and generators stay in the block. The variable starts undefined, and the declaration, when it is
+evaluated, copies the block's value to it. At the top level a new cold op, `DeclBlockFn`, makes the global if the global scope allows
+it and says whether it did; eval code uses the same op, or the variable or `%vars` object of the calling function. Code without such
+a function compiles to the same ops: of 5,049 programs 61 changed, and every one of them declares a function in a block.
+
+`corpus/annexb-functions.js` compares it with QuickJS; `tests/annexb_functions.rs` has the cases where QuickJS differs: it makes a
+new function instead of copying the block's value, sets the variable for only one branch of an `if`, and throws where the
+specification skips a name that is taken when the code is an `eval`. If `eval` code deletes the variable first, setting it makes it
+again in the calling function, where QuickJS and V8 make a global. Two functions of one name in one block set the variable to the last, as browsers
+do. A function named `arguments` in a block of an arrow function that does not declare that name itself stays in the block, and the
+arrow function is `Unsupported` if it reads `arguments` outside that block or calls `eval`.
+
+test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 are not about functions in blocks: 18 need
+`$262.evalScript`, which the runner does not have; 5 end as they should, by throwing a `Test262Error`, which the runner does not
+recognize; and 7 want an assignment to a call (`f() = 1`) to be a ReferenceError when it runs, not a SyntaxError.
+
+**Labelled functions** (B.3.1). `l: function f() {}` was never declared, silently. A label changes nothing now: such a function is
+hoisted at the top of a function, script or `eval` text, and in a block it follows the rules above. The forms the grammar
+forbids are SyntaxErrors, which some were not: after a label a generator, an async function or a class, and as the body of an `if`
+or a loop a labelled function, a generator or an async function.
+
+**Completion values.** `a: try { 9; break a } finally { 10 }` gave 10. A `finally` block that ends normally now leaves the value
+that was there before it, so this gives 9 (`corpus/labels.js`).
+
+## `eval`
+
+**Indirect** (`vm/eval.rs`, `vm/compile_eval.rs`). The global function `eval` parses, compiles and runs its text through the
+entry point that `Function` uses (`compile_text`), so text, tree, code and time are charged the same way and nothing in it is
+new power for a script. The text compiles like a script with three differences: `let`, `const` and `class` (and everything, when
+the text is strict) go in a scope of the text's own; `var` and function names come back to the machine as a list, which it checks
+as a whole against the global scope before it creates any; and they are created deletable. It runs in a nested interpreter loop and
+counts as native depth, so recursion through `eval` ends in a `RangeError`.
+
+**Direct: the design.** `eval(...)` written as a call of the plain name must see the caller's variables by name, and sloppy text
+can add variables to the calling function. The cost must fall only on functions that contain such a call.
+
+1. *What is captured.* The free-name walk (`free.rs`) reports with the names a part of the program reads (`Reads`) three flags about
+   the direct calls in it (`Evals`). `any` holds in every function around the call, so each scope that can see it puts all its
+   variables in the heap, where running code can reach them; those accesses are always checked, so the elision of dead-zone checks
+   does not apply. A walk that looks for the names of one scope stops looking for them there, since all are taken. `this` stops at
+   the first function that is not an arrow, which then keeps `this`, `new.target`, `arguments` and (in a derived constructor) itself
+   in its scope, exactly as it already does for an arrow that uses them. `own` stops at the function that contains the call.
+2. *Compiling the text.* At a direct call the compiler records the scopes open there: each scope's names with their slots, and
+   what each function around is (strict, arrow, the role a class gave it). When the call runs, the compiler is rebuilt in that
+   state and the text is compiled as an arrow function at that place. Names, `this`, `super` and private names then resolve
+   with the ordinary code, to ordinary `GetEnv` ops: there is no second kind of lookup. The parser is told what the
+   surroundings allow (`ParseContext`). A record is shared by all the calls in its scope, and has the variables in the heap only.
+3. *Variables a text adds.* A sloppy function with a direct call of its own has one more hidden variable, `%vars`: an object with no
+   prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one, and
+   otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own scopes
+   declare is looked up in `%vars` first and then outside, which takes a few existing ops (`In`, `GetProp`); an assignment looks before
+   its right side is evaluated, as the specification orders it. The compiler keeps the open `%vars` objects in a list of their own
+   (`Compiler::added`), so where there is none a name costs one look at an empty list. At the top level the variables are global, as for
+   the indirect call.
+4. *Conflicts.* A sloppy `var` that would pass a `let`, `const`, `class`, block function or parameter scope of the same name on its
+   way out is a SyntaxError before anything runs. A `catch` parameter is the exception (Annex B).
+5. *Parameters.* With default values, the body gets a scope of its own inside the parameters' when it matters: when a default
+   reads a name that the body declares, or contains a closure over one, or when the function has a direct call. A call inside a
+   default has a `%vars` outside the parameters. Parameters that a default can read too early have a dead zone.
+6. *The call.* A call compiles as before, with one op before it (`Op::DirectEval`, run out of line by `rare_op`): when the
+   callee is the intrinsic `eval`, the text runs and the ordinary call is skipped.
+
+A function that no direct call can see compiles to the code it had before.
+
+**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run pays fuel
+for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
+most 1,000 scopes can be around one call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level
+takes 3,920 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
+script can catch (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works
+in the methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
+
+**Results.** `corpus/eval.js` has 193 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
+evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the
+other three are `Unsupported` (two use `with`, one a construct in the text that is not built). Of 4,910 programs compared with the
+commit before the direct call, only the 73 with a direct `eval` in their text differ in result, fuel, peak memory or number of
+collections. The extra op costs the workloads at most 0.15% in instructions.
+
+**Differences from QuickJS, kept on purpose** (`tests/eval.rs`): `var w;` in a text does not reset a `w` that an earlier text
+added; an assignment decides which variable it writes before its right side runs an `eval` that adds a closer one; `var e = 2` in
+a `catch (e)` writes the parameter and declares the function's `e`; class heritage and computed keys are strict; a write to a
+`const` in its dead zone is a ReferenceError; the body of a function with default values shares the parameters; the name of a
+function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError; an empty `catch` clause
+gives `undefined` as the completion value, not the value of the `try` block.
+
+**Not as specified, like QuickJS.** A strict assignment to a variable that a text added, and that its own right side deletes, makes
+the variable again instead of throwing a ReferenceError.

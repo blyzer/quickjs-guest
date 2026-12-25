@@ -83,6 +83,9 @@ pub enum Op {
     DeleteGlobal(Atom),
     /// `var x` at the top level: create the property if it is missing.
     DeclGlobalVar(Atom),
+    /// The global variable that a function declared in a block sets (Annex B.3.2), which `delete` can
+    /// remove if the flag is set: create it if it is not there, and push whether there is one to set.
+    DeclBlockFn(Atom, bool),
     /// A top-level function declaration: pop the function and define it.
     DeclGlobalFn(Atom),
     /// A top-level `let`/`const`: create the binding uninitialized.
@@ -131,7 +134,8 @@ pub enum Op {
     ObjSpread,
     /// `key -> key`: the property key a computed name converts to (`ToPropertyKey`, once).
     ToKey,
-    /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `).
+    /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `). With `NAME_CLASS`
+    /// it is `key ctor proto -> key ctor proto`.
     SetFnName(u8),
     NewArray,
     /// `arr value -> arr`
@@ -177,9 +181,15 @@ pub enum Op {
     SuperPrep,
     /// `parent parent a1 .. an -> same`: check that the parent is a constructor (`n` values sit
     /// above it) and make the running frame's `new.target` the one the next `New` passes on.
+    /// With [`SUPER_CELL`] or [`SUPER_CELL_BIND`] it is a step of a `super(...)` whose
+    /// constructor keeps its `this` in the heap (see there).
     SuperNt(u32),
     /// `parent result -> result`: bind the result as `this` (a second `super()` is an error).
     SuperBind,
+    /// Before the call of a callee named `eval` with so many arguments ([`EVAL_SPREAD`]: one array of
+    /// them): `callee this a1 .. an -> value true` when the callee is the intrinsic `eval`, having run
+    /// the text at this site of the machine's `eval_sites`; else push `false`.
+    DirectEval(u32, u32),
     /// `value -> value`, in a plain async function or a generator just before `Return`: when the body
     /// runs inline on its caller's frame stack, an async function settles its promise with the value
     /// and leaves the promise as the call's result, and a generator ends here (its frame goes and
@@ -387,6 +397,8 @@ pub enum Bk {
     StrictNe,
 }
 
+/// The operand of `Op::SetFnName` for a class that has just been made.
+pub const NAME_CLASS: u8 = 3;
 /// The second operand of `Op::RegExp` that makes it a `BigInt` literal: the first operand then
 /// indexes the literal's source text in the code's strings.
 pub const BIGINT_SITE: u32 = u32::MAX;
@@ -395,6 +407,17 @@ pub const BIGINT_SITE: u32 = u32::MAX;
 /// among the code's strings (a string of one `0` or `1` per piece, `1` where the cooked text is undefined,
 /// then the cooked pieces, then the raw ones).
 pub const TEMPLATE_SITE_BIT: u32 = 0x8000_0000;
+
+/// The argument count of `Op::DirectEval` when the arguments are in an array.
+pub const EVAL_SPREAD: u32 = u32::MAX;
+
+/// Set in the operand of `Op::SuperNt` in a constructor with a `super(...)` in an arrow function, and
+/// in that arrow. The arrow can run in any frame, so `new.target` comes from the constructor's scope:
+/// it lies under the two copies of the parent, `new.target parent parent a1 .. an`.
+pub const SUPER_CELL: u32 = 0x8000_0000;
+/// The last step of such a call, `new.target parent result -> result`: the low 16 bits are how many
+/// scopes up the constructor's is, and its slot 0 takes the result as `this`, once.
+pub const SUPER_CELL_BIND: u32 = 0x4000_0000;
 
 /// Completion kinds of a `finally` record. Kinds from [`KIND_FIRST_JUMP`] up are
 /// registered per `break`, `continue` or `return` that crosses a `finally`.
@@ -441,6 +464,9 @@ pub struct Code {
     pub is_method: bool,
     /// 0 for a function; 1 for a base class's constructor, 2 for a derived class's.
     pub class_kind: u8,
+    /// A derived constructor with a `super(...)` in an arrow function: its `this` is slot 0 of its
+    /// scope, not the frame's.
+    pub this_cell: bool,
     /// A generator function: calling it makes a generator object.
     pub is_generator: bool,
     /// An async function: calling it returns a promise, and `await` suspends its frame.
@@ -466,4 +492,6 @@ pub struct Code {
 #[derive(Debug)]
 pub struct Module {
     pub codes: Vec<Code>,
+    /// The places of its direct calls of `eval`, by the second operand of their `Op::DirectEval`.
+    pub evals: Vec<super::compile::eval::EvalSite>,
 }

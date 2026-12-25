@@ -122,3 +122,7 @@ log.join()
 var log = []; var it = { [Symbol.asyncIterator]: null, [Symbol.iterator]() { return [9][Symbol.iterator](); } }; (async function () { for await (var x of it) log.push(x); })();
 //@@
 log.join()
+//// fa: the loop's name is in its dead zone in the head
+var log = []; let a = [1, 2], p; (async function () { for (const h of [async () => { for await (const a of a); }, async () => { for await (let [a] of eval('a')); }, async () => { for await (const c of a) log.push(c); }, async () => { for await (const a of (p = () => a, [await 5])) log.push(a); p(); }]) { try { await h(); log.push('none'); } catch (e) { log.push(e.name); } } })();
+//@@
+log.join()
