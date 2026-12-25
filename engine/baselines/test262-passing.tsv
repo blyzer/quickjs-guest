@@ -47787,7 +47787,7 @@ pass	language/types/reference/S8.7_A7.js
 skip	language/types/reference/get-value-prop-base-primitive-realm.js
 pass	language/types/reference/get-value-prop-base-primitive.js
 skip	language/types/reference/put-value-prop-base-primitive-realm.js
-fail	language/types/reference/put-value-prop-base-primitive.js
+pass	language/types/reference/put-value-prop-base-primitive.js
 pass	language/types/string/S8.4_A1.js
 pass	language/types/string/S8.4_A10.js
 pass	language/types/string/S8.4_A11.js

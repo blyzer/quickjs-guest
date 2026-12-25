@@ -563,13 +563,41 @@ impl Vm {
                 Err(self.type_error(&format!("Cannot set properties of {what} (setting '{k}')")))
             }
             _ => {
-                if strict {
+                if !self.set_on_primitive(base, key, v)? && strict {
                     let k = self.key_text(key);
                     return Err(self.type_error(&format!("Cannot create property '{k}' on a primitive value")));
                 }
                 Ok(())
             }
         }
+    }
+
+    /// `base[key] = v` for a number, string, boolean, symbol or BigInt: an ordinary set that
+    /// starts at its prototype, so a setter or a proxy there sees `base` as the receiver.
+    /// Nothing can be created on `base` itself, so the answer is whether a setter or trap took it.
+    #[inline(never)]
+    fn set_on_primitive(&mut self, base: Value, key: Key, v: Value) -> R<bool> {
+        let proto = match base {
+            Value::String(s) => {
+                // The string's own properties are read-only and hide the prototype's.
+                match key {
+                    Key::Index(i) if i < self.heap.str_len(s) => return Ok(false),
+                    Key::Atom(a) if a == self.atoms.length => return Ok(false),
+                    _ => self.realm.string_proto,
+                }
+            }
+            Value::Number(_) => self.realm.number_proto,
+            Value::Bool(_) => self.realm.boolean_proto,
+            Value::Symbol(_) => self.realm.symbol_proto,
+            Value::BigInt(_) => self.realm.bigint_proto,
+            _ => return Ok(false),
+        };
+        // The caller may have taken both off the stack, and a trap or setter can collect.
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(&[base, v]);
+        let r = self.set_with_receiver(proto, key, v, base);
+        self.temp_roots.truncate(keep);
+        r
     }
 
     // ---- define, delete, has, keys ------------------------------------------------

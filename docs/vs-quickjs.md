@@ -7,6 +7,29 @@ so there is nothing to divide by. They are checked by `tools/check.sh`.
 
 Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree after upstream's `String` work (`308ab97`).
 
+## Current measurements (25 December 2026)
+
+These replace the figures in the sections below, which record earlier states of the engine. One shared
+2.3 GHz Xeon VM, Node 22.
+
+**Conformance** (test262 `e4a5a93`, `t262`, `tools/t262-qjs.mjs`, `tools/t262-compare.mjs`), 40,514
+tests neither side skipped: engine 39,761 (98.14%), QuickJS 40,062 (98.88%). Both pass 39,705; 56 only the
+engine; 357 only QuickJS; 396 neither. Module tests are skipped on both sides.
+
+**Wall time, wasm32** (`node bench/bench.mjs --programs workloads`, six runs of best-of-5): geometric mean
+1.60x, standard deviation 0.05, range 1.54 to 1.66. Over 2x: `text-processing` 2.33x, `objects-oop` 2.01x.
+QuickJS's own timings varied by a median 20% between runs, so single-program ratios are rough. The seven
+micro programs gave 1.17x to 1.35x over six runs. The workload set predates `JSON`, `RegExp`, classes and
+promises in the engine and has none of them.
+
+**Instructions retired** (`tools/irbench.mjs`, native): 1.35x over the same 14 workloads.
+
+**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.45x. Worst:
+`string-scan` 14.55x, `binary-trees` 4.09x, `text-processing` 3.45x, `tokenizer` 3.19x.
+
+**Size and startup** (`node bench/startup.mjs`): 2,547,492 B against 1,324,534 B raw (1.92x), 784,743
+against 470,892 gzipped (1.67x). Median startup 0.331 ms against 0.236 ms (1.40x).
+
 ## Conformance: the same test262 revision, the same rules
 
 `tools/t262-qjs.mjs` runs test262 (revision `e4a5a93`) on QuickJS with the selection and judging rules of

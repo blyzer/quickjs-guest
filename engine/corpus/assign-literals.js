@@ -44,3 +44,15 @@ var o = { ["x"]: class Y {} }; o.x.name
 class C { ["f"] = class {}; static ["g"] = class {} }; [new C().f.name, C.g.name].join()
 //// names of classes with computed keys: static members that read the name or replace it
 var k='key',s=Symbol('sy'),r=[];var o={[k]:class{static x=this.name},[k+1]:class{static [k]=1},[s]:class{static x=this.name;static m(){}},[k+2]:class{static name(){}},[k+3]:class{static ['na'+'me']=7},get [k+4](){},get a(){},set 'b c'(v){},[k+5]:(class{}),[k+6]:class N{static x=this.name}};for(var q of [k,k+1,s,k+2,k+3,k+5,k+6])r.push(typeof o[q].name=='function'?'fn':o[q].name,o[q].x,Object.keys(o[q]).join('/'));for(var q of [k+4,'a','b c']){var d=Object.getOwnPropertyDescriptor(o,q);r.push((d.get||d.set).name)}r.join()
+//// case 23
+var log = []; Object.defineProperty(Number.prototype, "x", { configurable: true, set: function (v) { "use strict"; log.push(typeof this, this, v) } }); (1).x = 2; var k = "x"; (3)[k] = 4; log.join()
+//// case 24
+var seen; Object.defineProperty(String.prototype, "y", { configurable: true, set: function (v) { seen = typeof this } }); "s".y = 1; seen
+//// case 25
+var log = []; Object.setPrototypeOf(Boolean.prototype, new Proxy({}, { set: function (t, k, v, r) { log.push(k, v, typeof r); return true } })); true.z = 1; log.join()
+//// case 26
+Object.setPrototypeOf(Symbol.prototype, new Proxy({}, { set: () => false })); (function () { "use strict"; try { Symbol().q = 1 } catch (e) { return e.name } })()
+//// case 28
+(function () { "use strict"; var r = []; for (var f of [() => { "ab".length = 1 }, () => { "ab"[1] = 1 }, () => { (1).nothing = 1 }, () => { (1).toString = 1 }, () => { 10n.w = 1 }]) try { f(); r.push("set") } catch (e) { r.push(e.name) } return r.join() })()
+//// case 29
+(1).nothing = 5; "s".length = 9; [(1).nothing, "s".length].join()
