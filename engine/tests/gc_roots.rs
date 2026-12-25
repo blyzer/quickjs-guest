@@ -282,3 +282,21 @@ fn hostile_operands_leave_no_stale_handle() {
         assert_eq!(got, "\"done\"", "seed {seed}");
     }
 }
+
+#[test]
+fn a_native_that_makes_names_keeps_what_it_goes_on_with() {
+    check(&[
+        ("var { ['a' + 1]: x, ['b' + 1]: y, ['c' + 1]: z, ...r } = { a1: [1], b1: [2], c1: [3], d1: [4] }; [x, y, z, r]", "[[1],[2],[3],{\"d1\":[4]}]"),
+        ("({ ['k' + 1]: [1] })['k' + 1]", "[1]"),
+        ("new Float64Array(2)['' + 1] = '4' + '2'", "\"42\""),
+        ("var m = /(?<ab>x)(?<cd>y)?/d.exec('ax' + 'y'); [m.groups.ab, m.groups.cd, m.indices.groups.cd, m.input]", "[\"x\",\"y\",[2,3],\"axy\"]"),
+        ("new Proxy({}, { get(t, k) { return [k, [1]] } })['q'.repeat(300) + 1][0].length", "301"),
+        ("JSON.stringify({ ['a' + 1]: { ['b' + 1]: ['c' + 1, new String('d' + 1)] } })", "\"{\\\"a1\\\":{\\\"b1\\\":[\\\"c1\\\",\\\"d1\\\"]}}\""),
+        ("new Map([['a' + 1, [1]], ['b' + 1, [2]]]).get('b' + 1)", "[2]"),
+        ("Object.groupBy(['a' + 1, 'b' + 1], k => k + 'z').b1z", "[\"b1\"]"),
+        ("[...['x' + 1, 'y' + 1].values().map(v => v + 1)].join('-' + 1)", "\"x11-1y11\""),
+        ("['x' + 1, 'y' + 1].values().join('-' + 1)", "\"x1-1y1\""),
+        ("Function({ toString() { return 'a' + 1 } }, 'return a' + 1)([5])", "[5]"),
+        ("({ get ['e' + 1]() { return [6] } }).e1", "[6]"),
+    ]);
+}

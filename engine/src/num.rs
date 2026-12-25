@@ -170,19 +170,26 @@ pub fn text_fuel(x: f64) -> u64 {
     3 + exp.unsigned_abs() / 64
 }
 
-/// Fuel for reading `text` as a number, beyond that for its length. More digits than 19 can need exact
-/// arithmetic, which takes microseconds.
-pub fn digits_fuel(text: &[u16]) -> u64 {
-    if text.len() < 20 {
+/// Fuel for having read `text` as the number `x`, beyond that for its length. More digits than 19 can need
+/// exact arithmetic, which takes microseconds: the longer the further from 1 the number is, and the longer the
+/// more digits there are, of which 768 count.
+pub fn digits_fuel(text: impl Iterator<Item = u16>, x: f64) -> u64 {
+    let zero = u16::from(b'0');
+    let digits = text
+        .take_while(|u| u | 0x20 != u16::from(b'e'))
+        .filter(|u| (zero..=u16::from(b'9')).contains(u))
+        .skip_while(|&u| u == zero)
+        .count() as u64;
+    if digits < 20 {
         return 0;
     }
-    let digit = |u: &&u16| (u16::from(b'0')..=u16::from(b'9')).contains(*u);
-    let mantissa = text.iter().take_while(|&&u| u | 0x20 != u16::from(b'e'));
-    if mantissa.filter(digit).count() < 20 {
-        0
+    let near = x.is_finite() && x != 0.0;
+    let exp = if near {
+        (x.to_bits() >> 52 & 0x7ff) as i64 - 1023
     } else {
-        100
-    }
+        1023
+    };
+    100 + exp.unsigned_abs() / 6 + digits.min(800) / 2
 }
 
 /// `Number::toString(x)` with radix 10.

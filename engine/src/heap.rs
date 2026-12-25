@@ -404,6 +404,21 @@ impl Heap {
         }))
     }
 
+    /// `str_eq` of two strings that are both flat.
+    #[inline]
+    pub(crate) fn str_eq_flat(&mut self, a: Handle<Str>, b: Handle<Str>) -> Option<Result<bool, Trap>> {
+        let (x, y) = (self.flat_chars(a)?, self.flat_chars(b)?);
+        if a == b {
+            return Some(Ok(true));
+        }
+        let n = x.len();
+        if n != y.len() {
+            return Some(Ok(false));
+        }
+        let same = x == y;
+        Some(self.budget.charge(Budget::copy_fuel(n as u64)).map(|()| same))
+    }
+
     pub fn str_eq(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
         if a == b {
             return Ok(true);
@@ -455,6 +470,16 @@ impl Heap {
         self.atoms.intern(c, true, &mut self.budget)
     }
 
+    /// `atom_of_str` for a text that takes little memory: `None`, and nothing done, for a rope and a long one.
+    #[inline]
+    pub(crate) fn atom_of_small(&mut self, h: Handle<Str>) -> Result<Option<Atom>, Trap> {
+        const LONG: usize = 256;
+        if !matches!(self.last_key, Some((s, _)) if s == h) && !self.flat_chars(h).is_some_and(|c| c.len() < LONG) {
+            return Ok(None);
+        }
+        self.atom_of_str(h).map(Some)
+    }
+
     pub fn atom_of_str(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
         // The same string is often a key several times in a row (`if (k in o) o[k] = o[k] + 1`).
         if let Some((s, a)) = self.last_key {
@@ -494,12 +519,31 @@ impl Heap {
         self.atoms.new_private(description, &mut self.budget)
     }
 
-    /// A symbol's description for messages (empty when it has none).
+    /// A symbol's description for messages (empty when it has none), cut like `Chars::excerpt`.
     pub fn symbol_description_text(&self, a: Atom) -> String {
-        self.atoms
-            .symbol_description(a)
-            .map(|c| c.to_rust_string())
-            .unwrap_or_default()
+        self.atoms.symbol_description(a).map(Chars::excerpt).unwrap_or_default()
+    }
+
+    /// The text of `h` for a message, cut like `Chars::excerpt`. A rope stays one: its first leaves are enough.
+    /// Finding them is paid for, and when that is too much for the fuel, making the error stops the run.
+    pub fn str_excerpt(&mut self, h: Handle<Str>) -> String {
+        let mut start = Chars::empty();
+        let (mut stack, mut steps) = (vec![h], 0u64);
+        while let Some(mut n) = stack.pop() {
+            while let Some(StrRepr::Rope { left, right }) = self.strs.get(n).map(|s| &s.repr) {
+                stack.push(*right);
+                n = *left;
+                steps += 1;
+            }
+            if let Some(c) = self.flat_chars(n) {
+                start = Chars::concat(&start, &c.slice(0, c.len().min(crate::chars::EXCERPT + 1)));
+            }
+            if start.len() > crate::chars::EXCERPT {
+                break;
+            }
+        }
+        let _ = self.budget.charge(steps / 2);
+        start.excerpt()
     }
 
     // ---- objects -------------------------------------------------------
@@ -1147,11 +1191,23 @@ impl Heap {
 
     /// For tests: from now on collect at every point where a collection may run, and never use the slot of
     /// a freed atom again. A value that native code holds without a root is then gone the next time script
-    /// runs, instead of once in a while. Only `collect` looks at the setting, so a normal run pays nothing.
+    /// runs, instead of once in a while. Only `collect` and
+    /// `Vm::make_room` look at the setting, so a normal run pays nothing.
     pub fn stress_gc(&mut self) {
         self.stress = true;
         self.soft_limit = 0;
         self.atoms.never_reuse();
+    }
+
+    /// Whether `stress_gc` was called.
+    #[inline]
+    pub(crate) fn is_stressed(&self) -> bool {
+        self.stress
+    }
+
+    /// The next collection comes before it is due, so what was not paid for of its cost is charged.
+    pub(crate) fn collect_early(&mut self) {
+        self.due_early = true;
     }
 
     pub fn should_collect(&self) -> bool {
@@ -1441,8 +1497,8 @@ impl Heap {
 
     /// A collection costs about what is alive. The allocations since the last one paid for it when they
     /// added as much as was alive then, which is so as long as the limit is far away. Near the limit
-    /// collections come sooner, and the part that was not paid for is charged here. So are the `roots` that
-    /// are walked, however soon.
+    /// collections come sooner, as they do where `Vm::make_room` asks for one, and the part that was not paid
+    /// for is charged here. So are the `roots` that are walked, however soon.
     fn charge_collection(&mut self, roots: u64) -> Result<(), Trap> {
         if self.stress {
             return Ok(());

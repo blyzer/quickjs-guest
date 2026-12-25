@@ -56,3 +56,15 @@ var burn=()=>{for(var i=0;i<9;i++)({i})};var h=()=>Object.defineProperties({},Ob
 var burn=()=>{for(var i=0;i<9;i++)({i})};var f=()=>{burn();return {toString(){burn();return 'xy'.repeat(2)}}};['abab'.replace(/b/g,f),'abab'.replaceAll('b',f),String.raw({raw:{length:3,get 0(){burn();return f()},get 1(){return f()},2:'e'}},f(),f()),RegExp.prototype[Symbol.replace].call({flags:'',lastIndex:0,exec(){return {length:1,get 0(){return f()},index:1,get groups(){burn();return {get x(){return f()}}}}}},'abcdefg','<$<x>$<x>$&>')].join()
 //// what a serialiser is given
 var burn=()=>{for(var i=0;i<9;i++)({i})};JSON.stringify({get a(){return {toJSON(){burn();return 'z'.repeat(5)}}},get b(){burn();return [{get c(){burn();return 'y'+1}}]}},(k,v)=>{burn();return typeof v=='string'?v+'!':v},' ')
+//// names that are made one after another
+var burn=()=>{for(var i=0;i<9;i++)({i});return 1};var {['a'+burn()]:x,['b'+burn()]:y,['c'+burn()]:z,...r}={a1:[1],b1:[2],c1:[3],d1:[4]};JSON.stringify([x,y,z,r])
+//// named groups and their places
+var m=/(?<ab>x)(?<cd>y)?(?<ef>z)?/d.exec('ax'+'y');[m.groups.ab,m.groups.cd,m.groups.ef,m.indices.groups.cd,m.input,'ab'.replace(/(?<k>b)/,'[$<k>]')].join()
+//// a text stored in a typed array nothing else holds
+var burn=()=>{for(var i=0;i<9;i++)({i});return 1};var v=(new Float64Array(2)[''+burn()]='4'+'2'),w=(new Uint8Array(3)[burn()]='3'+burn());[v,w].join()
+//// a long name that a proxy is asked for
+var p=new Proxy({},{get(t,k){for(var i=0;i<9;i++)({i});return [k.length,[t]]},has(t,k){return k.length==301}});[p['q'.repeat(300)+1][0],('q'.repeat(300)+1) in p].join()
+//// places that an array-like does not have
+var o={length:50000,2:'x',49999:'y'};[Array.prototype.shift.call(o),o.length,o[1],o[49998],Array.prototype.splice.call(o,0,2)[1],o[49996],Object.keys(o).join()].join()
+//// a joined iterator of temporaries
+var burn=()=>{for(var i=0;i<9;i++)({i});return 1};[(function*(){yield 'x'+burn();yield {toString(){return 'y'+burn()}};yield null;yield 7})().join({toString(){return '-'+burn()}})].join()

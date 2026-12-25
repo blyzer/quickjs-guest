@@ -258,3 +258,7 @@ for ({a = 1};;) break;
 ({a = 1, b = function () { a++ }});
 //// a shorthand default in a condition
 if ({a = 1}) 1;
+//// shorthand defaults for properties named get, set and async
+var get, set, async, r = []; ({ get = 1, set = 2 } = {}); r.push(get, set); ({ get = 3, set = 4 } = { get: 7, get x() { return 1 }, set y(v) {} }); r.push(get, set); [{ get = 5 }] = [{}]; for ({ set = 6 } of [{}]) r.push(get, set); r.join()
+//// a shorthand default for get in an object that is no pattern
+({ get = 1 })

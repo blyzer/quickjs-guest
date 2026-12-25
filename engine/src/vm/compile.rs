@@ -1475,17 +1475,22 @@ impl Compiler<'_> {
     }
 
     fn finish(&mut self, name: Option<Atom>, nparams: u32, src: (u32, u32)) -> Code {
-        let f = self.stack.pop().expect("a function was being compiled");
+        let mut f = self.stack.pop().expect("a function was being compiled");
         while self.scopes.len() > f.first_scope {
             self.drop_scope();
         }
         let pc = |l: Label| f.labels[l as usize].expect("every label is bound");
         // The code is copied, and then what it was built in goes away.
-        let _ = self.meter.hold(f.ops.len() as u64 * CODE_OP_BYTES);
+        let fits = self.meter.hold(f.ops.len() as u64 * CODE_OP_BYTES).is_ok();
         let labels = f.labels.len() as u64 * 2 * LABEL_BYTES;
         let blocks = f.block_fns.len() as u64 * BLOCK_FN_BYTES;
         self.meter
             .free(FUNC_BYTES + f.ops.capacity() as u64 * CODE_OP_BYTES + labels + blocks);
+        if !fits {
+            // The compile ends in the trap, so nobody runs this: no copy that was not paid for.
+            f.ops = Vec::new();
+            f.fin_tables = Vec::new();
+        }
         let ops = f
             .ops
             .iter()

@@ -334,11 +334,12 @@ pub(crate) struct Frame {
     pub reg: Option<Rc<reg::RegCode>>,
 }
 
-/// The keys native code holds, as they were: the length of `temp_atoms`, and `listed_indices`.
+/// The keys native code holds, as they were: the length of `temp_atoms`, `listed_indices` and `kept_bytes`.
 #[derive(Clone, Copy)]
 pub(crate) struct KeyMark {
     atoms: usize,
     indices: usize,
+    bytes: u64,
 }
 
 pub struct Vm {
@@ -362,6 +363,10 @@ pub struct Vm {
     /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
     /// no atom, but its place in a list takes memory too.
     pub(crate) listed_indices: usize,
+    /// The bytes of the keys in use and of what natives keep next to them, and how many of these count as
+    /// memory (`count_kept`).
+    pub(crate) kept_bytes: u64,
+    pub(crate) kept_counted: u64,
     /// The last name that started like a number, and the number it spells, if any (`Vm::ta_key`). Forgotten by
     /// every collection: the atom may go.
     pub(crate) numeric_name: Option<(Atom, Option<f64>)>,
@@ -376,8 +381,6 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
     pub(crate) native_stack: u32,
-    /// Calls that native code has made so far, wrapping around: whether script can have run since some moment.
-    pub(crate) native_calls: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -462,6 +465,10 @@ pub const MAX_NATIVE_DEPTH: u32 = 120;
 /// Proxy operations nested in one another before the engine gives up with a `RangeError`.
 pub const MAX_PROXY_DEPTH: u32 = 400;
 
+/// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
+/// made right after them, before the next instruction may collect.
+const ROOM_SLACK: u64 = 4096;
+
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
     /// there is no room it is a `RangeError`, like calls nested too deeply.
@@ -528,6 +535,7 @@ impl Vm {
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
                     let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);
                     assert_eq!(left, (0, 0, 0), "roots left behind");
+                    assert_eq!((vm.kept_bytes, vm.kept_counted), (0, 0), "keys still counted");
                 }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {
@@ -565,6 +573,8 @@ impl Vm {
             self.temp_roots.truncate(keep);
             r
         });
+        // What the text for the host takes counts as long as anything can run.
+        let held = result.as_ref().map_or(0, |text| text.len() as u64);
         // The host runs the jobs the script queued once the script is done, as a host does. Its
         // result is already captured, so a job that throws changes nothing; one that runs out
         // of fuel or memory ends the run. A value the script threw is reported after the jobs.
@@ -577,6 +587,7 @@ impl Vm {
             (_, r) => r,
         };
         self.temp_roots.truncate(keep);
+        self.heap.budget.release_external(held);
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
@@ -608,8 +619,9 @@ impl Vm {
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
-        self.heap
-            .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
+        let bytes = code_bytes + source_bytes + sites * ic::IC_BYTES;
+        self.make_room(bytes);
+        self.heap.reserve_external(bytes)?;
         self.sources.push(source);
         for mut c in module.codes {
             c.base = base;
@@ -742,55 +754,227 @@ impl Vm {
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
-    /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides.
-    /// Only where script could run as well: what the caller goes on with has to be rooted.
+    /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides:
+    /// a limit that works keeps working when it is raised. Only where script could run as well: what the
+    /// caller goes on with has to be rooted. A stress run (`Heap::stress_gc`) collects here every time.
     #[inline]
     pub(crate) fn make_room(&mut self, bytes: u64) {
-        if self.heap.budget.check_fits(bytes).is_err() {
-            self.collect();
+        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
+            self.collect_now();
         }
     }
 
-    /// `Heap::flat` where script could run as well (see `make_room`): the text of a rope is made with the
-    /// garbage out of the way if it does not fit otherwise.
-    pub(crate) fn flat_in_room(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
-        match self.heap.flat(h) {
-            Err(Trap::OutOfMemory) => {
-                self.temp_roots.push(Value::String(h));
-                self.collect();
-                self.temp_roots.pop();
-                self.heap.flat(h)
-            }
-            r => r,
+    /// Collect after work that ran out of memory and changed nothing. True if there is more room now, so that
+    /// trying once more can end differently.
+    #[cold]
+    pub(crate) fn collect_for_retry(&mut self) -> bool {
+        let before = self.heap.budget.mem_used();
+        self.collect_now();
+        self.heap.budget.mem_used() < before
+    }
+
+    /// `make_room` where nothing else keeps `v`.
+    #[inline]
+    pub(crate) fn room_beside(&mut self, v: Value, bytes: u64) {
+        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
+            self.collect_beside(v);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_beside(&mut self, v: Value) {
+        self.temp_roots.push(v);
+        self.collect_now();
+        self.temp_roots.pop();
+    }
+
+    /// Collect though it may not be time to.
+    fn collect_now(&mut self) {
+        self.heap.collect_early();
+        self.collect();
+    }
+
+    /// Make a rope flat, where script could run as well: its text is counted while the garbage is out of the
+    /// way if it does not fit otherwise (see `make_room`). Only the rope itself is a root meanwhile.
+    #[inline]
+    pub(crate) fn flatten_in_room(&mut self, h: Handle<Str>) -> Result<(), Trap> {
+        // A stress run of a debug build collects here for any string: few texts of a test are ropes, and every
+        // caller has to be ready for one.
+        if self.heap.flat_chars(h).is_none() || (cfg!(debug_assertions) && self.heap.is_stressed()) {
+            self.flatten_rope(h)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flatten_rope(&mut self, h: Handle<Str>) -> Result<(), Trap> {
+        // Whether a unit takes one byte or two shows when the leaves are read: ask for two, need one.
+        self.room_beside(Value::String(h), 2 * u64::from(self.heap.str_len(h)));
+        self.heap.flat_ref(h).map(|_| ())
+    }
+
+    /// `Heap::flat` where script could run as well (see `flatten_in_room`).
+    #[inline]
+    pub(crate) fn flat_in_room(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        if !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            if let Some(c) = self.heap.flat_chars(h) {
+                return Ok(c.clone());
+            }
+        }
+        self.flatten_in_room(h)?;
+        self.heap.flat(h)
+    }
+
+    /// `flatten_in_room` for two strings that are about to be compared.
+    #[inline]
+    fn flatten_pair(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<(), Trap> {
+        let flat = self.heap.flat_chars(a).is_some() && self.heap.flat_chars(b).is_some();
+        if flat && !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            return Ok(());
+        }
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend([Value::String(a), Value::String(b)]);
+        let r = self.flatten_in_room(a).and_then(|()| self.flatten_in_room(b));
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    /// `Heap::str_eq` where script could run as well.
+    #[inline]
+    pub(crate) fn str_eq_in_room(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
+        if !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            if let Some(r) = self.heap.str_eq_flat(a, b) {
+                return r;
+            }
+        }
+        self.ropes_eq(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ropes_eq(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
+        if a != b && self.heap.str_len(a) == self.heap.str_len(b) {
+            self.flatten_pair(a, b)?;
+        }
+        self.heap.str_eq(a, b)
+    }
+
+    /// `Heap::str_cmp` where script could run as well.
+    #[inline]
+    pub(crate) fn str_cmp_in_room(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<std::cmp::Ordering, Trap> {
+        self.flatten_pair(a, b)?;
+        self.heap.str_cmp(a, b)
+    }
+
+    /// `Heap::atom_of_str` where script could run as well: the name may be a rope, and a long name is copied.
+    #[inline]
+    pub(crate) fn atom_in_room(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
+        match self.atom_of_small(h)? {
+            Some(a) => Ok(a),
+            None => self.atom_of_large(h),
+        }
+    }
+
+    /// The atom of `h` if no room has to be made for it.
+    #[inline]
+    pub(crate) fn atom_of_small(&mut self, h: Handle<Str>) -> Result<Option<Atom>, Trap> {
+        if cfg!(debug_assertions) && self.heap.is_stressed() {
+            return Ok(None);
+        }
+        self.heap.atom_of_small(h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn atom_of_large(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
+        self.flatten_in_room(h)?;
+        let bytes = self.heap.flat_ref(h)?.byte_size();
+        self.room_beside(Value::String(h), bytes);
+        self.heap.atom_of_str(h)
+    }
+
+    /// A new string where script could run as well.
+    pub(crate) fn new_str_in_room(&mut self, c: Chars) -> Result<Handle<Str>, Trap> {
+        self.make_room(crate::value::STR_BASE + c.byte_size());
+        self.heap.new_str(c)
+    }
+
+    /// `parts` one after another as a new string, where script could run as well. The copy is paid for.
+    pub(crate) fn join_in_room(&mut self, parts: &[&Chars]) -> Result<Handle<Str>, Trap> {
+        let (mut units, mut wide) = (0, false);
+        for c in parts {
+            units += c.len();
+            wide |= c.is_wide();
+        }
+        if units > crate::value::MAX_STRING_LEN {
+            return Err(Trap::StringTooLong);
+        }
+        self.heap.budget.charge(Budget::copy_fuel(units as u64))?;
+        self.make_room(crate::value::STR_BASE + ((units as u64) << u32::from(wide)));
+        self.heap.budget.check_fits((units as u64) << u32::from(wide))?;
+        let mut last_first = parts.iter().rev();
+        let text = Chars::join_back(|| last_first.next().map(|c| c.view()), units, wide);
+        self.heap.new_str(text.expect("the width is right"))
+    }
+
+    /// The text of a string that has to be one of a few names: empty for one too long to be any of them.
+    pub(crate) fn short_text(&mut self, h: Handle<Str>) -> Result<String, Trap> {
+        if self.heap.str_len(h) as usize >= crate::value::ROPE_THRESHOLD {
+            return Ok(String::new());
+        }
+        self.heap.to_rust_string(h)
     }
 
     /// The name and message of a thrown value, for the outcome.
     fn describe_thrown(&mut self, v: Value) -> Outcome {
         let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error(_)));
-        let (name, message) = if is_error {
-            let n = self.with_root(v, |vm| vm.get_text(v, vm.atoms.name));
-            let m = self.get_text(v, self.atoms.message);
+        let mut held = 0;
+        // Getters and `toString` can run here.
+        let (keep, keys) = (self.temp_roots.len(), self.key_mark());
+        self.temp_roots.push(v);
+        let texts = if is_error {
+            let n = self.get_text(v, self.atoms.name, &mut held);
+            let m = self.get_text(v, self.atoms.message, &mut held);
             match (n, m) {
-                (Ok(n), Ok(m)) => (n, m),
-                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => return Outcome::Trap(t),
-                _ => ("Error".to_string(), String::new()),
+                (Ok(n), Ok(m)) => Ok((n, m)),
+                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => Err(t),
+                _ => Ok(("Error".to_string(), String::new())),
             }
         } else {
-            let m = self.to_string(v).and_then(|s| Ok(self.heap.to_rust_string(s)?));
-            match m {
-                Ok(m) => ("Uncaught".to_string(), m),
-                Err(Ex::Trap(t)) => return Outcome::Trap(t),
-                Err(_) => ("Uncaught".to_string(), "?".to_string()),
+            match self.to_string(v).and_then(|s| Ok(self.host_text(s, &mut held)?)) {
+                Ok(m) => Ok(("Uncaught".to_string(), m)),
+                Err(Ex::Trap(t)) => Err(t),
+                Err(_) => Ok(("Uncaught".to_string(), "?".to_string())),
             }
         };
-        Outcome::Error { name, message }
+        self.temp_roots.truncate(keep);
+        self.unroot_atoms(keys);
+        self.heap.budget.release_external(held);
+        match texts {
+            Ok((name, message)) => Outcome::Error { name, message },
+            Err(t) => Outcome::Trap(t),
+        }
     }
 
-    fn get_text(&mut self, v: Value, key: Atom) -> R<String> {
+    fn get_text(&mut self, v: Value, key: Atom, held: &mut u64) -> R<String> {
         let x = self.get_value(v, Key::Atom(key))?;
         let s = self.to_string(x)?;
-        Ok(self.heap.to_rust_string(s)?)
+        Ok(self.host_text(s, held)?)
+    }
+
+    /// The text of `h` for the host. The copy is paid for, and counted in `held`, which the caller gives back.
+    fn host_text(&mut self, h: Handle<Str>, held: &mut u64) -> Result<String, Trap> {
+        let c = self.flat_in_room(h)?;
+        self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+        let bytes = json::utf8_len(c.units()) as u64;
+        self.room_beside(Value::String(h), bytes);
+        self.heap.reserve_external(bytes)?;
+        *held += bytes;
+        let mut text = String::with_capacity(bytes as usize);
+        text.extend(char::decode_utf16(c.units()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        Ok(text)
     }
 }
 

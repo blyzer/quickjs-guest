@@ -127,21 +127,19 @@ impl Vm {
     /// `{...rest}` of an object pattern: the own enumerable properties of `from` that the
     /// pattern did not name.
     pub(super) fn obj_rest(&mut self, from: Value, excluded: &[Value]) -> R<Value> {
-        let mut keys: Vec<Key> = Vec::with_capacity(excluded.len());
-        for k in excluded {
-            keys.push(self.to_key_once(*k)?);
-        }
-        let mark = self.root_keys(&keys);
-        let out = match self.heap.new_object(Some(self.realm.object_proto)) {
-            Ok(o) => o,
-            Err(t) => {
-                self.unroot_atoms(mark);
-                return Err(t.into());
+        let mark = self.key_mark();
+        let r = (|| {
+            let mut keys: Vec<Key> = Vec::with_capacity(excluded.len());
+            for k in excluded {
+                let k = self.to_key_once(*k)?;
+                self.keep_key(k)?;
+                keys.push(k);
             }
-        };
-        let r = self.with_root(Value::Object(out), |vm| vm.copy_data_properties(out, from, &keys));
+            let out = self.heap.new_object(Some(self.realm.object_proto))?;
+            self.with_root(Value::Object(out), |vm| vm.copy_data_properties(out, from, &keys))?;
+            Ok(Value::Object(out))
+        })();
         self.unroot_atoms(mark);
-        r?;
-        Ok(Value::Object(out))
+        r
     }
 }

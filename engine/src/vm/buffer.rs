@@ -321,7 +321,7 @@ impl Vm {
             Value::Number(n) if !is_big_kind(t.kind) => Raw::N(n),
             _ => {
                 let r = match v {
-                    Value::Object(_) => self.coerce_rooted(h, key, t.kind, v)?,
+                    Value::Object(_) | Value::String(_) => self.coerce_rooted(h, key, t.kind, v)?,
                     _ => self.coerce_element(t.kind, v)?,
                 };
                 t = self.ta_of(h).unwrap_or(t);
@@ -341,8 +341,8 @@ impl Vm {
         Ok(())
     }
 
-    /// `coerce_element` of an object, which runs user code: the array, the value and the key may be held by
-    /// nothing else (an assignment has already popped its operands).
+    /// `coerce_element` of an object, which runs user code, or a string, which can collect: the array, the value
+    /// and the key may be held by nothing else (an assignment has already popped its operands).
     #[inline(never)]
     fn coerce_rooted(&mut self, h: Handle<Obj>, key: Key, kind: u8, v: Value) -> R<Raw> {
         let (roots, atoms) = (self.temp_roots.len(), self.key_mark());
@@ -450,6 +450,7 @@ impl Vm {
         self.heap.budget.charge(src.len as u64)?;
         // One buffer: the two ranges may overlap, so the source is read from a copy.
         let own: Vec<u8> = if src.buf == dst.buf {
+            self.make_room(n as u64);
             self.heap.budget.check_fits(n as u64)?;
             self.buffer_bytes(src.buf)[from..from + n].to_vec()
         } else {
@@ -522,7 +523,8 @@ impl Vm {
         self.new_buffer_max(proto, n, None)
     }
 
-    /// A new zeroed buffer of `n` bytes that may grow to `max` (a resizable one) or not.
+    /// A new zeroed buffer of `n` bytes that may grow to `max` (a resizable one) or not. A collection can run
+    /// first, with `proto` as a root.
     pub(super) fn new_buffer_max(&mut self, proto: Handle<Obj>, n: usize, max: Option<u32>) -> R<Handle<Obj>> {
         if n > MAX_BUFFER {
             return Err(self.range_error("Array buffer allocation failed"));
@@ -533,6 +535,7 @@ impl Vm {
             immutable: false,
             max,
         };
+        self.room_beside(Value::Object(proto), n as u64);
         // The bytes are charged before they are allocated and cleared.
         let h = self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?;
         if n > 0 {
@@ -804,6 +807,7 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     // The bytes that stay may have to move: the vector never holds more than it is charged for.
     vm.heap.budget.charge(Budget::copy_fuel(n.min(cur) as u64))?;
     if n > cur {
+        vm.make_room((n - cur) as u64);
         vm.heap.alloc_charge((n - cur) as u64)?;
     } else {
         vm.heap.budget.release((cur - n) as u64);

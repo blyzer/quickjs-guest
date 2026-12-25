@@ -55,12 +55,13 @@ pub fn fuse(code: &mut Code) {
             }
         }
     }
-    let at = |i: usize| -> Option<Op> { code.ops.get(i).copied() };
     let free = |i: usize| i < n && !target[i];
-    let mut rewrites: Vec<(usize, Op)> = Vec::new();
+    let ops = &mut code.ops;
     let mut pc = 0;
     while pc < n {
-        let op = code.ops[pc];
+        // A pattern only looks forward, so what is behind can be written over at once.
+        let at = |i: usize| -> Option<Op> { ops.get(i).copied() };
+        let op = ops[pc];
         let (new, skip) = match (op, at(pc + 1), at(pc + 2)) {
             // `s++` / `s--` as a statement, in its postfix and prefix forms.
             (Op::GetLocal(s), Some(Op::ToNumeric), Some(Op::Dup))
@@ -128,13 +129,10 @@ pub fn fuse(code: &mut Code) {
         };
         match new {
             Some(o) => {
-                rewrites.push((pc, o));
+                ops[pc] = o;
                 pc += 1 + skip;
             }
             None => pc += 1,
         }
-    }
-    for (pc, o) in rewrites {
-        code.ops[pc] = o;
     }
 }

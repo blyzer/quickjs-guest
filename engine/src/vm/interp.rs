@@ -38,6 +38,8 @@ pub(super) const STACK_UNCOUNTED: usize = 16_384;
 /// A value on the stack, and again in a list: the collector's list of roots, or the copy a built-in makes
 /// of its arguments.
 const STACK_VALUE_BYTES: u64 = 32;
+/// Bytes of a name in the set of the names that `for (k in o)` has met.
+const SEEN_BYTES: u64 = 16;
 
 /// What a stack with room for `n` values counts for.
 fn stack_bytes(n: usize) -> u64 {
@@ -101,7 +103,6 @@ impl Vm {
     /// `call_value` for values the caller holds roots of, or does not go on with. For argument lists that can
     /// be long, which would take their room once more.
     pub(super) fn call_held(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
-        self.native_calls = self.native_calls.wrapping_add(1);
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
@@ -411,9 +412,11 @@ impl Vm {
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => crate::num::number_to_string(n),
             Value::String(s) => {
-                let t = self.heap.to_rust_string(s).unwrap_or_default();
+                let t = self.heap.str_excerpt(s);
                 format!("\"{t}\"")
             }
+            // The digits of a long one take long to find.
+            Value::BigInt(b) if self.heap.big(b).limbs() > 32 => "a BigInt".into(),
             Value::BigInt(b) => format!("{}n", self.heap.big(b).to_string_radix(10)),
             Value::Symbol(a) => format!("Symbol({})", self.heap.symbol_description_text(a)),
             Value::Object(_) => "object".into(),
@@ -525,9 +528,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn class_call_error(&mut self, name: Option<Atom>) -> Ex {
-        let n = name
-            .map(|a| self.heap.atom_chars(a).to_rust_string())
-            .unwrap_or_default();
+        let n = name.map(|a| self.atom_text(a)).unwrap_or_default();
         self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'"))
     }
 
@@ -954,7 +955,7 @@ impl Vm {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 let v = self.heap.slot(self.global_lex, idx);
                 if v.is_empty() {
-                    let n = self.heap.atom_chars(a).to_rust_string();
+                    let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
                 self.remember_global(a, 2, idx, flags.writable());
@@ -996,7 +997,7 @@ impl Vm {
         if !self.heap.has_no_own(self.global_lex) {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 if self.heap.slot(self.global_lex, idx).is_empty() {
-                    let n = self.heap.atom_chars(a).to_rust_string();
+                    let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
                 if !flags.writable() {
@@ -1019,14 +1020,15 @@ impl Vm {
         let g = self.global;
         // A proxy on the prototype chain answers from script, and the value can be off the stack already.
         if strict && !self.with_root(v, |vm| vm.has_property(g, key))? {
-            let n = self.heap.atom_chars(a).to_rust_string();
+            let n = self.atom_text(a);
             return Err(self.reference_error(&format!("{n} is not defined")));
         }
         self.put_value(Value::Object(g), key, v, strict)
     }
 
+    /// The name `a` for a message.
     pub(super) fn atom_text(&self, a: Atom) -> String {
-        self.heap.atom_chars(a).to_rust_string()
+        self.heap.atom_chars(a).excerpt()
     }
 
     // ---- for-in -----------------------------------------------------------------------
@@ -1088,7 +1090,11 @@ impl Vm {
                     } else {
                         enumerable
                     };
-                    if seen.insert(a) && enumerable {
+                    let fresh = seen.insert(a);
+                    if fresh {
+                        self.count_kept(SEEN_BYTES)?;
+                    }
+                    if fresh && enumerable {
                         let c = self.heap.atom_chars(a).clone();
                         let s = Value::String(self.heap.new_str(c)?);
                         let n = self.heap.array_len(it);
@@ -1304,7 +1310,12 @@ impl Vm {
                         let v = *self.stack.last().expect("a value");
                         self.stack.push(v);
                     }
+                    // `o[k] += v` and the like: `k` becomes a property key once, so that an
+                    // object's `toString` runs once for both the read and the write.
                     Op::Dup2 => {
+                        if matches!(self.stack.last(), Some(Value::Object(_))) {
+                            tri!(self.convert_elem_key());
+                        }
                         let n = self.stack.len();
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                         self.stack.push(a);
@@ -1481,12 +1492,14 @@ impl Vm {
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::InitElem => {
-                        let v = pop!();
-                        let k = pop!();
+                        // Both stay on the stack until the name is made, which can collect.
+                        let n = self.stack.len();
+                        let (k, v) = (self.stack[n - 2], self.stack[n - 1]);
+                        let key = tri!(self.to_key_once(k));
+                        self.stack.truncate(n - 2);
                         let Some(Value::Object(o)) = self.stack.last().copied() else {
                             unreachable!("an object")
                         };
-                        let key = tri!(self.to_key_once(k));
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::GetIterator
@@ -2150,12 +2163,18 @@ impl Vm {
         let key = match (base, k) {
             (Value::Undefined | Value::Null | Value::Empty, _) => self.key_lenient(k)?,
             (_, Value::Object(_)) => self.key_rooted(k, &[base, v])?,
+            // A collection can run for these too.
+            (_, Value::String(h)) => match self.atom_of_small(h)? {
+                Some(a) => self.key_of_atom(a),
+                None => self.key_rooted(k, &[base, v])?,
+            },
+            (_, Value::BigInt(_)) => self.key_rooted(k, &[base, v])?,
             _ => self.to_key_once(k)?,
         };
         self.put_value(base, key, v, strict)
     }
 
-    /// `to_key` of an object, whose conversion runs script, for an operator that took its operands off the
+    /// `to_key_once` of a value whose conversion runs script or a collection, for an operator that took its operands off the
     /// stack and still needs those in `live` afterwards.
     #[inline(never)]
     fn key_rooted(&mut self, k: Value, live: &[Value]) -> R<Key> {
@@ -2337,10 +2356,12 @@ impl Vm {
             }
             Op::ObjRest(src, n) => {
                 let at = self.stack.len() - n as usize;
-                let keys: Vec<Value> = self.stack.split_off(at);
+                // They stay on the stack: a collection can run when one is made a name.
+                let keys: Vec<Value> = self.stack[at..].to_vec();
                 let base = self.frames.last().expect("a frame").base;
                 let from = self.stack[base + src as usize];
                 let v = self.obj_rest(from, &keys)?;
+                self.stack.truncate(at);
                 self.stack.push(v);
             }
             Op::ObjSpread => {
@@ -2373,7 +2394,13 @@ impl Vm {
             Op::ToKey => {
                 let k = self.stack.pop().expect("a value");
                 let key = self.to_key_once(k)?;
-                let v = self.key_value(key)?;
+                let v = match key {
+                    Key::Atom(a) if !self.heap.atoms.is_symbol(a) => {
+                        let name = self.heap.atom_chars(a).clone();
+                        Value::String(self.new_str_in_room(name)?)
+                    }
+                    _ => self.key_value(key)?,
+                };
                 self.stack.push(v);
             }
             Op::SetFnName(prefix) => {
@@ -2393,7 +2420,7 @@ impl Vm {
                 let Value::Object(fo) = f else {
                     unreachable!("a function")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[f])?;
                 let a = self.key_atom(key)?;
                 let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
                 if matches!(op, Op::InitGetterElem) {
@@ -2419,7 +2446,7 @@ impl Vm {
                 let Some(Value::Object(t)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[f])?;
                 self.class_member(t, key, kind, f)?;
             }
             Op::DefField => {
@@ -2428,7 +2455,7 @@ impl Vm {
                 let Some(Value::Object(o)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[v])?;
                 // CreateDataPropertyOrThrow: a frozen `this`, or a non-configurable property such as a
                 // class's own `prototype`, is a TypeError.
                 if !self.define_own_property(o, key, &Desc::data(v, PropFlags::DEFAULT))? {
@@ -2942,30 +2969,46 @@ impl Vm {
         Ok(())
     }
 
-    /// Give the function `f` the name its computed key `key` implies.
-    fn name_function(&mut self, f: Handle<Obj>, key: Value, prefix: u8) -> R<()> {
-        let mut text: Vec<u16> = match prefix {
-            1 => "get ".encode_utf16().collect(),
-            2 => "set ".encode_utf16().collect(),
-            _ => Vec::new(),
-        };
-        match key {
-            Value::Symbol(a) => {
-                if let Some(d) = self.heap.atoms.symbol_description(a).cloned() {
-                    text.push(u16::from(b'['));
-                    text.extend(d.units());
-                    text.push(u16::from(b']'));
-                }
-            }
-            Value::String(s) => {
-                let c = self.heap.flat(s)?;
-                text.extend(c.units());
-            }
-            _ => {}
+    /// `base k -> base key`. A `base` of `null` or `undefined` is left to the read to
+    /// reject, which the specification does before it converts the key.
+    #[cold]
+    #[inline(never)]
+    fn convert_elem_key(&mut self) -> R<()> {
+        let n = self.stack.len();
+        let (base, k) = (self.stack[n - 2], self.stack[n - 1]);
+        if !matches!(base, Value::Undefined | Value::Null) {
+            let key = self.to_key_once(k)?;
+            self.stack[n - 1] = self.key_value(key)?;
         }
-        let s = self.heap.new_str(crate::chars::Chars::from_vec(text))?;
+        Ok(())
+    }
+
+    /// Give the function `f` the name its computed key `key` implies. Both are on the stack.
+    fn name_function(&mut self, f: Handle<Obj>, key: Value, prefix: u8) -> R<()> {
+        let prefix = match prefix {
+            1 => "get ",
+            2 => "set ",
+            _ => "",
+        };
+        let (name, symbol) = match key {
+            Value::Symbol(a) => (self.heap.atoms.symbol_description(a).cloned(), true),
+            Value::String(s) => (Some(self.flat_in_room(s)?), false),
+            _ => (None, false),
+        };
+        let name = match name {
+            Some(c) if symbol => self.join_in_room(&[
+                &Chars::from_text(prefix),
+                &Chars::from_text("["),
+                &c,
+                &Chars::from_text("]"),
+            ])?,
+            Some(c) if prefix.is_empty() => self.new_str_in_room(c)?,
+            Some(c) => self.join_in_room(&[&Chars::from_text(prefix), &c])?,
+            None => self.heap.new_str_from(prefix)?,
+        };
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
-        self.heap.define(f, self.atoms.name, Value::String(s), configurable)?;
+        self.heap
+            .define(f, self.atoms.name, Value::String(name), configurable)?;
         Ok(())
     }
 
@@ -3009,6 +3052,18 @@ impl Vm {
                     return Err(self.type_error(&format!("Cannot delete property '{k}'")));
                 }
                 Ok(ok)
+            }
+            // The length and the units of a string are its own and cannot go.
+            Value::String(s) => {
+                let own = match key {
+                    Key::Index(i) => i < self.heap.str_len(s),
+                    Key::Atom(a) => a == self.atoms.length,
+                };
+                if own && strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot delete property '{k}'")));
+                }
+                Ok(!own)
             }
             _ => Ok(true),
         }

@@ -63,7 +63,19 @@ impl Iterator for UnitsIter<'_> {
     }
 }
 
+/// How many units of a text an error message repeats.
+pub const EXCERPT: usize = 256;
+
 impl Chars {
+    /// The text for an error message: only its start when it is long. A script chooses the names and the values
+    /// that messages mention, so none of them may take much memory or time.
+    pub fn excerpt(&self) -> String {
+        if self.len() <= EXCERPT {
+            return self.to_rust_string();
+        }
+        self.slice(0, EXCERPT).to_rust_string() + "..."
+    }
+
     pub fn empty() -> Chars {
         Chars(Repr::Small {
             len: 0,
@@ -314,6 +326,7 @@ impl Chars {
         }
     }
 
+    #[inline(always)]
     pub fn concat(a: &Chars, b: &Chars) -> Chars {
         let total = a.len() + b.len();
         match (a.view(), b.view()) {

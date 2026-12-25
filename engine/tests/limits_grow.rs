@@ -1,0 +1,120 @@
+//! A memory limit that a program works under is large enough, and so is every higher one: before native code
+//! refuses to flatten a rope, to copy a text or to make a large buffer, the garbage is out of the way. How much
+//! of it waits depends on the limit, so without that a program would work at one limit and fail at a higher one.
+
+mod stack;
+
+use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::vm::Vm;
+use stack::on_test_stack;
+
+const JUNK: &str = "function junk(k) { let a = []; for (let i = 0; i < k; i++) a.push({ x: i }); return a.length } ";
+/// A text of 600,000 units in 150 pieces, with garbage between them.
+const ROPE: &str = "let s = ''; for (let i = 0; i < 150; i++) { junk(400); s += 'p'.repeat(4000) } ";
+
+/// Find the lowest limit (in steps of 3%) that `src` works under, and see that it works up to 1.6 times
+/// that, in steps smaller than the gaps there were.
+fn works_from_there_on(before: &str, programs: &[&str]) {
+    let mut wrong = Vec::new();
+    for src in programs {
+        let whole = format!("{JUNK}{before}{src}");
+        let works = |memory: u64| {
+            let r = on_test_stack(|| Vm::run(&whole, Limits { fuel: 1 << 40, memory }));
+            !matches!(r.outcome, Outcome::Trap(_))
+        };
+        let mut first = 400_000;
+        while !works(first) {
+            first += first / 33;
+            assert!(first < 1 << 26, "{src}");
+        }
+        let bad: Vec<u64> = (1..36).map(|i| first + first * i / 60).filter(|&m| !works(m)).collect();
+        if !bad.is_empty() {
+            wrong.push(format!("{src}: works at {first}, not at {bad:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_rope_is_made_flat_at_every_higher_limit() {
+    works_from_there_on(
+        ROPE,
+        &[
+            "s",
+            "s[5]",
+            "new Map([[s,1]]).size",
+            "/zz/.test(s)",
+            "s.charCodeAt(5)",
+            "let n=0;for(const c of s)n++;n",
+            r#"let t=s.slice(0,-1)+"p";s===t"#,
+            r#"let t="p"+"p".repeat(700);s<t"#,
+            "Symbol(s).description.length",
+            "encodeURIComponent(s).length",
+            "s.slice(1).length",
+            "s.toUpperCase().length",
+            "s.split('z').length",
+            "Number(s)",
+            "let o={};o[s]=1;Object.keys(o)[0].length",
+            "s in {}",
+            "JSON.stringify(s).length",
+            "try{JSON.parse(s)}catch(e){1}",
+        ],
+    );
+}
+
+#[test]
+fn a_rope_is_copied_at_every_higher_limit() {
+    works_from_there_on(
+        ROPE,
+        &[
+            "RegExp.escape(s).length",
+            "s.match(/p{50}/g).length",
+            "s.indexOf('q')",
+            "[s,s].join('').length",
+            "throw s",
+            "throw new Error(s)",
+            "Function('/*'+s+'*/return 1')()",
+            "eval('/*'+s+'*/1')",
+            "(0,eval)('/*'+s+'*/1')",
+            r#"let q="'"+s.slice(0,20000)+"'",n=0;for(let k=0;k<5;k++){junk(4000);n+=eval(q).length+(0,eval)(q).length}n"#,
+            "parseFloat(s)",
+            "new Date(s).getTime()",
+            "try{BigInt(s)}catch(e){1}",
+            "let o={[s](){}};Object.values(o)[0].name.length",
+            "let o={[s](){}};Object.values(o)[0].bind().name.length",
+            "s.normalize('NFD').length",
+            "'x'.padStart(1200000,s).length",
+            r#"JSON.rawJSON('"'+s+'"').rawJSON.length"#,
+            "escape(s).length",
+            "let q=new Proxy({},{get(t,k){return k.length}});q[s]",
+        ],
+    );
+}
+
+#[test]
+fn a_text_from_scripted_pieces_fits_at_every_higher_limit() {
+    works_from_there_on("", &[
+        r#"let a=[];for(let i=0;i<200;i++)a.push({toString(){junk(500);return "p".repeat(2000)}});let o={};o[a.join("-")]=1;Object.keys(o)[0].length"#,
+        r#"let a=[];for(let i=0;i<30;i++)a.push({toString(){junk(500);return "p"+i+"/*"+"p".repeat(4000)+"*/"}});a.push("1");Function(...a).length"#,
+        r#"function*g(){for(let i=0;i<400;i++){junk(1000);yield "p".repeat(500)}}g().join("--").length"#,
+        "let o=[];for(let i=0;i<300;i++)o.push({toJSON(){junk(500);return 'p'.repeat(2000)}});JSON.stringify(o).length",
+        "let o=[];for(let i=0;i<300;i++)o.push({get a(){junk(500);return 'p'.repeat(2000)}});o",
+    ]);
+}
+
+#[test]
+fn a_large_result_fits_at_every_higher_limit() {
+    works_from_there_on("", &[
+        "let n=0;for(let i=0;i<30;i++){junk(1500);n+=new Uint8Array(600000).length}n",
+        "let n=0;for(let i=0;i<30;i++){junk(1500);n+=new ArrayBuffer(600000).byteLength}n",
+        "let u=new Uint8Array(200000),n=0;for(let i=0;i<30;i++){junk(1500);n+=u.toHex().length}n",
+        "let u=new Uint8Array(300000),n=0;for(let i=0;i<30;i++){junk(1500);n+=u.toBase64().length}n",
+        "let u='ab'.repeat(300000),n=0;for(let i=0;i<30;i++){junk(1500);n+=Uint8Array.fromHex(u).length}n",
+        "let u=new Uint8Array(20000),n=0;for(let i=0;i<30;i++){junk(1500);n+=u.toSorted((a,b)=>0).length}n",
+        "let n=0;for(let j=0;j<20;j++){let d={};for(let i=0;i<300;i++)d['k'+i]={get value(){return {a:i}},configurable:true,enumerable:true};junk(2000);n+=Object.keys(Object.defineProperties({},d)).length}n",
+        "let o={};for(let i=0;i<5000;i++)o['k'+i]=i;let n=0;for(let j=0;j<20;j++){junk(3000);n+=Object.keys(o).length}n",
+        "let o=[];for(let i=0;i<60000;i++)o.push(i);let n=0;for(let j=0;j<10;j++){junk(3000);n+=JSON.stringify(o).length}n",
+        "let n=0;for(let i=0;i<20;i++){junk(1500);n+=new RegExp('(?:a|b)'.repeat(3000)+i).source.length}n",
+        "let a=[];for(let i=0;i<20000;i++)a.push(i%7);let n=0;for(let i=0;i<10;i++){junk(1500);n+=a.toSorted((x,y)=>x-y).length}n",
+    ]);
+}
