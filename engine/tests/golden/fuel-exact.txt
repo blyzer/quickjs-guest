@@ -11,5 +11,5 @@ locals loop with steps, compares and accumulators	8d5a93fc9c028e20	746	11585
 element reads and writes on locals	87246a6dd333a797	748	13477
 nested element reads	07c0bde2e7f0cbe7	748	13178
 element paths that leave the fast path	f262a2bf19404466	748	13736
-locals that are not numbers	946c67ea3aac4dc7	746	11883
+locals that are not numbers	912fc5b2d62a90b3	746	11884
 collection inside a fused op	97d8ced6581d39c5	3	0

@@ -218,7 +218,7 @@ fn a_variable_many_scopes_out_costs_by_distance() {
     let near = per_access(0);
     assert_eq!(per_access(7), near, "ordinary code pays nothing");
     assert_eq!(per_access(8), near + 2.0);
-    assert_eq!(per_access(300), near + 2.0 * 37.0);
+    assert_eq!(per_access(300), near + 2.0 * 147.0);
 }
 
 #[test]
@@ -245,4 +245,34 @@ fn apply_keeps_what_the_getters_of_its_list_gave() {
                function f(a, b, c) { return [a.v, b.v, c.v].join() }
                [f.apply(null, list), Reflect.apply(f, null, list), Reflect.construct(function (a, b, c) { this.r = f(a, b, c) }, list).r].join('|')";
     assert_eq!(value(src), "\"1,2,3|1,2,3|1,2,3\"");
+}
+
+#[test]
+fn reading_a_list_of_arguments_costs_for_each() {
+    for call in [
+        "f.apply(null, l)",
+        "Reflect.apply(f, null, l)",
+        "Reflect.construct(f, l)",
+    ] {
+        let src = |n: u32| {
+            format!("var f = function () {{}}, l = (function () {{ return arguments }})(...Array({n}).fill(1)), g = () => {call}; g(); g()")
+        };
+        let without = |n| fuel(&src(n)) - fuel(&src(n).replace("; g(); g()", ""));
+        // Once for reading it, and once for what it takes to have it on the stack.
+        let each = (without(3000) - without(1000)) as f64 / 2000.0 / 2.0;
+        assert!(each >= 1.0, "{call}: {each}");
+    }
+}
+
+/// Whether a function can construct, and which realm it is from, are found at the end of its chain.
+#[test]
+fn a_chain_of_bound_functions_is_paid_for_by_length() {
+    for call in ["Reflect.construct(Object, [], f)", "Reflect.construct(Array, [], f)"] {
+        let src = |links: u32, calls: u32| {
+            format!("var f = function () {{}}; for (var i = 0; i < {links}; i++) f = f.bind(); for (var i = 0; i < {calls}; i++) {call}; 0")
+        };
+        let per_call = |links| (fuel(&src(links, 11)) - fuel(&src(links, 1))) / 10;
+        let each = (per_call(2000) - per_call(1000)) as f64 / 1000.0;
+        assert!(each >= 1.0, "{call}: {each}");
+    }
 }

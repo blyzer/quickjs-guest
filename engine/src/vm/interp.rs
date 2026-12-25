@@ -29,8 +29,9 @@ pub mod reg;
 const MAX_ARGS: usize = 65_536;
 /// A function with so many local variables pays for making them.
 pub(super) const MANY_LOCALS: u32 = 64;
-/// How many scopes a variable access passes for one fuel.
-const HOPS_PER_FUEL: u16 = 8;
+/// A variable access that passes fewer scopes pays nothing for them, and one fuel for two from there on:
+/// each can be far away in memory.
+const FREE_HOPS: u16 = 8;
 /// Values the stack holds without counting as memory: more than calls nested as deep as they may be need
 /// when the functions are small.
 pub(super) const STACK_UNCOUNTED: usize = 16_384;
@@ -198,6 +199,7 @@ impl Vm {
         }
         self.stack_room(n as usize)?;
         for i in 0..n as u32 {
+            self.heap.budget.charge(1)?;
             let x = self.get_obj(h, Key::Index(i), list)?;
             self.stack.push(x);
         }
@@ -797,8 +799,8 @@ impl Vm {
     /// limit the next op stops the run, because every charge after it fails too.
     #[inline(never)]
     fn env_out(&mut self, mut e: Handle<Obj>, hops: u16) -> Handle<Obj> {
-        if hops >= HOPS_PER_FUEL {
-            let _ = self.heap.budget.charge(u64::from(hops / HOPS_PER_FUEL));
+        if hops >= FREE_HOPS {
+            let _ = self.heap.budget.charge(u64::from(1 + (hops - FREE_HOPS) / 2));
         }
         for _ in 0..hops {
             e = self.heap.env_parent(e).expect("the scope chain is deep enough");

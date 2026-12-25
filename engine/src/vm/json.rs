@@ -75,6 +75,10 @@ const CHUNK_BYTES: u64 = 32;
 /// Strings shorter than this many units are made before the heap counts them.
 const SHORT: usize = 1024;
 
+/// Escapes and runs of plain text up to `SHORT_RUN` between them are appended together, up to `GATHER` units.
+const GATHER: usize = 64;
+const SHORT_RUN: usize = 16;
+
 /// Text in the making, in chunks that are never copied before the text is whole: Latin-1 until the first
 /// unit that is not, UTF-16 from there on. A text whose own size fits twice next to what is alive can be
 /// made. What the chunks take is counted, and whoever made the text ends it with `finish` or `release`.
@@ -588,13 +592,27 @@ impl Vm {
     /// where `p` is stands for itself.
     #[inline(never)]
     fn json_escaped(&mut self, p: &mut P, out: &mut Text, mut from: usize) -> R<()> {
+        let mut near = [0u16; GATHER + 1];
+        let mut n = 0;
         loop {
-            out.push_units(&mut self.heap, &p.u[from..p.i])?;
+            let plain = &p.u[from..p.i];
+            if n + plain.len() > GATHER {
+                out.push_units(&mut self.heap, &near[..n])?;
+                n = 0;
+            }
+            if plain.len() <= SHORT_RUN {
+                near[n..n + plain.len()].copy_from_slice(plain);
+                n += plain.len();
+            } else {
+                out.push_units(&mut self.heap, &near[..n])?;
+                n = 0;
+                out.push_units(&mut self.heap, plain)?;
+            }
             match p.peek() {
                 None => return Err(self.syntax_error("Unterminated string in JSON")),
                 Some(0x22) => {
                     p.i += 1;
-                    return Ok(());
+                    return Ok(out.push_units(&mut self.heap, &near[..n])?);
                 }
                 Some(0x5c) => p.i += 1,
                 Some(_) => return Err(self.json_unexpected(p)),
@@ -631,7 +649,8 @@ impl Vm {
                     return Err(self.json_unexpected(p));
                 }
             };
-            out.push(&mut self.heap, unit)?;
+            near[n] = unit;
+            n += 1;
             from = p.i;
             p.skip_plain();
         }
@@ -985,35 +1004,55 @@ fn json_gap(vm: &mut Vm, mut space: Value) -> R<Vec<u16>> {
     })
 }
 
-/// Append `s` to `out` in quotes. `put` appends a part of `s` as it is.
+/// How many units at the start of `s` stand for themselves in quotes. A surrogate does only in a pair.
+fn plain_run<T: Copy + Into<u16>>(s: &[T]) -> usize {
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let c: u16 = c.into();
+        if c < 0x20 || c == 0x22 || c == 0x5c {
+            break;
+        }
+        if c & 0xf800 == 0xd800 {
+            let next = s.get(i + 1).map_or(0, |&c| c.into());
+            if c >= 0xdc00 || next & 0xfc00 != 0xdc00 {
+                break;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Append `s` to `out` in quotes. `put` appends a part of `s` as it is. Escapes and the short parts between
+/// them are gathered first, because each time that something is appended has a cost of its own.
 fn quote<T: Copy + Into<u16>>(
     out: &mut Text,
     heap: &mut Heap,
-    s: &[T],
+    mut s: &[T],
     put: impl Fn(&mut Text, &mut Heap, &[T]) -> Result<(), Trap>,
 ) -> Result<(), Trap> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(heap, 0x22)?;
-    let mut i = 0;
+    const ESCAPE: usize = 6;
+    let mut near = [0u8; GATHER + ESCAPE];
+    near[0] = 0x22;
+    let mut n = 1;
     loop {
-        let plain = s[i..]
-            .iter()
-            .position(|&c| {
-                let c: u16 = c.into();
-                c < 0x20 || c == 0x22 || c == 0x5c || (0xd800..=0xdfff).contains(&c)
-            })
-            .unwrap_or(s.len() - i);
-        put(out, heap, &s[i..i + plain])?;
-        i += plain;
-        let Some(&c) = s.get(i) else { break };
-        let c: u16 = c.into();
-        i += 1;
-        let next = s.get(i).map_or(0, |&c| c.into());
-        if (0xd800..=0xdbff).contains(&c) && (0xdc00..=0xdfff).contains(&next) {
-            put(out, heap, &s[i - 1..i + 1])?;
-            i += 1;
-            continue;
+        let plain;
+        (plain, s) = s.split_at(plain_run(s));
+        if plain.len() <= SHORT_RUN && plain.iter().all(|&c| c.into() <= 0xff) {
+            for &c in plain {
+                near[n] = c.into() as u8;
+                n += 1;
+            }
+        } else {
+            out.push_latin1(heap, &near[..n])?;
+            n = 0;
+            put(out, heap, plain)?;
         }
+        let Some((&c, rest)) = s.split_first() else { break };
+        s = rest;
+        let c: u16 = c.into();
         let letter = match c {
             0x22 | 0x5c => c as u8,
             0x08 => 0x62,
@@ -1023,11 +1062,22 @@ fn quote<T: Copy + Into<u16>>(
             0x09 => 0x74,
             _ => 0x75,
         };
-        let digit = |shift: u16| HEX[((c >> shift) & 0xf) as usize];
-        let escape = [0x5c, letter, digit(12), digit(8), digit(4), digit(0)];
-        out.push_latin1(heap, &escape[..if letter == 0x75 { 6 } else { 2 }])?;
+        near[n] = 0x5c;
+        near[n + 1] = letter;
+        n += 2;
+        if letter == 0x75 {
+            for shift in [12, 8, 4, 0] {
+                near[n] = HEX[((c >> shift) & 0xf) as usize];
+                n += 1;
+            }
+        }
+        if n > GATHER - SHORT_RUN {
+            out.push_latin1(heap, &near[..n])?;
+            n = 0;
+        }
     }
-    out.push(heap, 0x22)
+    near[n] = 0x22;
+    out.push_latin1(heap, &near[..n + 1])
 }
 
 impl Vm {
@@ -1208,6 +1258,7 @@ impl Vm {
         let mut any = false;
         for i in 0..len {
             let k = if is_array {
+                self.pay_index_text(o, i as u32)?;
                 Key::Index(i as u32)
             } else {
                 let k = st.names.as_ref().unwrap_or(&keys)[i as usize];

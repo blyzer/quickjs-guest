@@ -169,6 +169,10 @@ fn listing_keys_costs_fuel_for_each() {
     // Indices that are properties: the text of each is made and hashed to find it.
     let define = "var o = {}; for (var i = 0; i < N; i++) Object.defineProperty(o, 4e9 + i, { value: i";
     let (hidden_indices, indices) = (&format!("{define} }})"), &format!("{define}, enumerable: true }})"));
+    // Past the characters of a String object, and elements of an array that are properties.
+    let far_indices = &hidden_indices.replace("{};", "new String('text');");
+    let hidden_elements =
+        "var o = []; for (var i = 0; i < N; i++) Object.defineProperty(o, i * 7919 % 20011, { value: i })";
     let trap = "o = new Proxy(o, { ownKeys() { return [] } })";
     // What a call must cost for each key, in hundredths of a fuel.
     for (make, call, each) in [
@@ -196,6 +200,9 @@ fn listing_keys_costs_fuel_for_each() {
         (indices, "Object.assign({}, o)", 525),
         (indices, "({ ...o })", 425),
         (indices, "JSON.stringify(o)", 425),
+        (far_indices, "Object.values(o)", 425),
+        (far_indices, "Object.assign({}, o)", 425),
+        (hidden_elements, "JSON.stringify(o)", 425),
         (
             &format!("{hidden_indices}; {trap}"),
             "try { Reflect.ownKeys(o) } catch (e) { }",

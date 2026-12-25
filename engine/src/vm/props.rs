@@ -709,16 +709,23 @@ impl Vm {
     /// which has to be made and hashed, and that costs more than the read that follows is charged.
     pub(super) fn listed_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
         if let Key::Index(i) = key {
-            let element = match self.heap.class(h) {
-                Class::Array { elems, .. } => (i as usize) < elems.len(),
-                Class::Typed { .. } | Class::Primitive(Value::String(_)) | Class::Proxy { .. } => true,
-                _ => false,
-            };
-            if !element {
-                self.heap.budget.charge(look_fuel(key) - 1)?;
-            }
+            self.pay_index_text(h, i)?;
         }
         self.own_prop(h, key)
+    }
+
+    /// Pay for the text of index `i` of `h` when a lookup needs it: when no element can answer.
+    pub(super) fn pay_index_text(&mut self, h: Handle<Obj>, i: u32) -> R<()> {
+        let element = match self.heap.class(h) {
+            Class::Array { elems, sparse, .. } => !*sparse || (i as usize) < elems.len(),
+            Class::Primitive(Value::String(s)) => i < self.heap.str_len(*s),
+            Class::Typed { .. } | Class::Proxy { .. } => true,
+            _ => false,
+        };
+        if !element {
+            self.heap.budget.charge(look_fuel(Key::Index(i)) - 1)?;
+        }
+        Ok(())
     }
 
     /// Whether an array or a typed array has an element that is configurable: as every one is that is not a
