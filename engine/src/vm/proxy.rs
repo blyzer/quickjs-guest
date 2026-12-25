@@ -64,8 +64,8 @@ impl Vm {
         )?)
     }
 
-    /// Run `f` with the proxy's target and handler, which stay alive for the whole call (a trap
-    /// may revoke the proxy), and with `keys` kept alive too. A revoked proxy is a TypeError.
+    /// Run `f` with the proxy's target and handler. They stay alive for the whole call (a trap may revoke
+    /// the proxy), and so do `keys` and the proxy, which the caller may go on with and nobody else hold. A revoked proxy is a TypeError.
     fn with_proxy<T>(
         &mut self,
         h: Handle<Obj>,
@@ -86,8 +86,7 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let keep = self.temp_roots.len();
-        self.temp_roots.push(Value::Object(target));
-        self.temp_roots.push(Value::Object(handler));
+        self.temp_roots.extend([h, target, handler].map(Value::Object));
         let atoms = self.root_keys(keys);
         self.proxy_depth += 1;
         let r = self.deeper(crate::stack::PROXY, |vm| f(vm, target, handler));
@@ -454,6 +453,8 @@ impl Vm {
 
     pub(super) fn proxy_get(&mut self, h: Handle<Obj>, key: Key, receiver: Value) -> R<Value> {
         self.with_proxy(h, "get", &[key], |vm, target, handler| {
+            // Not the proxy when that is a prototype. `with_proxy` drops the root.
+            vm.temp_roots.push(receiver);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.get)? else {
                 return vm.get_obj(target, key, receiver);
             };
@@ -481,7 +482,7 @@ impl Vm {
     pub(super) fn proxy_set(&mut self, h: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         self.with_proxy(h, "set", &[key], |vm, target, handler| {
             // What an assignment evaluates to (see `call_setter`); `with_proxy` drops the root.
-            vm.temp_roots.push(v);
+            vm.temp_roots.extend([v, receiver]);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.set)? else {
                 return vm.set_with_receiver(target, key, v, receiver);
             };
@@ -650,6 +651,8 @@ impl Vm {
 
     pub(super) fn proxy_call(&mut self, h: Handle<Obj>, this: Value, args: &[Value]) -> R<Value> {
         self.with_proxy(h, "apply", &[], |vm, target, handler| {
+            // `with_proxy` drops the root.
+            vm.temp_roots.push(this);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_apply)? else {
                 return vm.call_value(Value::Object(target), this, args);
             };

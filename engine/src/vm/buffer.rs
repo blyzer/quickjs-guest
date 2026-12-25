@@ -398,7 +398,20 @@ impl Vm {
         if s == "-0" {
             return Some(-0.0);
         }
-        let n = string_to_number(&c.to_units());
+        // The text of a number has 17 digits that count at most, and 25 units. Nothing longer is read, which
+        // could take long.
+        let units = c.to_units();
+        let zero = |u: &u16| *u == u16::from(b'0') || *u == u16::from(b'.');
+        let mantissa = units.split(|&u| u == u16::from(b'e')).next().unwrap_or_default();
+        let from = mantissa
+            .iter()
+            .position(|u| !zero(u) && *u != u16::from(b'-'))
+            .unwrap_or(0);
+        let to = mantissa.iter().rposition(|u| !zero(u)).map_or(0, |i| i + 1);
+        if units.len() > 25 || mantissa[from.min(to)..to].len() > 18 {
+            return None;
+        }
+        let n = string_to_number(&units);
         (number_to_string(n) == s).then_some(n)
     }
 

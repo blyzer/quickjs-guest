@@ -558,6 +558,7 @@ impl Vm {
         // The digits are copied to be read.
         let copy = (p.i - start) as u64;
         self.heap.reserve_external(copy)?;
+        self.heap.budget.charge(crate::num::digits_fuel(&p.u[start..p.i]))?;
         let n = string_to_number(&p.u[start..p.i]);
         self.heap.budget.release_external(copy);
         Ok(Value::Number(n))
@@ -1187,6 +1188,7 @@ impl Vm {
             Prep::Bool(b) => self.json_push_ascii(st, if b { "true" } else { "false" }),
             Prep::Num(n) => {
                 if n.is_finite() {
+                    self.heap.budget.charge(crate::num::text_fuel(n))?;
                     self.json_push_ascii(st, &number_to_string(n))
                 } else {
                     self.json_push_ascii(st, "null")

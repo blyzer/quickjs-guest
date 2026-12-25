@@ -128,18 +128,18 @@ pub(crate) fn list_fuel(n: usize) -> u64 {
 
 /// Give storage back once a list uses less than a quarter of it. Storage is counted by the length
 /// of the list, so what an emptied one held on to would escape the memory limit. Room for as many
-/// items again is left, so adding and removing in turn moves a constant number of items a call. Storage for
-/// a few items stays: a list that is emptied and filled again and again would ask for it each time.
+/// items again is left, so adding and removing in turn moves a constant number of items a call. Storage of
+/// a few bytes stays: a list that is emptied and filled again and again would ask for it each time.
 #[inline]
 pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
-    const FEW: usize = 4;
+    const FEW: usize = 64;
     // Rare, and out of the way of the callers, which are hot.
     #[cold]
     #[inline(never)]
     fn shrink<T>(list: &mut Vec<T>) {
         list.shrink_to(2 * list.len());
     }
-    if list.capacity() > FEW && list.len() < list.capacity() / 4 {
+    if list.capacity() * std::mem::size_of::<T>() > FEW && list.len() < list.capacity() / 4 {
         shrink(list);
     }
 }

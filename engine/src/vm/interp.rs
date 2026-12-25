@@ -264,7 +264,12 @@ impl Vm {
     #[inline(never)]
     fn switch_nested(&mut self) -> R<Value> {
         match std::mem::replace(&mut self.switch, Switch::None) {
-            Switch::Call { f_idx, argc, construct } => {
+            Switch::Call {
+                f_idx,
+                argc,
+                construct,
+                caller,
+            } => {
                 let Value::Object(h) = self.stack[f_idx] else {
                     unreachable!("a script function")
                 };
@@ -272,7 +277,11 @@ impl Vm {
                     unreachable!("a script function")
                 };
                 let (code, env) = (*code, *env);
-                self.run_function(f_idx, argc, code, env, construct)
+                let keep = self.temp_roots.len();
+                self.temp_roots.extend(caller);
+                let r = self.run_function(f_idx, argc, code, env, construct);
+                self.temp_roots.truncate(keep);
+                r
             }
             Switch::Resume { g, mode, v, .. } => self.gen_resume_nested(g, mode, v),
             _ => unreachable!("a call only asks for a call or a resume"),
@@ -342,6 +351,8 @@ impl Vm {
                 // slot, its `this` in place (a `new` keeps the object it made), and its
                 // arguments in front of the ones already there.
                 let mut argc = argc;
+                // The caller may go on with both, and counts on their slots to keep them.
+                let caller = [callee, self.stack[f_idx + 1]];
                 while let Value::Object(h) = self.stack[f_idx] {
                     let Class::Bound { target, this, args, .. } = self.heap.class(h) else {
                         break;
@@ -364,10 +375,15 @@ impl Vm {
                         f_idx,
                         argc,
                         construct: construct.is_some(),
+                        caller,
                     };
                     return Err(Ex::Switch);
                 }
-                self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct))
+                let keep = self.temp_roots.len();
+                self.temp_roots.extend(caller);
+                let r = self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct));
+                self.temp_roots.truncate(keep);
+                r
             }
             // Everything else: a proxy, or not callable. This is not an arm of its own, because one
             // more arm slows every call down.
@@ -735,7 +751,9 @@ impl Vm {
     #[inline(never)]
     fn frame_switch(&mut self) -> R<()> {
         match std::mem::replace(&mut self.switch, Switch::None) {
-            Switch::Call { f_idx, argc, construct } => {
+            Switch::Call {
+                f_idx, argc, construct, ..
+            } => {
                 let Value::Object(h) = self.stack[f_idx] else {
                     unreachable!("a script function")
                 };

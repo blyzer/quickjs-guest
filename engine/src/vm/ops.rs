@@ -5,7 +5,7 @@ use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::bigint::Big;
 use crate::budget::Budget;
-use crate::num::{number_to_chars, string_to_number};
+use crate::num::{digits_fuel, number_to_chars, string_to_number, text_fuel};
 use crate::value::{Class, Obj, Str, Value};
 use std::cmp::Ordering;
 
@@ -151,7 +151,9 @@ impl Vm {
                 let c = self.heap.flat(s)?;
                 self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
                 self.heap.budget.check_fits(3 * c.len() as u64)?;
-                string_to_number(&c.to_units())
+                let units = c.to_units();
+                self.heap.budget.charge(digits_fuel(&units))?;
+                string_to_number(&units)
             }
             Value::BigInt(_) => return Err(self.type_error("Cannot convert a BigInt value to a number")),
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a number")),
@@ -168,7 +170,10 @@ impl Vm {
             Value::Undefined | Value::Empty => self.heap.new_str_from("undefined")?,
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
-            Value::Number(n) => self.heap.new_str(number_to_chars(n))?,
+            Value::Number(n) => {
+                self.heap.budget.charge(text_fuel(n))?;
+                self.heap.new_str(number_to_chars(n))?
+            }
             Value::BigInt(b) => self.big_to_str(b, 10)?,
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::Object(_) => {

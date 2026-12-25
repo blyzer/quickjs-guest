@@ -87,6 +87,8 @@ pub(crate) enum Switch {
         f_idx: usize,
         argc: usize,
         construct: bool,
+        /// The bound function and the `this` it was called with, which native code may go on with.
+        caller: [Value; 2],
     },
     /// Resume the generator `g` with `v` (`mode` 0 `next`, 1 `throw`, 2 `return`), its frame
     /// starting at stack index `sp`. What happens to its result is up to the op that asked.

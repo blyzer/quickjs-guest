@@ -1,6 +1,7 @@
 //! Number to string and string to number, as the language defines them.
 
 use crate::chars::Chars;
+use std::cmp::Ordering;
 use std::fmt::Write;
 
 /// The text of a number while it is built: ASCII, at most 25 bytes long.
@@ -108,18 +109,19 @@ pub(crate) fn shortest(x: f64) -> (Text, i32) {
     if e > 1 {
         digits.push(&sci[2..e]);
     }
-    even_of_two(&mut digits.buf[..digits.len], &sci[e..], x);
     let exp = sci[e + 1..]
         .iter()
         .filter(|b| b.is_ascii_digit())
         .fold(0i32, |v, &b| 10 * v + (b - b'0') as i32);
-    (digits, if sci[e + 1] == b'-' { -exp } else { exp })
+    let exp = if sci[e + 1] == b'-' { -exp } else { exp };
+    even_of_two(&mut digits.buf[..digits.len], exp, x);
+    (digits, exp)
 }
 
 /// `digits` are the shortest that read back as `x`. When `x` is exactly halfway between them and
 /// the ones just below, both are right, and the language recommends the even one; the standard
 /// library gives the upper. `2^-25` is such a number.
-fn even_of_two(digits: &mut [u8], exponent: &[u8], x: f64) {
+fn even_of_two(digits: &mut [u8], exp: i32, x: f64) {
     // From 2^53 on no `x` is halfway: it would be 5 * 10^m times an odd number, so 2^m is the largest
     // power of two that divides it and doubles are at most 2^m apart there, while the text would have
     // to read back as `x` from 5 * 10^m away.
@@ -130,21 +132,56 @@ fn even_of_two(digits: &mut [u8], exponent: &[u8], x: f64) {
     if digits[last].is_multiple_of(2) || x >= NO_HALVES || (x * 33554432.0).fract() != 0.0 {
         return;
     }
-    let exact = format!("{x:.60e}");
-    let after: Vec<u8> = exact
-        .bytes()
-        .filter(|&b| b != b'.')
-        .take_while(|&b| b != b'e')
-        .skip(last)
-        .collect();
-    if after[0] == digits[last] - 1 && after[1] == b'5' && after[2..].iter().all(|&b| b == b'0') {
-        digits[last] -= 1;
-        // The one below must still read back as `x` (it does not just above some powers of two).
-        let text = [&digits[..1], b".", &digits[1..], exponent].concat();
-        let back = String::from_utf8_lossy(&text).parse::<f64>();
-        if back != Ok(x) {
-            digits[last] += 1;
+    // In units of 2^-26 and with `places` decimal places both are whole numbers: `x` has to be the text less
+    // a half. Neither passes 10^17 * 2^26, as the text is about `x`, and there are 24 places at most.
+    let text = digits.iter().fold(0u128, |v, &b| 10 * v + (b - b'0') as u128);
+    let (half_less, exact) = ((2 * text - 1) << 25, 2 * (x * 33554432.0) as u128);
+    let places = last as i32 - exp;
+    let ten = 10u128.pow(places.unsigned_abs());
+    let halfway = if places >= 0 {
+        exact * ten == half_less
+    } else {
+        exact == half_less * ten
+    };
+    if halfway {
+        // The one below must read back as `x` too (it does not just above some powers of two): it does when it
+        // is no further away than half of the step down from `x`, and at exactly half when `x` is even.
+        const UNIT: f64 = (1u128 << 78) as f64;
+        let step = ((x - x.next_down()) * UNIT) as u128;
+        let near = match step.checked_mul(ten) {
+            _ if places < 0 => Ordering::Less,
+            None => Ordering::Greater,
+            Some(step) => step.cmp(&(1 << 78)),
+        };
+        if near.is_gt() || (near.is_eq() && x.to_bits().is_multiple_of(2)) {
+            digits[last] -= 1;
         }
+    }
+}
+
+/// Fuel for the text of `x`. One double in 250 or so takes the standard library's slow way, which takes
+/// longer the further the exponent is from 0, and a script can choose such a one. Integers never do.
+pub fn text_fuel(x: f64) -> u64 {
+    const EXACT: f64 = 9007199254740992.0;
+    if !x.is_finite() || (x.abs() < EXACT && x.fract() == 0.0) {
+        return 0;
+    }
+    let exp = (x.to_bits() >> 52 & 0x7ff) as i64 - 1023;
+    3 + exp.unsigned_abs() / 64
+}
+
+/// Fuel for reading `text` as a number, beyond that for its length. More digits than 19 can need exact
+/// arithmetic, which takes microseconds.
+pub fn digits_fuel(text: &[u16]) -> u64 {
+    if text.len() < 20 {
+        return 0;
+    }
+    let digit = |u: &&u16| (u16::from(b'0')..=u16::from(b'9')).contains(*u);
+    let mantissa = text.iter().take_while(|&&u| u | 0x20 != u16::from(b'e'));
+    if mantissa.filter(digit).count() < 20 {
+        0
+    } else {
+        100
     }
 }
 
@@ -372,6 +409,23 @@ mod tests {
             let last = |s: &str| s.split('e').next().unwrap().bytes().next_back().unwrap();
             let tie = got.parse() == Ok(x) && last(&got) % 2 == 0 && last(&got) + 1 == last(&want);
             assert!(got == want || (tie && got.len() == want.len()), "{x:?}: {got} {want}");
+            // It is such a tie exactly when all the digits of `x` say so.
+            let (sci, all) = (format!("{:e}", x.abs()), format!("{:.60e}", x.abs()));
+            let digits = |s: &str| -> Vec<u8> { s.split('e').next().unwrap().bytes().filter(|&b| b != b'.').collect() };
+            let (short, all) = (digits(&sci), digits(&all));
+            let n = short.len();
+            let half = x != 0.0
+                && short[n - 1] % 2 == 1
+                && all[n - 1] + 1 == short[n - 1]
+                && all[n] == b'5'
+                && all[n + 1..].iter().all(|&b| b == b'0');
+            assert!(half || got == want, "{x:?}: {got} {want}");
+            if half && got == want {
+                // The text below reads back as another number.
+                let e = sci.find('e').unwrap();
+                let lower = format!("{}{}{}", &sci[..e - 1], (short[n - 1] - 1) as char, &sci[e..]);
+                assert_ne!(lower.parse(), Ok(x.abs()), "{x:?}: {got}");
+            }
         };
         // Around every power of two and of ten, where integers stop being exact and forms change.
         for x in (-1074..1024)
@@ -394,6 +448,9 @@ mod tests {
             }
             check((bits >> (i % 53)) as f64);
             check((bits >> 40) as f64 / 64.0);
+            // Few digits and many, down to the smallest unit there can be a half in.
+            check((bits >> (11 + i % 53)) as f64 / 33554432.0);
+            check((bits >> (11 + i % 53)) as f64 / 2f64.powi(i % 60));
         }
     }
 

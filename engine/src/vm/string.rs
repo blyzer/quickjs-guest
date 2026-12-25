@@ -148,16 +148,27 @@ pub(super) struct Text {
 impl Text {
     /// The string that `f` builds. The buffer is given back however `f` ends.
     pub(super) fn build(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
-        Text::build_near(vm, 0, f)
+        Text::build_near(vm, 0, false, f)
     }
 
-    /// `build` for a text of about `len` units: it is not held twice when it does become as long.
-    pub(super) fn build_near(vm: &mut Vm, len: usize, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
+    /// `build` for a text of about `len` units: it is not held twice when it does become as long. `script`
+    /// says that script runs between the pieces. It needs memory too, and the text can stay short, so then
+    /// the room is not taken before the text gets long, and not all that is left (see `grow`).
+    pub(super) fn build_near(
+        vm: &mut Vm,
+        len: usize,
+        script: bool,
+        f: impl FnOnce(&mut Vm, &mut Text) -> R<()>,
+    ) -> R<Value> {
+        let near = len + len / 16;
         let mut out = Text {
             units: Vec::new(),
             room: 0,
-            near: len + len / 16,
+            near: if script { near } else { 0 },
         };
+        if !script && len > MIN_UNITS && vm.guard_units(near).is_ok() {
+            out.grow(vm, near)?;
+        }
         let r = f(vm, &mut out);
         vm.heap.budget.release_external(UNIT_BYTES * out.room as u64);
         r?;
@@ -199,9 +210,9 @@ impl Text {
         Ok(())
     }
 
-    /// Make room for `need` units: twice the room there was, but no more than half of what is left when the
-    /// limit is near. Once an eighth of the expected length is there, all of it, when that fits: not sooner,
-    /// because script that runs between the pieces needs memory too, and the text can stay short. The old and the new buffer both count while the text moves.
+    /// Make room for `need` units: twice the room there was, or all that is expected once an eighth of it is
+    /// there, but no more than half of what is left when the limit is near. The old and the new buffer both
+    /// count while the text moves.
     #[inline(never)]
     fn grow(&mut self, vm: &mut Vm, need: usize) -> R<()> {
         if need > MAX_STRING_LEN {
@@ -210,11 +221,9 @@ impl Text {
         let b = &vm.heap.budget;
         let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
         let spare = left.saturating_sub(need as u64) / 2;
-        let room = (2 * self.room).max(MIN_UNITS).max(need);
-        let mut room = room.min(need + spare.min(MAX_STRING_LEN as u64) as usize);
-        if need > self.near / 8 && self.near > room && vm.guard_units(self.near).is_ok() {
-            room = self.near;
-        }
+        let near = if need > self.near / 8 { self.near } else { 0 };
+        let room = (2 * self.room).max(MIN_UNITS).max(need).max(near);
+        let room = room.min(need + spare.min(MAX_STRING_LEN as u64) as usize);
         vm.heap.reserve_external(UNIT_BYTES * room as u64)?;
         self.units.reserve_exact(room - self.units.len());
         vm.heap.budget.release_external(UNIT_BYTES * self.room as u64);
@@ -815,7 +824,7 @@ fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
     }
     // Looking a character up is more work than copying it.
     vm.heap.budget.charge(CASE_FUEL * Budget::read_fuel(c.len() as u64))?;
-    Text::build_near(vm, c.len(), |vm, out| case_map(vm, &c, upper, out))
+    Text::build_near(vm, c.len(), false, |vm, out| case_map(vm, &c, upper, out))
 }
 
 fn to_lower(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -993,7 +1002,8 @@ fn replace_text(vm: &mut Vm, h: Handle<Str>, s: Cs, args: Argv, all: bool) -> R<
     if next.is_none() {
         return Ok(Value::String(h));
     }
-    Text::build_near(vm, s.len() + template.as_ref().map_or(0, |t| t.len()), |vm, out| {
+    let len = s.len() + template.as_ref().map_or(0, |t| t.len());
+    Text::build_near(vm, len, functional, |vm, out| {
         let mut end_of_last = 0;
         while let Some(p) = next {
             next = None;

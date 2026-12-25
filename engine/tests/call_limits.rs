@@ -276,3 +276,38 @@ fn a_chain_of_bound_functions_is_paid_for_by_length() {
         assert!(each >= 1.0, "{call}: {each}");
     }
 }
+
+/// The text of a double far from 1 can take the standard library microseconds, and so can reading 20 digits.
+#[test]
+fn numbers_that_take_long_to_write_or_read_are_paid_for() {
+    let each = |src: &str| {
+        let make = |n: u32| fuel(&src.replace('#', &n.to_string()));
+        (make(2_000) - make(1_000)) / 1_000
+    };
+    for (slow, quick, more) in [
+        ("4.2560181230567925e-307", "7", 18),
+        ("4.2444661472555267e307", "7", 18),
+        ("1.5", "7", 3),
+    ] {
+        for src in [
+            "var a = new Array(#).fill(@); JSON.stringify(a)",
+            "var a = new Array(#).fill(@); a.join('')",
+            "for (var i = 0; i < #; i++) String(@)",
+            "for (var i = 0; i < #; i++) (@).toString()",
+        ] {
+            let (s, q) = (each(&src.replace('@', slow)), each(&src.replace('@', quick)));
+            assert!(s >= q + more, "{src} {slow}: {s} and {q}");
+        }
+    }
+    for src in [
+        "var s = '@'; for (var i = 0; i < #; i++) +s",
+        "var s = '@'; for (var i = 0; i < #; i++) parseFloat(s)",
+        "JSON.parse('[' + new Array(#).fill('@').join() + ']')",
+    ] {
+        let (s, q) = (
+            each(&src.replace('@', "2.4703282292062327208e-324")),
+            each(&src.replace('@', "2.470328229206232e-324")),
+        );
+        assert!(s >= q + 90, "{src}: {s} and {q}");
+    }
+}

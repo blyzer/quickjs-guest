@@ -567,7 +567,7 @@ fn regexp_escape(vm: &mut Vm, _this: Value, args: Argv, _: bool) -> R<Value> {
     };
     let chars = vm.heap.flat(s)?;
     vm.heap.budget.charge(Budget::copy_fuel(chars.len() as u64))?;
-    Text::build_near(vm, chars.len(), |vm, out| escape_text(vm, &chars, out))
+    Text::build_near(vm, chars.len(), false, |vm, out| escape_text(vm, &chars, out))
 }
 
 fn escape_text(vm: &mut Vm, chars: &Chars, text: &mut Text) -> R<()> {
@@ -890,7 +890,7 @@ fn regexp_replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let chars = vm.heap.flat(s)?;
         // The list of a match's groups is used again for the next one. No script sees it.
         let captures = new_list(vm)?;
-        Text::build_near(vm, chars.len(), |vm, out| {
+        Text::build_near(vm, chars.len(), functional, |vm, out| {
             let mut next_source = 0usize;
             for i in 0..vm.heap.array_len(results) {
                 let Value::Object(ro) = vm.heap.array_get(results, i) else {

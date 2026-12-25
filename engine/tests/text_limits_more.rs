@@ -381,10 +381,51 @@ fn a_leaf_of_a_rope_costs_part_of_a_unit() {
 /// that is large enough stays so when it is raised.
 #[test]
 fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
-    for (pattern, first) in [("/a+/g", 26), ("s", 24)] {
-        let src = format!("var s = 'a'.repeat(1e6); s.replace({pattern}, () => {{ var t = []; for (var i = 0; i < 4000; i++) t.push({{i}}); return '' }}).length");
-        for limit in first..=60 {
-            assert_eq!(value(&src, limit * 100_000).0, "0", "{limit}");
+    let objects = |n: u32| format!("var t = []; for (var i = 0; i < {n}; i++) t.push({{i}})");
+    let kept = "var s = 'b'.repeat(140000) + 'a' + 'b' + 'a'.repeat(860000), c = 0;";
+    let runs = [
+        (
+            format!(
+                "var s = 'a'.repeat(1e6); s.replace(/a+/g, () => {{ {}; return '' }}).length",
+                objects(4000)
+            ),
+            "0",
+        ),
+        (
+            format!(
+                "var s = 'a'.repeat(1e6); s.replace(s, () => {{ {}; return '' }}).length",
+                objects(4000)
+            ),
+            "0",
+        ),
+        // Some of the text is there when the replacer needs its memory.
+        (
+            format!(
+                "{kept} s.replace(/a+/g, () => {{ if (++c == 2) {{ {} }} return '' }}).length",
+                objects(4000)
+            ),
+            "140001",
+        ),
+        (
+            format!(
+                "{kept} s.replace(/a+/g, () => {{ if (++c == 2) {{ {} }} return '' }}).length",
+                objects(16000)
+            ),
+            "140001",
+        ),
+    ];
+    for (src, want) in runs {
+        let fits = |limit: u64| matches!(run(&src, u64::MAX, limit * 50_000).0.outcome, Outcome::Ok { .. });
+        let first = (1..=140).find(|&l| fits(l)).unwrap();
+        assert!(first <= 95, "{src}: {first}");
+        for limit in first..=140 {
+            assert_eq!(value(&src, limit * 50_000).0, want, "{limit}: {src}");
         }
     }
+    // Where no script runs, the room is there from the start: no more than the text and a little.
+    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_300_000).0, "300003");
+    assert_eq!(
+        value("'\\u0131'.repeat(300000).toUpperCase().length", 1_600_000).0,
+        "300000"
+    );
 }
