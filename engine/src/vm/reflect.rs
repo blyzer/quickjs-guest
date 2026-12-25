@@ -58,7 +58,7 @@ impl Vm {
             // A typed array takes a numeric key itself when it is the receiver, and ignores a
             // key that names no element when it is not.
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Ordinary => {}
                     _ if self.ta_immutable(cur) => return Ok(false),
                     _ if matches!(receiver, Value::Object(r) if r == cur) => {
@@ -97,21 +97,20 @@ impl Vm {
         let Value::Object(r) = receiver else {
             return Ok(false);
         };
-        match self.own_prop(r, key)? {
-            Some(p) => {
-                if p.accessor || !p.flags.writable() {
-                    return Ok(false);
-                }
-                let d = Desc {
-                    value: Some(v),
-                    ..Desc::default()
+        // The receiver can be a proxy, whose traps run between the two steps.
+        self.with_root(receiver, |vm| {
+            vm.with_root(v, |vm| {
+                let d = match vm.own_prop(r, key)? {
+                    Some(p) if p.accessor || !p.flags.writable() => return Ok(false),
+                    Some(_) => Desc {
+                        value: Some(v),
+                        ..Desc::default()
+                    },
+                    None => Desc::data(v, PropFlags::DEFAULT),
                 };
-                self.with_root(v, |vm| vm.define_own_property(r, key, &d))
-            }
-            None => self.with_root(v, |vm| {
-                vm.define_own_property(r, key, &Desc::data(v, PropFlags::DEFAULT))
-            }),
-        }
+                vm.define_own_property(r, key, &d)
+            })
+        })
     }
 }
 

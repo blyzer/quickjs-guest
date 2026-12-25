@@ -115,8 +115,10 @@ impl Vm {
     }
 
     /// A new string value of `units` units, which `fill` appends to an empty buffer: they have to fit, and
-    /// are paid for, before it runs.
+    /// are paid for, before it runs. A collection can run here, so whatever the caller goes on with has to be
+    /// rooted, and so has the string whose text `fill` reads: it is counted only while that one is alive.
     fn filled_value(&mut self, units: usize, fill: impl FnOnce(&mut Vec<u16>)) -> R<Value> {
+        self.make_room(UNIT_BYTES * units as u64);
         self.guard_units(units)?;
         self.heap.budget.charge(Budget::copy_fuel(units as u64))?;
         let mut out: Vec<u16> = Vec::with_capacity(units);
@@ -143,17 +145,20 @@ pub(super) struct Text {
     room: usize,
     /// About how long the text is expected to become, and a few units more; 0 when nobody knows.
     near: usize,
+    /// Script runs between the pieces.
+    script: bool,
 }
 
 impl Text {
-    /// The string that `f` builds. The buffer is given back however `f` ends.
+    /// The string that `f` builds, running no script. The buffer is given back however `f` ends.
     pub(super) fn build(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
         Text::build_near(vm, 0, false, f)
     }
 
     /// `build` for a text of about `len` units: it is not held twice when it does become as long. `script`
-    /// says that script runs between the pieces. It needs memory too, and the text can stay short, so then
-    /// the room is not taken before the text gets long, and not all that is left (see `grow`).
+    /// says that `f` can run script. That needs memory too, and the text can stay short, so then the room is
+    /// not taken before the text gets long (see `grow`), and whatever `f` still uses when it adds a piece has
+    /// to be rooted: a collection can run there.
     pub(super) fn build_near(
         vm: &mut Vm,
         len: usize,
@@ -165,6 +170,7 @@ impl Text {
             units: Vec::new(),
             room: 0,
             near: if script { near } else { 0 },
+            script,
         };
         if !script && len > MIN_UNITS && vm.guard_units(near).is_ok() {
             out.grow(vm, near)?;
@@ -190,6 +196,16 @@ impl Text {
         Ok(())
     }
 
+    /// Append the whole string `h`, which stays alive until that is done.
+    pub(super) fn push_str(&mut self, vm: &mut Vm, h: Handle<Str>) -> R<()> {
+        let c = if self.script {
+            vm.flat_in_room(h)?
+        } else {
+            vm.heap.flat(h)?
+        };
+        vm.with_root(Value::String(h), |vm| self.push(vm, &c, 0, c.len()))
+    }
+
     pub(super) fn push_units(&mut self, vm: &mut Vm, units: &[u16]) -> R<()> {
         self.pay(vm, units.len())?;
         self.units.extend_from_slice(units);
@@ -210,25 +226,43 @@ impl Text {
         Ok(())
     }
 
-    /// Make room for `need` units: twice the room there was, or all that is expected once an eighth of it is
-    /// there, but no more than half of what is left when the limit is near. The old and the new buffer both
-    /// count while the text moves.
+    /// Make room for `need` units. The old and the new buffer both count while the text moves.
     #[inline(never)]
     fn grow(&mut self, vm: &mut Vm, need: usize) -> R<()> {
         if need > MAX_STRING_LEN {
             return Err(Ex::Trap(Trap::StringTooLong));
         }
-        let b = &vm.heap.budget;
-        let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
-        let spare = left.saturating_sub(need as u64) / 2;
-        let near = if need > self.near / 8 { self.near } else { 0 };
-        let room = (2 * self.room).max(MIN_UNITS).max(need).max(near);
-        let room = room.min(need + spare.min(MAX_STRING_LEN as u64) as usize);
+        let room = if self.script {
+            let room = self.scripted_room(need);
+            vm.make_room(UNIT_BYTES * room as u64);
+            room
+        } else {
+            // Nothing else needs memory meanwhile: twice the room there was, but no more than half of what is
+            // left when the limit is near.
+            let b = &vm.heap.budget;
+            let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
+            let spare = left.saturating_sub(need as u64) / 2;
+            let room = (2 * self.room).max(MIN_UNITS).max(need);
+            room.min(need + spare.min(MAX_STRING_LEN as u64) as usize)
+        };
         vm.heap.reserve_external(UNIT_BYTES * room as u64)?;
         self.units.reserve_exact(room - self.units.len());
         vm.heap.budget.release_external(UNIT_BYTES * self.room as u64);
         self.room = room;
         Ok(())
+    }
+
+    /// The room for `need` units of a text between whose pieces script runs: half as much again as there was,
+    /// or all that is expected once half of it is there. It depends on the text alone and never on what
+    /// is left. A limit that leaves more would give the text more, which the script can be short of later: a
+    /// program would work, and stop working with a higher limit.
+    fn scripted_room(&self, need: usize) -> usize {
+        let near = if need > self.near / 2 { self.near } else { 0 };
+        (self.room + self.room / 2)
+            .max(MIN_UNITS)
+            .max(need)
+            .max(near)
+            .min(MAX_STRING_LEN.max(need))
     }
 }
 
@@ -250,7 +284,7 @@ fn this_str(vm: &mut Vm, this: Value) -> R<(Handle<Str>, Cs)> {
         return Err(vm.type_error("String.prototype method called on null or undefined"));
     }
     let h = vm.to_string(this)?;
-    let c = vm.heap.flat(h)?;
+    let c = vm.flat_in_room(h)?;
     Ok((h, c))
 }
 
@@ -284,7 +318,7 @@ fn arg_chars(vm: &mut Vm, args: Argv, i: usize) -> R<Cs> {
     if matches!(v, Value::Object(_)) {
         vm.temp_roots.push(Value::String(h));
     }
-    Ok(vm.heap.flat(h)?)
+    Ok(vm.flat_in_room(h)?)
 }
 
 /// `ToIntegerOrInfinity(argument i)`.
@@ -431,17 +465,15 @@ fn raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let r = (|| {
         let len_v = vm.get_obj(raw_o, Key::Atom(vm.atoms.length), Value::Object(raw_o))?;
         let len = to_length(vm, len_v)?;
-        Text::build(vm, |vm, out| {
+        Text::build_near(vm, 0, true, |vm, out| {
             let mut i = 0.0;
             while i < len {
                 let seg = vm.get_obj(raw_o, Key::Index(i as u32), Value::Object(raw_o))?;
                 let h = vm.to_string(seg)?;
-                let c = vm.heap.flat(h)?;
-                out.push(vm, &c, 0, c.len())?;
+                out.push_str(vm, h)?;
                 if i + 1.0 < len && (i as usize) + 1 < args.len {
                     let h = vm.to_string(vm.arg(args, i as usize + 1))?;
-                    let c = vm.heap.flat(h)?;
-                    out.push(vm, &c, 0, c.len())?;
+                    out.push_str(vm, h)?;
                 }
                 i += 1.0;
             }
@@ -748,7 +780,9 @@ fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         return Err(Ex::Trap(Trap::StringTooLong));
     }
     let total = total as usize;
-    vm.filled_value(total, |out| append_cycle(out, &c, total))
+    vm.with_root(Value::String(h), |vm| {
+        vm.filled_value(total, |out| append_cycle(out, &c, total))
+    })
 }
 
 // ---- case and whitespace -----------------------------------------------------------------
@@ -885,13 +919,15 @@ fn to_well_formed(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     if well_formed(&c) {
         return Ok(Value::String(h));
     }
-    vm.filled_value(c.len(), |out| {
-        for r in char::decode_utf16(c.units()) {
-            match r {
-                Ok(ch) => out.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
-                Err(_) => out.push(0xFFFD),
+    vm.with_root(Value::String(h), |vm| {
+        vm.filled_value(c.len(), |out| {
+            for r in char::decode_utf16(c.units()) {
+                match r {
+                    Ok(ch) => out.extend_from_slice(ch.encode_utf16(&mut [0; 2])),
+                    Err(_) => out.push(0xFFFD),
+                }
             }
-        }
+        })
     })
 }
 
@@ -1032,8 +1068,7 @@ fn replace_text(vm: &mut Vm, h: Handle<Str>, s: Cs, args: Argv, all: bool) -> R<
                         &[pat_v, Value::Number(p as f64), Value::String(h)],
                     )?;
                     let rh = vm.to_string(r)?;
-                    let rc = vm.heap.flat(rh)?;
-                    out.push(vm, &rc, 0, rc.len())?;
+                    out.push_str(vm, rh)?;
                 }
             }
             end_of_last = p + pat.len();

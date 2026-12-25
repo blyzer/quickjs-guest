@@ -238,3 +238,47 @@ fn a_thrown_value_is_kept_while_the_queued_jobs_run() {
         }
     }
 }
+
+/// Programs that QuickJS cannot check, or not the same way. The others of their kind are in
+/// `corpus/temporaries.js`.
+#[test]
+fn a_native_keeps_what_it_goes_on_with() {
+    let burn = "var burn = () => { for (let i = 0; i < 9; i++) ({ i }) }; ";
+    let programs = [
+        // The iterator ends while the length is read, and forgets the array.
+        (
+            "let n = 0, it = [].values.call({ length: { valueOf() { if (n++) return 0; it.next(); burn(); return 3 } }, 0: { a: 1 } }); \
+             JSON.stringify([it.next(), it.next()])",
+            r#""[{\"value\":{\"a\":1},\"done\":false},{\"done\":true}]""#,
+        ),
+        // The value of the program is written out, and getters make more of it.
+        (
+            "({ get a() { return { get b() { return { get x() { burn(); return 1 } } }, get c() { return 2 } } } })",
+            r#"{"a":{"b":{"x":1},"c":2}}"#,
+        ),
+        (
+            "[{ get a() { return [{ get b() { return [{ get x() { burn(); return 1 } }] } }, { c: 1 }] } }]",
+            r#"[{"a":[{"b":[{"x":1}]},{"c":1}]}]"#,
+        ),
+        // A global that a prototype of the global object takes.
+        (
+            "'use strict'; var got; Object.setPrototypeOf(globalThis, new Proxy({}, { has(t, k) { burn(); return k in t || k === 'zz' }, \
+             set(t, k, v) { burn(); got = v.x; return true } })); zz = { x: 1 }; got",
+            "1",
+        ),
+    ];
+    let programs: Vec<(String, &str)> = programs.iter().map(|(p, v)| (burn.to_string() + p, *v)).collect();
+    check(&programs.iter().map(|(p, v)| (p.as_str(), *v)).collect::<Vec<_>>());
+}
+
+/// Natives and operators with hostile operands: whatever is read runs script, and gives something fresh. The
+/// results do not matter here. A handle that went stale panics, as it did with these seeds; in a release
+/// build the program can be run for many more: `sed s/SEED/7/ tests/hostile.js | jsr --stress-gc -`.
+#[test]
+fn hostile_operands_leave_no_stale_handle() {
+    let src = include_str!("hostile.js");
+    for seed in [1, 5, 12] {
+        let got = eval(&src.replace("SEED", &seed.to_string()), true);
+        assert_eq!(got, "\"done\"", "seed {seed}");
+    }
+}

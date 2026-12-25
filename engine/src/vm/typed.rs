@@ -201,8 +201,15 @@ fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R
         vm.ta_copy(&s, &t, 0)?;
         return Ok(Value::Object(t.obj));
     }
-    // An ArrayBuffer.
     let proto = vm.proto_from_nt(nt, default)?;
+    // Script runs before the array is there, and the new target need not keep its prototype.
+    vm.with_root(Value::Object(proto), |vm| typed_from_object(vm, args, kind, src, proto))
+}
+
+/// `new TypedArray(src, ...)` for an ArrayBuffer, an iterable or an array-like.
+fn typed_from_object(vm: &mut Vm, args: Argv, kind: u8, src: Handle<Obj>, proto: Handle<Obj>) -> R<Value> {
+    let (name, size) = KINDS[kind as usize];
+    let first = Value::Object(src);
     if matches!(vm.heap.class(src), Class::ArrayBuffer(_)) {
         let offset = to_index(vm, vm.arg(args, 1))?;
         if offset % size as f64 != 0.0 {
@@ -290,7 +297,10 @@ const LIST_ENTRY: u64 = 32;
 
 /// Add `v` to a list that later calls into script must not lose.
 fn keep_value(vm: &mut Vm, list: &mut Vec<Value>, v: Value) -> R<()> {
-    vm.heap.budget.check_fits(LIST_ENTRY * (list.len() as u64 + 1))?;
+    // All the roots, not only this list: the constructors and iterators that run in each other keep one each.
+    vm.heap
+        .budget
+        .check_fits(LIST_ENTRY * (vm.temp_roots.len() as u64 + 1))?;
     vm.temp_roots.push(v);
     list.push(v);
     Ok(())

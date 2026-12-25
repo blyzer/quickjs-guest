@@ -85,8 +85,23 @@ impl Vm {
         r
     }
 
-    /// Call `f` with `this` and `args` from native code.
+    /// Call `f` with `this` and `args` from native code. All of them are roots until it returns, so the
+    /// caller may go on with each: a script function can give its parameters other values, and a bound
+    /// function puts its own target and `this` in their slots.
     pub fn call_value(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(f);
+        self.temp_roots.push(this);
+        self.temp_roots.extend_from_slice(args);
+        let r = self.call_held(f, this, args);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    /// `call_value` for values the caller holds roots of, or does not go on with. For argument lists that can
+    /// be long, which would take their room once more.
+    pub(super) fn call_held(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
+        self.native_calls = self.native_calls.wrapping_add(1);
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
@@ -109,20 +124,19 @@ impl Vm {
         r
     }
 
-    /// `new f(...args)` from native code.
+    /// `new f(...args)` from native code. `f` and the arguments are roots until it returns, as in
+    /// `call_value`.
     pub fn construct_value(&mut self, f: Value, args: &[Value]) -> R<Value> {
-        if !self.may_call() {
-            return Err(self.range_error("Maximum call stack size exceeded"));
-        }
-        let this = self.new_this_for(f, Value::Undefined)?;
-        let f_idx = self.stack.len();
-        self.stack.push(f);
-        self.stack.push(this);
-        self.stack.extend_from_slice(args);
-        self.call_pushed(f_idx, args.len(), Some(this))
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(f);
+        self.temp_roots.extend_from_slice(args);
+        let r = self.construct_with(f, args, Value::Undefined);
+        self.temp_roots.truncate(keep);
+        r
     }
 
-    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
+    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`, or to `f` when that
+    /// is undefined. The caller holds roots of `f` and the arguments, or does not go on with them.
     pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
@@ -135,8 +149,17 @@ impl Vm {
     }
 
     /// `construct_with` with the constructor and the arguments on the stack from `f_idx`, and room for
-    /// `this` between them.
+    /// `this` between them. The new target is a root until it returns: a native constructor takes it out of
+    /// `pending_nt` and can run script before it reads its `prototype`.
     fn construct_pushed(&mut self, f_idx: usize, nt: Value) -> R<Value> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(nt);
+        let r = self.construct_held(f_idx, nt);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn construct_held(&mut self, f_idx: usize, nt: Value) -> R<Value> {
         let f = self.stack[f_idx];
         let made = self
             .unbound_new_target(f, nt)
@@ -264,12 +287,7 @@ impl Vm {
     #[inline(never)]
     fn switch_nested(&mut self) -> R<Value> {
         match std::mem::replace(&mut self.switch, Switch::None) {
-            Switch::Call {
-                f_idx,
-                argc,
-                construct,
-                caller,
-            } => {
+            Switch::Call { f_idx, argc, construct } => {
                 let Value::Object(h) = self.stack[f_idx] else {
                     unreachable!("a script function")
                 };
@@ -277,11 +295,7 @@ impl Vm {
                     unreachable!("a script function")
                 };
                 let (code, env) = (*code, *env);
-                let keep = self.temp_roots.len();
-                self.temp_roots.extend(caller);
-                let r = self.run_function(f_idx, argc, code, env, construct);
-                self.temp_roots.truncate(keep);
-                r
+                self.run_function(f_idx, argc, code, env, construct)
             }
             Switch::Resume { g, mode, v, .. } => self.gen_resume_nested(g, mode, v),
             _ => unreachable!("a call only asks for a call or a resume"),
@@ -351,8 +365,6 @@ impl Vm {
                 // slot, its `this` in place (a `new` keeps the object it made), and its
                 // arguments in front of the ones already there.
                 let mut argc = argc;
-                // The caller may go on with both, and counts on their slots to keep them.
-                let caller = [callee, self.stack[f_idx + 1]];
                 while let Value::Object(h) = self.stack[f_idx] {
                     let Class::Bound { target, this, args, .. } = self.heap.class(h) else {
                         break;
@@ -375,15 +387,10 @@ impl Vm {
                         f_idx,
                         argc,
                         construct: construct.is_some(),
-                        caller,
                     };
                     return Err(Ex::Switch);
                 }
-                let keep = self.temp_roots.len();
-                self.temp_roots.extend(caller);
-                let r = self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct));
-                self.temp_roots.truncate(keep);
-                r
+                self.deeper(stack::INDIRECT_CALL, |vm| vm.call_at(f_idx, argc, construct))
             }
             // Everything else: a proxy, or not callable. This is not an arm of its own, because one
             // more arm slows every call down.
@@ -751,9 +758,7 @@ impl Vm {
     #[inline(never)]
     fn frame_switch(&mut self) -> R<()> {
         match std::mem::replace(&mut self.switch, Switch::None) {
-            Switch::Call {
-                f_idx, argc, construct, ..
-            } => {
+            Switch::Call { f_idx, argc, construct } => {
                 let Value::Object(h) = self.stack[f_idx] else {
                     unreachable!("a script function")
                 };
@@ -994,7 +999,8 @@ impl Vm {
         }
         let key = self.key_of_atom(a);
         let g = self.global;
-        if strict && !self.has_property(g, key)? {
+        // A proxy on the prototype chain answers from script, and the value can be off the stack already.
+        if strict && !self.with_root(v, |vm| vm.has_property(g, key))? {
             let n = self.heap.atom_chars(a).to_rust_string();
             return Err(self.reference_error(&format!("{n} is not defined")));
         }
@@ -1038,7 +1044,10 @@ impl Vm {
             self.heap.array_set(it, 1, Value::Object(obj))?;
             let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
+            let mark = self.temp_roots.len();
             while let Some(o) = cur {
+                // One root for the whole walk: a proxy can make the chain endless.
+                self.temp_roots.truncate(mark);
                 self.temp_roots.push(Value::Object(o));
                 let proxy = self.is_proxy(o);
                 let keys = self.own_keys(o)?;

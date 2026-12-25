@@ -429,3 +429,95 @@ fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
         "300000"
     );
 }
+
+/// A limit under which a program that builds text works is large enough, and so is every higher one, whatever
+/// the script leaves behind between two pieces: garbage is out of the way before a text is refused, and the
+/// room a text takes ahead does not follow the limit.
+#[test]
+fn a_program_that_builds_text_works_at_every_higher_limit() {
+    let programs = [
+        (
+            "var s = ('a'.repeat(9999) + 'b').repeat(20); s.replaceAll('b', () => { \
+             var t = []; for (var i = 0; i < 20000; i++) t.push(i); return 'c'.repeat(9000) }).length",
+            2_100_000..3_000_000,
+            25_000,
+        ),
+        (
+            "var s = 'a'.repeat(400000); RegExp.prototype[Symbol.replace].call({ flags: '', lastIndex: 0, exec() { \
+             return { length: 1, 0: s, index: 0, get groups() { var t = []; for (var i = 0; i < 20000; i++) t.push(i) } } \
+             } }, s, 'b').length",
+            1_100_000..2_200_000,
+            25_000,
+        ),
+        (
+            "('a'.repeat(2063) + 'b').repeat(28).replace(/b/g, () => { 'q'.repeat(47491).charCodeAt(9); \
+             return 'c'.repeat(2308) }).length",
+            850_000..1_000_000,
+            3_000,
+        ),
+        (
+            "String.raw({ raw: Array(27).fill('x'.repeat(1916)) }, ...Array(27).fill({ toString() { var t = ''; \
+             for (var i = 0; i < 2812; i++) t += i; t.length; return 'c'.repeat(7523) } })).length",
+            1_510_000..1_800_000,
+            5_000,
+        ),
+        (
+            "JSON.stringify(Array(5).fill({ toJSON() { 'q'.repeat(67023).charCodeAt(9); \
+             return 'c'.repeat(9542) } })).length",
+            540_000..700_000,
+            3_000,
+        ),
+        (
+            "var r = 0, f = function () { var t = []; for (var i = 0; i < 10760; i++) t.push(i); return 'c'.repeat(10739) }; \
+             for (var i = 0; i < 8; i++) r += ('a'.repeat(6143) + 'b').repeat(8).toUpperCase().length + f().length; r",
+            530_000..640_000,
+            3_000,
+        ),
+        (
+            "var r = ''; for (var i = 0; i < 15; i++) r += (function () { var t = ''; for (var i = 0; i < 228; i++) t += i; \
+             t.length; return 'c'.repeat(15920) })(); r.padStart(218363, 'ab').length",
+            810_000..900_000,
+            3_000,
+        ),
+    ];
+    for (src, limits, step) in programs {
+        let runs: Vec<(u64, bool)> = limits
+            .step_by(step)
+            .map(|l| (l, matches!(run(src, u64::MAX, l).0.outcome, Outcome::Ok { .. })))
+            .collect();
+        let first = runs
+            .iter()
+            .position(|r| r.1)
+            .unwrap_or_else(|| panic!("never works: {src}"));
+        let fails: Vec<u64> = runs[first..].iter().filter(|r| !r.1).map(|r| r.0).collect();
+        assert!(
+            fails.is_empty(),
+            "works at {}, but not at {fails:?}: {src}",
+            runs[first].0
+        );
+    }
+}
+
+/// What a native keeps alive for the script it calls is let go again: a loop that never ends keeps the roots
+/// of one step, not of all.
+#[test]
+fn a_loop_of_calls_keeps_the_roots_of_one_step() {
+    let programs = [
+        "Array.prototype.reverse.call({ length: 4294967294 })",
+        "Array.prototype.reverse.call({ length: 4294967294, get 0() { return 1 }, 1: 2 })",
+        "var p = new Proxy({}, { getPrototypeOf() { return p } }); for (var k in p);",
+        "Iterator.zip([{ next() { return { done: false, value: 1 } } }]).forEach(() => {})",
+    ];
+    for src in programs {
+        let (r, peak) = run(src, 4_000_000, 16 * MB);
+        assert!(
+            matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)),
+            "{src}: {:?}",
+            r.outcome
+        );
+        assert!(peak < 8 * MB, "{src}: {peak}");
+    }
+    // The names a template asks for are kept for one of them.
+    let src = "var t = ''; for (var i = 0; i < 100000; i++) t += '$<n' + i + '>'; 'a'.replace(/(?<x>a)/, t).length";
+    assert_eq!(value(src, 24 * MB).0, "0");
+}

@@ -261,12 +261,19 @@ impl Vm {
 
     /// `RegExpExec(r, s)`: the user's `exec` if there is one, else the built-in.
     fn regexp_exec_generic(&mut self, r: Handle<Obj>, s: Handle<Str>) -> R<Value> {
+        self.regexp_exec_noting(r, s, &mut false)
+    }
+
+    /// `regexp_exec_generic`, which sets `foreign` when the result comes from a user's `exec`: reading that
+    /// one can run script.
+    fn regexp_exec_noting(&mut self, r: Handle<Obj>, s: Handle<Str>, foreign: &mut bool) -> R<Value> {
         let exec = self.get_obj(r, Key::Atom(self.atoms.exec), Value::Object(r))?;
         if self.is_callable(exec) {
             let intrinsic = matches!((exec, self.realm.regexp_exec), (Value::Object(a), Value::Object(b)) if a == b);
             if intrinsic && self.re_data(r).is_some() {
                 return self.builtin_exec(r, s);
             }
+            *foreign = true;
             let result = self.call_value(exec, Value::Object(r), &[Value::String(s)])?;
             return match result {
                 Value::Object(_) | Value::Null => Ok(result),
@@ -830,12 +837,12 @@ impl Match<'_> {
                 0x3C if names => match t.find(&close, i + 2) {
                     Some(end) => {
                         let name = vm.re_str(t.slice(i + 2, end))?;
-                        let key = vm.to_key(name)?;
+                        // Not kept: the template can name any number.
+                        let key = vm.to_key_once(name)?;
                         let cap = vm.get_value(self.named, key)?;
                         if !cap.is_undefined() {
                             let h = vm.to_string(cap)?;
-                            let c = vm.heap.flat(h)?;
-                            out.push(vm, &c, 0, c.len())?;
+                            out.push_str(vm, h)?;
                         }
                         (end + 1 - i, false)
                     }
@@ -871,8 +878,9 @@ fn regexp_replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             vm.set_last_index(rx, 0.0)?;
         }
         let results = new_list(vm)?;
+        let mut script = functional;
         loop {
-            let result = vm.regexp_exec_generic(rx, s)?;
+            let result = vm.regexp_exec_noting(rx, s, &mut script)?;
             let Value::Object(ro) = result else { break };
             list_push(vm, results, result)?;
             if !global {
@@ -890,15 +898,16 @@ fn regexp_replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let chars = vm.heap.flat(s)?;
         // The list of a match's groups is used again for the next one. No script sees it.
         let captures = new_list(vm)?;
-        Text::build_near(vm, chars.len(), functional, |vm, out| {
+        Text::build_near(vm, chars.len(), script, |vm, out| {
             let mut next_source = 0usize;
             for i in 0..vm.heap.array_len(results) {
                 let Value::Object(ro) = vm.heap.array_get(results, i) else {
                     continue;
                 };
-                let mark = vm.temp_roots.len();
+                let (mark, names) = (vm.temp_roots.len(), vm.key_mark());
                 next_source = replace_one(vm, ro, s, &chars, replace_value, next_source, captures, out)?;
                 vm.temp_roots.truncate(mark);
+                vm.unroot_atoms(names);
             }
             out.push(vm, &chars, next_source.min(chars.len()), chars.len())
         })
@@ -950,8 +959,9 @@ fn replace_one(
         if position < next_source {
             return Ok(next_source);
         }
+        vm.temp_roots.push(Value::String(replacement));
         out.push(vm, chars, next_source, position)?;
-        out.push(vm, &replacement, 0, replacement.len())?;
+        out.push_str(vm, replacement)?;
         return Ok(after);
     };
     if !named.is_undefined() {
@@ -984,7 +994,7 @@ fn call_replacer(
     matched: Handle<Str>,
     captures: Option<Handle<Obj>>,
     last: &[Value],
-) -> R<Chars> {
+) -> R<Handle<Str>> {
     let n = captures.map_or(0, |list| vm.heap.array_len(list));
     if n > MAX_ARGS {
         return Err(vm.range_error("too many arguments in function call"));
@@ -998,10 +1008,10 @@ fn call_replacer(
             args.extend((0..n).map(|i| vm.heap.array_get(list, i)));
         }
         args.extend_from_slice(last);
-        vm.call_value(f, Value::Undefined, &args)
+        // The caller holds roots of all of them.
+        vm.call_held(f, Value::Undefined, &args)
     })?;
-    let h = vm.to_string(r)?;
-    Ok(vm.heap.flat(h)?)
+    vm.to_string(r)
 }
 
 // ---- @@split ---------------------------------------------------------------------------------

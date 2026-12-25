@@ -763,6 +763,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
 
     let ents = vm.new_array(Vec::new())?;
     vm.temp_roots.push(Value::Object(ents));
+    // What is in `ents` needs no root of its own, and there can be any number of iterators.
     let push = |vm: &mut Vm, it: Value, next: Value, key: Value| -> R<()> {
         let n = vm.heap.array_len(ents);
         vm.heap.array_set(ents, n, it)?;
@@ -799,10 +800,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
                 Ok(p) => p,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
             };
-            vm.temp_roots.push(it);
-            vm.temp_roots.push(next);
             let kv = vm.key_value(key)?;
-            vm.temp_roots.push(kv);
             push(vm, it, next, kv)?;
         }
     } else {
@@ -820,8 +818,6 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
                 Ok(p) => p,
                 Err(e) => return zip_fail_with(vm, ents, tail, e),
             };
-            vm.temp_roots.push(it);
-            vm.temp_roots.push(next);
             push(vm, it, next, Value::Undefined)?;
         }
     }

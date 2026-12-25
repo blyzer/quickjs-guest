@@ -120,6 +120,15 @@ impl Text {
         Ok(())
     }
 
+    /// About what the chunks for `more` further units take, and no less if they are written as they are.
+    fn bytes_for(&self, more: usize, wide: bool) -> u64 {
+        if more <= self.room && (self.wide || !wide) {
+            return 0;
+        }
+        let chunk = (self.len + more).clamp(MIN_CHUNK, MAX_CHUNK);
+        CHUNK_BYTES * (1 + more / MAX_CHUNK) as u64 + (((chunk + more) as u64) << (self.wide || wide) as u32)
+    }
+
     fn end_chunk(&mut self) {
         if !self.narrow.is_empty() {
             self.full.push(std::mem::take(&mut self.narrow));
@@ -889,6 +898,8 @@ struct Ser {
     names: Option<Vec<Key>>,
     replacer: Option<Value>,
     to_json: crate::atom::Atom,
+    /// `Vm::native_calls` at the start: another number means that script can have run since.
+    calls: u32,
     /// Bytes counted for the lists of names in use. Whoever made this gives them back, and `out`.
     held: u64,
 }
@@ -905,6 +916,7 @@ fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             names: None,
             replacer: None,
             to_json,
+            calls: vm.native_calls,
             held: 0,
         };
         let r = json_serialize(vm, &mut st, args);
@@ -933,6 +945,9 @@ fn json_serialize(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<Value> {
         return Ok(Value::Undefined);
     }
     vm.json_emit(st, prep, 0)?;
+    if vm.native_calls != st.calls {
+        vm.make_room((st.out.len as u64) << st.out.wide as u32);
+    }
     let text = st.out.finish(&mut vm.heap)?;
     Ok(Value::String(vm.heap.new_str(text)?))
 }
@@ -1180,6 +1195,20 @@ impl Vm {
         })
     }
 
+    /// The contents of `s`, which is about to be written. If script has run since the text was begun, there can
+    /// be garbage in the way, and more of it the higher the limit is.
+    fn json_piece(&mut self, st: &Ser, s: Handle<Str>) -> R<Chars> {
+        if self.native_calls == st.calls {
+            return Ok(self.heap.flat(s)?);
+        }
+        let c = self.flat_in_room(s)?;
+        let bytes = st.out.bytes_for(c.len() + 2, matches!(c.view(), Units::Utf16(_)));
+        self.with_root(Value::String(s), |vm| {
+            vm.make_room(bytes);
+            Ok(c)
+        })
+    }
+
     #[inline(never)]
     fn json_emit_primitive(&mut self, st: &mut Ser, prep: Prep) -> R<()> {
         match prep {
@@ -1195,11 +1224,11 @@ impl Vm {
                 }
             }
             Prep::Str(s) => {
-                let c = self.heap.flat(s)?;
+                let c = self.json_piece(st, s)?;
                 self.json_quote(st, &c)
             }
             Prep::Raw(s) => {
-                let c = self.heap.flat(s)?;
+                let c = self.json_piece(st, s)?;
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 match c.view() {
                     Units::Latin1(b) => st.out.push_latin1(&mut self.heap, b)?,

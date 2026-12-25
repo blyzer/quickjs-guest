@@ -226,8 +226,10 @@ fn rel_index(vm: &mut Vm, v: Value, len: f64, if_undefined: f64) -> R<f64> {
     Ok(if r < 0.0 { (len + r).max(0.0) } else { r.min(len) })
 }
 
+/// The callback of `forEach` and its like, with `f`, `this_arg` and `o` the method's own, which are roots. So
+/// is `a` if the caller goes on with it.
 fn call3(vm: &mut Vm, f: Value, this_arg: Value, a: Value, i: f64, o: Handle<Obj>) -> R<Value> {
-    vm.call_value(f, this_arg, &[a, Value::Number(i), Value::Object(o)])
+    vm.call_held(f, this_arg, &[a, Value::Number(i), Value::Object(o)])
 }
 
 pub(super) fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
@@ -766,7 +768,7 @@ fn reduce_generic(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value>
             n += 1.0;
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
-                acc = vm.call_value(f, Value::Undefined, &[acc, v, Value::Number(k), Value::Object(o)])?;
+                acc = vm.call_held(f, Value::Undefined, &[acc, v, Value::Number(k), Value::Object(o)])?;
                 vm.temp_roots[slot] = acc;
             }
         }
@@ -913,7 +915,10 @@ fn reverse(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         let len = len_of(vm, o)?;
         let middle = (len / 2.0).floor();
         let mut lower = 0.0;
+        let mark = vm.temp_roots.len();
         while lower != middle {
+            // Only the pair at hand is kept.
+            vm.temp_roots.truncate(mark);
             let upper = len - lower - 1.0;
             let lower_exists = has_i(vm, o, lower)?;
             let lower_v = if lower_exists {
@@ -1062,7 +1067,8 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 
 /// Whether a script's comparator puts `b` strictly before `a`: all a stable merge sort asks.
 fn comes_first(vm: &mut Vm, cmp: Value, b: Value, a: Value) -> R<bool> {
-    let r = vm.call_value(cmp, Value::Undefined, &[a, b])?;
+    // Both are in the list that is sorted.
+    let r = vm.call_held(cmp, Value::Undefined, &[a, b])?;
     Ok(vm.to_number(r)? > 0.0)
 }
 

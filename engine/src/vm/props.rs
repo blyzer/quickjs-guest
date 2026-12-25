@@ -162,7 +162,7 @@ impl Vm {
                 }
                 _ => {}
             },
-            Class::Typed { .. } => match self.ta_key(h, key) {
+            Class::Typed { .. } => match self.ta_key(h, key)? {
                 TaKey::Index(i) => {
                     let v = self.ta_element(h, i)?;
                     let flags = if self.ta_immutable(h) {
@@ -261,7 +261,7 @@ impl Vm {
             self.heap.budget.charge(1)?;
             // A typed array answers every numeric key itself, and never asks its prototypes.
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Index(i) => return self.ta_element(cur, i),
                     TaKey::Invalid => return Ok(Value::Undefined),
                     TaKey::Ordinary => {}
@@ -464,14 +464,14 @@ impl Vm {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
                 // A numeric key of an immutable array takes no value, whoever receives it.
-                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key), TaKey::Ordinary) {
+                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key)?, TaKey::Ordinary) {
                     return Ok(false);
                 }
                 if cur == h && matches!(key, Key::Index(_)) {
                     self.ta_set_element(h, key, v)?;
                     return Ok(true);
                 }
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Ordinary => {}
                     // The value is converted before the index is checked, so that is done there.
                     _ if cur == h => {
@@ -526,11 +526,11 @@ impl Vm {
         Ok(true)
     }
 
-    /// Call a setter. The value stays rooted: it is what an assignment evaluates to, the interpreter has
-    /// taken it off its stack, and the setter may give its parameter another value.
+    /// Call a setter. The value stays rooted (`call_value`): it is what an assignment evaluates to, the
+    /// interpreter has taken it off its stack, and the setter may give its parameter another value.
     #[inline(never)]
     pub(super) fn call_setter(&mut self, setter: Handle<Obj>, receiver: Value, v: Value) -> R<()> {
-        self.with_root(v, |vm| vm.call_value(Value::Object(setter), receiver, &[v]))?;
+        self.call_value(Value::Object(setter), receiver, &[v])?;
         Ok(())
     }
 
@@ -606,7 +606,7 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Index(_) => return Ok(true),
                     TaKey::Invalid => return Ok(false),
                     TaKey::Ordinary => {}
@@ -630,7 +630,7 @@ impl Vm {
             return self.proxy_delete(h, key);
         }
         if let Class::Typed { .. } = self.heap.class(h) {
-            match self.ta_key(h, key) {
+            match self.ta_key(h, key)? {
                 TaKey::Index(_) => return Ok(false),
                 TaKey::Invalid => return Ok(true),
                 TaKey::Ordinary => {}

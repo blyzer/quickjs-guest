@@ -429,7 +429,12 @@ impl Vm {
         };
         loop {
             self.heap.budget.charge(1)?;
-            match self.get_prototype_of(o)? {
+            let next = if self.is_proxy(o) {
+                self.with_root(Value::Object(proto), |vm| vm.get_prototype_of(o))?
+            } else {
+                self.heap.proto_of(o)
+            };
+            match next {
                 Some(p) if p == proto => return Ok(true),
                 Some(p) => o = p,
                 None => return Ok(false),

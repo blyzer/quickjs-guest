@@ -54,10 +54,11 @@ mod render;
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
+use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{Obj, Value};
+use crate::value::{Obj, Str, Value};
 use code::Code;
 use std::rc::Rc;
 
@@ -87,8 +88,6 @@ pub(crate) enum Switch {
         f_idx: usize,
         argc: usize,
         construct: bool,
-        /// The bound function and the `this` it was called with, which native code may go on with.
-        caller: [Value; 2],
     },
     /// Resume the generator `g` with `v` (`mode` 0 `next`, 1 `throw`, 2 `return`), its frame
     /// starting at stack index `sp`. What happens to its result is up to the op that asked.
@@ -359,6 +358,9 @@ pub struct Vm {
     /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
     /// no atom, but its place in a list takes memory too.
     pub(crate) listed_indices: usize,
+    /// The last name that started like a number, and the number it spells, if any (`Vm::ta_key`). Forgotten by
+    /// every collection: the atom may go.
+    pub(crate) numeric_name: Option<(Atom, Option<f64>)>,
     /// The template object of each tagged-template site that has run, by the module's base and the
     /// site's number: one object per site, whatever is called.
     pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
@@ -370,6 +372,8 @@ pub struct Vm {
     pub(crate) native_depth: u32,
     /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
     pub(crate) native_stack: u32,
+    /// Calls that native code has made so far, wrapping around: whether script can have run since some moment.
+    pub(crate) native_calls: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -639,6 +643,7 @@ impl Vm {
     /// Run the collector on everything it must keep.
     #[inline(never)]
     pub(crate) fn collect(&mut self) {
+        self.numeric_name = None;
         self.shrink_stack();
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
@@ -723,6 +728,30 @@ impl Vm {
         // One call may have needed a long list of names; its room is not kept for the next.
         if self.temp_atoms.capacity() > 4096 && self.temp_atoms.len() < 1024 {
             self.temp_atoms.shrink_to(1024);
+        }
+    }
+
+    /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
+    /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides.
+    /// Only where script could run as well: what the caller goes on with has to be rooted.
+    #[inline]
+    pub(crate) fn make_room(&mut self, bytes: u64) {
+        if self.heap.budget.check_fits(bytes).is_err() {
+            self.collect();
+        }
+    }
+
+    /// `Heap::flat` where script could run as well (see `make_room`): the text of a rope is made with the
+    /// garbage out of the way if it does not fit otherwise.
+    pub(crate) fn flat_in_room(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        match self.heap.flat(h) {
+            Err(Trap::OutOfMemory) => {
+                self.temp_roots.push(Value::String(h));
+                self.collect();
+                self.temp_roots.pop();
+                self.heap.flat(h)
+            }
+            r => r,
         }
     }
 

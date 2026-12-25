@@ -195,12 +195,14 @@ impl Vm {
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
             listed_indices: 0,
+            numeric_name: None,
             template_cache: Default::default(),
             symbol_registry: Default::default(),
             rng: Vm::default_rng(),
             now_ms: 0.0,
             native_depth: 0,
             native_stack: 0,
+            native_calls: 0,
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
@@ -519,7 +521,8 @@ fn function_call(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.room_for_args(args.len)?;
     let all = vm.args_vec(args);
     let this_arg = all.first().copied().unwrap_or(Value::Undefined);
-    vm.call_value(this, this_arg, all.get(1..).unwrap_or(&[]))
+    // They are on the stack, as the arguments of this call.
+    vm.call_held(this, this_arg, all.get(1..).unwrap_or(&[]))
 }
 
 fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

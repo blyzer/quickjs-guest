@@ -61,6 +61,8 @@ impl Vm {
                     return Err(Ex::Trap(Trap::TooDeep));
                 }
                 stack.push(h);
+                // What a getter gave is held by nothing else. On an error the caller drops the root.
+                self.temp_roots.push(v);
                 if let Class::Array { .. } = self.heap.class(h) {
                     out.push('[');
                     let mut i = 0;
@@ -104,6 +106,7 @@ impl Vm {
                     self.unroot_atoms(atoms);
                     out.push('}');
                 }
+                self.temp_roots.pop();
                 stack.pop();
             }
         }

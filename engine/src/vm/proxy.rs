@@ -164,10 +164,12 @@ impl Vm {
 
     pub(super) fn proxy_set_prototype_of(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) -> R<bool> {
         self.with_proxy(h, "setPrototypeOf", &[], |vm, target, handler| {
+            let pv = proto.map_or(Value::Null, Value::Object);
+            // `with_proxy` drops the root.
+            vm.temp_roots.push(pv);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_set_prototype_of)? else {
                 return vm.set_prototype(target, proto);
             };
-            let pv = proto.map_or(Value::Null, Value::Object);
             let r = vm.trap_call(trap, handler, &[Value::Object(target), pv])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -175,8 +177,7 @@ impl Vm {
             if vm.is_extensible_obj(target)? {
                 return Ok(true);
             }
-            let tp = vm.with_root(pv, |vm| vm.get_prototype_of(target))?;
-            if tp != proto {
+            if vm.get_prototype_of(target)? != proto {
                 return Err(vm.proxy_invariant("setPrototypeOf trap accepted a change on a non-extensible target"));
             }
             Ok(true)
@@ -381,49 +382,43 @@ impl Vm {
 
     pub(super) fn proxy_define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         self.with_proxy(h, "defineProperty", &[key], |vm, target, handler| {
+            // The first script to run can be a getter of the trap. `with_proxy` drops the roots.
+            vm.temp_roots.extend(d.values());
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_define_property)? else {
                 return vm.define_own_property(target, key, d);
             };
-            let keep = vm.temp_roots.len();
-            vm.temp_roots.extend(d.values());
-            let out = (|| {
-                let k = vm.key_value(key)?;
-                let obj = vm.desc_to_object(d)?;
-                let r = vm.trap_call(trap, handler, &[Value::Object(target), k, obj])?;
-                if !vm.to_boolean(r) {
-                    return Ok(false);
-                }
-                let td = vm.own_prop(target, key)?;
-                vm.root_own(&td);
-                let ext = vm.is_extensible_obj(target)?;
-                let setting_config_false = d.configurable == Some(false);
-                match &td {
-                    None => {
-                        if !ext {
-                            return Err(vm.proxy_invariant("cannot add a property to a non-extensible target"));
-                        }
-                        if setting_config_false {
-                            return Err(vm.proxy_invariant("cannot define a missing property as non-configurable"));
-                        }
+            let k = vm.key_value(key)?;
+            let obj = vm.desc_to_object(d)?;
+            let r = vm.trap_call(trap, handler, &[Value::Object(target), k, obj])?;
+            if !vm.to_boolean(r) {
+                return Ok(false);
+            }
+            let td = vm.own_prop(target, key)?;
+            vm.root_own(&td);
+            let ext = vm.is_extensible_obj(target)?;
+            let setting_config_false = d.configurable == Some(false);
+            match &td {
+                None => {
+                    if !ext {
+                        return Err(vm.proxy_invariant("cannot add a property to a non-extensible target"));
                     }
-                    Some(t) => {
-                        if !vm.is_compatible(ext, d, Some(t))? {
-                            return Err(vm.proxy_invariant("defineProperty trap result is incompatible"));
-                        }
-                        if setting_config_false && t.flags.configurable() {
-                            return Err(vm.proxy_invariant("cannot define a configurable property as non-configurable"));
-                        }
-                        if !t.accessor && !t.flags.configurable() && t.flags.writable() && d.writable == Some(false) {
-                            return Err(
-                                vm.proxy_invariant("cannot make a non-configurable writable property read-only")
-                            );
-                        }
+                    if setting_config_false {
+                        return Err(vm.proxy_invariant("cannot define a missing property as non-configurable"));
                     }
                 }
-                Ok(true)
-            })();
-            vm.temp_roots.truncate(keep);
-            out
+                Some(t) => {
+                    if !vm.is_compatible(ext, d, Some(t))? {
+                        return Err(vm.proxy_invariant("defineProperty trap result is incompatible"));
+                    }
+                    if setting_config_false && t.flags.configurable() {
+                        return Err(vm.proxy_invariant("cannot define a configurable property as non-configurable"));
+                    }
+                    if !t.accessor && !t.flags.configurable() && t.flags.writable() && d.writable == Some(false) {
+                        return Err(vm.proxy_invariant("cannot make a non-configurable writable property read-only"));
+                    }
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -654,7 +649,8 @@ impl Vm {
             // `with_proxy` drops the root.
             vm.temp_roots.push(this);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_apply)? else {
-                return vm.call_value(Value::Object(target), this, args);
+                // The arguments are still on the stack below, where the proxy was called.
+                return vm.call_held(Value::Object(target), this, args);
             };
             let arr = vm.new_array(args.to_vec())?;
             vm.trap_call(trap, handler, &[Value::Object(target), this, Value::Object(arr)])
@@ -663,6 +659,8 @@ impl Vm {
 
     pub(super) fn proxy_construct(&mut self, h: Handle<Obj>, args: &[Value], nt: Value) -> R<Value> {
         self.with_proxy(h, "construct", &[], |vm, target, handler| {
+            // No longer in `pending_nt`; `with_proxy` drops the root.
+            vm.temp_roots.push(nt);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_construct)? else {
                 return vm.construct_with(Value::Object(target), args, nt);
             };
