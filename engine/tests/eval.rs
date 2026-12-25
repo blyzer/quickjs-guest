@@ -294,3 +294,21 @@ fn nested_blocks_pay_for_the_vars_in_them() {
         assert!(used > 100 * 25_000, "{} characters: {used}", text.len());
     }
 }
+
+#[test]
+fn nested_functions_pay_for_the_names_that_go_through_them() {
+    // The names free in a function are looked at again in every function around it.
+    let nested = |depth: usize, open: &str, text: &str| {
+        let text = format!("if (0) {{ {}{text}{} }}", open.repeat(depth), "}".repeat(depth));
+        fuel(&text)
+    };
+    let name = format!("() => {}", "q".repeat(1_000_000));
+    for open in ["function f() { ", "function f() { eval(1); ", "{ function f() {} "] {
+        let used = nested(101, open, &name) - nested(1, open, &name);
+        assert!(used > 100 * 1_000_000 / 16, "{open}: {used}");
+    }
+    // So are the holes of a pattern.
+    let holes = format!("var [{}q] = [];", ",".repeat(200_000));
+    let used = nested(101, "{ let a;", &holes) - nested(1, "{ let a;", &holes);
+    assert!(used > 100 * 200_000 / 8, "holes: {used}");
+}

@@ -2211,7 +2211,7 @@ impl Parser {
     /// `yield` has an operand.
     fn at_expression_start(&self) -> bool {
         match &self.cur.tok {
-            Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "of" | "instanceof"),
+            Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "instanceof"),
             Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } | Tok::Template => true,
             Tok::Punct(p) => matches!(
                 *p,

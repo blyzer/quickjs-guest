@@ -2585,8 +2585,8 @@ a function compiles to the same ops: of 5,049 programs 61 changed, and every one
 new function instead of copying the block's value, sets the variable for only one branch of an `if`, and throws where the
 specification skips a name that is taken when the code is an `eval`. If `eval` code deletes the variable first, setting it makes it
 again in the calling function, where QuickJS and V8 make a global. Two functions of one name in one block set the variable to the last, as browsers
-do. A function named `arguments` in a block of an arrow function stays in the block, and the arrow function is `Unsupported` if it
-reads `arguments` outside that block or calls `eval`.
+do. A function named `arguments` in a block of an arrow function that does not declare that name itself stays in the block, and the
+arrow function is `Unsupported` if it reads `arguments` outside that block or calls `eval`.
 
 test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 are not about functions in blocks: 18 need
 `$262.evalScript`, which the runner does not have; 5 end as they should, by throwing a `Test262Error`, which the runner does not

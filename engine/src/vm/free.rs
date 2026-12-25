@@ -126,11 +126,26 @@ pub fn block_functions(stmts: &[Stmt], lexical: &[(Name, VarKind)]) -> Vec<Rc<Fu
     w.found
 }
 
-/// Whether a function named `arguments` in a block of the arrow function `f` should set a variable of
-/// `f`. It does not (`body_block_functions`).
+fn is_arguments(g: &Rc<Function>) -> bool {
+    g.name.as_deref() == Some("arguments")
+}
+
+/// Whether the body of `f` has a `var` or, at the top, a function named `arguments`.
+fn declares_arguments(f: &Function) -> bool {
+    let mut vars = NameList::default();
+    var_names(&f.body, &mut vars);
+    vars.contains("arguments") || function_decls(&f.body).iter().any(is_arguments)
+}
+
+/// Whether a function named `arguments` in a block of the arrow function `f` should make a variable of
+/// `f` that does not exist until then. It does not (`body_block_functions`).
 pub fn arrow_block_arguments(f: &Function) -> bool {
-    let named = |g: &Rc<Function>| g.name.as_deref() == Some("arguments");
-    f.arrow && !f.strict && block_functions(&f.body, &lexical_names(&f.body)).iter().any(named)
+    f.arrow
+        && !f.strict
+        && block_functions(&f.body, &lexical_names(&f.body))
+            .iter()
+            .any(is_arguments)
+        && !declares_arguments(f)
 }
 
 /// The same for a function's body: a parameter of the name keeps its value.
@@ -141,15 +156,19 @@ pub fn body_block_functions(f: &Function) -> Vec<Rc<Function>> {
     let mut found = block_functions(&f.body, &lexical_names(&f.body));
     let params = param_names(f);
     // So does the arguments object. A function of that name at the top takes its place, if no
-    // parameter could have seen it first. In an arrow function the variable would exist only once the
-    // declaration is evaluated, and until then the name is the one outside: that is not built, and
-    // `function_inner` refuses an arrow function that could see it.
-    let simple = f.defaults.iter().all(Option::is_none) && f.patterns.iter().all(Option::is_none);
-    let own = !f.arrow
-        && simple
-        && function_decls(&f.body)
-            .iter()
-            .any(|g| g.name.as_deref() == Some("arguments"));
+    // parameter could have seen it first. An arrow function has no such object, so a declaration of its
+    // own is an ordinary variable. Without one the variable would exist only once the block's function is
+    // evaluated, and until then the name is the one outside: that is not built, and `function_inner`
+    // refuses an arrow function that could see it.
+    let own = found.iter().any(is_arguments)
+        && if f.arrow {
+            declares_arguments(f)
+        } else {
+            let mut patterns = f.patterns.iter().flatten().chain(f.rest_pattern.iter());
+            f.defaults.iter().all(Option::is_none)
+                && !patterns.any(Pattern::has_expression)
+                && function_decls(&f.body).iter().any(is_arguments)
+        };
     found.retain(|g| {
         let n = g.name.as_ref().expect("declarations are named");
         !params.contains(n) && (own || &**n != "arguments")
@@ -514,7 +533,8 @@ impl Walker<'_> {
     /// Go into a scope that binds these names, which are paid for until `close`.
     fn open(&mut self, scope: DetSet<Name>) {
         let n = scope.len() as u64;
-        let stops = self.stops(n) || self.cache.meter.hold(n * cost::HIDDEN).is_err();
+        let work = scope.iter().map(|n| 1 + 2 * long_name(n)).sum();
+        let stops = self.stops(work) || self.cache.meter.hold(n * cost::HIDDEN).is_err();
         self.scopes.push(if stops { DetSet::default() } else { scope });
         for n in self.scopes.last().expect("just pushed") {
             *self.names.entry(n.clone()).or_default() += 1;
@@ -541,14 +561,14 @@ impl Walker<'_> {
     }
 
     fn reference(&mut self, n: &Name) {
-        if self.track && !self.stops(1) && !self.bound(n) {
+        if self.track && !self.stops(1 + 2 * long_name(n)) && !self.bound(n) {
             self.found(n);
         }
     }
 
     fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
         let free = self.cache.free_of(f, is_expr);
-        if self.stops(free.len() as u64) {
+        if self.stops(free.iter().map(|n| 1 + 4 * long_name(n)).sum()) {
             return;
         }
         for n in free.iter() {
@@ -636,6 +656,10 @@ impl Walker<'_> {
             Pattern::Name(n) => self.reference(n),
             Pattern::Target(e) => self.expr(e),
             Pattern::Array(elems, rest) => {
+                // Holes are walked over too.
+                if self.stops(elems.len() as u64 / 8) {
+                    return;
+                }
                 for e in elems.iter().flatten() {
                     self.pattern(&e.target);
                     if let Some(d) = &e.default {
@@ -647,6 +671,9 @@ impl Walker<'_> {
                 }
             }
             Pattern::Object(props, rest) => {
+                if self.stops(props.len() as u64 / 4) {
+                    return;
+                }
                 for pr in props {
                     if let PropKey::Computed(e) = &pr.key {
                         self.expr(e);

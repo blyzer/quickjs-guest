@@ -929,6 +929,7 @@ impl Compiler<'_> {
             captured.insert(init_n.clone());
         }
         self.open_scope(&decls, &captured)?;
+        drop(captured);
         // A fresh private name for each `#x` the class declares.
         for pn in &c.privates {
             let text = Chars::from_text(pn);
@@ -1302,6 +1303,7 @@ impl Compiler<'_> {
         let captured = self.free.nested_free_expr(right);
         let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Let)).collect();
         self.open_scope(&decls, &captured)?;
+        drop((captured, reads));
         self.expr(right)?;
         self.close_scope();
         Ok(())
@@ -1830,6 +1832,7 @@ impl Compiler<'_> {
                 self.make_added()?;
             }
         }
+        drop((captured, hoisted, vars, func_names, reads));
         for g in &funcs {
             let n = g.name.clone().expect("declarations are named");
             let gi = self.function(g, false, None)?;
@@ -1922,6 +1925,7 @@ impl Compiler<'_> {
         if let Some(n) = hoisted.iter().find(|n| own.contains(n)) {
             return syntax(format!("Identifier '{n}' has already been declared"));
         }
+        drop((hoisted, own));
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         for (n, k) in &lex {
             decls.push((n.clone(), if *k == VarKind::Const { BKind::Const } else { BKind::Let }));
@@ -1931,6 +1935,8 @@ impl Compiler<'_> {
         }
         self.check_block_functions(&funcs)?;
         self.open_scope(&decls, &captured)?;
+        // Blocks nest, and a set can have as many names as the text: none may wait for the end.
+        drop(captured);
         for g in &funcs {
             let n = g.name.clone().expect("declarations are named");
             let gi = self.function(g, false, None)?;
@@ -2387,6 +2393,7 @@ impl Compiler<'_> {
             let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
             self.check_loop_var_conflict(&names, body)?;
             self.open_scope(&decls, &captured)?;
+            drop(captured);
         }
         match init {
             Some(ForInit::Var(k, ds)) => self.declarators(*k, ds)?,
@@ -2628,9 +2635,11 @@ impl Compiler<'_> {
         if let Some((n, _)) = decls.iter().find(|(n, _)| hoisted.contains(n)) {
             return syntax(format!("Identifier '{n}' has already been declared"));
         }
+        drop(hoisted);
         if scoped {
             let captured = self.free.nested_free(std::slice::from_ref(whole));
             self.open_scope(&decls, &captured)?;
+            drop(captured);
             for g in &funcs {
                 let n = g.name.clone().expect("declarations are named");
                 let gi = self.function(g, false, None)?;
@@ -2761,6 +2770,7 @@ impl Compiler<'_> {
                         return syntax(format!("Identifier '{p}' has already been declared"));
                     }
                 }
+                drop((own, body_vars));
                 let mut captured = self.free.nested_free(&catch.body);
                 captured.extend(self.free.nested_free_pattern(pat));
                 // A default in a pattern can read a name the pattern has not bound yet.
@@ -2770,6 +2780,7 @@ impl Compiler<'_> {
                 };
                 let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, bkind)).collect();
                 self.open_scope(&decls, &captured)?;
+                drop(captured);
                 self.f().scopes.last_mut().expect("the catch's scope").catch = true;
                 self.bind_pattern(pat, Bind::Decl(kind))?;
                 self.block(&catch.body)?;

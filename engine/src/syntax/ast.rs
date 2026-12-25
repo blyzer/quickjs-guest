@@ -109,6 +109,7 @@ impl NameList {
     pub fn add(&mut self, n: &Name) {
         self.work += 1 + 2 * long_name(n);
         if self.seen.insert(n.clone()) {
+            self.work += 2;
             self.list.push(n.clone());
         }
     }
@@ -124,7 +125,7 @@ impl NameList {
             return self.add(n);
         }
         let mut all = Vec::new();
-        p.bound(&mut all);
+        self.work += p.bound(&mut all) / 4;
         all.iter().for_each(|n| self.add(n));
     }
 
@@ -152,28 +153,50 @@ impl Pattern {
         out.into_vec()
     }
 
-    /// Every binding the pattern makes, in source order, a repeated name repeated.
-    pub fn bound(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => out.push(n.clone()),
-            Pattern::Target(_) => {}
+    /// Every binding the pattern makes, in source order, a repeated name repeated. Returns how many
+    /// places in the pattern this went over, holes included.
+    pub fn bound(&self, out: &mut Vec<Name>) -> u64 {
+        let (items, rest) = match self {
+            Pattern::Name(n) => {
+                out.push(n.clone());
+                return 1;
+            }
+            Pattern::Target(_) => return 1,
             Pattern::Array(elems, rest) => {
-                for e in elems.iter().flatten() {
-                    e.target.bound(out);
-                }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                let inner: u64 = elems.iter().flatten().map(|e| e.target.bound(out)).sum();
+                (elems.len() as u64 + inner, rest)
             }
             Pattern::Object(props, rest) => {
-                for p in props {
-                    p.target.bound(out);
-                }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                let inner: u64 = props.iter().map(|p| p.target.bound(out)).sum();
+                (props.len() as u64 + inner, rest)
             }
-        }
+        };
+        1 + items + rest.as_ref().map_or(0, |r| r.bound(out))
+    }
+
+    /// Whether binding it evaluates an expression: a default value or a computed key.
+    pub fn has_expression(&self) -> bool {
+        let rest = match self {
+            Pattern::Name(_) => return false,
+            Pattern::Target(_) => return true,
+            Pattern::Array(elems, rest) => {
+                let elem = |e: &PatElem| e.default.is_some() || e.target.has_expression();
+                if elems.iter().flatten().any(elem) {
+                    return true;
+                }
+                rest
+            }
+            Pattern::Object(props, rest) => {
+                let prop = |p: &PatProp| {
+                    matches!(p.key, PropKey::Computed(_)) || p.default.is_some() || p.target.has_expression()
+                };
+                if props.iter().any(prop) {
+                    return true;
+                }
+                rest
+            }
+        };
+        rest.as_ref().is_some_and(|r| r.has_expression())
     }
 
     /// Just a name: no destructuring.

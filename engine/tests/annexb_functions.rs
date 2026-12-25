@@ -148,3 +148,79 @@ fn a_label_on_a_function_changes_nothing() {
     // An arrow function whose parameter is named `async`: QuickJS has a SyntaxError.
     assert_eq!(ok("l: async => 1; 2"), "2");
 }
+
+#[test]
+fn a_function_named_arguments_sets_the_variable_of_an_arrow_function() {
+    for (body, want) in [
+        (
+            "var arguments = 3; { function arguments() {} } return typeof arguments;",
+            "function",
+        ),
+        (
+            "{ function arguments() {} } var arguments; return typeof arguments;",
+            "function",
+        ),
+        (
+            "var arguments = 3; if (1) function arguments() {} return typeof arguments;",
+            "function",
+        ),
+        (
+            "var arguments = 3; if (0) function arguments() {} return typeof arguments;",
+            "number",
+        ),
+        (
+            "var arguments = 3; switch (1) { case 1: function arguments() {} } return typeof arguments;",
+            "function",
+        ),
+        (
+            "for (var arguments of [1]); { function arguments() {} } return typeof arguments;",
+            "function",
+        ),
+        (
+            "function arguments() { return 1; } { function arguments() { return 2; } } return arguments();",
+            "2",
+        ),
+        (
+            "var arguments; { arguments = 5; function arguments() {} } return typeof arguments;",
+            "number",
+        ),
+        (
+            "var arguments = 3; { function arguments() {} } return eval('typeof arguments');",
+            "function",
+        ),
+        (
+            "let arguments = 3; { function arguments() {} } return typeof arguments;",
+            "number",
+        ),
+    ] {
+        assert_eq!(ok(&format!("(() => {{ {body} }})()")), want, "{body}");
+        assert_eq!(ok(&format!("((a = 1) => {{ {body} }})()")), want, "{body}");
+        assert_eq!(
+            ok(&format!(
+                "(function () {{ return ((a = arguments.length) => {{ {body} }})(); }})(1)"
+            )),
+            want,
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_function_named_arguments_and_the_parameters() {
+    let body = "function arguments() { return 1; } { function arguments() { return 2; } } return arguments();";
+    // Without an expression in the parameters there is no arguments object.
+    for params in ["", "a", "...a", "[a]", "{ length }", "...[a]"] {
+        assert_eq!(
+            ok(&format!("(function ({params}) {{ {body} }})('ab')")),
+            "2",
+            "{params}"
+        );
+    }
+    for params in ["a = 1", "[a = 1]", "{ ['length']: a }", "[[a = 1] = []]"] {
+        assert_eq!(
+            ok(&format!("(function ({params}) {{ {body} }})('ab')")),
+            "1",
+            "{params}"
+        );
+    }
+}
