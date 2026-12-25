@@ -4,7 +4,7 @@
 //! The digit-producing functions use exact big-integer arithmetic on the binary value, so
 //! their results do not depend on the platform's floating-point formatting.
 
-use crate::num::{is_js_space, number_to_string};
+use crate::num::{is_js_space, number_to_string, shortest};
 use std::cmp::Ordering;
 
 // ---- a small unsigned big integer --------------------------------------------------------
@@ -322,9 +322,8 @@ pub fn to_exponential(x: f64, f: Option<u32>) -> String {
         _ if ax == 0.0 => ("0".repeat(f.unwrap_or(0) as usize + 1), 0),
         Some(f) => significant(ax, f + 1),
         None => {
-            let sci = format!("{ax:e}");
-            let (mant, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-            (mant.replace('.', ""), exp.parse().unwrap_or(0))
+            let (digits, e) = shortest(ax);
+            (String::from_utf8_lossy(digits.as_bytes()).into_owned(), e)
         }
     };
     let mut s = String::new();
@@ -460,8 +459,20 @@ pub fn to_radix_string(x: f64, radix: u32) -> String {
             // Below 2^53 the value is an integer already: drop the fractional bits.
             big = Big::from_u64((integer) as u64);
         }
+        // As many digits at a time as fit a division.
+        let (mut chunk, mut count) = (radix, 1);
+        while let Some(more) = chunk.checked_mul(radix) {
+            (chunk, count) = (more, count + 1);
+        }
         while !big.is_zero() {
-            int_digits.push(DIGITS[big.divrem_small(radix) as usize]);
+            let mut low = big.divrem_small(chunk);
+            for _ in 0..count {
+                if low == 0 && big.is_zero() {
+                    break;
+                }
+                int_digits.push(DIGITS[(low % radix) as usize]);
+                low /= radix;
+            }
         }
     } else {
         int_digits.push(b'0');

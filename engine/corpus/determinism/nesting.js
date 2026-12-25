@@ -475,6 +475,130 @@ function limit(shape) {
 function all() { return Object.keys(shapes).map(function (k) { return k + ' ' + limit(shapes[k]); }).join('; '); }
 function g(n) { return n === 0 ? all() : (function* () { yield g(n - 1); })().next().value; } g(99)
 
+//// computed keys from the top level
+var r = function (s, n) { return s.repeat(n); };
+var shapes = {
+  objkey: n=>'x='+r('{[',n)+'1'+r(']:1}',n),
+  objmethod: n=>'x='+r('{[',n)+'1'+r('](){}}',n),
+  objkeycond: n=>'x='+r('{[1?1:',n)+'1'+r(']:1}',n),
+  arrobjkey: n=>'x='+r('[{[',n)+'1'+r(']:1}]',n),
+  tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
+  patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
+  asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
+};
+function attempt(text) {
+  try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
+}
+function limit(shape) {
+  var lo = 1, hi = 4096;
+  while (hi - lo > 1) { var m = (lo + hi) >> 1; if (attempt(shape(m)) === 'ok') lo = m; else hi = m; }
+  return lo + ' ' + attempt(shape(lo - 1)) + ' ' + attempt(shape(lo)) + ' ' + attempt(shape(lo + 1));
+}
+function all() { return Object.keys(shapes).map(function (k) { return k + ' ' + limit(shapes[k]); }).join('; '); }
+all()
+
+//// computed keys from 60 calls inside sort
+var r = function (s, n) { return s.repeat(n); };
+var shapes = {
+  objkey: n=>'x='+r('{[',n)+'1'+r(']:1}',n),
+  objmethod: n=>'x='+r('{[',n)+'1'+r('](){}}',n),
+  objkeycond: n=>'x='+r('{[1?1:',n)+'1'+r(']:1}',n),
+  arrobjkey: n=>'x='+r('[{[',n)+'1'+r(']:1}]',n),
+  tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
+  patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
+  asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
+};
+function attempt(text) {
+  try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
+}
+function limit(shape) {
+  var lo = 1, hi = 4096;
+  while (hi - lo > 1) { var m = (lo + hi) >> 1; if (attempt(shape(m)) === 'ok') lo = m; else hi = m; }
+  return lo + ' ' + attempt(shape(lo - 1)) + ' ' + attempt(shape(lo)) + ' ' + attempt(shape(lo + 1));
+}
+function all() { return Object.keys(shapes).map(function (k) { return k + ' ' + limit(shapes[k]); }).join('; '); }
+function g(n) { var v; if (n === 0) return all(); [2, 1].sort(function () { v = g(n - 1); return 0; }); return v; } g(59)
+
+//// computed keys from 119 calls inside iterators
+var r = function (s, n) { return s.repeat(n); };
+var shapes = {
+  objkey: n=>'x='+r('{[',n)+'1'+r(']:1}',n),
+  objmethod: n=>'x='+r('{[',n)+'1'+r('](){}}',n),
+  objkeycond: n=>'x='+r('{[1?1:',n)+'1'+r(']:1}',n),
+  arrobjkey: n=>'x='+r('[{[',n)+'1'+r(']:1}]',n),
+  tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
+  patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
+  asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
+};
+function attempt(text) {
+  try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
+}
+function limit(shape) {
+  var lo = 1, hi = 4096;
+  while (hi - lo > 1) { var m = (lo + hi) >> 1; if (attempt(shape(m)) === 'ok') lo = m; else hi = m; }
+  return lo + ' ' + attempt(shape(lo - 1)) + ' ' + attempt(shape(lo)) + ' ' + attempt(shape(lo + 1));
+}
+function all() { return Object.keys(shapes).map(function (k) { return k + ' ' + limit(shapes[k]); }).join('; '); }
+function g(n) { if (n === 0) return all(); var v, o = {}; o[Symbol.iterator] = function () { return { next: function () { v = g(n - 1); return { done: true }; } }; }; [...o]; return v; } g(118)
+
+//// computed keys from 100 generators
+var r = function (s, n) { return s.repeat(n); };
+var shapes = {
+  objkey: n=>'x='+r('{[',n)+'1'+r(']:1}',n),
+  objmethod: n=>'x='+r('{[',n)+'1'+r('](){}}',n),
+  objkeycond: n=>'x='+r('{[1?1:',n)+'1'+r(']:1}',n),
+  arrobjkey: n=>'x='+r('[{[',n)+'1'+r(']:1}]',n),
+  tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
+  patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
+  asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
+};
+function attempt(text) {
+  try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
+}
+function limit(shape) {
+  var lo = 1, hi = 4096;
+  while (hi - lo > 1) { var m = (lo + hi) >> 1; if (attempt(shape(m)) === 'ok') lo = m; else hi = m; }
+  return lo + ' ' + attempt(shape(lo - 1)) + ' ' + attempt(shape(lo)) + ' ' + attempt(shape(lo + 1));
+}
+function all() { return Object.keys(shapes).map(function (k) { return k + ' ' + limit(shapes[k]); }).join('; '); }
+function g(n) { return n === 0 ? all() : (function* () { yield g(n - 1); })().next().value; } g(99)
+
 //// a call of a bound function counts
 var deepest = 0;
 function d(n) { deepest = n; return d.bind(null, n + 1)(); }
@@ -597,3 +721,12 @@ x=class{[class{[class{[class{[class{[class{[class{[class{[class{[class{[class{[c
 
 //// the script itself: paramfn 125
 (function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=1){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})
+
+//// the script itself: parkey 156
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}
+
+//// the script itself: parkey 157
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}
+
+//// the script itself: parkey 158
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}

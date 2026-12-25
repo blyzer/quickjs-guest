@@ -28,3 +28,5 @@ var n = 0, r; function f() { n++; [1].map(() => eval('f()')); } try { f(); } cat
 var n = 0, r = []; function f() { n++; try { eval('f()'); } catch (e) { r.push(e.name); try { eval('['.repeat(200) + ']'.repeat(200)); } catch (e) { r.push(e.name); } } } f(); [r.slice(0, 4), n].join()
 //// eval-depth: a chain of evals that each keep their scope
 var s = 'let x = n++; eval(s)', n = 0, r; (function () { try { eval(s); } catch (e) { r = e.name; } })(); [r, n].join()
+//// eval: which of many names an error is about
+var r = []; for (var n of [7, 14, 28, 56, 112, 224, 448]) for (var from of [2000, 3000, 5000, 9000]) { var ns = []; for (var i = 0; i < n; i++) ns.push('n' + (from + i).toString(36)); try { new Function('t', 'let ' + ns + '; { eval(t) }')('var ' + ns); } catch (e) { r.push(e.message); } } r.join()

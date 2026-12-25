@@ -40,3 +40,19 @@ function f(a, b = arguments) { var arguments; return [b.length, arguments === b,
 var fs = []; function f(n, g = () => n) { var n = n * 2; fs.push(g, () => n); if (n < 10) f(n + 1); } f(1); fs.map(g => g()).join()
 //// params scope: return through finally, and a throw
 function f(a, g = () => a) { var a = 2; try { return g() + a; } finally { a = 9; } } function h(a, g = () => a) { var a = 3; try { throw g(); } catch (e) { return [e, a].join(); } } [f(1), h(1)].join()
+//// params scope: a body var starts undefined after an array pattern in the parameters
+(function ([x = 1] = [], g = () => c) { var c = 1, d; if (d === undefined) d = 5; return d; })()
+//// params scope: several body vars after a pattern and a typeof of one of them
+(function (q = typeof c, [z] = [5]) { var c, d, e, f; return [c, d, e, f, q, z].map(String).join(); })()
+//// params scope: a body var after an object pattern
+var r; try { r = (function ({ a = typeof c }) { var c; return c; })({ x: 7 }).x; } catch (e) { r = e.name; } [r, (function ({ a } = {}, cb = () => n) { var n = 0, t; return typeof t; })()].join()
+//// params scope: a body var after an object rest and a computed key
+(function ({ a, ['b' + a]: b, ...rest }, g = () => n) { var n, t, u; return [typeof n, typeof t, typeof u, b, rest.c].join(); })({ a: 1, b1: 2, c: 3 })
+//// params scope: a block function's variable before its block
+(function ([a] = [1], g = () => h) { var r = typeof h; { function h() {} } return r + ' ' + typeof h; })()
+//// params scope: body vars after patterns in generators, arrows and methods
+[...(function* ([a] = [1], g = () => n) { var n, t, u; yield typeof n; yield typeof t; yield typeof u; })(), (([a] = [1], { b } = {}, g = () => n) => { var n, t, u, v; return [n, t, u, v].map(String).join(); })(), { m([a, b] = 'xy', g = () => n) { var n, t, u, v; return [n, t, u, v].map(String).join(); } }.m()].join('|')
+//// params scope: body vars after a class in a default
+(function (k = class { static x = 1; #p = 2; [typeof c] = 3 }, [z] = [1]) { var c, d, e, f, g, h; return [c, d, e, f, g, h].map(String).join(); })()
+//// params scope: a body var without a value keeps what a loop gave it
+(function ([x] = [1], g = () => n) { for (var i = 0; i < 2; i++) { var n, m; if (i) return [n, m].join(); n = m = 4; } })()

@@ -6,7 +6,7 @@ use fabric_engine::heap::Heap;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::syntax::parse_script;
 use fabric_engine::vm::compile::compile_program;
-use fabric_engine::vm::run;
+use fabric_engine::vm::{run, Vm};
 
 /// A thread of a test has a small stack; the engine's own limits are for a large one.
 fn report(src: &str, fuel: u64, memory: u64) -> Report {
@@ -48,7 +48,11 @@ fn text_nested_too_deeply_can_be_caught() {
 
 #[test]
 fn what_is_not_built_ends_the_run() {
-    let r = report("try { (0, eval)('with ({}) 1') } catch (e) {}", u64::MAX, 1 << 30);
+    let r = report(
+        "try { (0, eval)('() => { { function arguments() {} } return arguments; }') } catch (e) {}",
+        u64::MAX,
+        1 << 30,
+    );
     assert!(matches!(r.outcome, Outcome::Unsupported { .. }), "{:?}", r.outcome);
 }
 
@@ -205,4 +209,162 @@ fn an_eval_changes_the_code_of_the_functions_around_it_only() {
     assert_eq!(ops(&without, 1), ops(&with, 1));
     let last = |src: &str| ops(src, 3);
     assert!(!last(&without).contains("DirectEval") && last(&with).contains("DirectEval"));
+}
+
+#[test]
+fn a_catch_clause_forgets_the_value_of_the_block() {
+    // TryStatement: the value is that of the catch clause, `undefined` if it is empty. QuickJS keeps
+    // the block's.
+    for (text, value) in [
+        ("2; try { 7; throw 1 } catch (e) { }", "undefined"),
+        ("2; try { 7; throw 1 } catch { }", "undefined"),
+        ("2; try { 7; throw [1] } catch ([e]) { var x; }", "undefined"),
+        ("2; try { 7; throw 1 } catch (e) { 8 }", "8"),
+        ("2; try { 7 } catch (e) { 8 }", "7"),
+        ("2; try { 7; throw 1 } catch (e) { } finally { 9 }", "undefined"),
+        (
+            "do { 2; try { 3; throw 1 } catch (e) { break } } while (0)",
+            "undefined",
+        ),
+        ("do { 2; try { 3; throw 1 } catch (e) { 4; continue } } while (0)", "4"),
+    ] {
+        assert_eq!(ok(&format!("String(eval({text:?}))")), format!("{value:?}"), "{text}");
+        assert_eq!(ok(text), value.replace("undefined", ""), "{text}");
+    }
+}
+
+#[test]
+fn a_redeclaration_error_is_about_the_first_name_in_the_text() {
+    // Functions first, as they are declared first. The order may not come from a hash table: that
+    // is not the same on every target (`corpus/determinism/eval-depth.js` compares them).
+    let names: Vec<String> = (0..200).map(|i| format!("n{i}")).collect();
+    let all = names.join(", ");
+    for (text, first) in [
+        (format!("var q, n77, {all}"), "n77"),
+        (format!("var {all}; function p() {{}} function n99() {{}}"), "n99"),
+    ] {
+        let src =
+            format!("(function () {{ let {all}; try {{ {{ eval({text:?}) }} }} catch (e) {{ return e.message }} }})()");
+        let message = format!("\"Identifier '{first}' has already been declared\"");
+        assert_eq!(ok(&src), message);
+    }
+}
+
+fn fuel(src: &str) -> u64 {
+    let limits = Limits {
+        fuel: 1 << 32,
+        memory: 1 << 29,
+    };
+    let report = Vm::run(src, limits);
+    assert!(matches!(report.outcome, Outcome::Ok { .. }), "{:?}", report.outcome);
+    report.fuel_used
+}
+
+#[test]
+fn a_run_pays_for_the_length_of_the_names_in_sight() {
+    // Each run looks up every name around the call, and a long one costs more: a unit for 128 characters.
+    const LENGTH: u64 = 1_000_000;
+    let with_name = |times: u32, decl: &str| {
+        fuel(&format!(
+            "new Function({decl} + '; for (var i = 0; i < {times}; i++) try {{ eval(\"(\") }} catch (e) {{}}')()"
+        ))
+    };
+    for decl in [
+        "'var ' + 'q'.repeat(1e6)",
+        "'let ' + 'q'.repeat(1e6)",
+        "'class A { #' + 'q'.repeat(1e6) + '; static { for (var i = 0; i < 20; i++) try { eval(\"(\") } catch (e) {} } }'",
+    ] {
+        let used = if decl.contains("class") {
+            with_name(0, decl)
+        } else {
+            with_name(20, decl) - with_name(0, decl)
+        };
+        assert!(used > 20 * LENGTH / 128, "{decl}: {used}");
+    }
+}
+
+#[test]
+fn a_function_pays_for_the_catch_scopes_its_name_passes() {
+    // On its way to the scope it is declared in, past the parameters of its name.
+    let with = |depth: usize, name: &str, block: bool| {
+        let function = match block {
+            true => format!("{{ function {name}() {{}} }}"),
+            false => format!("function {name}() {{}}"),
+        };
+        let (open, close) = ("try { throw 1 } catch (a) {".repeat(depth), "}".repeat(depth));
+        let src = format!("var t = '{function}'.repeat(1000); {open} eval(t) {close}");
+        let r = report(&src, u64::MAX, 1 << 30);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.fuel_used
+    };
+    for block in [false, true] {
+        let passes = |depth| with(depth, "a", block) - with(depth, "b", block);
+        let used = passes(161) - passes(1);
+        assert!(used >= 1000 * 160 / 8, "block: {block}, {used}");
+    }
+}
+
+#[test]
+fn a_private_name_is_found_in_every_class_around_an_eval() {
+    let src = |text: &str| {
+        format!(
+            "class A {{ #a = 1; #b = 2; m() {{
+                 class B {{ #b = 3; n(o) {{ return eval({text:?}) }} }}
+                 return new B().n(this)
+             }} }}
+             new A().m()"
+        )
+    };
+    assert_eq!(
+        ok(&src("[#a in this, #a in o, #b in this, #b in o, this.#b, o.#a].join()")),
+        "\"false,true,true,false,3,1\""
+    );
+    assert_eq!(
+        ok(&src("class C { #c = 4; r = [this.#c, o.#a] } new C().r.join()")),
+        "\"4,1\""
+    );
+    assert_eq!(ok(&src("eval('o.#a') + eval('this.#b')")), "4");
+    for text in ["o.#c", "class C { m() { this.#c } }"] {
+        assert_eq!(
+            ok(&format!("try {{ {} }} catch (e) {{ e.name }}", src(text))),
+            "\"SyntaxError\"",
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn nested_blocks_pay_for_the_vars_in_them() {
+    // Each block with a `let` compares its names with those of every `var` inside.
+    let nested = |depth: usize, text: &str| {
+        let (open, close) = ("{let a;".repeat(depth), "}".repeat(depth));
+        fuel(&format!("{open}{text}{close}"))
+    };
+    let more = |text: &str| nested(101, text) - nested(1, text);
+    let used = more(&format!("var x{};", ",x".repeat(50_000)));
+    assert!(used > 100 * 25_000, "many names: {used}");
+    // Two names that differ are told apart by their hashes, so the length of one costs a block nothing. That
+    // it takes no time either is a case of `the_time_a_text_takes_is_in_proportion_to_its_price`.
+    assert_eq!(more(&format!("var {};", "q".repeat(1_000_000))), more("var q;"));
+}
+
+#[test]
+fn nested_functions_pay_for_the_names_that_go_through_them() {
+    // The names free in a function are looked at again in every function around it.
+    let nested = |depth: usize, open: &str, text: &str| {
+        let text = format!("if (0) {{ {}{text}{} }}", open.repeat(depth), "}".repeat(depth));
+        fuel(&text)
+    };
+    let name = format!("() => {}", "q".repeat(1_000_000));
+    for open in ["function f() { ", "function f() { eval(1); "] {
+        let used = nested(101, open, &name) - nested(1, open, &name);
+        assert!(used > 100 * 1_000_000 / 128, "{open}: {used}");
+    }
+    // A block only asks which of its own names are used in functions: the hash says that this is another.
+    let more = |name: &str| nested(101, "{ function f() {} ", name) - nested(1, "{ function f() {} ", name);
+    assert_eq!(more(&name), more("() => q"));
+    // The holes of a pattern are looked at again too.
+    let holes = format!("var [{}q] = [];", ",".repeat(200_000));
+    let used = nested(101, "{ let a;", &holes) - nested(1, "{ let a;", &holes);
+    assert!(used > 100 * 200_000 / 8, "holes: {used}");
 }

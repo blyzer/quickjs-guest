@@ -12,22 +12,28 @@
 //! and make the target a proxy too.
 
 use super::desc::Desc;
+use super::object::look_fuel;
 use super::props::OwnProp;
 use super::realm::HIDDEN;
-use super::{Argv, Key, Vm, R};
+use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
+use std::collections::BTreeSet;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
 /// Largest `ownKeys` result the engine reads.
 const MAX_KEYS: f64 = 16_777_216.0;
+/// Bytes of a key of that result while it is read: in the list, on `temp_atoms` and in the set of the keys
+/// seen, all of which double.
+const LISTED_BYTES: u64 = 40;
 
 impl Vm {
     pub(super) fn install_proxy(&mut self) -> R<()> {
         let c = self.native("Proxy", 2, proxy_ctor, true)?;
+        self.mark_lazy(c);
         let a = self.heap.intern_permanent("Proxy")?;
         self.heap.define(self.global, a, Value::Object(c), HIDDEN)?;
         self.method(c, "revocable", 2, proxy_revocable)?;
@@ -58,8 +64,8 @@ impl Vm {
         )?)
     }
 
-    /// Run `f` with the proxy's target and handler, which stay alive for the whole call (a trap
-    /// may revoke the proxy), and with `keys` kept alive too. A revoked proxy is a TypeError.
+    /// Run `f` with the proxy's target and handler. They stay alive for the whole call (a trap may revoke
+    /// the proxy), and so do `keys` and the proxy, which the caller may go on with and nobody else hold. A revoked proxy is a TypeError.
     fn with_proxy<T>(
         &mut self,
         h: Handle<Obj>,
@@ -80,8 +86,7 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let keep = self.temp_roots.len();
-        self.temp_roots.push(Value::Object(target));
-        self.temp_roots.push(Value::Object(handler));
+        self.temp_roots.extend([h, target, handler].map(Value::Object));
         let atoms = self.root_keys(keys);
         self.proxy_depth += 1;
         let r = self.deeper(crate::stack::PROXY, |vm| f(vm, target, handler));
@@ -159,10 +164,12 @@ impl Vm {
 
     pub(super) fn proxy_set_prototype_of(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) -> R<bool> {
         self.with_proxy(h, "setPrototypeOf", &[], |vm, target, handler| {
+            let pv = proto.map_or(Value::Null, Value::Object);
+            // `with_proxy` drops the root.
+            vm.temp_roots.push(pv);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_set_prototype_of)? else {
                 return vm.set_prototype(target, proto);
             };
-            let pv = proto.map_or(Value::Null, Value::Object);
             let r = vm.trap_call(trap, handler, &[Value::Object(target), pv])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -170,8 +177,7 @@ impl Vm {
             if vm.is_extensible_obj(target)? {
                 return Ok(true);
             }
-            let tp = vm.with_root(pv, |vm| vm.get_prototype_of(target))?;
-            if tp != proto {
+            if vm.get_prototype_of(target)? != proto {
                 return Err(vm.proxy_invariant("setPrototypeOf trap accepted a change on a non-extensible target"));
             }
             Ok(true)
@@ -323,7 +329,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_get_own_property_descriptor)? else {
                 return vm.own_prop(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             if !matches!(r, Value::Object(_) | Value::Undefined) {
                 return Err(vm.proxy_invariant("getOwnPropertyDescriptor trap must return an object or undefined"));
@@ -376,49 +382,43 @@ impl Vm {
 
     pub(super) fn proxy_define_own_property(&mut self, h: Handle<Obj>, key: Key, d: &Desc) -> R<bool> {
         self.with_proxy(h, "defineProperty", &[key], |vm, target, handler| {
+            // The first script to run can be a getter of the trap. `with_proxy` drops the roots.
+            vm.temp_roots.extend(d.values());
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_define_property)? else {
                 return vm.define_own_property(target, key, d);
             };
-            let keep = vm.temp_roots.len();
-            vm.temp_roots.extend(d.values());
-            let out = (|| {
-                let k = vm.key_value(key)?;
-                let obj = vm.desc_to_object(d)?;
-                let r = vm.trap_call(trap, handler, &[Value::Object(target), k, obj])?;
-                if !vm.to_boolean(r) {
-                    return Ok(false);
-                }
-                let td = vm.own_prop(target, key)?;
-                vm.root_own(&td);
-                let ext = vm.is_extensible_obj(target)?;
-                let setting_config_false = d.configurable == Some(false);
-                match &td {
-                    None => {
-                        if !ext {
-                            return Err(vm.proxy_invariant("cannot add a property to a non-extensible target"));
-                        }
-                        if setting_config_false {
-                            return Err(vm.proxy_invariant("cannot define a missing property as non-configurable"));
-                        }
+            let k = vm.key_value_beside(key, trap)?;
+            let obj = vm.desc_to_object(d)?;
+            let r = vm.trap_call(trap, handler, &[Value::Object(target), k, obj])?;
+            if !vm.to_boolean(r) {
+                return Ok(false);
+            }
+            let td = vm.own_prop(target, key)?;
+            vm.root_own(&td);
+            let ext = vm.is_extensible_obj(target)?;
+            let setting_config_false = d.configurable == Some(false);
+            match &td {
+                None => {
+                    if !ext {
+                        return Err(vm.proxy_invariant("cannot add a property to a non-extensible target"));
                     }
-                    Some(t) => {
-                        if !vm.is_compatible(ext, d, Some(t))? {
-                            return Err(vm.proxy_invariant("defineProperty trap result is incompatible"));
-                        }
-                        if setting_config_false && t.flags.configurable() {
-                            return Err(vm.proxy_invariant("cannot define a configurable property as non-configurable"));
-                        }
-                        if !t.accessor && !t.flags.configurable() && t.flags.writable() && d.writable == Some(false) {
-                            return Err(
-                                vm.proxy_invariant("cannot make a non-configurable writable property read-only")
-                            );
-                        }
+                    if setting_config_false {
+                        return Err(vm.proxy_invariant("cannot define a missing property as non-configurable"));
                     }
                 }
-                Ok(true)
-            })();
-            vm.temp_roots.truncate(keep);
-            out
+                Some(t) => {
+                    if !vm.is_compatible(ext, d, Some(t))? {
+                        return Err(vm.proxy_invariant("defineProperty trap result is incompatible"));
+                    }
+                    if setting_config_false && t.flags.configurable() {
+                        return Err(vm.proxy_invariant("cannot define a configurable property as non-configurable"));
+                    }
+                    if !t.accessor && !t.flags.configurable() && t.flags.writable() && d.writable == Some(false) {
+                        return Err(vm.proxy_invariant("cannot make a non-configurable writable property read-only"));
+                    }
+                }
+            }
+            Ok(true)
         })
     }
 
@@ -429,7 +429,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_has)? else {
                 return vm.has_property(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             let b = vm.to_boolean(r);
             if !b {
@@ -448,10 +448,12 @@ impl Vm {
 
     pub(super) fn proxy_get(&mut self, h: Handle<Obj>, key: Key, receiver: Value) -> R<Value> {
         self.with_proxy(h, "get", &[key], |vm, target, handler| {
+            // Not the proxy when that is a prototype. `with_proxy` drops the root.
+            vm.temp_roots.push(receiver);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.get)? else {
                 return vm.get_obj(target, key, receiver);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let v = vm.trap_call(trap, handler, &[Value::Object(target), k, receiver])?;
             vm.with_root(v, |vm| {
                 if let Some(t) = vm.own_prop(target, key)? {
@@ -475,11 +477,11 @@ impl Vm {
     pub(super) fn proxy_set(&mut self, h: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         self.with_proxy(h, "set", &[key], |vm, target, handler| {
             // What an assignment evaluates to (see `call_setter`); `with_proxy` drops the root.
-            vm.temp_roots.push(v);
+            vm.temp_roots.extend([v, receiver]);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.set)? else {
                 return vm.set_with_receiver(target, key, v, receiver);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k, v, receiver])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -506,7 +508,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_delete_property)? else {
                 return vm.delete_property(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -527,8 +529,9 @@ impl Vm {
     // ---- [[OwnPropertyKeys]] --------------------------------------------------------------
 
     /// `CreateListFromArrayLike(v, « String, Symbol »)`, with no duplicates allowed. The atoms
-    /// of the keys stay rooted until `unroot_atoms` with the mark this returns.
-    fn proxy_key_list(&mut self, v: Value) -> R<(Vec<Key>, usize)> {
+    /// of the keys stay rooted until `unroot_atoms` with the mark this returns. The list, and the sets
+    /// that find a duplicate, are counted in `held`, and the caller gives them back.
+    fn proxy_key_list(&mut self, v: Value, held: &mut u64) -> R<(Vec<Key>, KeyMark)> {
         let Value::Object(o) = v else {
             return Err(self.proxy_invariant("ownKeys trap must return an array-like object"));
         };
@@ -538,17 +541,19 @@ impl Vm {
         if n > MAX_KEYS {
             return Err(self.range_error("ownKeys result is too long"));
         }
-        let mark = self.temp_atoms.len();
+        let mark = self.key_mark();
         let mut keys: Vec<Key> = Vec::new();
         let mut seen_atoms: DetSet<crate::atom::Atom> = DetSet::default();
         let mut seen_index: DetSet<u32> = DetSet::default();
         let r: R<()> = (|| {
             for i in 0..n as u32 {
                 self.heap.budget.charge(1)?;
+                self.heap.reserve_external(LISTED_BYTES)?;
+                *held += LISTED_BYTES;
                 let e = self.get_obj(o, Key::Index(i), v)?;
                 let k = match e {
                     Value::String(s) => {
-                        let a = self.heap.atom_of_str(s)?;
+                        let a = self.atom_in_room(s)?;
                         self.keep_atom(a)?;
                         self.key_of_atom(a)
                     }
@@ -584,13 +589,15 @@ impl Vm {
             let arr = vm.trap_call(trap, handler, &[Value::Object(target)])?;
             let keep = vm.temp_roots.len();
             vm.temp_roots.push(arr);
+            let mut held = 0;
             let out = (|| {
-                let (result, mark) = vm.proxy_key_list(arr)?;
+                let (result, mark) = vm.proxy_key_list(arr, &mut held)?;
                 let checked = vm.check_own_keys(target, &result);
                 vm.unroot_atoms(mark);
                 checked?;
                 Ok(result)
             })();
+            vm.heap.budget.release_external(held);
             vm.temp_roots.truncate(keep);
             out
         })
@@ -599,28 +606,23 @@ impl Vm {
     /// The invariants of an `ownKeys` result against the target's own keys.
     fn check_own_keys(&mut self, target: Handle<Obj>, result: &[Key]) -> R<()> {
         let ext = self.is_extensible_obj(target)?;
-        let target_keys: Vec<Key> = self.own_keys(target)?.into_iter().map(|(k, _)| k).collect();
-        let mut configurable: Vec<Key> = Vec::new();
-        let mut fixed: Vec<Key> = Vec::new();
-        for &k in &target_keys {
-            match self.own_prop(target, k)? {
-                Some(p) if !p.flags.configurable() => fixed.push(k),
-                _ => configurable.push(k),
+        let mut keys: Vec<Key> = self.own_keys(target)?.into_iter().map(|(k, _)| k).collect();
+        // The keys that cannot be removed go to the front.
+        let mut n = 0;
+        for i in 0..keys.len() {
+            self.heap.budget.charge(look_fuel(keys[i]))?;
+            if self.own_prop(target, keys[i])?.is_some_and(|p| !p.flags.configurable()) {
+                keys.swap(n, i);
+                n += 1;
             }
         }
+        let (fixed, configurable) = keys.split_at(n);
         if ext && fixed.is_empty() {
             return Ok(());
         }
-        let mut unchecked: Vec<Key> = result.to_vec();
-        let mut take = |k: Key| match unchecked.iter().position(|x| *x == k) {
-            Some(i) => {
-                unchecked.swap_remove(i);
-                true
-            }
-            None => false,
-        };
+        let mut unchecked: BTreeSet<Key> = result.iter().copied().collect();
         for k in fixed {
-            if !take(k) {
+            if !unchecked.remove(k) {
                 return Err(self.proxy_invariant("ownKeys trap result must include every non-configurable key"));
             }
         }
@@ -628,7 +630,7 @@ impl Vm {
             return Ok(());
         }
         for k in configurable {
-            if !take(k) {
+            if !unchecked.remove(k) {
                 return Err(
                     self.proxy_invariant("ownKeys trap result must include every key of a non-extensible target")
                 );
@@ -644,8 +646,11 @@ impl Vm {
 
     pub(super) fn proxy_call(&mut self, h: Handle<Obj>, this: Value, args: &[Value]) -> R<Value> {
         self.with_proxy(h, "apply", &[], |vm, target, handler| {
+            // `with_proxy` drops the root.
+            vm.temp_roots.push(this);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_apply)? else {
-                return vm.call_value(Value::Object(target), this, args);
+                // The arguments are still on the stack below, where the proxy was called.
+                return vm.call_held(Value::Object(target), this, args);
             };
             let arr = vm.new_array(args.to_vec())?;
             vm.trap_call(trap, handler, &[Value::Object(target), this, Value::Object(arr)])
@@ -654,6 +659,8 @@ impl Vm {
 
     pub(super) fn proxy_construct(&mut self, h: Handle<Obj>, args: &[Value], nt: Value) -> R<Value> {
         self.with_proxy(h, "construct", &[], |vm, target, handler| {
+            // No longer in `pending_nt`; `with_proxy` drops the root.
+            vm.temp_roots.push(nt);
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_construct)? else {
                 return vm.construct_with(Value::Object(target), args, nt);
             };
@@ -675,7 +682,10 @@ impl Vm {
             match self.heap.class(h) {
                 Class::Array { .. } => return Ok(true),
                 Class::Proxy { target, .. } => match target {
-                    Some(t) => h = *t,
+                    Some(t) => {
+                        h = *t;
+                        self.heap.budget.charge(1)?;
+                    }
                     None => return Err(self.type_error("Cannot perform 'IsArray' on a proxy that has been revoked")),
                 },
                 _ => return Ok(false),
@@ -704,6 +714,8 @@ impl Desc {
 // ---- the Proxy constructor ---------------------------------------------------------------
 
 fn proxy_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    // A proxy has no prototype of its own, so `new.target.prototype` is never read.
+    vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor Proxy requires 'new'"));
     }
@@ -724,7 +736,8 @@ fn proxy_revocable(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             Class::Bound {
                 target: native,
                 this: Value::Object(p),
-                args: Vec::new(),
+                args: Box::default(),
+                ctor: false,
             },
         )?;
         vm.temp_roots.push(Value::Object(f));
@@ -769,7 +782,7 @@ impl Vm {
         for (k, _) in self.own_keys(h)? {
             let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(a));
             let wanted = match kind {
-                KeyKind::All => true,
+                KeyKind::All | KeyKind::Changeable => true,
                 KeyKind::Strings => !sym,
                 KeyKind::Symbols => sym,
             };

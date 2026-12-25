@@ -3,7 +3,7 @@
 
 use fabric_engine::budget::Budget;
 use fabric_engine::lang::{Limits, Outcome, Report};
-use fabric_engine::vm::module::{module_requests, ModuleConfig, ModuleConfigError, ModuleEntry};
+use fabric_engine::vm::module::{module_requests, ModuleConfig, ModuleConfigError, ModuleEntry, ModuleKind};
 use fabric_engine::vm::steps::Program;
 use fabric_engine::vm::Vm;
 
@@ -500,5 +500,62 @@ import {import} from 'm'; for (let i = 0; i < N; i++) try {{ {read} }} catch {{ 
         );
         let fuel = fuel_of_40(&program);
         assert!(fuel >= 40 * 100_000 / 4, "{fuel}");
+    }
+}
+
+/// As in `tests/limits_grow.rs`: garbage is out of the way before a module is refused for want of room.
+#[test]
+fn a_limit_that_modules_fit_in_is_enough_when_raised() {
+    let junk = "function junk(k) { let a = []; for (let i = 0; i < k; i++) a.push({ x: i }); return a.length }";
+    let names: String = (0..2000).map(|i| format!("export let v{i} = {i};")).collect();
+    let calls: String = (0..2000).map(|i| format!("export function f{i}() {{}}")).collect();
+    let list: Vec<String> = (0..2000).map(|i| format!("v{i}")).collect();
+    let modules = [
+        ("text", format!("/*{}*/ export default 1", "x".repeat(100_000))),
+        ("names", names),
+        ("calls", calls),
+        (
+            "many",
+            format!("import {{ {} }} from 'names'; export default v1999", list.join(",")),
+        ),
+    ];
+    let programs = [
+        "import('text').then((m) => { out = m.default })",
+        "import('names').then((m) => { junk(4000); out = Object.keys(m).length })",
+        "import('calls').then((m) => { out = typeof m.f1999 })",
+        "import('many').then((m) => { out = m.default })",
+        "import('data', { with: { type: 'json' } }).then((m) => { out = m.default.length })",
+        "import('q'.repeat(100000)).catch((e) => { out = e.message.length })",
+        "import('text', { with: { ['q'.repeat(50000)]: '' } }).catch((e) => { out = e.message.length })",
+    ];
+    let step = if cfg!(debug_assertions) { 6 } else { 1 };
+    for src in programs {
+        let run = |memory: u64| {
+            let mut p = Program::parse(&format!("{junk} var out; junk(9000); {src}\n//@@\nout")).unwrap();
+            let mut entries: Vec<_> = modules.iter().map(|(k, s)| entry(k.to_string(), s.clone())).collect();
+            entries.push(ModuleEntry {
+                kind: ModuleKind::Json,
+                ..entry("data", format!("[{}1]", "1,".repeat(20_000)))
+            });
+            p.modules = config(entries);
+            report(p, Limits { memory, ..LIMITS }, false).outcome
+        };
+        let expected = text(run(1 << 28));
+        assert!(!expected.contains("undefined"), "{src}: {expected}");
+        let works = |memory: u64| match run(memory) {
+            Outcome::Trap(_) => false,
+            other => text(other) == expected,
+        };
+        let mut first = 500_000;
+        while !works(first) {
+            first += first * step / 33;
+            assert!(first < 1 << 26, "{src}");
+        }
+        let bad: Vec<u64> = (1..36)
+            .step_by(step as usize)
+            .map(|i| first + first * i / 60)
+            .filter(|&m| !works(m))
+            .collect();
+        assert!(bad.is_empty(), "{src}: works at {first}, not at {bad:?}");
     }
 }

@@ -5,6 +5,7 @@
 //! the iterator marked done and it is not closed, while an error from storing a value or running a
 //! default leaves it open and it is.
 
+use super::array::MADE_BYTES;
 use super::{Ex, Key, Vm, R};
 use crate::value::Value;
 
@@ -52,6 +53,7 @@ impl Vm {
     /// after every value a generator gives (`gen_deliver`), and goes on from there.
     pub(super) fn d_rest(&mut self, it: u32, nx: u32, dn: u32) -> R<()> {
         while !self.is_done(dn) {
+            self.room_to_append(0);
             self.set_slot(dn, Value::Bool(true));
             let (iter, next) = (self.slot(it), self.slot(nx));
             let v = self.iterator_step_inline(iter, next)?;
@@ -69,6 +71,14 @@ impl Vm {
         Ok(())
     }
 
+    /// Now and then ask for the room of the next values of an array on the stack (see `append_at`). All else is there too.
+    #[inline]
+    fn room_to_append(&mut self, above: usize) {
+        if let Value::Object(arr) = self.stack[self.stack.len() - 1 - above] {
+            self.room_each(self.heap.array_len(arr), MADE_BYTES);
+        }
+    }
+
     /// Append `v` to the array that has `above` values above it on the stack.
     pub(super) fn append_at(&mut self, above: usize, v: Value) -> R<()> {
         let Value::Object(arr) = self.stack[self.stack.len() - 1 - above] else {
@@ -82,6 +92,7 @@ impl Vm {
     /// Like `d_rest`, it runs again after every value a generator gives.
     pub(super) fn array_spread(&mut self) -> R<()> {
         loop {
+            self.room_to_append(2);
             let n = self.stack.len();
             let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
             let v = self.iterator_step_inline(it, next)?;
@@ -127,21 +138,19 @@ impl Vm {
     /// `{...rest}` of an object pattern: the own enumerable properties of `from` that the
     /// pattern did not name.
     pub(super) fn obj_rest(&mut self, from: Value, excluded: &[Value]) -> R<Value> {
-        let mut keys: Vec<Key> = Vec::with_capacity(excluded.len());
-        for k in excluded {
-            keys.push(self.to_key_once(*k)?);
-        }
-        let mark = self.root_keys(&keys);
-        let out = match self.heap.new_object(Some(self.realm.object_proto)) {
-            Ok(o) => o,
-            Err(t) => {
-                self.unroot_atoms(mark);
-                return Err(t.into());
+        let mark = self.key_mark();
+        let r = (|| {
+            let mut keys: Vec<Key> = Vec::with_capacity(excluded.len());
+            for k in excluded {
+                let k = self.to_key_once(*k)?;
+                self.keep_key(k)?;
+                keys.push(k);
             }
-        };
-        let r = self.with_root(Value::Object(out), |vm| vm.copy_data_properties(out, from, &keys));
+            let out = self.heap.new_object(Some(self.realm.object_proto))?;
+            self.with_root(Value::Object(out), |vm| vm.copy_data_properties(out, from, &keys))?;
+            Ok(Value::Object(out))
+        })();
         self.unroot_atoms(mark);
-        r?;
-        Ok(Value::Object(out))
+        r
     }
 }

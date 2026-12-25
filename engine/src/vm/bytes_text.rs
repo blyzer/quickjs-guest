@@ -59,6 +59,15 @@ impl Vm {
         Err(self.type_error("this is not a Uint8Array"))
     }
 
+    /// `this_u8` for a method that writes: the buffer is asked before any argument is read.
+    fn this_u8_write(&mut self, this: Value) -> R<Handle<Obj>> {
+        let h = self.this_u8(this)?;
+        if self.ta_immutable(h) {
+            return Err(self.type_error("the ArrayBuffer is immutable"));
+        }
+        Ok(h)
+    }
+
     /// The array as it is now; a `TypeError` if it is detached or out of bounds.
     fn u8_in_bounds(&mut self, h: Handle<Obj>) -> R<Ta> {
         self.validate_ta(Value::Object(h))
@@ -75,9 +84,11 @@ impl Vm {
         let Value::String(s) = v else {
             return Err(self.type_error("expected a string"));
         };
-        let chars = self.heap.flat(s)?;
+        let chars = self.flat_in_room(s)?;
         let n = chars.len() as u64;
         self.heap.budget.charge(Budget::read_fuel(n))?;
+        // The array of what was decoded is made next to them.
+        self.room_beside(v, 4 * n);
         self.heap.reserve_external(3 * n)?;
         let d = decode(&chars.to_units());
         let r = then(self, d);
@@ -104,7 +115,7 @@ impl Vm {
     fn option_text(&mut self, o: Option<Handle<Obj>>, name: &str) -> R<Option<String>> {
         match self.option(o, name)? {
             Value::Undefined => Ok(None),
-            Value::String(s) if self.heap.str_len(s) <= 32 => Ok(Some(self.heap.to_rust_string(s)?)),
+            Value::String(s) => Ok(Some(self.short_text(s)?)),
             _ => Err(self.type_error(&format!("invalid {name} option"))),
         }
     }
@@ -162,6 +173,8 @@ impl Vm {
     fn encoded(&mut self, t: &Ta, encode: impl FnOnce(&[u8]) -> Vec<u16>) -> R<Value> {
         let n = t.len as u64;
         self.heap.budget.charge(Budget::read_fuel(n))?;
+        // The string is made next to them. The array is alive, as `this`.
+        self.make_room(7 * n + 512);
         self.heap.reserve_external(5 * n + 512)?;
         let bytes = match self.heap.class(t.buf) {
             Class::ArrayBuffer(b) => b.data[t.offset..t.offset + t.len].to_vec(),
@@ -311,7 +324,7 @@ fn from_base64(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// `Uint8Array.prototype.setFromBase64(string, options)`.
 fn set_from_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let h = vm.this_u8(this)?;
+    let h = vm.this_u8_write(this)?;
     let text = vm.arg(args, 0);
     if !matches!(text, Value::String(_)) {
         return Err(vm.type_error("Uint8Array.prototype.setFromBase64 requires a string"));
@@ -394,7 +407,7 @@ fn from_hex(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// `Uint8Array.prototype.setFromHex(string)`.
 fn set_from_hex(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let h = vm.this_u8(this)?;
+    let h = vm.this_u8_write(this)?;
     let text = vm.arg(args, 0);
     if !matches!(text, Value::String(_)) {
         return Err(vm.type_error("Uint8Array.prototype.setFromHex requires a string"));

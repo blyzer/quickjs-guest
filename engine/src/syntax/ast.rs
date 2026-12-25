@@ -2,10 +2,298 @@
 //! compared, or thrown away without touching the engine's heap, and the
 //! compiler (M1, next) turns it into bytecode.
 
-use crate::chars::{Chars, DetSet};
+use crate::budget::{Meter, Trap};
+use crate::chars::Chars;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-pub type Name = Rc<str>;
+/// A name in the program, with the hash of its text. Names are compared and ordered by the hash first,
+/// so finding one costs the same whatever its length.
+///
+/// The hash is the first `HASH` characters of the string, 7 bits in each, and the text follows. That way
+/// a name is one block of memory and two words: the parser keeps names on the stack where it recurses.
+#[derive(Clone)]
+pub struct Name(Rc<str>);
+
+const HASH: usize = 8;
+
+impl Name {
+    /// Fuel for looking the name up once, on top of the step a caller pays for each name: a name of
+    /// ordinary length costs nothing more, and a long one has to be compared whole when it is found.
+    pub fn long(&self) -> u64 {
+        self.len() as u64 >> 7
+    }
+}
+
+/// A name as sets and maps keep it: with the start of its text, which is the hash, next to the pointer.
+/// A search compares numbers and reads the text only of the name it finds, so it does not wait for
+/// memory at every step. The order is the order of the names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    hash: u64,
+    name: Name,
+}
+
+impl From<Name> for Key {
+    fn from(name: Name) -> Key {
+        let mut first = [0; HASH];
+        first.copy_from_slice(&name.0.as_bytes()[..HASH]);
+        Key {
+            hash: u64::from_be_bytes(first),
+            name,
+        }
+    }
+}
+
+impl From<&Name> for Key {
+    fn from(name: &Name) -> Key {
+        Key::from(name.clone())
+    }
+}
+
+/// A set of names. It is ordered, so a script cannot make it slow by choosing its names, and what goes
+/// through it sees the same order everywhere.
+#[derive(Clone, Debug, Default)]
+pub struct NameSet(BTreeSet<Key>);
+
+impl NameSet {
+    pub fn new() -> NameSet {
+        NameSet::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, n: &Name) -> bool {
+        !self.is_empty() && self.0.contains(&Key::from(n))
+    }
+
+    /// Whether the name was not there.
+    pub fn insert(&mut self, n: Name) -> bool {
+        self.0.insert(Key::from(n))
+    }
+
+    /// The names that are in `other` too, in order: one search for each name of the smaller set.
+    pub fn common<'a>(&'a self, other: &'a NameSet) -> impl Iterator<Item = &'a Name> + 'a {
+        let (few, many) = if self.len() < other.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        few.0.iter().filter(|k| many.0.contains(k)).map(|k| &k.name)
+    }
+
+    /// Whether the name was there.
+    pub fn remove(&mut self, n: &Name) -> bool {
+        self.0.remove(&Key::from(n))
+    }
+
+    /// The names that are not in `other`, in order.
+    pub fn not_in<'a>(&'a self, other: &'a NameSet) -> impl Iterator<Item = &'a Name> + 'a {
+        // Two sets of about one size are gone through side by side, which takes less than a search each.
+        let side_by_side = other.len() / 8 <= self.len();
+        let mut rest = other.0.iter().peekable();
+        let mut there = move |k: &Key| {
+            if side_by_side {
+                while rest.next_if(|o| *o < k).is_some() {}
+                rest.peek() == Some(&k)
+            } else {
+                other.0.contains(k)
+            }
+        };
+        self.0.iter().filter(move |k| !there(k)).map(|k| &k.name)
+    }
+
+    /// Add the names of `other`, one search for each.
+    pub fn add_all(&mut self, other: NameSet) {
+        self.0.extend(other.0);
+    }
+
+    /// Take over the names of `other`, in time that grows with both sets.
+    pub fn append(&mut self, other: &mut NameSet) {
+        self.0.append(&mut other.0);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Name> + '_ {
+        self.0.iter().map(|k| &k.name)
+    }
+}
+
+impl Extend<Name> for NameSet {
+    fn extend<I: IntoIterator<Item = Name>>(&mut self, names: I) {
+        self.0.extend(names.into_iter().map(Key::from));
+    }
+}
+
+impl FromIterator<Name> for NameSet {
+    fn from_iter<I: IntoIterator<Item = Name>>(names: I) -> NameSet {
+        NameSet(names.into_iter().map(Key::from).collect())
+    }
+}
+
+/// A map from names, ordered like a `NameSet`.
+#[derive(Clone)]
+pub struct NameMap<V>(BTreeMap<Key, V>);
+
+impl<V> NameMap<V> {
+    pub fn new() -> NameMap<V> {
+        NameMap(BTreeMap::new())
+    }
+
+    pub fn get(&self, n: &Name) -> Option<&V> {
+        self.0.get(&Key::from(n))
+    }
+
+    pub fn get_mut(&mut self, n: &Name) -> Option<&mut V> {
+        self.0.get_mut(&Key::from(n))
+    }
+
+    pub fn contains_key(&self, n: &Name) -> bool {
+        self.0.contains_key(&Key::from(n))
+    }
+
+    /// Put `v` under the name, and give back what was there.
+    pub fn insert(&mut self, n: Name, v: V) -> Option<V> {
+        self.0.insert(Key::from(n), v)
+    }
+
+    /// What is under the name, after putting `v` there if nothing was.
+    pub fn get_or_insert(&mut self, n: Name, v: V) -> &mut V {
+        self.0.entry(Key::from(n)).or_insert(v)
+    }
+
+    pub fn remove(&mut self, n: &Name) -> Option<V> {
+        self.0.remove(&Key::from(n))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Name, &V)> + '_ {
+        self.0.iter().map(|(k, v)| (&k.name, v))
+    }
+}
+
+impl<V> Extend<(Name, V)> for NameMap<V> {
+    fn extend<I: IntoIterator<Item = (Name, V)>>(&mut self, items: I) {
+        self.0.extend(items.into_iter().map(|(n, v)| (Key::from(n), v)));
+    }
+}
+
+impl<V> Default for NameMap<V> {
+    fn default() -> Self {
+        NameMap::new()
+    }
+}
+
+impl From<&str> for Name {
+    fn from(text: &str) -> Name {
+        let h = text_hash(text.as_bytes());
+        let mut s = String::with_capacity(HASH + text.len());
+        s.extend((0..HASH).map(|i| (h >> (7 * i) & 0x7f) as u8 as char));
+        s.push_str(text);
+        Name(s.into())
+    }
+}
+
+impl From<String> for Name {
+    fn from(text: String) -> Name {
+        Name::from(text.as_str())
+    }
+}
+
+impl std::ops::Deref for Name {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0[HASH..]
+    }
+}
+
+impl std::fmt::Display for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::fmt::Debug for Name {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", &**self)
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Name) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    fn partial_cmp(&self, other: &Name) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Name) -> Ordering {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return Ordering::Equal;
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+/// SipHash-2-4 with a fixed key. A search tree is as deep as ever when names have the same hash, but it then
+/// has to compare them whole; with this function a script cannot have more than a few such names. (With a
+/// simpler one, two texts that collide can be chained: ten pairs make a thousand names.)
+fn text_hash(text: &[u8]) -> u64 {
+    fn round(v: &mut [u64; 4]) {
+        v[0] = v[0].wrapping_add(v[1]);
+        v[2] = v[2].wrapping_add(v[3]);
+        v[1] = v[1].rotate_left(13) ^ v[0];
+        v[3] = v[3].rotate_left(16) ^ v[2];
+        v[0] = v[0].rotate_left(32).wrapping_add(v[3]);
+        v[2] = v[2].wrapping_add(v[1]);
+        v[1] = v[1].rotate_left(17) ^ v[2];
+        v[3] = v[3].rotate_left(21) ^ v[0];
+        v[2] = v[2].rotate_left(32);
+    }
+    // The key is the one of the published test values: 0, 1, 2 ... 15.
+    const KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
+    let mut v = [
+        KEY[0] ^ 0x736f_6d65_7073_6575,
+        KEY[1] ^ 0x646f_7261_6e64_6f6d,
+        KEY[0] ^ 0x6c79_6765_6e65_7261,
+        KEY[1] ^ 0x7465_6462_7974_6573,
+    ];
+    let mut take = |word: u64| {
+        v[3] ^= word;
+        round(&mut v);
+        round(&mut v);
+        v[0] ^= word;
+    };
+    let (words, rest) = text.as_chunks::<8>();
+    words.iter().for_each(|w| take(u64::from_le_bytes(*w)));
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    take(u64::from_le_bytes(last) | (text.len() as u64) << 56);
+    v[2] ^= 0xff;
+    (0..4).for_each(|_| round(&mut v));
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
 
 /// What the parts of the tree cost while it exists, in bytes: fixed numbers, never `size_of`, and not
 /// below the real sizes on a 64-bit host (a test checks). Lists are counted by capacity as they grow.
@@ -132,14 +420,6 @@ pub struct PatProp {
     pub default: Option<Expr>,
 }
 
-/// Names in the order they were first added, each once. A script chooses how many there are, so
-/// adding one takes the same time however many it holds.
-#[derive(Default)]
-pub struct NameList {
-    list: Vec<Name>,
-    seen: DetSet<Name>,
-}
-
 impl Stmt {
     /// The function this statement declares in the list it is in. Labels change nothing (Annex B.3.1).
     pub fn declared_function(&self) -> Option<&Rc<Function>> {
@@ -154,69 +434,61 @@ impl Stmt {
     }
 }
 
-impl NameList {
-    pub fn add(&mut self, n: &Name) {
-        if self.seen.insert(n.clone()) {
-            self.list.push(n.clone());
-        }
-    }
-
-    /// The names `p` binds.
-    pub fn add_pattern(&mut self, p: &Pattern) {
-        if let Pattern::Name(n) = p {
-            return self.add(n);
-        }
-        let mut all = Vec::new();
-        p.bound(&mut all);
-        all.iter().for_each(|n| self.add(n));
-    }
-
-    pub fn contains(&self, n: &str) -> bool {
-        self.seen.contains(n)
-    }
-
-    pub fn iter(&self) -> std::slice::Iter<'_, Name> {
-        self.list.iter()
-    }
-
-    pub fn into_vec(self) -> Vec<Name> {
-        self.list
-    }
-}
-
 impl Pattern {
-    /// The names this pattern binds (declares), in source order, each once.
-    pub fn names(&self) -> Vec<Name> {
-        if let Pattern::Name(n) = self {
-            return vec![n.clone()];
-        }
-        let mut out = NameList::default();
-        out.add_pattern(self);
-        out.into_vec()
-    }
-
-    /// Every binding the pattern makes, in source order, a repeated name repeated.
-    pub fn bound(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => out.push(n.clone()),
-            Pattern::Target(_) => {}
+    /// Call `f` with every name this pattern binds, in source order, and pay for it.
+    pub fn each_name(&self, meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+        let rest = match self {
+            Pattern::Name(n) => {
+                meter.step(1)?;
+                f(n);
+                return Ok(());
+            }
+            Pattern::Target(_) => return Ok(()),
             Pattern::Array(elems, rest) => {
+                // An elision costs little.
+                meter.step(1 + (elems.len() as u64 >> 3))?;
                 for e in elems.iter().flatten() {
-                    e.target.bound(out);
+                    e.target.each_name(meter, f)?;
                 }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                rest
             }
             Pattern::Object(props, rest) => {
+                meter.step(1)?;
                 for p in props {
-                    p.target.bound(out);
+                    p.target.each_name(meter, f)?;
                 }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                rest
             }
+        };
+        match rest {
+            Some(r) => r.each_name(meter, f),
+            None => Ok(()),
         }
+    }
+
+    /// Whether binding it evaluates an expression: a default value or a computed key.
+    pub fn has_expression(&self) -> bool {
+        let rest = match self {
+            Pattern::Name(_) => return false,
+            Pattern::Target(_) => return true,
+            Pattern::Array(elems, rest) => {
+                let elem = |e: &PatElem| e.default.is_some() || e.target.has_expression();
+                if elems.iter().flatten().any(elem) {
+                    return true;
+                }
+                rest
+            }
+            Pattern::Object(props, rest) => {
+                let prop = |p: &PatProp| {
+                    matches!(p.key, PropKey::Computed(_)) || p.default.is_some() || p.target.has_expression()
+                };
+                if props.iter().any(prop) {
+                    return true;
+                }
+                rest
+            }
+        };
+        rest.as_ref().is_some_and(|r| r.has_expression())
     }
 
     /// Just a name: no destructuring.
@@ -613,6 +885,30 @@ pub enum MemberKind {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    /// Values from the paper that describes the function.
+    #[test]
+    fn the_hash_of_a_text_is_the_published_one() {
+        let text: Vec<u8> = (0..15).collect();
+        assert_eq!(text_hash(&text), 0xa129_ca61_49be_45e5);
+        assert_eq!(text_hash(&[]), 0x726f_db47_dd0e_0e31);
+    }
+
+    /// The order of a set is the order of the names, which is what goes through it shows.
+    #[test]
+    fn a_set_is_in_the_order_of_its_names() {
+        let mut names: Vec<Name> = (0..2000).map(|i| Name::from(format!("n{i}"))).collect();
+        let set: NameSet = names.iter().cloned().collect();
+        names.sort();
+        assert!(set.iter().eq(names.iter()));
+        assert!(names.iter().all(|n| set.contains(&Name::from(&**n))));
+        assert!(!set.contains(&Name::from("n2000")));
+        for some in [1, 100, 1500] {
+            let part: NameSet = names[..some].iter().cloned().collect();
+            assert!(set.not_in(&part).eq(&names[some..]));
+            assert_eq!(part.not_in(&set).count(), 0);
+        }
+    }
 
     #[test]
     fn the_tree_costs_are_not_under_estimates() {

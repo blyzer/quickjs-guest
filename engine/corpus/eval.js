@@ -376,3 +376,19 @@ class A { a = 1; b = eval('this.a + 1'); c = eval('() => this.b')(); d = (() => 
 function f(a, b) { eval('a = 9; arguments[1] = 8'); return [arguments[0], b, eval('arguments.length'), (() => eval('arguments[0]'))()].join(); } function g(a) { 'use strict'; eval('a = 9'); return arguments[0] + eval('arguments.length'); } [f(1, 2), g(3)].join()
 //// iterator helpers, typed arrays and regular expressions inside eval
 (function () { var k = 3; return [eval('[1, 2, 3].values().map(x => x * k).toArray()'), eval('new Float16Array([k, 1.5]).join()'), eval('/a{2}/.exec("caab").index + k'), eval('`${k}${eval("k + 1")}`'), eval('String.raw`\\n${k}`')].join('|'); })()
+//// eval: errors in a function whose name a later one takes
+var r = []; for (var t of ['function b() { let x; var x } function b() {}', 'function b(a) { let a } function b() {}', '"use strict"; function b() { let x; var x } function b() {}', 'function b() { return 1 } function b() { return 2 } b()']) { try { r.push((0, eval)(t)); } catch (e) { r.push(e.name); } try { r.push(eval(t)); } catch (e) { r.push(e.name); } try { r.push((function () { return eval(t); })()); } catch (e) { r.push(e.name); } } r.join()
+//// eval: the last of three functions with one name, and what the scope keeps
+(function () { eval('function p() { return 1 } function q() { return p() } function p() { return 2 } var p; function p() { return 3 }'); return [p(), q(), delete p, typeof p].join(); })()
+//// eval: new.target in a text inside a text, inside blocks, arrows and functions
+var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } { let q = 1; t(() => eval("eval('new.target')")); t(() => { let x = 1; return eval("typeof eval('typeof new.target')"); }); t(() => eval("(() => { let z = 2; return eval('eval(\"new.target\")') })()")); t(function () { let x = 1; return eval("eval('new.target')"); }); t(function () { return new (function () { let x = 1; this.r = eval("{ let k = 1; (() => eval('typeof new.target'))() }"); })().r; }); class A { f = eval("eval('new.target')"); } t(() => new A().f); t(() => eval("function g() { return eval('new.target') }; g()")); } r.join()
+//// eval: a function expression named arguments
+[(function arguments() { return eval('typeof arguments'); })(), (function arguments() { return typeof arguments + arguments.length; })(1), (function* arguments() { yield eval('typeof arguments'); })().next().value, (function arguments() { return (() => eval('typeof arguments'))(); })(), (function arguments() { return (() => typeof arguments)(); })(), (function arguments() { let arguments = 3; return arguments; })(), typeof (function arguments() { return this; })].join()
+//// eval: private names in a class heritage are those outside
+class O { #p = 'o'; m() { var t = this; class C extends (this.r = (function () { return eval('t.#p'); })() + t.#p, Object) { #p = 'i'; q(x) { return x.#p + eval('x.#p'); } } return this.r + new C().q(new C()); } } new O().m()
+//// eval: a private name of the class itself in its heritage
+var r = []; for (var t of ['class C extends (function () { return eval("#p in {}") }(), Object) { #p }', 'class C extends (x => x.#p, Object) { #p }']) try { r.push(typeof (0, eval)(t)); } catch (e) { r.push(e.name); } r.join()
+//// eval: computed names of fields, functions and classes
+var k = 'key'; var c = eval("new (class { [k] = function () {}; [k + 1] = class {}; [k + 2] = class { static name = 'own'; }; [k + 3] = () => eval('this.' + k + '.name'); static [k] = class { static n = this.name; }; })()"); [c.key.name, c.key1.name, c.key2.name, c.key3(), c.constructor.key.n].join()
+//// eval: fields with evals and computed names
+class A { ['a' + 1] = eval('() => {}'); ['b'] = eval('(class {})'); ['c' + 1] = (eval('1'), function () {}); } var a = new A(); [a.a1.name, a.b.name, a.c1.name].join('|')

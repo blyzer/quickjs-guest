@@ -83,7 +83,7 @@ impl Vm {
     /// module runs before the promise is given out.
     pub(super) fn import_call(&mut self, specifier: Value, options: Value) -> R<Value> {
         let promise = self.new_promise()?;
-        let atoms = self.temp_atoms.len();
+        let atoms = self.key_mark();
         self.with_root(Value::Object(promise), |vm| {
             let loaded = vm.import_load(specifier, options);
             vm.unroot_atoms(atoms);
@@ -91,12 +91,14 @@ impl Vm {
                 Ok(m) => {
                     // The graph below the module: an error in it takes one more job to come out.
                     let loaded = vm.new_promise()?;
-                    match vm.load_graph(m) {
-                        Ok(()) => vm.settle(loaded, 1, Value::Undefined)?,
-                        Err(Ex::Throw(e)) => vm.settle(loaded, 2, e)?,
-                        Err(e) => return Err(e),
-                    }
-                    vm.then_steps(loaded, (LINK_AND_EVALUATE, REJECT), m, Value::Object(promise))?;
+                    vm.with_root(Value::Object(loaded), |vm| {
+                        match vm.load_graph(m) {
+                            Ok(()) => vm.settle(loaded, 1, Value::Undefined)?,
+                            Err(Ex::Throw(e)) => vm.settle(loaded, 2, e)?,
+                            Err(e) => return Err(e),
+                        }
+                        vm.then_steps(loaded, (LINK_AND_EVALUATE, REJECT), m, Value::Object(promise))
+                    })?;
                 }
                 Err(Ex::Throw(e)) => vm.settle(promise, 2, e)?,
                 Err(e) => return Err(e),
@@ -115,8 +117,8 @@ impl Vm {
             if !vm.modules.dynamic {
                 return Err(vm.type_error("import() is not allowed here"));
             }
-            let kind = kind.map(|k| vm.heap.flat(k)).transpose()?;
-            let specifier = vm.heap.flat(specifier)?;
+            let kind = kind.map(|k| vm.flat_in_room(k)).transpose()?;
+            let specifier = vm.flat_in_room(specifier)?;
             vm.load_specifier(from, &specifier, kind.as_ref())
         })
     }

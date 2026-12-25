@@ -14,4 +14,4 @@ pass	language/pass-module.js
 pass	language/pass-objects.js
 pass	language/sloppy-mode.js
 pass	language/strict-mode.js
-unsupported	language/unsupported-with.js
+unsupported	language/unsupported-arguments.js

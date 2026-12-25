@@ -284,6 +284,18 @@ impl Big {
         Big { neg, mag }
     }
 
+    /// Limbs the buffer has room for beyond the number.
+    pub fn spare(&self) -> usize {
+        self.mag.capacity() - self.mag.len()
+    }
+
+    /// Give back a buffer that is much longer than the number in it.
+    pub fn shrink(&mut self) {
+        if self.mag.len() < self.mag.capacity() / 2 {
+            self.mag.shrink_to_fit();
+        }
+    }
+
     pub fn from_u64(n: u64) -> Big {
         Big::make(false, vec![n as u32, (n >> 32) as u32])
     }

@@ -1,13 +1,15 @@
 //! Source text to syntax tree: lexer, AST and parser.
 
+mod ahead;
 pub mod ast;
 mod lexer;
 mod parser;
 
 pub use parser::{parse_module, parse_script, parse_text};
 
-use crate::budget::Trap;
-use crate::chars::DetSet;
+use crate::budget::{Meter, Trap};
+use ast::{Name, NameSet};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrKind {
@@ -35,7 +37,44 @@ pub struct ParseContext {
     /// Inside a class field's initializer: `arguments` is a SyntaxError.
     pub in_field: bool,
     /// The private names (each with its `#`) of the classes around the text.
-    pub private_names: DetSet<ast::Name>,
+    pub private_names: Option<Rc<PrivateNames>>,
+}
+
+/// The private names of a class, and of the classes around it. Many texts can share it.
+#[derive(Debug)]
+pub struct PrivateNames {
+    names: NameSet,
+    outer: Option<Rc<PrivateNames>>,
+}
+
+/// Fuel for looking for a name in one class.
+const PRIVATE_FUEL: u64 = 6;
+
+impl PrivateNames {
+    pub fn new(names: NameSet, outer: Option<Rc<PrivateNames>>) -> PrivateNames {
+        PrivateNames { names, outer }
+    }
+
+    /// Whether one of the classes, from the innermost `class` outwards, declares `n`.
+    fn declare(class: &Option<Rc<PrivateNames>>, n: &Name, meter: &Meter) -> Result<bool, Trap> {
+        for class in std::iter::successors(class.as_deref(), |c| c.outer.as_deref()) {
+            meter.step(PRIVATE_FUEL)?;
+            if class.names.contains(n) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// The classes around one are let go in a loop: a chain can be longer than the native stack is deep.
+impl Drop for PrivateNames {
+    fn drop(&mut self) {
+        let mut next = self.outer.take();
+        while let Some(mut class) = next.and_then(|c| Rc::try_unwrap(c).ok()) {
+            next = class.outer.take();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

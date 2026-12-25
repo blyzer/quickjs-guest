@@ -9,9 +9,6 @@ use crate::arena::Handle;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
 
-/// The most arguments `Reflect.apply` and `Reflect.construct` take from an array-like.
-const MAX_ARGS: f64 = 65536.0;
-
 impl Vm {
     pub(super) fn install_reflect(&mut self) -> R<()> {
         let r = self.heap.new_object(Some(self.realm.object_proto))?;
@@ -50,36 +47,6 @@ impl Vm {
         }
     }
 
-    /// `CreateListFromArrayLike`.
-    fn list_from_array_like(&mut self, list: Value) -> R<Vec<Value>> {
-        let Value::Object(h) = list else {
-            return Err(self.type_error("CreateListFromArrayLike called on non-object"));
-        };
-        let len = self.get_obj(h, Key::Atom(self.atoms.length), list)?;
-        let n = self.to_number(len)?;
-        let n = if n.is_nan() || n < 0.0 { 0.0 } else { n.trunc() };
-        if n > MAX_ARGS {
-            return Err(self.range_error("too many arguments in function call"));
-        }
-        let keep = self.temp_roots.len();
-        let mut v = Vec::with_capacity(n as usize);
-        for i in 0..n as u32 {
-            self.heap.budget.charge(1)?;
-            let x = self.get_obj(h, Key::Index(i), list);
-            let x = match x {
-                Ok(x) => x,
-                Err(e) => {
-                    self.temp_roots.truncate(keep);
-                    return Err(e);
-                }
-            };
-            self.temp_roots.push(x);
-            v.push(x);
-        }
-        self.temp_roots.truncate(keep);
-        Ok(v)
-    }
-
     /// `OrdinarySet` with a receiver other than the target.
     pub(super) fn set_with_receiver(&mut self, target: Handle<Obj>, key: Key, v: Value, receiver: Value) -> R<bool> {
         if matches!(receiver, Value::Object(r) if r == target) {
@@ -91,8 +58,9 @@ impl Vm {
             // A typed array takes a numeric key itself when it is the receiver, and ignores a
             // key that names no element when it is not.
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Ordinary => {}
+                    _ if self.ta_immutable(cur) => return Ok(false),
                     _ if matches!(receiver, Value::Object(r) if r == cur) => {
                         self.ta_set_element(cur, key, v)?;
                         return Ok(true);
@@ -132,21 +100,20 @@ impl Vm {
         let Value::Object(r) = receiver else {
             return Ok(false);
         };
-        match self.own_prop(r, key)? {
-            Some(p) => {
-                if p.accessor || !p.flags.writable() {
-                    return Ok(false);
-                }
-                let d = Desc {
-                    value: Some(v),
-                    ..Desc::default()
+        // The receiver can be a proxy, whose traps run between the two steps.
+        self.with_root(receiver, |vm| {
+            vm.with_root(v, |vm| {
+                let d = match vm.own_prop(r, key)? {
+                    Some(p) if p.accessor || !p.flags.writable() => return Ok(false),
+                    Some(_) => Desc {
+                        value: Some(v),
+                        ..Desc::default()
+                    },
+                    None => Desc::data(v, PropFlags::DEFAULT),
                 };
-                self.with_root(v, |vm| vm.define_own_property(r, key, &d))
-            }
-            None => self.with_root(v, |vm| {
-                vm.define_own_property(r, key, &Desc::data(v, PropFlags::DEFAULT))
-            }),
-        }
+                vm.define_own_property(r, key, &d)
+            })
+        })
     }
 }
 
@@ -156,12 +123,7 @@ fn reflect_apply(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         let d = vm.describe(f);
         return Err(vm.type_error(&format!("{d} is not a function")));
     }
-    let items = vm.list_from_array_like(vm.arg(args, 2))?;
-    let keep = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&items);
-    let r = vm.call_value(f, vm.arg(args, 1), &items);
-    vm.temp_roots.truncate(keep);
-    r
+    vm.call_list(f, vm.arg(args, 1), vm.arg(args, 2))
 }
 
 fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -176,32 +138,7 @@ fn reflect_construct(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         let d = vm.describe(nt);
         return Err(vm.type_error(&format!("{d} is not a constructor")));
     }
-    let items = vm.list_from_array_like(vm.arg(args, 1))?;
-    // A bound function constructs through its target, and a new target equal to the bound
-    // function means the target too.
-    let (mut f, mut nt) = (f, nt);
-    let mut items = items;
-    while let Value::Object(h) = f {
-        let crate::value::Class::Bound {
-            target, args: bound, ..
-        } = vm.heap.class(h)
-        else {
-            break;
-        };
-        let same = matches!(nt, Value::Object(n) if n == h);
-        let mut all = bound.clone();
-        all.extend_from_slice(&items);
-        items = all;
-        f = Value::Object(*target);
-        if same {
-            nt = f;
-        }
-    }
-    let keep = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&items);
-    let r = vm.construct_with(f, &items, nt);
-    vm.temp_roots.truncate(keep);
-    r
+    vm.construct_list(f, vm.arg(args, 1), nt)
 }
 
 fn reflect_define_property(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

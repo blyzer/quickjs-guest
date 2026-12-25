@@ -86,46 +86,49 @@ pub fn compile_module(heap: &mut Heap, text: &ModuleText, meter: &Meter) -> CR<(
 impl Compiler<'_> {
     fn module_text(&mut self, text: &ModuleText) -> CR<ModuleCode> {
         let body = &text.program.body;
-        let decls = module_names(text)?;
-        let n = (decls.len() + text.exports.len() + text.requests.len()) as u64;
+        let n = (text.imports.len() + text.exports.len() + text.requests.len()) as u64;
         self.meter.step(n)?;
         self.meter.hold(n * (DECL_BYTES + ENTRY_BYTES))?;
+        let decls = module_names(text, &self.meter)?;
 
         // What has to be in the module's scope, and what can stay in the body's frame.
-        let mut captured = self.free.nested_free(body);
+        let this = Name::from("%this");
+        let mut walk = self.free.used_among(decls.iter().map(|(n, _)| n).chain([&this]));
+        walk.stmts(body);
         if let Some(f) = &text.default_fn {
-            captured.extend(self.free.free_of(f, false).iter().cloned());
+            walk.function(f, false);
         }
-        let declared: DetSet<&Name> = decls.iter().map(|(n, _)| n).collect();
+        let mut captured = walk.used();
+        let declared: NameSet = decls.iter().map(|(n, _)| n.clone()).collect();
         for e in &text.exports {
             if let ExportEntry::Local { local, .. } = e {
                 if !declared.contains(local) {
                     return syntax(format!("Export '{local}' is not defined in module"));
                 }
-                captured.insert(local.clone());
+                captured.add(local, &self.meter);
             }
         }
-        let all = captured.contains(EVAL);
+        drop(declared);
         let (mut shared, mut own): (Vec<_>, Vec<_>) = decls
             .into_iter()
-            .partition(|(n, k)| all || matches!(k, BKind::Import | BKind::Func) || captured.contains(n));
-        let this: Name = "%this".into();
-        if captured.contains(&this) || captured.contains(EVAL_THIS) {
+            .partition(|(n, k)| matches!(k, BKind::Import | BKind::Func) || captured.contains(n));
+        if captured.names.contains(&this) || captured.evals.this {
             // `undefined`, for the arrow functions inside.
             shared.push((this, BKind::Var));
         }
         // A `var` of the frame needs nothing before the code; the others start in their dead zone.
         own.sort_by_key(|(_, k)| *k == BKind::Var);
+        captured.free(&self.meter);
 
         self.new_func(true, true, 0);
-        let slots = self.module_scope(&shared)?;
+        self.module_scope(&shared)?;
         let mut code = ModuleCode {
-            slots: slots.len() as u16,
+            slots: shared.len() as u16,
             has_await: text.has_await,
-            default: Some(self.atom("default")?),
+            default: Some(self.atom(&"default".into())?),
             ..ModuleCode::default()
         };
-        for (i, (_, kind)) in slots.iter().enumerate() {
+        for (i, (_, kind)) in shared.iter().enumerate() {
             if *kind == BKind::Var {
                 code.vars.push(i as u16);
             }
@@ -136,7 +139,7 @@ impl Compiler<'_> {
             code.functions.push((slot, idx));
         }
         if let Some(f) = &text.default_fn {
-            let name = self.atom("default")?;
+            let name = self.atom(&"default".into())?;
             let idx = self.function(f, false, Some(name))?;
             code.functions.push((self.module_slot(&DEFAULT.into()), idx));
         }
@@ -148,7 +151,8 @@ impl Compiler<'_> {
         if text.has_await {
             self.emit(Op::GenStart);
         }
-        self.open_scope(&own, &DetSet::default())?;
+        self.open_scope(&own, &Reads::default())?;
+        drop(own);
         self.stmts(body)?;
         self.emit(Op::Undef);
         self.emit_return();
@@ -161,37 +165,34 @@ impl Compiler<'_> {
     }
 
     /// Open the module's scope, which the linker makes: the slot of each name is its place in the list.
-    fn module_scope(&mut self, names: &[(Name, BKind)]) -> CR<Vec<(Name, BKind)>> {
+    fn module_scope(&mut self, names: &[(Name, BKind)]) -> CR<()> {
         if names.len() >= MAX_ENV {
             return unsupported("too many captured variables");
         }
-        let mut scope = Scope {
-            names: DetMap::default(),
+        let held = names.len() as u64 * DECL_BYTES;
+        self.meter.hold(held)?;
+        self.scopes.push(Scope {
+            names: Vec::new(),
             has_env: true,
-            env_count: names.len() as u16,
             env_below: self.env_depth,
             epoch: 1,
             base_slot: 0,
-            held: 0,
+            held,
             catch: false,
             record: None,
-        };
-        for (i, (name, kind)) in names.iter().enumerate() {
-            let loc = Loc::Env(i as u16);
-            let kind = *kind;
-            scope.names.insert(name.clone(), Binding { loc, kind, ready: 0 });
-            self.sites.entry(name.clone()).or_default().push((0, 0));
-        }
+        });
         self.env_depth += 1;
-        self.f().scopes.push(scope);
-        Ok(names.to_vec())
+        for (i, (name, kind)) in names.iter().enumerate() {
+            self.declare(name.clone(), Loc::Env(i as u16), *kind);
+        }
+        Ok(())
     }
 
-    /// The place of a name in the module's scope.
+    /// The place of a name in the module's scope, while no other is open.
     fn module_slot(&self, name: &Name) -> u16 {
-        match self.stack[0].scopes[0].names[name].loc {
-            Loc::Env(i) => i,
-            Loc::Local(_) => unreachable!("the module's scope is in the heap"),
+        match self.names.get(name).map(|b| b.loc) {
+            Some(Loc::Env(i)) => i,
+            _ => unreachable!("the module's scope declares it, in the heap"),
         }
     }
 
@@ -238,25 +239,27 @@ impl Compiler<'_> {
 
 /// Every name a module declares at its top level, each once. A function there is like a `let`: nothing
 /// else may have its name.
-fn module_names(text: &ModuleText) -> CR<Vec<(Name, BKind)>> {
+fn module_names(text: &ModuleText, meter: &Meter) -> CR<Vec<(Name, BKind)>> {
     let body = &text.program.body;
     let mut out: Vec<(Name, BKind)> = text.imports.iter().map(|i| (i.local.clone(), BKind::Import)).collect();
-    for (n, k) in lexical_names(body) {
-        let kind = if k == VarKind::Const { BKind::Const } else { BKind::Let };
-        out.push((n.clone(), kind));
-    }
-    for f in function_decls(body) {
-        out.push((f.name.clone().expect("declarations are named"), BKind::Func));
-    }
+    out.extend(
+        lexical_names(body, meter)?
+            .into_iter()
+            .map(|(n, k)| (n, lexical_kind(k))),
+    );
+    out.extend(function_decls(body).iter().map(|f| (decl_name(f).clone(), BKind::Func)));
     if text.default_fn.is_some() {
         out.push((DEFAULT.into(), BKind::Func));
     }
     let mut vars = NameList::default();
-    var_names(body, &mut vars);
+    each_var(body, meter, &mut |n| vars.add(n, meter))?;
     out.extend(vars.iter().map(|n| (n.clone(), BKind::Var)));
-    let mut seen: DetSet<&Name> = DetSet::default();
-    if let Some((n, _)) = out.iter().find(|(n, _)| !seen.insert(n)) {
-        return syntax(format!("Identifier '{n}' has already been declared"));
+    vars.free(meter);
+    meter.step(out.iter().map(|(n, _)| 1 + n.long()).sum())?;
+    meter.hold(out.len() as u64 * DECL_BYTES)?;
+    let mut seen = NameSet::new();
+    if let Some((n, _)) = out.iter().find(|(n, _)| !seen.insert(n.clone())) {
+        return already_declared(n);
     }
     Ok(out)
 }

@@ -6,7 +6,7 @@
 //
 //   node tools/stress-gc.mjs [--jobs N] [--shard I/N] [--timeout SECONDS] [file ...]
 //
-// Case files are those of tools/diff.mjs; with no argument, every file in corpus/. A case over the timeout is
+// Case files are those of tools/diff.mjs; with no argument, every file in corpus/ and corpus/modules/. A case over the timeout is
 // listed, not failed: a collection at every instruction is thousands of times slower than none.
 
 import { readFileSync, readdirSync } from "node:fs";
@@ -24,7 +24,8 @@ const option = (name, dflt) => {
 const jobs = Number(option("--jobs", 2));
 const timeout = Number(option("--timeout", 60)) * 1000;
 const [shard, shards] = option("--shard", "0/1").split("/").map(Number);
-const files = argv.length ? argv : readdirSync(join(root, "corpus")).filter((f) => f.endsWith(".js")).sort().map((f) => join(root, "corpus", f));
+const files = argv.length ? argv : ["corpus", "corpus/modules"].flatMap((d) =>
+  readdirSync(join(root, d)).filter((f) => f.endsWith(".js")).sort().map((f) => join(root, d, f)));
 
 const cases = [];
 for (const f of files) {

@@ -3,6 +3,8 @@
 
 mod stack;
 
+use std::time::{Duration, Instant};
+
 use fabric_engine::budget::Trap;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
@@ -175,6 +177,12 @@ fn the_price_of_a_text_is_in_proportion_to_it() {
         ),
         ("templates in parentheses", "('(`${`${1}`}`);').repeat(n)".into()),
         ("tagged templates", "'a`b`;'.repeat(n)".into()),
+        ("variables", list("'var v' + i", ";")),
+        (
+            "variables in a block",
+            format!("'{{ let a;' + {} + '}}'", list("'var v' + i", ";")),
+        ),
+        ("variables and constants", list("'let a' + i + '; var b' + i", ";")),
         ("a long string", "'\"' + 'x'.repeat(8 * n) + '\"'".into()),
         ("a long comment", "'/*' + 'x'.repeat(8 * n) + '*/'".into()),
     ] {
@@ -183,4 +191,252 @@ fn the_price_of_a_text_is_in_proportion_to_it() {
         let ratio = large as f64 / small as f64;
         assert!((3.0..=4.5).contains(&ratio), "{what}: {small} then {large}");
     }
+}
+
+/// Each block walks everything inside it for the variables declared there, so each pays for it.
+#[test]
+fn every_block_around_a_variable_is_paid_for() {
+    for (open, close) in [
+        ("{ let a;", "}"),
+        ("for (let a;;) {", "}"),
+        ("for (let a of []) {", "}"),
+        ("switch (1) { case 1: let a;", "}"),
+        ("try {} catch ([a]) {", "}"),
+    ] {
+        let price = |levels: u32| {
+            fuel(
+                &format!("var s = '{open}'.repeat({levels}) + 'var b;'.repeat(1000) + '{close}'.repeat({levels})"),
+                "Function(s)",
+            )
+        };
+        let (few, many) = (price(10), price(60));
+        assert!(many - few >= 50 * 2000, "{open}: {few} then {many}");
+    }
+}
+
+/// The work a text makes takes about as long as its price says, whatever its names are.
+#[test]
+fn the_time_a_text_takes_is_in_proportion_to_its_price() {
+    let time = |src: &str| {
+        let start = Instant::now();
+        let r = run(src, FUEL, 1 << 32);
+        value_of(&r, src);
+        start.elapsed() / (r.fuel_used / 1000) as u32
+    };
+    let list = |n: u32, item: &str| format!("Array.from({{length: {n}}}, (_, i) => {item}).join('')");
+    let many = list(8000, "'var b' + i + ';'");
+    let long = "'q'.repeat(3000)";
+    let many_scopes = list(
+        250,
+        "'{let ' + Array.from({length: 100}, (_, j) => 'v' + i + '_' + j) + ';'",
+    );
+    let texts = [
+        ("variables", many.clone()),
+        (
+            "jumps out of many finally",
+            "'for (;;) {' + 'try {'.repeat(400) + 'break;'.repeat(5000) + '} finally {}'.repeat(400) + '}'".into(),
+        ),
+        (
+            "a pattern",
+            format!("'var {{' + {} + '}} = 1'", list(8000, "'a' + i + ','")),
+        ),
+        (
+            "variables in blocks",
+            format!("'{{ let a;'.repeat(50) + {many} + '}}'.repeat(50)"),
+        ),
+        (
+            "a long variable in blocks",
+            "'{ let a;'.repeat(400) + 'var ' + 'q'.repeat(1e6) + '}'.repeat(400)".into(),
+        ),
+        (
+            "a long name used in blocks with functions",
+            "'{ function f() {} '.repeat(300) + '() => ' + 'q'.repeat(1e6) + '}'.repeat(300)".into(),
+        ),
+        (
+            "constants and variables",
+            format!("{} + {many}", list(8000, "'let a' + i + ';'")),
+        ),
+        (
+            "constants and functions",
+            format!(
+                "'let z' + {} + ';' + {}",
+                list(16000, "',a' + i"),
+                list(16000, "'function b' + i + '(){}'")
+            ),
+        ),
+        (
+            "a loop's names",
+            format!(
+                "'for (let [' + {} + '] of []) {{' + {many} + '}}'",
+                list(8000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "a switch's names",
+            format!(
+                "'switch (1) {{ case 1:' + {} + {many} + '}}'",
+                list(8000, "'let a' + i + ';'")
+            ),
+        ),
+        (
+            "a catch's names",
+            format!(
+                "'try {{}} catch ([' + {} + ']) {{' + {many} + '}}'",
+                list(8000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "long names in arrows",
+            format!(
+                "'a=>'.repeat(150) + '{{' + {} + '}}'",
+                list(100, &format!("{long} + i + ';'"))
+            ),
+        ),
+        (
+            "long names in classes",
+            format!(
+                "'class A {{' + {} + 'm(){{' + 'class B{{a(){{'.repeat(60) + {} + '}}}}'.repeat(60) + '}}}}'",
+                list(50, &format!("'#' + {long} + i + ';'")),
+                list(50, &format!("'this.#' + {long} + i + ';'"))
+            ),
+        ),
+        (
+            "names used in a function, with many names in each scope around it",
+            format!(
+                "{many_scopes} + '()=>{{' + {} + '}}' + '}}'.repeat(250)",
+                list(40000, "'z' + i % 50 + ';'")
+            ),
+        ),
+        (
+            "names of functions, with many names in each scope around them",
+            format!(
+                "{many_scopes} + ('()=>{{' + {} + '}};').repeat(5) + '}}'.repeat(250)",
+                list(2000, "'n' + i + ';'")
+            ),
+        ),
+        (
+            "the same names in functions, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(300) + ('()=>{{' + {} + '}};').repeat(10) + '}}'.repeat(300)",
+                list(3000, "'n' + i + ';'")
+            ),
+        ),
+        (
+            "small functions with names of their own, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(80) + {} + '}}'.repeat(80)",
+                list(
+                    320,
+                    "'()=>' + Array.from({length: 25}, (_, j) => 'x' + i + '_' + j).join('+') + ';'"
+                )
+            ),
+        ),
+        (
+            "empty methods, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(300) + 'class A {{' + {} + '}}' + '}}'.repeat(300)",
+                list(10000, "'a(){}'")
+            ),
+        ),
+        (
+            "conditions and arrow functions in parameters",
+            "'(a = () => {' + 'b ? c => d ? 1 : e : { f: 2 }\\n'.repeat(10000) + '}) => 1'".into(),
+        ),
+        (
+            "parameters a mapped arguments object shows",
+            format!(
+                "'!function(z,' + {} + 'y){{ arguments }}'",
+                list(20000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "parameters after one with a default",
+            format!(
+                "'!function(z = a1,' + {} + 'y){{ () => arguments }}'",
+                list(20000, "'a' + i + ','")
+            ),
+        ),
+    ];
+    // Texts that run others, in many scopes or with many names in sight.
+    let private = |class: u32| list(20000, &format!("'#p{class}_' + i + ';'"));
+    let in_catches = |text: &str| {
+        // Ten evals in one another, each in 95 more scopes.
+        format!(
+            "var t = {text}, n = 0;
+             var s = 'try {{ throw 1 }} catch (a) {{'.repeat(95)
+                 + 'if (++n < 10) eval(s); else {{ let b; try {{ eval(t) }} catch (e) {{}} }}' + '}}'.repeat(95);
+             eval(s); 0"
+        )
+    };
+    let programs = [
+        (
+            "a text with a SyntaxError, with many private names in sight",
+            format!(
+                "var s = 'for (var i = 0; i < 100; i++) try {{ eval(\"(\") }} catch (e) {{}}';
+                 for (var c of [{}, {}, {}]) s = 'new class {{' + c + 'm() {{' + s + '}} }}().m()';
+                 eval(s); 0",
+                private(1),
+                private(2),
+                private(3)
+            ),
+        ),
+        (
+            "functions with the name of the catch parameters around an eval",
+            in_catches("'function a() {}'.repeat(20000) + 'function b() {}'"),
+        ),
+        (
+            "functions in blocks with the name of the catch parameters around an eval",
+            in_catches("'{ function a() {} }'.repeat(10000)"),
+        ),
+    ];
+    let texts = texts.map(|(what, text)| (what, format!("Function({text}); 0")));
+    // Running it: a `finally` that many jumps leave through.
+    let programs = programs.into_iter().chain([(
+        "a finally that many jumps leave through",
+        "Function('for (let i = 0; i < 20000; i++) { try { if (i < 0) {' + 'break;'.repeat(20000) + '} continue } finally {} }')(); 0"
+            .into(),
+    )]);
+    for (what, text) in texts.into_iter().chain(programs) {
+        // Next to what a plain loop takes for a thousand fuel. In turns, and the least of each, since the
+        // machine may do other work, which only makes them longer.
+        let turns = (0..5).map(|_| (time("for (var i = 0; i < 300000; i++); 0"), time(&text)));
+        let least = |a: (Duration, Duration), b: (Duration, Duration)| (a.0.min(b.0), a.1.min(b.1));
+        let (plain, took) = turns.reduce(least).unwrap();
+        assert!(
+            took < plain * 9,
+            "{what}: {took:?} for a thousand fuel, a loop {plain:?}"
+        );
+    }
+}
+
+/// A script cannot choose names that take longer to look up than others.
+#[test]
+fn names_that_collide_take_no_longer_than_others() {
+    // Pairs of three letters after which a simple hash is in the same state, as far as its low bits go: one
+    // more pair makes twice as many names.
+    let collide = "var names = ['v'], state = 0x2325 ^ 118;
+        var next = (s, b) => { for (var i = 0; i < 3; i++) s = (s ^ b.charCodeAt(i)) * 0x1b3 & 0xffff; return s; };
+        state = state * 0x1b3 & 0xffff;
+        while (names.length < 32768) {
+            for (var seen = {}, i = 1296; ; i++) {
+                var block = i.toString(36), to = next(state, block);
+                if (to in seen) break;
+                seen[to] = block;
+            }
+            names = names.map(n => n + seen[to]).concat(names.map(n => n + block));
+            state = to;
+        }";
+    let differ = "var names = Array.from({length: 32768}, (_, i) => 'v' + String(i).padStart(45, '0'));";
+    let time = |names: &str| {
+        let src = format!("{names} Function(names.join(';') + ';' + names.join(';')); names[9].length");
+        let start = Instant::now();
+        assert_eq!(value_of(&run(&src, FUEL, 1 << 32), &src), "46");
+        start.elapsed()
+    };
+    // In turns, and the least of each, since the machine may do other work. A table that can be made slow
+    // took nine times as long.
+    let times: Vec<_> = (0..4).map(|_| (time(collide), time(differ))).collect();
+    let collide = times.iter().map(|t| t.0).min().unwrap();
+    let differ = times.iter().map(|t| t.1).min().unwrap();
+    assert!(collide < differ * 4, "{collide:?}, and {differ:?} for others");
 }

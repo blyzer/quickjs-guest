@@ -1606,9 +1606,9 @@ the specification.
 order: the index (`ToIndex`), then `ToBigInt(value)`, then `ToBoolean(littleEndian)`, then the view is read again and the
 range checked, so a value that throws is seen before an out-of-range index.
 
-**GC.** Creating a value never collects; a collection runs only while user code does. The one place a fresh BigInt has to be rooted by hand is
-`filter`: the kept elements wait in a `Vec` while later callbacks run, so each is pushed on `temp_roots`. The comparator's two
-arguments are rooted by the call. `the_values_filter_keeps_survive_the_collections_its_callback_starts` fails without that root. The `toLocaleString` test
+**GC.** Creating a value of ordinary size never collects. The elements that
+`filter` keeps are fresh BigInts and wait in a list on the heap while later callbacks run. The comparator's two
+arguments are rooted by the call. `the_values_filter_keeps_survive_the_collections_its_callback_starts` fails if they are not kept. The `toLocaleString` test
 guards behaviour but passes either way, because the property lookup roots its receiver.
 
 **Differences from QuickJS 0.18, kept on purpose.**
@@ -2031,7 +2031,7 @@ negative or above 2^53 - 1 is `RangeError`, `Infinity` skips everything; `unders
 the iterator when a conversion throws. A `chunks` or `windows` helper that finds its iterator
 exhausted never steps it again and does not forward `return`.
 
-Limits: the text `join` builds is held outside the heap, so each step checks it against the budget
+Limits: the text `join` builds is held outside the heap and counts as memory while it grows, separator included
 (`tests/iterator_chunking.rs`: an endless `join`, `chunks` and `includes` stop on memory or fuel; the
 same check went into the URI functions). test262: 129 more tests pass, none lost.
 
@@ -2179,6 +2179,59 @@ moves in two of them (`interpreter` +50,529, `nbody` +66,665 bytes), because the
 parenthesis, and is skipped when the first tokens cannot start a parameter list. String constants, parameter names and the names a
 mapped `arguments` shows are looked up in maps. The search also reads a regular expression as one token: `(a = /[)]/) => a` was refused.
 
+**Names.** A name (`ast::Name`) keeps the hash of its text, and names are compared by it first, so what a lookup takes does not depend
+on how long the name is. Sets and maps of names (`NameSet`, `NameMap`) are search trees with the hash next to each pointer, so a search
+reads the text only of the name it finds. They are ordered, and the hash is SipHash-2-4 with a fixed key, so a script cannot make one
+slow by choosing names that collide. The names a scope declares and the check that none is declared twice use them, one lookup for each
+name. A block, a loop, a `switch` and a `catch` each walk everything inside for the `var`s declared there, so nested ones walk it again:
+every walk pays 1 for each statement and each name it passes (`free::each_var`), and stops where the meter does. A text of 10,000
+variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On the 21 benchmark programs all of this adds 8 to 134 fuel.
+
+**What a name means.** The compiler has one table for all the open scopes, from a name to its innermost declaration; a scope that
+closes puts back what it hid (`Compiler::names`). The walk for the names a function uses has one too (`Walker::bound`). So finding a name
+is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
+characters. 300 blocks with 100 names each around 100,000 uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take
+0.16 s, 20 ns. A scope keeps for each name the declaration it hides, so a rule that asks what a name meant further out (where the `var`
+of an `eval` goes, which `super` a computed key sees) follows those (`Compiler::bindings`) and does not search again; it pays 1
+for each 8 it passes. The private names that a class heritage cannot see are taken out of the table for that time
+(`hide_privates`).
+
+**Which variables go to the heap.** Every scope that declares something is walked for the functions inside that use its names, and
+nested scopes walk the same functions again. Such a walk (`free::Walker` with `among`) looks for the names of its own scope only, pays 2
+for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. (It makes
+the set of its names when it meets the first function.) It used to collect every free name of every function: a function that
+uses 60,000 names, in 400 blocks, had 255 MB counted, the limit, where 28 were used, and has 41 now. What a walk returns is
+counted until the scope it is for is open, and nothing with as many names as the text stays while the code inside is compiled.
+160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take 0.01 s for 0.58M, 20 ns. Of
+126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native and on wasm32; a
+plain loop takes 7.
+
+**Jumps through `finally`.** A `finally` has a table of what to do for each place that a `break`, `continue` or `return` goes to
+(`Code::fin_tables`). All jumps to one place share an entry, the compiler stops at the first `finally` that has one, and the table is in order, so
+that the end of the block finds its entry with a binary search. The tables count as code. With an entry for each jump, texts with many
+`break`s took much more memory than was counted, and a loop 8,600 ns for each fuel.
+
+**Object patterns.** `var {a, b} = x` made a string constant for each key, which only a rest element reads (`{a, ...r}` leaves the keys
+out). It took a fifth of the time and was not in the price. It is made only for a rest element now. The test that compares time with
+price measures a text and a plain loop in turns, so that other work on the machine meets both.
+
+**A `/` in the search for an arrow.** Whether it divides or starts a regular expression depends, after a `}`, on what the `{` began.
+`syntax/ahead.rs` follows where statements start to tell a block or a declaration from an object, a function expression or a class
+expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. It also follows
+which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. What has no bracket at its
+end (a condition, the head of a class, the body of an arrow function without braces, the value of a member) is on the same stack as the
+brackets, so which function a token is in follows from the grammar.
+
+Whether a new line ends a statement or a member depends on what ends before it. From an operand a `/`, a `(`, a `[` or a template goes
+on. From `x++` only the `/` does. Nothing goes on from an arrow function with braces, from a variable without a value (`var x`) or from
+the label of a `break`, so a `/` on the next line starts a regular expression there.
+
+In 1,000,000 random texts with such words, lines, regular expressions and divisions in parameters, and 300,000 more with tokens changed,
+the engine refuses one kind of text for being in parameters that Node accepts: `let` at the end of a line, right after `do ; while (x)`,
+`case x:` or `default:`, whose declaration ends without a value before a new line that starts with a regular expression. After the head
+of a statement or a label that `let` can be a name, and there the search takes it for one. What else it refuses and Node accepts, such as `f()++`, it refuses with or without the parameters around it. Node refuses
+`await` as a name in the value of a static field, and the engine does not.
+
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
 text is built from are the heap's account.
@@ -2241,8 +2294,10 @@ to 11 MB) functions nest at most 10 deep, arrays 11, object literals 12 and call
 none took more than 11% of the stack. 31 of the 37 compile, and six use a construct the engine does not support yet.
 
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
-over, from the top level and from inside other recursion, and reports the most that was used: 811,164 bytes, 77.4% of 1 MiB. It fails
-above 85%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
+over, from the top level and from inside other recursion, and reports the most that was used: 820,956 bytes, 78.3% of 1 MiB. It fails
+above 85%. The expression in a computed key of an object or a pattern (`{[{[1]: 1}]: 1}`, 218 levels) has a price of its own: without
+it that shape was accepted 256 levels deep and took 93.9%. In a pattern that declares it costs 200 more (`stack::PATTERN_KEY`): a
+function whose parameter has such a key (`function({[function({[1]: a}) {}]: a}) {}`, 157 levels) took 86.7%, and takes 83.5%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
 default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
 and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
 and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the tool after any change to a function that recurses. On x86-64 the
@@ -2290,7 +2345,7 @@ converted or moved costs 1 (`fill`, `reverse`, `toReversed`, `with`, `set` and t
 bytes costs `copy_fuel` (same-type `set`, `slice`, `copyWithin`, `ArrayBuffer` `slice`, `transfer`, `resize`). `sort` without a
 comparator costs one an element and `copy_fuel(n * (log2 n + 1))`, and sorts the elements as integers of their own width whose
 order is the order wanted; with a comparator it costs one a comparison, as before. `join` also pays for the characters it makes.
-A list kept in Rust memory is checked against the memory limit. A typed array made from an array-like is allocated first and then
+A list kept while script runs counts as memory (see "What native code holds"). A typed array made from an array-like is allocated first and then
 filled one element at a time, as the specification orders it.
 
 **`ta[i] = v`** converts `v` and only then checks `i`, because `valueOf` may resize the buffer (`ta_set_element`; also `Reflect.set`,
@@ -2299,20 +2354,21 @@ A typed array over a resizable buffer cannot be made non-extensible: `freeze`, `
 
 ## Roots, and the GC stress mode
 
-A collection runs only between two instructions of `run_loop`. Native code that calls script must therefore root what it still
-needs afterwards: values on `temp_roots`, property names on `temp_atoms`. `with_root`, `with_desc` and `call_setter` do it for one
+A collection runs between two instructions of `run_loop`, and where native code makes room for something large (see "A limit that
+works stays enough"). Native code that calls script or makes room must therefore root what it still needs afterwards: values on `temp_roots`, property names on `temp_atoms`. `with_root`, `with_desc` and `call_setter` do it for one
 value, for the values of a property descriptor, and for the value of an assignment. `iterate` drops what its callback pushed, so a
 list of iterated values is kept in an array, or built with `iterator_step`.
 
 **Names root themselves.** A freed atom's number is used again, so a name without a root could turn into another name. `to_key` and
 `own_keys` therefore put every name on `temp_atoms`, and `call_at` cuts the list back when the native ends, whichever way it ends.
+An index has no atom: `listed_indices` counts those that lists hold, and is cut back with the names (`key_mark`, `unroot_atoms`).
 Two rules remain:
 - The interpreter's operators have no native return behind them, and a long native loop would collect every name it met. They use
   `to_key_once`, for a key that goes straight to one operation on an object (which keeps it if it runs script), or they cut the
   list back themselves after `own_keys` (`unroot_atoms`).
 - Code that takes an atom from the heap itself (`intern`, `atom_of_str`) and runs script before using it calls `keep_atom`.
 
-The list is checked against the memory limit as it grows.
+The list counts against the memory limit as it grows (4 bytes a name, taken 4 KiB at a time).
 
 A missing root shows only when a collection falls into that one call. `Heap::stress_gc` makes that certain: `should_collect` is
 true at every instruction, and the slot of a freed atom is never used again. `collect` sets the soft limit to 0 for this, so a normal
@@ -2323,6 +2379,8 @@ run does not test for the mode. Nothing but fuel, memory and the number of colle
 - `tools/stress-gc.mjs` runs the corpus both ways and compares; `t262 --stress-gc --shard I/N` does test262. Use a small
   `--fuel`, since a unit of fuel may be a collection.
 - `tests/gc_roots.rs` runs a small set under `cargo test`.
+- A build with debug assertions also collects wherever a string is made flat or becomes a name, though it would not need room: few
+  texts of a test are ropes or large, and every caller has to be ready for one. `JSR=<debug build>` for `tools/stress-gc.mjs`.
 
 ## Collections near the memory limit
 
@@ -2332,12 +2390,74 @@ instruction, so the point must lie below the limit. Bytes held outside the heap 
 the point forward.
 
 Collections are free as long as as much is allocated between two of them as was alive. Near the limit they come sooner, and the
-missing part is charged when one starts (`charge_early_collection`): one fuel for each slot of the arenas and for every 8 words of the
-objects. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
+missing part is charged when one starts (`charge_collection`): one fuel for each slot of the arenas and for every 8 words of the
+objects. Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
 125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
 
-Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
-above the garbage, and a heap in which not one byte is free after a collection. `tests/gc_limit.rs` covers this section.
+Two cases still stop a run while garbage is left: one instruction (a native call included) that makes many small things, more than
+what is left above the garbage, and a heap in which not one byte is free after a collection. Large ones make room first, see
+below. `tests/gc_limit.rs` covers this section.
+
+## What native code holds
+
+What a native keeps in Rust memory while script runs, or while it grows with its input, **counts** as memory for as long as it is
+held; to check that it would fit is not enough, because the script can call the same native again from inside. Sizes are fixed
+constants. The means are few:
+
+- `with_external(bytes, f)` reserves, runs `f`, and releases on every way out: the entries of a sort, with or without a comparator.
+- `new_list`/`list_push`: a list on the heap that no script sees: `new Uint8Array(iterable)`, `TypedArray.from`, the values
+  `filter` keeps.
+- `Text`, the builder: the text of `Iterator.prototype.join`, `replace`, `String.raw`. `JSON.stringify` has one made of pieces.
+- `count_kept`, next to the names on `temp_atoms` and released with them by `unroot_atoms`: the names themselves, the key lists of
+  `Object.keys`, `assign`, spread and the rest (16 bytes a key), the descriptors of `Object.defineProperties` (160), the names a
+  `for-in` has seen (16).
+
+`Vm::run_steps_with` asserts that nothing is left counted when a program ends. `tests/counted_memory.rs` measures these with a
+counting allocator, nested in themselves.
+
+**The text of the result.** The completion value and the name and message of an uncaught error are texts for the host. They cost
+`copy_fuel` of their length, one unit for each value and what a number's digits cost, they count as memory while they grow and until the jobs
+have run, and they end in `OutOfFuel`, `OutOfMemory` or `StringTooLong` like the output of `JSON.stringify`, whose writer they
+use. A list with 1,500 references to one string of a megabyte used to become 1.5 GB of text for no fuel under any limit.
+
+**Places with nothing in them.** `shift`, `splice`, `copyWithin` and `reverse` on `{ length: 1000000 }` delete and look for places
+that are not there. An index is only looked up in the table of names (`known_atom`); it is not added for a question.
+
+## A limit that works stays enough
+
+A program that ends well under one memory limit must do so under every higher one. How much garbage waits depends on the limit, so
+native code that needs much at once does not refuse before a collection has shown what is alive:
+
+- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave 4 KiB for the small
+  things made next to the large one.
+- `flat_in_room` makes a rope flat after that. Everything that reads the text of a string goes through it (or through
+  `flatten_pair` for two): element and character reads, comparisons, collection keys, `in`, regexps, conversions, `Symbol()`,
+  `eval` and `Function`, JSON, URI functions, the result of the program. `atom_in_room` does it for a string that becomes a name.
+- New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
+  a JSON text and each property of `defineProperties` ask `make_room`.
+- Work that only reads (compiling a regexp or a text, matching) is done again, once, if it ran out of memory and a collection freed
+  something. It is paid for again.
+
+A pending "collect, then run this instruction again" would need fewer edits and is not sound here: operands are popped before the
+work, natives have called script and written by the time they run out, and the fuel would have to be given back.
+
+- The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
+  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `join` and the lists of a sort, an `arguments` object every 8.
+- A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
+  left is taken (`Heap::is_short`), unless what is really needed does not fit. Without that, small calls would each collect the whole
+  heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
+  arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often.
+
+Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
+`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
+`Object.fromEntries` or of a `Map` made from another, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
+`Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
+35 above it.
+
+**The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
+costs 155 ns for each unit of fuel (15 to 35 now). A number of 20 digits or more may need exact arithmetic on up to 1,100 bits; it is charged
+`100 + |binary exponent| / 6 + digits / 2` (at most 800 digits), in a literal, `Number()`, `parseFloat` and `JSON.parse` alike. That was up to
+190 ns for each unit and is 50 at most.
 
 ## Generators on the frame stack
 
@@ -2558,7 +2678,17 @@ set from the frame's argument slots in order. The body gets a scope inside the p
 default reads a name that only the body declares, or a closure in a default reads one that both declare. Such a `var` starts with
 the parameter's value. Every other function compiles as before. QuickJS copies parameters into the body's scope, so it differs
 when a default's closure looks at a parameter the body then assigns (`tests/params_scope.rs`); `corpus/params-scope.js` has the
-cases where the two agree.
+cases where the two agree. The other `var`s of the body are set to undefined when its scope opens, since their frame slots
+held the temporaries of the parameters' patterns.
+
+**Loop heads and `catch` patterns.** The right side of a `for (let x of ...)` or `for (let x in ...)` that reads a name the loop
+declares, in itself, in a closure or through a direct `eval`, is compiled in a scope of its own where the names are in their dead
+zone; it closes before the first iteration. The names of a pattern in a `catch` have a dead zone too, which QuickJS does not give
+them; a plain `catch (e)` cannot be read early and stays a `var`.
+
+**Global declarations.** The compiler hands over the global names a script declares, as for eval code, and the machine checks them
+all before the script runs (`check_global_decls`): a script that cannot declare one of them declares none.
+`corpus/global-decls.js` and `tests/global_decls.rs` cover it.
 
 ## Functions in blocks (Annex B.3.2)
 
@@ -2575,7 +2705,8 @@ a function compiles to the same ops: of 5,049 programs 61 changed, and every one
 new function instead of copying the block's value, sets the variable for only one branch of an `if`, and throws where the
 specification skips a name that is taken when the code is an `eval`. If `eval` code deletes the variable first, setting it makes it
 again in the calling function, where QuickJS and V8 make a global. Two functions of one name in one block set the variable to the last, as browsers
-do. A function named `arguments` in a block of an arrow function is `Unsupported`.
+do. A function named `arguments` in a block of an arrow function that does not declare that name itself stays in the block, and the
+arrow function is `Unsupported` if it reads `arguments` outside that block or calls `eval`.
 
 test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 are not about functions in blocks: 18 need
 `$262.evalScript`, which the runner does not have; 5 end as they should, by throwing a `Test262Error`, which the runner does not
@@ -2601,22 +2732,26 @@ counts as native depth, so recursion through `eval` ends in a `RangeError`.
 **Direct: the design.** `eval(...)` written as a call of the plain name must see the caller's variables by name, and sloppy text
 can add variables to the calling function. The cost must fall only on functions that contain such a call.
 
-1. *What is captured.* The free-name walk (`free.rs`) reports three hidden names at a direct call. `%eval` is free in every
-   function around the call, so each scope that can see it puts all its variables in the heap, where running code can reach them;
-   those accesses are always checked, so the elision of dead-zone checks does not apply. `%evalthis` stops at the first function
-   that is not an arrow, which then keeps `this`, `new.target`, `arguments` and (in a derived constructor) itself in its scope,
-   exactly as it already does for an arrow that uses them. `%evalown` stops at the function that contains the call.
+1. *What is captured.* The free-name walk (`free.rs`) reports with the names a part of the program reads (`Reads`) three flags about
+   the direct calls in it (`Evals`). `any` holds in every function around the call, so each scope that can see it puts all its
+   variables in the heap, where running code can reach them; those accesses are always checked, so the elision of dead-zone checks
+   does not apply. A walk that looks for the names of one scope stops looking for them there, since all are taken. `this` stops at
+   the first function that is not an arrow, which then keeps `this`, `new.target`, `arguments` and (in a derived constructor) itself
+   in its scope, exactly as it already does for an arrow that uses them. `own` stops at the function that contains the call.
 2. *Compiling the text.* At a direct call the compiler records the scopes open there: each scope's names with their slots, and
    what each function around is (strict, arrow, the role a class gave it). When the call runs, the compiler is rebuilt in that
    state and the text is compiled as an arrow function at that place. Names, `this`, `super` and private names then resolve
    with the ordinary code, to ordinary `GetEnv` ops: there is no second kind of lookup. The parser is told what the
-   surroundings allow (`ParseContext`). A record is shared by all the calls in its scope.
+   surroundings allow (`ParseContext`). A record is shared by all the calls in its scope, and has the variables in the heap only.
+   It keeps the private names in sight as ordered sets, one for each class, so a text looks up those it uses and passes no others.
+   Every text pays 1 for each name in sight before it is parsed, one with a SyntaxError too, and 6 more when it is compiled.
 3. *Variables a text adds.* A sloppy function with a direct call of its own has one more hidden variable, `%vars`: an object with no
-   prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one,
-   and otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own
-   scopes declare is looked up in `%vars` first and then outside, which takes a few existing ops (`In`, `GetProp`); an assignment
-   looks before its right side is evaluated, as the specification orders it. At the top level the variables are global, as for the
-   indirect call.
+   prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one, and
+   otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own scopes
+   declare is looked up in `%vars` first and then outside, which takes a few existing ops (`In`, `GetProp`); an assignment looks before
+   its right side is evaluated, as the specification orders it. The compiler keeps the open `%vars` objects in a list of their own
+   (`Compiler::added`), so where there is none a name costs one look at an empty list. At the top level the variables are global, as for
+   the indirect call.
 4. *Conflicts.* A sloppy `var` that would pass a `let`, `const`, `class`, block function or parameter scope of the same name on its
    way out is a SyntaxError before anything runs. A `catch` parameter is the exception (Annex B).
 5. *Parameters.* With default values, the body gets a scope of its own inside the parameters' when it matters: when a default
@@ -2627,14 +2762,14 @@ can add variables to the calling function. The cost must fall only on functions 
 
 A function that no direct call can see compiles to the code it had before.
 
-**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run
-pays fuel for every name in sight, since the compiler is put back in that state each time. At most 1,000 scopes can be around one
-call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level takes 3,920 bytes on wasm32), and
-its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a script can catch
-(`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works in the
-methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
+**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run pays fuel
+for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
+most 1,000 scopes can be around one call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level
+takes 3,920 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
+script can catch (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works
+in the methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
-**Results.** `corpus/eval.js` has 185 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
+**Results.** `corpus/eval.js` has 193 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
 evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the
 other three are `Unsupported` (two use `with`, one a construct in the text that is not built). Of 4,910 programs compared with the
 commit before the direct call, only the 73 with a direct `eval` in their text differ in result, fuel, peak memory or number of
@@ -2644,7 +2779,11 @@ collections. The extra op costs the workloads at most 0.15% in instructions.
 added; an assignment decides which variable it writes before its right side runs an `eval` that adds a closer one; `var e = 2` in
 a `catch (e)` writes the parameter and declares the function's `e`; class heritage and computed keys are strict; a write to a
 `const` in its dead zone is a ReferenceError; the body of a function with default values shares the parameters; the name of a
-function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError.
+function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError; an empty `catch` clause
+gives `undefined` as the completion value, not the value of the `try` block.
+
+**Not as specified, like QuickJS.** A strict assignment to a variable that a text added, and that its own right side deletes, makes
+the variable again instead of throwing a ReferenceError.
 
 ## Modules
 

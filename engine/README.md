@@ -98,6 +98,9 @@ atoms and the base shape. The bytecode interpreter's value stack is the root set
 it collects at an instruction boundary, never inside a native, and a native that
 calls back into script keeps its live values on the stack or in `temp_roots`.
 
+That stack counts as memory once it holds more than 16,384 values: 32 bytes for each place, in steps that double
+(`stack_room` in `src/vm/interp.rs`), until a collection finds it shallow again.
+
 ## The interpreter and its limits
 
 `src/vm/` compiles the AST to stack bytecode and runs it: locals are frame slots,
@@ -111,8 +114,9 @@ static members, `extends` and `super`, public and private instance and static fi
 `Proxy.revocable`), optional chaining and tagged templates, the `Iterator` global with its helpers, and `WeakRef` and
 `FinalizationRegistry` (deterministic: a target dies in the first collection after it became unreachable, and a callback runs
 as a job after that; `docs/engine-plan.md`).
-Not built yet, and reported as `unsupported` instead of guessed: `with` and
-part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
+Also built: `eval`, direct and indirect, `with`, and modules: `import` and `export`, `import()`, `import.meta`, top-level
+`await` and JSON modules, all from a fixed map that the host gives (`docs/engine-plan.md`).
+Not built yet, and reported as `unsupported` instead of guessed: part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
 `JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,
 the `arguments` object, the `Iterator` helpers and the `Error` family exist; the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
 the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in

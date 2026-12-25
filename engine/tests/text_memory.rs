@@ -153,6 +153,51 @@ const MIXES: &[(&str, &str)] = &[
     ("blocks", r#"'{}'.repeat(n/2)"#),
     ("let blocks", r#"'{let a}'.repeat(n/7)"#),
     ("labels", r#"'a:;'.repeat(n/3)"#),
+    // Scopes in scopes, with names that every one of them has to look at.
+    (
+        "vars in let blocks",
+        r#"'{let y;'.repeat(50)+'var a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "vars in catch blocks",
+        r#"'try{}catch([z]){let y;'.repeat(50)+'var a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "vars in switches",
+        r#"'switch(1){case 1:let y;'.repeat(50)+'var a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "vars in for heads",
+        r#"'for(let y;0;){'.repeat(50)+'var a'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "names in functions",
+        r#"'function f(){'.repeat(50)+'0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "names in let blocks",
+        r#"'{let y;'.repeat(50)+'0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'.repeat(50)"#,
+    ),
+    (
+        "captured names in let blocks",
+        r#"'{let y;'.repeat(50)+'()=>{0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'+'}'.repeat(50)"#,
+    ),
+    (
+        "captured names in for heads",
+        r#"'for(let y;0;){'.repeat(50)+'()=>{0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'+'}'.repeat(50)"#,
+    ),
+    (
+        "captured names in catch blocks",
+        r#"'try{}catch([z]){'.repeat(50)+'()=>{0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}'+'}'.repeat(50)"#,
+    ),
+    (
+        "names in classes",
+        r#"'class A{static{'.repeat(50)+'0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'}}'.repeat(50)"#,
+    ),
+    (
+        "names in for-of heads",
+        r#"'for(let y of (()=>{'.repeat(50)+'0'+Array.from({length:n/9},(_, i)=>',b'+(i+1000000)).join('')+'})()){}'.repeat(50)"#,
+    ),
 ];
 
 /// Every mix, accepted and refused at its last character: compiling a text allocates no more than is

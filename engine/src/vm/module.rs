@@ -2,12 +2,14 @@
 //! it. The design is described in `docs/engine-plan.md`.
 //!
 //! Modules are plain records in a table, addressed by number, and every walk over their graph keeps its
-//! own stack: a chain of imports is as long as the host's map allows, not as the native stack is deep. No
-//! collection can happen while a graph is loaded or linked, since no script runs then.
+//! own stack: a chain of imports is as long as the host's map allows, not as the native stack is deep.
+//! Loading and linking a graph makes room for what it takes, so it can collect: what is kept of a module is
+//! in its record or in `by_key`, which are roots, and its names are permanent.
 
 use super::compile::module::{compile_module, Export, ModuleCode};
 use super::desc::Desc;
-use super::props::OwnProp;
+use super::object::KeyKind;
+use super::props::{OwnProp, KEY_BYTES};
 use super::text::Piece;
 use super::{Ex, Key, Outcome, Vm, R};
 use crate::arena::Handle;
@@ -15,7 +17,7 @@ use crate::atom::Atom;
 use crate::budget::Budget;
 use crate::chars::{Chars, DetMap, DetSet};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 /// How many modules a machine can be given, and how large the source of one may be.
@@ -320,6 +322,7 @@ impl Vm {
         // It is converted, split, joined and hashed.
         let units = specifier.len() as u64 + from.len() as u64;
         self.heap.budget.charge(1 + Budget::read_fuel(units))?;
+        self.make_room(COPIES_BYTES * units);
         self.heap.budget.check_fits(COPIES_BYTES * units)?;
         let Some(key) = join(from, &specifier.to_rust_string()) else {
             return Ok(None);
@@ -335,6 +338,7 @@ impl Vm {
     /// are copied into it.
     pub(super) fn pay_for_message(&mut self, units: usize) -> R<()> {
         self.heap.budget.charge(Budget::read_fuel(units as u64))?;
+        self.make_room(COPIES_BYTES * units as u64);
         Ok(self.heap.budget.check_fits(COPIES_BYTES * units as u64)?)
     }
 
@@ -414,9 +418,10 @@ impl Vm {
         let (text, kind, url) = (text.clone(), *kind, url.clone());
         let (mut json, mut first) = (Value::Undefined, None);
         let code = if kind == ModuleKind::Json {
+            self.make_room(STR_BASE + 2 * text.len() as u64);
             let text = self.new_str(&text)?;
-            // Script does not run before the value is in the record: its names need no roots of their own.
-            let atoms = self.temp_atoms.len();
+            // The value keeps its names alive from here on, and `json` the value.
+            let atoms = self.key_mark();
             let value = self.json_of(text);
             self.unroot_atoms(atoms);
             json = value?;
@@ -439,8 +444,9 @@ impl Vm {
                 .insert(source_id, self.modules.records.len() as u32);
             code
         };
-        self.heap
-            .reserve_external(RECORD_BYTES + key.len() as u64 + code.bytes())?;
+        let bytes = RECORD_BYTES + key.len() as u64 + code.bytes();
+        self.room_beside(json, bytes);
+        self.heap.reserve_external(bytes)?;
         self.modules.records.push(Record {
             key: key.clone(),
             state: State::Unlinked,
@@ -550,10 +556,12 @@ impl Vm {
         for &m in &order {
             let slots = self.module_at(m).code.slots;
             self.heap.budget.charge(1 + u64::from(slots) / 8)?;
+            self.make_room(OBJ_BASE + u64::from(slots) * SLOT_BYTES);
             let env = self.heap.new_env(None, slots as usize)?;
             self.modules.records[m as usize].env = Some(env);
         }
-        for (m, slot, target) in imports {
+        for (i, (m, slot, target)) in imports.into_iter().enumerate() {
+            self.room_each(i, OBJ_BASE);
             let v = match target {
                 Target::Slot(from, slot) => {
                     let env = self.module_env(from);
@@ -576,8 +584,9 @@ impl Vm {
             match first {
                 None => self.heap.env_set(env, 0, self.module_at(m).json),
                 Some(first) => {
-                    for &(slot, idx) in &code.functions {
+                    for (i, &(slot, idx)) in code.functions.iter().enumerate() {
                         self.heap.budget.charge(1)?;
+                        self.room_each(i, 2 * OBJ_BASE);
                         let f = self.make_closure(first + idx, Some(env))?;
                         self.heap.env_set(env, slot as usize, f);
                     }
@@ -716,6 +725,7 @@ impl Vm {
             .budget
             .charge(Budget::copy_fuel(units.saturating_mul(rounds)))?;
         list.sort_by(|(a, _), (b, _)| atoms.chars(*a).cmp_units(atoms.chars(*b)));
+        self.make_room(n * NAME_BYTES);
         self.heap.reserve_external(n * NAME_BYTES)?;
         let places = list.iter().enumerate().map(|(i, (a, _))| (*a, i as u32)).collect();
         let o = self.heap.new_object_of(None, Class::Namespace(m))?;
@@ -810,6 +820,26 @@ impl Vm {
         let names = self.names_of(m).clone();
         self.heap.budget.charge(Budget::copy_fuel(names.list.len() as u64))?;
         Ok(names.list.iter().map(|(a, _)| self.key_of_atom(*a)).collect())
+    }
+
+    /// `Vm::own_keys_of` for a namespace: the exports by name, whether that spells an index or not, and then the
+    /// symbols. All these names are permanent.
+    pub(super) fn ns_own_keys(&mut self, h: Handle<Obj>, m: u32, kind: KeyKind) -> R<Vec<(Key, bool)>> {
+        let symbols = self.heap.list_keys(h, false, !matches!(kind, KeyKind::Strings))?.named;
+        let exports = match kind {
+            KeyKind::Symbols => 0,
+            _ => self.names_of(m).list.len(),
+        };
+        let bytes = KEY_BYTES * (exports + symbols.len()) as u64;
+        self.room_beside(Value::Object(h), 2 * bytes);
+        self.heap.budget.check_fits(2 * bytes)?;
+        let mut keys: Vec<(Key, bool)> = Vec::with_capacity(exports + symbols.len());
+        if exports > 0 {
+            keys.extend(self.ns_keys(m)?.into_iter().map(|k| (k, true)));
+        }
+        keys.extend(symbols.into_iter().map(|(a, e)| (Key::Atom(a), e)));
+        self.keep_listed(exports, &keys)?;
+        Ok(keys)
     }
 
     // ---- evaluation -----------------------------------------------------------------------------

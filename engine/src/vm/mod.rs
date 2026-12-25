@@ -47,6 +47,7 @@ mod text;
 mod typed;
 mod uri;
 mod weakref;
+mod with;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;
@@ -58,10 +59,11 @@ mod render;
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::{Budget, Trap};
+use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{Obj, Value};
+use crate::value::{Obj, Str, Value};
 use code::Code;
 use std::rc::Rc;
 
@@ -115,7 +117,7 @@ impl From<Trap> for Ex {
 pub type R<T> = Result<T, Ex>;
 
 /// A property key: an array index, or an atom for everything else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Atom(Atom),
     Index(u32),
@@ -278,6 +280,138 @@ pub struct Realm {
     pub iterator_ctor: Value,
     pub iterator_helper_proto: Value,
     pub wrap_iter_proto: Value,
+    /// `%WeakRef.prototype%` and `%FinalizationRegistry.prototype%`.
+    pub weak_ref_proto: Value,
+    pub fin_reg_proto: Value,
+}
+
+impl Realm {
+    /// Everything the realm keeps alive: script can delete each global that leads to one of these. The pattern names every
+    /// field, so that a new one does not compile before it is here (or is a permanent atom).
+    fn push_roots(&self, roots: &mut Vec<Value>) {
+        let Realm {
+            sym: _,
+            symbol_proto,
+            default_has_instance,
+            thrower,
+            array_values,
+            eval,
+            object_proto,
+            function_proto,
+            array_proto,
+            iterator_proto,
+            array_iter_proto,
+            generator_proto,
+            generator_function_proto,
+            async_iterator_proto,
+            async_generator_proto,
+            async_generator_function_proto,
+            async_from_sync_proto,
+            string_iter_proto,
+            map_proto,
+            date_proto,
+            regexp_proto,
+            regexp_iter_proto,
+            regexp_ctor,
+            regexp_exec,
+            array_buffer_proto,
+            data_view_proto,
+            typed_array_proto,
+            typed_protos,
+            typed_ctors,
+            typed_array_ctor,
+            object_ctor,
+            array_buffer_ctor,
+            set_proto,
+            map_iter_proto,
+            set_iter_proto,
+            string_proto,
+            number_proto,
+            bigint_proto,
+            boolean_proto,
+            error_proto,
+            type_error_proto,
+            range_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            eval_error_proto,
+            uri_error_proto,
+            aggregate_error_proto,
+            async_function_proto,
+            promise_proto,
+            promise_ctor,
+            promise_fns,
+            proxy_revoke,
+            iterator_ctor,
+            iterator_helper_proto,
+            wrap_iter_proto,
+            weak_ref_proto,
+            fin_reg_proto,
+        } = self;
+        roots.extend(
+            [
+                symbol_proto,
+                object_proto,
+                function_proto,
+                array_proto,
+                iterator_proto,
+                array_iter_proto,
+                generator_proto,
+                generator_function_proto,
+                async_iterator_proto,
+                async_generator_proto,
+                async_generator_function_proto,
+                async_from_sync_proto,
+                string_iter_proto,
+                map_proto,
+                date_proto,
+                regexp_proto,
+                regexp_iter_proto,
+                array_buffer_proto,
+                data_view_proto,
+                typed_array_proto,
+                set_proto,
+                map_iter_proto,
+                set_iter_proto,
+                string_proto,
+                number_proto,
+                bigint_proto,
+                boolean_proto,
+                error_proto,
+                type_error_proto,
+                range_error_proto,
+                reference_error_proto,
+                syntax_error_proto,
+                eval_error_proto,
+                uri_error_proto,
+                aggregate_error_proto,
+                async_function_proto,
+                promise_proto,
+            ]
+            .map(|&h| Value::Object(h)),
+        );
+        roots.extend(typed_protos.map(Value::Object));
+        roots.extend([
+            default_has_instance,
+            thrower,
+            array_values,
+            eval,
+            regexp_ctor,
+            regexp_exec,
+            typed_array_ctor,
+            object_ctor,
+            array_buffer_ctor,
+            promise_ctor,
+            proxy_revoke,
+            iterator_ctor,
+            iterator_helper_proto,
+            wrap_iter_proto,
+            weak_ref_proto,
+            fin_reg_proto,
+        ]);
+        roots.extend(typed_ctors);
+        roots.extend(promise_fns);
+    }
 }
 
 pub(crate) struct Handler {
@@ -332,10 +466,20 @@ pub(crate) struct Frame {
     pub reg: Option<Rc<reg::RegCode>>,
 }
 
+/// The keys native code holds, as they were: the length of `temp_atoms`, `listed_indices` and `kept_bytes`.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyMark {
+    atoms: usize,
+    indices: usize,
+    bytes: u64,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) codes: Vec<Rc<Code>>,
     pub(crate) stack: Vec<Value>,
+    /// How many values `stack` has room for that is counted as memory (`stack_room`).
+    pub(crate) stack_counted: usize,
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
@@ -348,11 +492,20 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
+    /// no atom, but its place in a list takes memory too.
+    pub(crate) listed_indices: usize,
+    /// The bytes of the keys in use and of what natives keep next to them, and how many of these count as
+    /// memory (`count_kept`).
+    pub(crate) kept_bytes: u64,
+    pub(crate) kept_counted: u64,
+    /// The last name that started like a number, and the number it spells, if any (`Vm::ta_key`). Forgotten by
+    /// every collection: the atom may go.
+    pub(crate) numeric_name: Option<(Atom, Option<f64>)>,
     /// The template object of each tagged-template site that has run, by the module's base and the
     /// site's number: one object per site, whatever is called.
     pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
-    /// Symbols made by `Symbol.for`, kept alive (permanent) so the registry never dangles.
-    pub(crate) symbol_registry: Vec<Atom>,
+    pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
     /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
@@ -438,6 +591,9 @@ impl GlobalSlot {
 /// `exec_module`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
 pub const CODE_BASE_BYTES: u64 = 192;
+/// The jump table of a `finally`, and one entry of it.
+pub const FIN_TABLE_BYTES: u64 = 24;
+pub const FIN_ACTION_BYTES: u64 = 24;
 pub const SOURCE_CHAR_BYTES: u64 = 4;
 
 /// Script call depth, and native (re-entrant) depth.
@@ -445,6 +601,12 @@ pub const MAX_FRAMES: usize = 1000;
 pub const MAX_NATIVE_DEPTH: u32 = 120;
 /// Proxy operations nested in one another before the engine gives up with a `RangeError`.
 pub const MAX_PROXY_DEPTH: u32 = 400;
+
+/// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
+/// made right after them, before the next instruction may collect.
+const ROOM_SLACK: u64 = 4096;
+/// How many turns of a loop `room_each` asks for at once.
+const ROOM_TURNS: u32 = 64;
 
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
@@ -525,7 +687,9 @@ impl Vm {
                 vm.heap.verify().expect("a consistent heap");
                 // And nothing may stay a root once the script is done.
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
-                    assert_eq!((vm.temp_roots.len(), vm.temp_atoms.len()), (0, 0), "roots left behind");
+                    let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);
+                    assert_eq!(left, (0, 0, 0), "roots left behind");
+                    assert_eq!((vm.kept_bytes, vm.kept_counted), (0, 0), "keys still counted");
                 }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {
@@ -547,14 +711,16 @@ impl Vm {
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
         let source: Vec<char> = source.chars().collect();
-        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
-        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
-            Ok((c, ())) => c,
+        let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
+            Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        let result = self.exec_module(compiled).and_then(|v| {
+        let result = self
+            .check_global_decls(&decls)
+            .and_then(|()| self.exec_module(compiled));
+        let result = result.and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -566,6 +732,8 @@ impl Vm {
 
     /// Run the jobs a script or module queued, and give the outcome of its own `result`.
     fn finish_run(&mut self, result: R<String>) -> Outcome {
+        // What the text for the host takes counts as long as anything can run.
+        let held = result.as_ref().map_or(0, |text| text.len() as u64);
         // The host runs the jobs the script queued once the script is done, as a host does. Its
         // result is already captured, so a job that throws changes nothing; one that runs out
         // of fuel or memory ends the run. A value the script threw is reported after the jobs.
@@ -578,6 +746,7 @@ impl Vm {
             (_, r) => r,
         };
         self.temp_roots.truncate(keep);
+        self.heap.budget.release_external(held);
         match result {
             Ok(value) => Outcome::Ok { value },
             Err(Ex::Trap(t)) => Outcome::Trap(t),
@@ -608,13 +777,18 @@ impl Vm {
                 c.ops.len() as u64 * CODE_OP_BYTES
                     + c.strs.iter().map(|s| s.byte_size()).sum::<u64>()
                     + c.regexps.iter().map(|p| p.mem_bytes()).sum::<u64>()
+                    + c.fin_tables
+                        .iter()
+                        .map(|t| FIN_TABLE_BYTES + t.len() as u64 * FIN_ACTION_BYTES)
+                        .sum::<u64>()
                     + CODE_BASE_BYTES
             })
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
-        self.heap
-            .reserve_external(code_bytes + source_bytes + sites * ic::IC_BYTES)?;
+        let bytes = code_bytes + source_bytes + sites * ic::IC_BYTES;
+        self.make_room(bytes);
+        self.heap.reserve_external(bytes)?;
         self.sources.push(source);
         for mut c in module.codes {
             c.base = base;
@@ -636,6 +810,7 @@ impl Vm {
                 }
             }
             c.source = source_id;
+            c.rare_entry |= c.nlocals >= interp::MANY_LOCALS;
             self.codes.push(Rc::new(c));
         }
         Ok(base)
@@ -654,12 +829,16 @@ impl Vm {
     }
 
     /// Run the collector on everything it must keep.
+    #[inline(never)]
     pub(crate) fn collect(&mut self) {
+        self.numeric_name = None;
+        self.shrink_stack();
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
         roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
+        roots.extend([self.pending_nt, self.lazy_nt]);
         for f in &self.frames {
             roots.push(f.this);
             roots.push(f.callee);
@@ -668,70 +847,14 @@ impl Vm {
         }
         roots.push(Value::Object(self.global));
         roots.push(Value::Object(self.global_lex));
-        let r = &self.realm;
-        for h in [
-            r.object_proto,
-            r.function_proto,
-            r.array_proto,
-            r.iterator_proto,
-            r.array_iter_proto,
-            r.generator_proto,
-            r.generator_function_proto,
-            r.async_iterator_proto,
-            r.async_generator_proto,
-            r.async_generator_function_proto,
-            r.async_from_sync_proto,
-            r.string_iter_proto,
-            r.map_proto,
-            r.date_proto,
-            r.regexp_proto,
-            r.regexp_iter_proto,
-            r.array_buffer_proto,
-            r.data_view_proto,
-            r.typed_array_proto,
-            r.set_proto,
-            r.map_iter_proto,
-            r.set_iter_proto,
-            r.string_proto,
-            r.number_proto,
-            r.bigint_proto,
-            r.boolean_proto,
-            r.error_proto,
-            r.type_error_proto,
-            r.range_error_proto,
-            r.reference_error_proto,
-            r.syntax_error_proto,
-            r.eval_error_proto,
-            r.uri_error_proto,
-            r.aggregate_error_proto,
-            r.async_function_proto,
-            r.promise_proto,
-        ] {
-            roots.push(Value::Object(h));
-        }
-        roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
-        roots.extend(self.realm.typed_ctors);
-        roots.push(self.realm.typed_array_ctor);
-        roots.push(self.realm.object_ctor);
-        roots.push(self.realm.array_buffer_ctor);
-        roots.push(self.realm.promise_ctor);
-        roots.push(self.realm.regexp_ctor);
+        self.realm.push_roots(&mut roots);
         roots.extend(self.template_cache.values().map(|&h| Value::Object(h)));
-        roots.push(self.realm.regexp_exec);
-        roots.extend(self.realm.promise_fns);
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
         self.modules.roots(&mut roots);
         roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
-        roots.push(self.realm.thrower);
-        roots.push(self.realm.array_values);
-        roots.push(self.realm.eval);
-        roots.push(self.realm.proxy_revoke);
-        roots.push(self.realm.iterator_ctor);
-        roots.push(self.realm.iterator_helper_proto);
-        roots.push(self.realm.wrap_iter_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list of names; its room is not kept for the next.
@@ -740,32 +863,296 @@ impl Vm {
         }
     }
 
+    /// Whether to collect before `bytes` more are taken: they do not fit now with `ROOM_SLACK` to spare. `exact` is
+    /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
+    /// Otherwise it has to be worth it (`Heap::is_short`).
+    #[inline(always)]
+    fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
+        (self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err())
+            && self.is_worth_a_collection(bytes, exact)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
+        self.heap.is_stressed() || !self.heap.is_short() || (exact && self.heap.budget.check_fits(bytes).is_err())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_for(&mut self, bytes: u64) {
+        self.collect_now();
+        // Barely enough is too little as well: the next request would find it gone.
+        let short = self
+            .heap
+            .budget
+            .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
+            .is_err();
+        self.heap.set_short(short);
+    }
+
+    /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
+    /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides:
+    /// a limit that works keeps working when it is raised. Only where script could run as well: what the
+    /// caller goes on with has to be rooted. A stress run (`Heap::stress_gc`) collects here every time.
+    #[inline]
+    pub(crate) fn make_room(&mut self, bytes: u64) {
+        if self.lacks_room(bytes, true) {
+            self.collect_for(bytes);
+        }
+    }
+
+    /// `make_room` for what may take less than `bytes`.
+    #[inline]
+    pub(crate) fn expect_room(&mut self, bytes: u64) {
+        if self.lacks_room(bytes, false) {
+            self.collect_for(bytes);
+        }
+    }
+
+    /// Whether a loop asks for room before it makes its value number `i`, for `ROOM_TURNS` at once. A stress run of a
+    /// debug build asks every time, as few tests have long loops.
+    #[inline(always)]
+    pub(crate) fn is_room_turn(&self, i: usize) -> bool {
+        (i as u32).is_multiple_of(ROOM_TURNS) || self.is_eager()
+    }
+
+    /// Whether what asks for room only now and then, or only for something large, is to do it always.
+    #[inline(always)]
+    pub(crate) fn is_eager(&self) -> bool {
+        cfg!(debug_assertions) && self.heap.is_stressed()
+    }
+
+    /// `expect_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
+    #[inline]
+    pub(crate) fn room_each(&mut self, i: usize, each: u64) {
+        if self.is_room_turn(i) {
+            self.expect_room(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    /// `room_each` where nothing else keeps `v`.
+    #[inline]
+    pub(crate) fn room_each_beside(&mut self, v: Value, i: usize, each: u64) {
+        if self.is_room_turn(i) {
+            let bytes = u64::from(ROOM_TURNS) * each;
+            if self.lacks_room(bytes, false) {
+                self.collect_beside(v, bytes);
+            }
+        }
+    }
+
+    /// Collect after work that ran out of memory and changed nothing. True if there is more room now, so that
+    /// trying once more can end differently.
+    #[cold]
+    pub(crate) fn collect_for_retry(&mut self) -> bool {
+        let before = self.heap.budget.mem_used();
+        self.collect_now();
+        self.heap.budget.mem_used() < before
+    }
+
+    /// `make_room` where nothing else keeps `v`.
+    #[inline]
+    pub(crate) fn room_beside(&mut self, v: Value, bytes: u64) {
+        if self.lacks_room(bytes, true) {
+            self.collect_beside(v, bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_beside(&mut self, v: Value, bytes: u64) {
+        self.temp_roots.push(v);
+        self.collect_for(bytes);
+        self.temp_roots.pop();
+    }
+
+    /// Collect though it may not be time to.
+    fn collect_now(&mut self) {
+        self.heap.collect_early();
+        self.collect();
+    }
+
+    /// Make a rope flat, where script could run as well: its text is counted while the garbage is out of the
+    /// way if it does not fit otherwise (see `make_room`). Only the rope itself is a root meanwhile.
+    #[inline]
+    pub(crate) fn flatten_in_room(&mut self, h: Handle<Str>) -> Result<(), Trap> {
+        // A stress run of a debug build collects here for any string: few texts of a test are ropes, and every
+        // caller has to be ready for one.
+        if self.heap.flat_chars(h).is_none() || (cfg!(debug_assertions) && self.heap.is_stressed()) {
+            self.flatten_rope(h)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flatten_rope(&mut self, h: Handle<Str>) -> Result<(), Trap> {
+        // Whether a unit takes one byte or two shows when the leaves are read: ask for two, need one.
+        self.room_beside(Value::String(h), 2 * u64::from(self.heap.str_len(h)));
+        self.heap.flat_ref(h).map(|_| ())
+    }
+
+    /// `Heap::flat` where script could run as well (see `flatten_in_room`).
+    #[inline]
+    pub(crate) fn flat_in_room(&mut self, h: Handle<Str>) -> Result<Chars, Trap> {
+        if !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            if let Some(c) = self.heap.flat_chars(h) {
+                return Ok(c.clone());
+            }
+        }
+        self.flatten_in_room(h)?;
+        self.heap.flat(h)
+    }
+
+    /// `flatten_in_room` for two strings that are about to be compared.
+    #[inline]
+    fn flatten_pair(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<(), Trap> {
+        let flat = self.heap.flat_chars(a).is_some() && self.heap.flat_chars(b).is_some();
+        if flat && !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            return Ok(());
+        }
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend([Value::String(a), Value::String(b)]);
+        let r = self.flatten_in_room(a).and_then(|()| self.flatten_in_room(b));
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    /// `Heap::str_eq` where script could run as well.
+    #[inline]
+    pub(crate) fn str_eq_in_room(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
+        if !(cfg!(debug_assertions) && self.heap.is_stressed()) {
+            if let Some(r) = self.heap.str_eq_flat(a, b) {
+                return r;
+            }
+        }
+        self.ropes_eq(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ropes_eq(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<bool, Trap> {
+        if a != b && self.heap.str_len(a) == self.heap.str_len(b) {
+            self.flatten_pair(a, b)?;
+        }
+        self.heap.str_eq(a, b)
+    }
+
+    /// `Heap::str_cmp` where script could run as well.
+    #[inline]
+    pub(crate) fn str_cmp_in_room(&mut self, a: Handle<Str>, b: Handle<Str>) -> Result<std::cmp::Ordering, Trap> {
+        self.flatten_pair(a, b)?;
+        self.heap.str_cmp(a, b)
+    }
+
+    /// `Heap::atom_of_str` where script could run as well: the name may be a rope, and a long name is copied.
+    #[inline]
+    pub(crate) fn atom_in_room(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
+        match self.atom_of_small(h)? {
+            Some(a) => Ok(a),
+            None => self.atom_of_large(h),
+        }
+    }
+
+    /// The atom of `h` if no room has to be made for it.
+    #[inline]
+    pub(crate) fn atom_of_small(&mut self, h: Handle<Str>) -> Result<Option<Atom>, Trap> {
+        if cfg!(debug_assertions) && self.heap.is_stressed() {
+            return Ok(None);
+        }
+        self.heap.atom_of_small(h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn atom_of_large(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
+        self.flatten_in_room(h)?;
+        let bytes = self.heap.flat_ref(h)?.byte_size();
+        self.room_beside(Value::String(h), bytes);
+        self.heap.atom_of_str(h)
+    }
+
+    /// A new string where script could run as well.
+    pub(crate) fn new_str_in_room(&mut self, c: Chars) -> Result<Handle<Str>, Trap> {
+        self.make_room(crate::value::STR_BASE + c.byte_size());
+        self.heap.new_str(c)
+    }
+
+    /// `parts` one after another as a new string, where script could run as well. The copy is paid for.
+    pub(crate) fn join_in_room(&mut self, parts: &[&Chars]) -> Result<Handle<Str>, Trap> {
+        let (mut units, mut wide) = (0, false);
+        for c in parts {
+            units += c.len();
+            wide |= c.is_wide();
+        }
+        if units > crate::value::MAX_STRING_LEN {
+            return Err(Trap::StringTooLong);
+        }
+        self.heap.budget.charge(Budget::copy_fuel(units as u64))?;
+        self.make_room(crate::value::STR_BASE + ((units as u64) << u32::from(wide)));
+        self.heap.budget.check_fits((units as u64) << u32::from(wide))?;
+        let mut last_first = parts.iter().rev();
+        let text = Chars::join_back(|| last_first.next().map(|c| c.view()), units, wide);
+        self.heap.new_str(text.expect("the width is right"))
+    }
+
+    /// The text of a string that has to be one of a few names: empty for one too long to be any of them.
+    pub(crate) fn short_text(&mut self, h: Handle<Str>) -> Result<String, Trap> {
+        if self.heap.str_len(h) as usize >= crate::value::ROPE_THRESHOLD {
+            return Ok(String::new());
+        }
+        self.heap.to_rust_string(h)
+    }
+
     /// The name and message of a thrown value, for the outcome.
     fn describe_thrown(&mut self, v: Value) -> Outcome {
         let is_error = matches!(v, Value::Object(h) if matches!(self.heap.class(h), crate::value::Class::Error(_)));
-        let (name, message) = if is_error {
-            let n = self.with_root(v, |vm| vm.get_text(v, vm.atoms.name));
-            let m = self.get_text(v, self.atoms.message);
+        let mut held = 0;
+        // Getters and `toString` can run here.
+        let (keep, keys) = (self.temp_roots.len(), self.key_mark());
+        self.temp_roots.push(v);
+        let texts = if is_error {
+            let n = self.get_text(v, self.atoms.name, &mut held);
+            let m = self.get_text(v, self.atoms.message, &mut held);
             match (n, m) {
-                (Ok(n), Ok(m)) => (n, m),
-                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => return Outcome::Trap(t),
-                _ => ("Error".to_string(), String::new()),
+                (Ok(n), Ok(m)) => Ok((n, m)),
+                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => Err(t),
+                _ => Ok(("Error".to_string(), String::new())),
             }
         } else {
-            let m = self.to_string(v).and_then(|s| Ok(self.heap.to_rust_string(s)?));
-            match m {
-                Ok(m) => ("Uncaught".to_string(), m),
-                Err(Ex::Trap(t)) => return Outcome::Trap(t),
-                Err(_) => ("Uncaught".to_string(), "?".to_string()),
+            match self.to_string(v).and_then(|s| Ok(self.host_text(s, &mut held)?)) {
+                Ok(m) => Ok(("Uncaught".to_string(), m)),
+                Err(Ex::Trap(t)) => Err(t),
+                Err(_) => Ok(("Uncaught".to_string(), "?".to_string())),
             }
         };
-        Outcome::Error { name, message }
+        self.temp_roots.truncate(keep);
+        self.unroot_atoms(keys);
+        self.heap.budget.release_external(held);
+        match texts {
+            Ok((name, message)) => Outcome::Error { name, message },
+            Err(t) => Outcome::Trap(t),
+        }
     }
 
-    fn get_text(&mut self, v: Value, key: Atom) -> R<String> {
+    fn get_text(&mut self, v: Value, key: Atom, held: &mut u64) -> R<String> {
         let x = self.get_value(v, Key::Atom(key))?;
         let s = self.to_string(x)?;
-        Ok(self.heap.to_rust_string(s)?)
+        Ok(self.host_text(s, held)?)
+    }
+
+    /// The text of `h` for the host. The copy is paid for, and counted in `held`, which the caller gives back.
+    fn host_text(&mut self, h: Handle<Str>, held: &mut u64) -> Result<String, Trap> {
+        let c = self.flat_in_room(h)?;
+        self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+        let bytes = json::utf8_len(c.units()) as u64;
+        self.room_beside(Value::String(h), bytes);
+        self.heap.reserve_external(bytes)?;
+        *held += bytes;
+        let mut text = String::with_capacity(bytes as usize);
+        text.extend(char::decode_utf16(c.units()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        Ok(text)
     }
 }
 
@@ -781,6 +1168,8 @@ mod cost_tests {
     #[test]
     fn the_cost_constants_are_not_under_estimates() {
         assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
+        assert!(std::mem::size_of::<code::FinAction>() as u64 <= FIN_ACTION_BYTES);
+        assert!(std::mem::size_of::<Vec<code::FinAction>>() as u64 <= FIN_TABLE_BYTES);
         let code = std::mem::size_of::<code::Code>() as u64;
         assert!(
             code <= CODE_BASE_BYTES,

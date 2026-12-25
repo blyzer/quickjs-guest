@@ -12,17 +12,66 @@ use super::{
 };
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::Trap;
+use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::chars::DetSet;
+use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, SLOT_BYTES};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
 #[path = "reg/mod.rs"]
 pub mod reg;
+
+/// The most arguments a call takes from a list: a spread, `apply`, `Reflect.apply` and `Reflect.construct`.
+const MAX_ARGS: usize = 65_536;
+/// A function with so many local variables pays for making them.
+pub(super) const MANY_LOCALS: u32 = 64;
+/// From so many arguments on, the arrays that a call makes of them ask for room first.
+const MANY_ARGS: usize = 32;
+/// A variable access that passes fewer scopes pays nothing for them, and one fuel for two from there on:
+/// each can be far away in memory.
+const FREE_HOPS: u16 = 8;
+/// Values the stack holds without counting as memory: more than calls nested as deep as they may be need
+/// when the functions are small.
+pub(super) const STACK_UNCOUNTED: usize = 16_384;
+/// A value on the stack, and again in a list: the collector's list of roots, or the copy a built-in makes
+/// of its arguments.
+const STACK_VALUE_BYTES: u64 = 32;
+/// Bytes of a name in the set of the names that `for (k in o)` has met.
+const SEEN_BYTES: u64 = 16;
+/// A `for-in` asks for the room of this many names at once, and what one takes at most besides its text: the name, its string,
+/// and its places in the lists.
+const NAME_TURNS: usize = 64;
+const NAME_BYTES: u64 = 256;
+
+/// What a stack with room for `n` values counts for.
+fn stack_bytes(n: usize) -> u64 {
+    if n <= STACK_UNCOUNTED {
+        0
+    } else {
+        n as u64 * STACK_VALUE_BYTES
+    }
+}
+
+/// What the `finally` with this table does for a pending jump. Apart from the loop, whose code is sensitive to its size.
+#[inline(never)]
+fn fin_action(code: &Code, table: u32, kind: u32) -> FinAction {
+    let actions = &code.fin_tables[table as usize];
+    match actions.binary_search_by_key(&kind, |a| a.kind) {
+        Ok(i) => actions[i],
+        Err(_) => FinAction {
+            kind,
+            leave: 0,
+            drop: 0,
+            envs: 0,
+            goto: GOTO_RETURN,
+            keep: false,
+        },
+    }
+}
 
 impl Vm {
     // ---- entry points -----------------------------------------------------------
@@ -36,6 +85,7 @@ impl Vm {
         let nlocals = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nlocals = code.nlocals as usize;
+        self.stack_room(nlocals)?;
         self.stack.resize(base + nlocals, Value::Undefined);
         let frames_before = self.frames.len();
         self.frames.push(Frame {
@@ -60,8 +110,22 @@ impl Vm {
         r
     }
 
-    /// Call `f` with `this` and `args` from native code.
+    /// Call `f` with `this` and `args` from native code. All of them are roots until it returns, so the
+    /// caller may go on with each: a script function can give its parameters other values, and a bound
+    /// function puts its own target and `this` in their slots.
     pub fn call_value(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(f);
+        self.temp_roots.push(this);
+        self.temp_roots.extend_from_slice(args);
+        let r = self.call_held(f, this, args);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    /// `call_value` for values the caller holds roots of, or does not go on with. For argument lists that can
+    /// be long, which would take their room once more.
+    pub(super) fn call_held(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
@@ -69,63 +133,139 @@ impl Vm {
         self.stack.push(f);
         self.stack.push(this);
         self.stack.extend_from_slice(args);
+        self.call_pushed(f_idx, args.len(), None)
+    }
+
+    /// `call_value` and its like, with the callee, `this` and the arguments on the stack from `f_idx`.
+    #[inline(always)]
+    fn call_pushed(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), None);
+        let r = self.call_nested(f_idx, argc, construct);
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
         r
     }
 
-    /// `new f(...args)` from native code.
+    /// `new f(...args)` from native code. `f` and the arguments are roots until it returns, as in
+    /// `call_value`.
     pub fn construct_value(&mut self, f: Value, args: &[Value]) -> R<Value> {
-        if !self.may_call() {
-            return Err(self.range_error("Maximum call stack size exceeded"));
-        }
-        let this = self.new_this_for(f, Value::Undefined)?;
-        let f_idx = self.stack.len();
-        self.stack.push(f);
-        self.stack.push(this);
-        self.stack.extend_from_slice(args);
-        self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), Some(this));
-        self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
-        self.stack.truncate(f_idx);
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(f);
+        self.temp_roots.extend_from_slice(args);
+        let r = self.construct_with(f, args, Value::Undefined);
+        self.temp_roots.truncate(keep);
         r
     }
 
-    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
+    /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`, or to `f` when that
+    /// is undefined. The caller holds roots of `f` and the arguments, or does not go on with them.
     pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let this = self.new_this_for(f, nt)?;
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(Value::Undefined);
+        self.stack.extend_from_slice(args);
+        self.construct_pushed(f_idx, nt)
+    }
+
+    /// `construct_with` with the constructor and the arguments on the stack from `f_idx`, and room for
+    /// `this` between them. The new target is a root until it returns: a native constructor takes it out of
+    /// `pending_nt` and can run script before it reads its `prototype`.
+    fn construct_pushed(&mut self, f_idx: usize, nt: Value) -> R<Value> {
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(nt);
+        let r = self.construct_held(f_idx, nt);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn construct_held(&mut self, f_idx: usize, nt: Value) -> R<Value> {
+        let f = self.stack[f_idx];
+        let made = self
+            .unbound_new_target(f, nt)
+            .and_then(|nt| Ok((nt, self.new_this_for(f, nt)?)));
+        let (nt, this) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                self.stack.truncate(f_idx);
+                return Err(e);
+            }
+        };
+        self.stack[f_idx + 1] = this;
+        self.pending_nt = nt;
+        let r = self.call_pushed(f_idx, self.stack.len() - f_idx - 2, Some(this));
+        self.pending_nt = Value::Undefined;
+        r
+    }
+
+    /// `f.apply(this, list)`: a call with the elements of an array-like for arguments. They go straight
+    /// onto the stack, where they are roots while the getters of the later ones run and count as memory.
+    pub(super) fn call_list(&mut self, f: Value, this: Value, list: Value) -> R<Value> {
+        let f_idx = self.push_list(f, this, list)?;
+        self.call_pushed(f_idx, self.stack.len() - f_idx - 2, None)
+    }
+
+    /// `Reflect.construct(f, list, nt)`.
+    pub(super) fn construct_list(&mut self, f: Value, list: Value, nt: Value) -> R<Value> {
+        let f_idx = self.push_list(f, Value::Undefined, list)?;
+        self.construct_pushed(f_idx, nt)
+    }
+
+    /// Put `f`, `this` and the elements of `list` (`CreateListFromArrayLike`) on the stack, and give the
+    /// place of `f`. On an error the stack is as it was.
+    fn push_list(&mut self, f: Value, this: Value, list: Value) -> R<usize> {
         let f_idx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
-        self.stack.extend_from_slice(args);
-        self.pending_nt = nt;
-        self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), Some(this));
-        self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
-        self.pending_nt = Value::Undefined;
-        self.stack.truncate(f_idx);
-        let r = r?;
-        // A built-in makes its own object: it takes the new target's prototype.
-        if let (Value::Object(o), Value::Object(n), Value::Object(fo)) = (r, nt, f) {
-            if matches!(self.heap.class(fo), Class::Native(_)) && !self.is_proxy(o) {
-                let proto = Key::Atom(self.atoms.prototype);
-                if let Value::Object(p) = self.with_root(r, |vm| vm.get_obj(n, proto, nt))? {
-                    self.heap.set_proto(o, Some(p));
-                }
+        let r = self.push_elements(list).and_then(|()| {
+            if self.may_call() {
+                Ok(f_idx)
+            } else {
+                Err(self.range_error("Maximum call stack size exceeded"))
             }
+        });
+        if r.is_err() {
+            self.stack.truncate(f_idx);
         }
-        Ok(r)
+        r
+    }
+
+    fn push_elements(&mut self, list: Value) -> R<()> {
+        let Value::Object(h) = list else {
+            return Err(self.type_error("CreateListFromArrayLike called on non-object"));
+        };
+        let len = self.get_obj(h, Key::Atom(self.atoms.length), list)?;
+        let n = self.to_number(len)?;
+        let n = if n.is_nan() || n < 0.0 { 0.0 } else { n.trunc() };
+        if n > MAX_ARGS as f64 {
+            return Err(self.range_error("too many arguments in function call"));
+        }
+        self.stack_room_beside(list, n as usize)?;
+        for i in 0..n as u32 {
+            self.heap.budget.charge(1)?;
+            let x = self.get_obj(h, Key::Index(i), list)?;
+            self.stack.push(x);
+        }
+        Ok(())
+    }
+
+    /// The new target `[[Construct]]` of `f` passes on: a bound function that is its own new target
+    /// stands for the function it is bound to.
+    fn unbound_new_target(&mut self, f: Value, mut nt: Value) -> R<Value> {
+        let Value::Object(mut h) = f else { return Ok(nt) };
+        while let Class::Bound { target, .. } = self.heap.class(h) {
+            let target = *target;
+            self.heap.budget.charge(1)?;
+            if matches!(nt, Value::Object(n) if n == h) {
+                nt = Value::Object(target);
+            }
+            h = target;
+        }
+        Ok(nt)
     }
 
     /// Call or construct a proxy: the trap gets the arguments as an array, so they are copied off
@@ -144,6 +284,7 @@ impl Vm {
         };
         let (call, ctor) = (*call, *ctor);
         let this = self.stack[f_idx + 1];
+        self.room_for_args(argc)?;
         let args: Vec<Value> = self.stack[f_idx + 2..f_idx + 2 + argc].to_vec();
         match construct {
             None if call => self.proxy_call(h, this, &args),
@@ -224,7 +365,7 @@ impl Vm {
                     self.pending_nt = Value::Undefined;
                 }
                 // The keys the native made are roots until it is done, whichever way it ends.
-                let atoms = self.temp_atoms.len();
+                let keys = self.key_mark();
                 let r = f(
                     self,
                     this,
@@ -234,7 +375,7 @@ impl Vm {
                     },
                     construct.is_some(),
                 );
-                self.temp_atoms.truncate(atoms);
+                self.unroot_atoms(keys);
                 let r = r?;
                 match (construct, r) {
                     (Some(_), Value::Object(_)) => Ok(r),
@@ -244,15 +385,18 @@ impl Vm {
             }
             Class::Bound { .. } => {
                 // Peel the chain in a loop: a long chain of bound functions must cost
-                // time, never native stack. Each layer puts its target in the callee
+                // time (and fuel for it, the arguments moved included), never native stack. Each layer puts its target in the callee
                 // slot, its `this` in place (a `new` keeps the object it made), and its
                 // arguments in front of the ones already there.
                 let mut argc = argc;
                 while let Value::Object(h) = self.stack[f_idx] {
-                    let Class::Bound { target, this, args } = self.heap.class(h) else {
+                    let Class::Bound { target, this, args, .. } = self.heap.class(h) else {
                         break;
                     };
                     let (target, this, args) = (*target, *this, args.clone());
+                    let moved = Budget::copy_fuel((argc + args.len()) as u64);
+                    self.heap.budget.charge(1 + moved)?;
+                    self.stack_room(args.len())?;
                     self.stack[f_idx] = Value::Object(target);
                     if construct.is_none() {
                         self.stack[f_idx + 1] = this;
@@ -291,9 +435,11 @@ impl Vm {
             Value::Bool(b) => b.to_string(),
             Value::Number(n) => crate::num::number_to_string(n),
             Value::String(s) => {
-                let t = self.heap.to_rust_string(s).unwrap_or_default();
+                let t = self.heap.str_excerpt(s);
                 format!("\"{t}\"")
             }
+            // The digits of a long one take long to find.
+            Value::BigInt(b) if self.heap.big(b).limbs() > 32 => "a BigInt".into(),
             Value::BigInt(b) => format!("{}n", self.heap.big(b).to_string_radix(10)),
             Value::Symbol(a) => format!("Symbol({})", self.heap.symbol_description_text(a)),
             Value::Object(_) => "object".into(),
@@ -313,6 +459,7 @@ impl Vm {
         while let Class::Bound { target, .. } = self.heap.class(h) {
             h = *target;
             f = Value::Object(h);
+            self.heap.budget.charge(1)?;
         }
         let ok = match self.heap.class(h) {
             Class::Function { code, .. } => {
@@ -370,16 +517,20 @@ impl Vm {
         })
     }
 
+    /// `GetPrototypeFromConstructor(nt, default)` for the object `o` that a lazy constructor was
+    /// given as `this`. No script has seen `o` yet, so its prototype can still be set.
+    pub(super) fn proto_from_nt_for(&mut self, o: Handle<Obj>, nt: Value, default: Handle<Obj>) -> R<()> {
+        let proto = self.proto_from_nt(nt, default)?;
+        self.heap.set_proto(o, Some(proto));
+        Ok(())
+    }
+
     /// Whether `h` can be used with `new`.
     pub(super) fn is_constructor(&self, h: Handle<Obj>) -> bool {
-        let mut h = h;
-        while let Class::Bound { target, .. } = self.heap.class(h) {
-            h = *target;
-        }
         match self.heap.class(h) {
             Class::Function { code, .. } => !self.codes[*code as usize].is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,
-            Class::Proxy { ctor, .. } => *ctor,
+            Class::Bound { ctor, .. } | Class::Proxy { ctor, .. } => *ctor,
             _ => false,
         }
     }
@@ -400,9 +551,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn class_call_error(&mut self, name: Option<Atom>) -> Ex {
-        let n = name
-            .map(|a| self.heap.atom_chars(a).to_rust_string())
-            .unwrap_or_default();
+        let n = name.map(|a| self.atom_text(a)).unwrap_or_default();
         self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'"))
     }
 
@@ -450,6 +599,45 @@ impl Vm {
         }
     }
 
+    /// What entering a function with `rare_entry` needs before its frame is made: the array of its rest
+    /// parameter, and that of all its arguments.
+    #[inline(never)]
+    fn enter_rare(
+        &mut self,
+        code: &Code,
+        base: usize,
+        argc: usize,
+        construct: bool,
+    ) -> R<(Option<Value>, Option<Value>)> {
+        if code.class_kind != 0 && !construct {
+            return Err(self.class_call_error(code.name));
+        }
+        if code.nlocals >= MANY_LOCALS {
+            self.heap.budget.charge(Budget::copy_fuel(u64::from(code.nlocals)))?;
+        }
+        let np = code.nparams as usize;
+        // Everything the call goes on with is on the stack, or is the callee's.
+        if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
+            let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
+            self.make_room(lists * SLOT_BYTES * argc as u64);
+        }
+        // A rest parameter takes the arguments past the named ones, as an array.
+        let rest = if code.rest_slot.is_some() {
+            let extra = self.stack[(base + np).min(base + argc)..base + argc].to_vec();
+            Some(Value::Object(self.new_array(extra)?))
+        } else {
+            None
+        };
+        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
+        let all_args = if code.args_slot.is_some() {
+            let list = self.stack[base..base + argc].to_vec();
+            Some(Value::Object(self.new_array(list)?))
+        } else {
+            None
+        };
+        Ok((rest, all_args))
+    }
+
     /// Push the frame for a call whose callee, `this` and arguments are on the stack.
     fn push_frame(
         &mut self,
@@ -463,28 +651,12 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let code = self.codes[code_idx as usize].clone();
-        if code.rare_entry && code.class_kind != 0 && !construct {
-            return Err(self.class_call_error(code.name));
-        }
         let base = f_idx + 2;
         let np = code.nparams as usize;
-        // A rest parameter takes the arguments past the named ones, as an array.
-        let rest = if code.rare_entry && code.rest_slot.is_some() {
-            let extra: Vec<Value> = if argc > np {
-                self.stack[base + np..base + argc].to_vec()
-            } else {
-                Vec::new()
-            };
-            Some(Value::Object(self.new_array(extra)?))
+        let (rest, all_args) = if code.rare_entry {
+            self.enter_rare(&code, base, argc, construct)?
         } else {
-            None
-        };
-        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
-        let all_args = if code.rare_entry && code.args_slot.is_some() {
-            let list: Vec<Value> = self.stack[base..base + argc].to_vec();
-            Some(Value::Object(self.new_array(list)?))
-        } else {
-            None
+            (None, None)
         };
         if argc > np {
             self.stack.truncate(base + np);
@@ -495,6 +667,7 @@ impl Vm {
         let nslots = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
+        self.stack_room(nslots)?;
         self.stack.resize(base + nslots, Value::Undefined);
         if code.rare_entry {
             if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
@@ -551,6 +724,7 @@ impl Vm {
             _ => return Err(ex),
         };
         self.pending_nt = Value::Undefined;
+        self.lazy_nt = Value::Undefined;
         loop {
             let f = self.frames.last_mut().expect("a frame is running");
             if let Some(h) = f.handlers.pop() {
@@ -590,6 +764,18 @@ impl Vm {
                 }
             }
             self.stack.truncate(f.ret_sp);
+        }
+    }
+
+    /// The `GenStart` op, with the pc saved, its errors included: `Some` is what the loop returns. The
+    /// frame may be gone when an error comes (`gen_start` took it off to make a generator of it), and with
+    /// it the last frame of this loop.
+    #[inline(never)]
+    fn gen_start_op(&mut self, entry: usize) -> Option<R<Value>> {
+        match self.gen_start(entry) {
+            Ok(v) => v.map(Ok),
+            Err(ex) if self.frames.len() >= entry => self.unwind(ex, entry).err().map(Err),
+            Err(ex) => Some(Err(ex)),
         }
     }
 
@@ -668,12 +854,89 @@ impl Vm {
 
     // ---- scopes ---------------------------------------------------------------------
 
-    fn env_at(&self, env: Option<Handle<Obj>>, hops: u16) -> Handle<Obj> {
-        let mut e = env.expect("a scope exists");
+    /// The scope `hops` levels out from `env`.
+    #[inline(always)]
+    fn env_at(&mut self, env: Option<Handle<Obj>>, hops: u16) -> Handle<Obj> {
+        let e = env.expect("a scope exists");
+        if hops == 0 {
+            e
+        } else {
+            self.env_out(e, hops)
+        }
+    }
+
+    /// The walk to a scope far out costs more than the op that asks for it. When this charge crosses the
+    /// limit the next op stops the run, because every charge after it fails too.
+    #[inline(never)]
+    fn env_out(&mut self, mut e: Handle<Obj>, hops: u16) -> Handle<Obj> {
+        if hops >= FREE_HOPS {
+            let _ = self.heap.budget.charge(u64::from(1 + (hops - FREE_HOPS) / 2));
+        }
         for _ in 0..hops {
             e = self.heap.env_parent(e).expect("the scope chain is deep enough");
         }
         e
+    }
+
+    // ---- the value stack as memory ----------------------------------------------------
+
+    /// `stack_room` where script could run as well, if `v` is kept.
+    fn stack_room_beside(&mut self, v: Value, n: usize) -> R<()> {
+        let want = self.stack.len() + n;
+        if want > self.stack_counted || self.is_eager() {
+            self.room_beside(v, stack_bytes(want.next_power_of_two()));
+        }
+        self.stack_room(n)
+    }
+
+    /// The stack is about to get `n` more values. All an ordinary call pays for that is this test:
+    /// the memory is counted in steps that double, and given back by `shrink_stack`. What single ops push
+    /// goes without a test; the next call sees it.
+    #[inline(always)]
+    pub(super) fn stack_room(&mut self, n: usize) -> R<()> {
+        if self.stack.len() + n > self.stack_counted {
+            self.grow_stack(n)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_stack(&mut self, n: usize) -> R<()> {
+        let len = self.stack.len();
+        let (old, new) = (self.stack_counted, (len + n).next_power_of_two());
+        self.heap.budget.charge(Budget::copy_fuel(len as u64))?;
+        // The old storage and the new one both count while the values are copied.
+        self.heap.reserve_external(stack_bytes(new))?;
+        self.stack.reserve_exact(new - len);
+        self.heap.budget.release_external(stack_bytes(old));
+        self.stack_counted = new;
+        Ok(())
+    }
+
+    /// Before a collection: give back the storage of a stack that was deep and no longer is, and pay for
+    /// the look at a deep one, which the collector does not count.
+    pub(super) fn shrink_stack(&mut self) {
+        let len = self.stack.len();
+        if self.stack_counted > STACK_UNCOUNTED && len < self.stack_counted / 4 {
+            let keep = (2 * len).next_power_of_two().max(STACK_UNCOUNTED);
+            self.stack.shrink_to(keep);
+            self.heap
+                .budget
+                .release_external(stack_bytes(self.stack_counted) - stack_bytes(keep));
+            self.stack_counted = keep;
+        }
+        if len > STACK_UNCOUNTED {
+            // Past the limit the next op stops the run.
+            let _ = self.heap.budget.charge(Budget::copy_fuel(len as u64));
+        }
+    }
+
+    /// Before `n` arguments, as many as a script likes, go on the stack once more from native code.
+    /// `call_value` itself does not ask: most built-ins pass it three at most.
+    pub(super) fn room_for_args(&mut self, n: usize) -> R<()> {
+        self.heap.budget.charge(Budget::copy_fuel(n as u64))?;
+        self.stack_room(n + 2)
     }
 
     // ---- globals ----------------------------------------------------------------------
@@ -729,7 +992,7 @@ impl Vm {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 let v = self.heap.slot(self.global_lex, idx);
                 if v.is_empty() {
-                    let n = self.heap.atom_chars(a).to_rust_string();
+                    let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
                 self.remember_global(a, 2, idx, flags.writable());
@@ -771,7 +1034,7 @@ impl Vm {
         if !self.heap.has_no_own(self.global_lex) {
             if let Some((idx, flags)) = self.heap.find_own(self.global_lex, a) {
                 if self.heap.slot(self.global_lex, idx).is_empty() {
-                    let n = self.heap.atom_chars(a).to_rust_string();
+                    let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
                 if !flags.writable() {
@@ -792,15 +1055,17 @@ impl Vm {
         }
         let key = self.key_of_atom(a);
         let g = self.global;
-        if strict && !self.has_property(g, key)? {
-            let n = self.heap.atom_chars(a).to_rust_string();
+        // A proxy on the prototype chain answers from script, and the value can be off the stack already.
+        if strict && !self.with_root(v, |vm| vm.has_property(g, key))? {
+            let n = self.atom_text(a);
             return Err(self.reference_error(&format!("{n} is not defined")));
         }
         self.put_value(Value::Object(g), key, v, strict)
     }
 
+    /// The name `a` for a message.
     pub(super) fn atom_text(&self, a: Atom) -> String {
-        self.heap.atom_chars(a).to_rust_string()
+        self.heap.atom_chars(a).excerpt()
     }
 
     // ---- for-in -----------------------------------------------------------------------
@@ -827,7 +1092,7 @@ impl Vm {
         }
         // A proxy's traps run script, and a collection in there must not free what this walk
         // holds: the iterator being filled, the objects on the chain, and the names seen.
-        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        let (roots, atoms) = (self.temp_roots.len(), self.key_mark());
         self.temp_roots.push(Value::Object(it));
         self.temp_roots.push(v);
         let r: R<()> = (|| {
@@ -836,14 +1101,25 @@ impl Vm {
             self.heap.array_set(it, 1, Value::Object(obj))?;
             let mut seen: DetSet<Atom> = DetSet::default();
             let mut cur = Some(obj);
+            let mark = self.temp_roots.len();
             while let Some(o) = cur {
+                // One root for the whole walk: a proxy can make the chain endless.
+                self.temp_roots.truncate(mark);
                 self.temp_roots.push(Value::Object(o));
                 let ask = self.keys_need_asking(o);
                 let keys = self.own_keys(o)?;
-                for (k, enumerable) in keys {
+                // Each one goes into `seen`, those of a built-in prototype for free.
+                self.heap.budget.charge(list_fuel(keys.len().saturating_sub(64)))?;
+                let count = keys.len();
+                for (i, (k, enumerable)) in keys.into_iter().enumerate() {
+                    if i % NAME_TURNS == 0 {
+                        self.expect_room(NAME_BYTES * NAME_TURNS.min(count - i) as u64);
+                    }
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;
+                        // The text of an index is made and hashed, and for an enumerable one the string pays.
+                        self.heap.budget.charge(2 * u64::from(!enumerable))?;
                     }
                     if self.heap.atoms.is_symbol(a) {
                         continue;
@@ -855,9 +1131,13 @@ impl Vm {
                     } else {
                         enumerable
                     };
-                    if seen.insert(a) && enumerable {
+                    let fresh = seen.insert(a);
+                    if fresh {
+                        self.count_kept(SEEN_BYTES)?;
+                    }
+                    if fresh && enumerable {
                         let c = self.heap.atom_chars(a).clone();
-                        let s = Value::String(self.heap.new_str(c)?);
+                        let s = Value::String(self.new_str_in_room(c)?);
                         let n = self.heap.array_len(it);
                         self.heap.array_set(it, n, s)?;
                     }
@@ -867,7 +1147,7 @@ impl Vm {
             Ok(())
         })();
         self.temp_roots.truncate(roots);
-        self.temp_atoms.truncate(atoms);
+        self.unroot_atoms(atoms);
         r?;
         Ok(Value::Object(it))
     }
@@ -1071,7 +1351,12 @@ impl Vm {
                         let v = *self.stack.last().expect("a value");
                         self.stack.push(v);
                     }
+                    // `o[k] += v` and the like: `k` becomes a property key once, so that an
+                    // object's `toString` runs once for both the read and the write.
                     Op::Dup2 => {
+                        if matches!(self.stack.last(), Some(Value::Object(_))) {
+                            tri!(self.convert_elem_key());
+                        }
                         let n = self.stack.len();
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                         self.stack.push(a);
@@ -1248,12 +1533,14 @@ impl Vm {
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::InitElem => {
-                        let v = pop!();
-                        let k = pop!();
+                        // Both stay on the stack until the name is made, which can collect.
+                        let n = self.stack.len();
+                        let (k, v) = (self.stack[n - 2], self.stack[n - 1]);
+                        let key = tri!(self.to_key_once(k));
+                        self.stack.truncate(n - 2);
                         let Some(Value::Object(o)) = self.stack.last().copied() else {
                             unreachable!("an object")
                         };
-                        let key = tri!(self.to_key_once(k));
                         tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
                     }
                     Op::GetIterator
@@ -1295,6 +1582,7 @@ impl Vm {
                     | Op::SuperBind
                     | Op::BodyDone
                     | Op::DirectEval(..)
+                    | Op::With(..)
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -1387,8 +1675,8 @@ impl Vm {
                         self.frames.last_mut().expect("a frame").pc = pc;
                         // Out of line: this loop is one function, and code added to an arm
                         // moves its register allocation.
-                        if let Some(g) = tri!(self.gen_start(entry)) {
-                            return Ok(g);
+                        if let Some(r) = self.gen_start_op(entry) {
+                            return r;
                         }
                         continue 'frames;
                     }
@@ -1640,15 +1928,7 @@ impl Vm {
                             KIND_NORMAL => {}
                             KIND_THROW => tri!(Err::<(), Ex>(Ex::Throw(value))),
                             _ => {
-                                let action = code.fin_tables[table as usize].iter().find(|a| a.kind == kind).copied();
-                                let action = action.unwrap_or(FinAction {
-                                    kind,
-                                    leave: 0,
-                                    drop: 0,
-                                    envs: 0,
-                                    goto: GOTO_RETURN,
-                                    keep: false,
-                                });
+                                let action = fin_action(&code, table, kind);
                                 let f = self.frames.last_mut().expect("a frame");
                                 for _ in 0..action.leave {
                                     f.handlers.pop();
@@ -1850,9 +2130,18 @@ impl Vm {
             });
             raw.push(Value::String(self.heap.new_str(code.strs[first + 1 + n + i].clone())?));
         }
-        // No script runs from here to the end, so nothing can collect what the locals hold.
+        // No script runs until both are made, so nothing can collect what the locals hold.
         let raw = self.new_array(raw)?;
         let template = self.new_array(cooked)?;
+        // It can from here on, as the lists of keys can be long.
+        self.with_root(Value::Object(raw), |vm| {
+            vm.with_root(Value::Object(template), |vm| {
+                vm.finish_template(code, site, raw, template)
+            })
+        })
+    }
+
+    fn finish_template(&mut self, code: &Rc<Code>, site: u32, raw: Handle<Obj>, template: Handle<Obj>) -> R<Value> {
         self.set_integrity(raw, true)?;
         let raw_key = self.heap.intern_permanent("raw")?;
         self.define_data(
@@ -1919,12 +2208,18 @@ impl Vm {
         let key = match (base, k) {
             (Value::Undefined | Value::Null | Value::Empty, _) => self.key_lenient(k)?,
             (_, Value::Object(_)) => self.key_rooted(k, &[base, v])?,
+            // A collection can run for these too.
+            (_, Value::String(h)) => match self.atom_of_small(h)? {
+                Some(a) => self.key_of_atom(a),
+                None => self.key_rooted(k, &[base, v])?,
+            },
+            (_, Value::BigInt(_)) => self.key_rooted(k, &[base, v])?,
             _ => self.to_key_once(k)?,
         };
         self.put_value(base, key, v, strict)
     }
 
-    /// `to_key` of an object, whose conversion runs script, for an operator that took its operands off the
+    /// `to_key_once` of a value whose conversion runs script or a collection, for an operator that took its operands off the
     /// stack and still needs those in `live` afterwards.
     #[inline(never)]
     fn key_rooted(&mut self, k: Value, live: &[Value]) -> R<Key> {
@@ -1973,6 +2268,7 @@ impl Vm {
                 let r = self.regexp_from_program(prog, code.strs[p as usize].clone())?;
                 self.stack.push(r);
             }
+            Op::With(name, kind) => self.with_step(name, kind)?,
             Op::DirectEval(argc, site) => {
                 let done = self.direct_eval(argc, site)?;
                 self.stack.push(Value::Bool(done));
@@ -2105,10 +2401,12 @@ impl Vm {
             }
             Op::ObjRest(src, n) => {
                 let at = self.stack.len() - n as usize;
-                let keys: Vec<Value> = self.stack.split_off(at);
+                // They stay on the stack: a collection can run when one is made a name.
+                let keys: Vec<Value> = self.stack[at..].to_vec();
                 let base = self.frames.last().expect("a frame").base;
                 let from = self.stack[base + src as usize];
                 let v = self.obj_rest(from, &keys)?;
+                self.stack.truncate(at);
                 self.stack.push(v);
             }
             Op::ObjSpread => {
@@ -2141,11 +2439,18 @@ impl Vm {
             Op::ToKey => {
                 let k = self.stack.pop().expect("a value");
                 let key = self.to_key_once(k)?;
-                let v = self.key_value(key)?;
+                let v = match key {
+                    Key::Atom(a) if !self.heap.atoms.is_symbol(a) => {
+                        let name = self.heap.atom_chars(a).clone();
+                        Value::String(self.new_str_in_room(name)?)
+                    }
+                    _ => self.key_value(key)?,
+                };
                 self.stack.push(v);
             }
             Op::SetFnName(prefix) => {
-                let n = self.stack.len();
+                // The prototype of a class lies on top of it.
+                let n = self.stack.len() - usize::from(prefix == NAME_CLASS);
                 let (key, f) = (self.stack[n - 2], self.stack[n - 1]);
                 if let Value::Object(fo) = f {
                     self.name_function(fo, key, prefix)?;
@@ -2160,7 +2465,7 @@ impl Vm {
                 let Value::Object(fo) = f else {
                     unreachable!("a function")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[f])?;
                 let a = self.key_atom(key)?;
                 let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
                 if matches!(op, Op::InitGetterElem) {
@@ -2186,7 +2491,7 @@ impl Vm {
                 let Some(Value::Object(t)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[f])?;
                 self.class_member(t, key, kind, f)?;
             }
             Op::DefField => {
@@ -2195,7 +2500,7 @@ impl Vm {
                 let Some(Value::Object(o)) = self.stack.last().copied() else {
                     unreachable!("an object")
                 };
-                let key = self.to_key_once(k)?;
+                let key = self.key_rooted(k, &[v])?;
                 // CreateDataPropertyOrThrow: a frozen `this`, or a non-configurable property such as a
                 // class's own `prototype`, is a TypeError.
                 if !self.define_own_property(o, key, &Desc::data(v, PropFlags::DEFAULT))? {
@@ -2390,7 +2695,7 @@ impl Vm {
                     )
                 };
                 // The name is needed for the message after a proxy's trap has run.
-                let atoms = self.temp_atoms.len();
+                let atoms = self.key_mark();
                 let done = self.super_set(proto, this, k, v, mode & 1 != 0);
                 self.unroot_atoms(atoms);
                 done?;
@@ -2415,12 +2720,8 @@ impl Vm {
                 };
                 self.stack.push(Value::Bool(r));
             }
+            // `check_global_decls` has seen that the names of these can be declared.
             Op::DeclGlobalVar(a) => {
-                if self.heap.get_own(self.global_lex, a).is_some() {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let g = self.global;
                 if self.heap.get_own(g, a).is_none() {
                     let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
@@ -2440,19 +2741,9 @@ impl Vm {
             }
             Op::DeclGlobalFn(a) => {
                 let f = self.stack.pop().expect("a value");
-                if self.heap.get_own(self.global_lex, a).is_some() {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let g = self.global;
                 let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
                 match self.heap.get_own(g, a) {
-                    Some((_, old)) if !old.configurable() && !old.writable() => {
-                        let n = self.atom_text(a);
-                        let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
-                        return Err(e);
-                    }
                     Some((_, old)) if !old.configurable() => {
                         (self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from))?;
                     }
@@ -2460,14 +2751,6 @@ impl Vm {
                 }
             }
             Op::DeclGlobalLex(a, is_const) => {
-                let g = self.global;
-                let clash = self.heap.get_own(self.global_lex, a).is_some()
-                    || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
-                if clash {
-                    let n = self.atom_text(a);
-                    let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                    return Err(e);
-                }
                 let flags = if is_const {
                     PropFlags(0)
                 } else {
@@ -2612,7 +2895,7 @@ impl Vm {
     }
 
     /// `SuperPrep`: the parent constructor, `[[GetPrototypeOf]]` of the active function, pushed
-    /// twice (the lower copy stays under the call so `SuperBind` can read it). Whether it can be
+    /// twice (the lower copy stays under the call and `SuperBind` drops it). Whether it can be
     /// constructed is checked after the arguments are evaluated, as the specification orders it.
     #[inline(never)]
     fn super_prep(&mut self) {
@@ -2636,11 +2919,12 @@ impl Vm {
         if !matches!(self.stack[at], Value::Object(h) if self.is_constructor(h)) {
             return Err(self.type_error("Super constructor is not a constructor"));
         }
-        self.pending_nt = if n & SUPER_CELL != 0 {
+        let nt = if n & SUPER_CELL != 0 {
             self.stack[at - 2]
         } else {
             self.frame_new_target()
         };
+        self.pending_nt = self.unbound_new_target(self.stack[at], nt)?;
         Ok(())
     }
 
@@ -2649,8 +2933,7 @@ impl Vm {
     fn super_cell_bind(&mut self, hops: u16) -> R<()> {
         self.pending_nt = Value::Undefined;
         let n = self.stack.len();
-        let (nt, parent, r) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);
-        self.super_native_proto(nt, parent, r)?;
+        let r = self.stack[n - 1];
         let env = self.env_at(self.frames.last().expect("a frame").env, hops);
         if !self.heap.env_get(env, 0).is_empty() {
             return Err(self.reference_error("Super constructor may only be called once"));
@@ -2661,27 +2944,13 @@ impl Vm {
         Ok(())
     }
 
-    /// A built-in parent makes its own object: give it the new target's prototype.
-    fn super_native_proto(&mut self, nt: Value, parent: Value, r: Value) -> R<()> {
-        if let (Value::Object(o), Value::Object(nto), Value::Object(p)) = (r, nt, parent) {
-            if matches!(self.heap.class(p), Class::Native(_)) {
-                if let Value::Object(proto) = self.get_obj(nto, Key::Atom(self.atoms.prototype), nt)? {
-                    self.heap.set_proto(o, Some(proto));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// `SuperBind`: the parent's result becomes this frame's `this`, once.
     #[inline(never)]
     fn super_bind(&mut self) -> R<()> {
         // A parent that did not take it (a built-in) leaves the new target behind.
         self.pending_nt = Value::Undefined;
         let n = self.stack.len();
-        let (parent, r) = (self.stack[n - 2], self.stack[n - 1]);
-        let nt = self.frame_new_target();
-        self.super_native_proto(nt, parent, r)?;
+        let r = self.stack[n - 1];
         if !matches!(self.frames.last().expect("a frame").this, Value::Empty) {
             return Err(self.reference_error("Super constructor may only be called once"));
         }
@@ -2764,30 +3033,46 @@ impl Vm {
         Ok(())
     }
 
-    /// Give the function `f` the name its computed key `key` implies.
-    fn name_function(&mut self, f: Handle<Obj>, key: Value, prefix: u8) -> R<()> {
-        let mut text: Vec<u16> = match prefix {
-            1 => "get ".encode_utf16().collect(),
-            2 => "set ".encode_utf16().collect(),
-            _ => Vec::new(),
-        };
-        match key {
-            Value::Symbol(a) => {
-                if let Some(d) = self.heap.atoms.symbol_description(a).cloned() {
-                    text.push(u16::from(b'['));
-                    text.extend(d.units());
-                    text.push(u16::from(b']'));
-                }
-            }
-            Value::String(s) => {
-                let c = self.heap.flat(s)?;
-                text.extend(c.units());
-            }
-            _ => {}
+    /// `base k -> base key`. A `base` of `null` or `undefined` is left to the read to
+    /// reject, which the specification does before it converts the key.
+    #[cold]
+    #[inline(never)]
+    fn convert_elem_key(&mut self) -> R<()> {
+        let n = self.stack.len();
+        let (base, k) = (self.stack[n - 2], self.stack[n - 1]);
+        if !matches!(base, Value::Undefined | Value::Null) {
+            let key = self.to_key_once(k)?;
+            self.stack[n - 1] = self.key_value(key)?;
         }
-        let s = self.heap.new_str(crate::chars::Chars::from_vec(text))?;
+        Ok(())
+    }
+
+    /// Give the function `f` the name its computed key `key` implies. Both are on the stack.
+    fn name_function(&mut self, f: Handle<Obj>, key: Value, prefix: u8) -> R<()> {
+        let prefix = match prefix {
+            1 => "get ",
+            2 => "set ",
+            _ => "",
+        };
+        let (name, symbol) = match key {
+            Value::Symbol(a) => (self.heap.atoms.symbol_description(a).cloned(), true),
+            Value::String(s) => (Some(self.flat_in_room(s)?), false),
+            _ => (None, false),
+        };
+        let name = match name {
+            Some(c) if symbol => self.join_in_room(&[
+                &Chars::from_text(prefix),
+                &Chars::from_text("["),
+                &c,
+                &Chars::from_text("]"),
+            ])?,
+            Some(c) if prefix.is_empty() => self.new_str_in_room(c)?,
+            Some(c) => self.join_in_room(&[&Chars::from_text(prefix), &c])?,
+            None => self.heap.new_str_from(prefix)?,
+        };
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
-        self.heap.define(f, self.atoms.name, Value::String(s), configurable)?;
+        self.heap
+            .define(f, self.atoms.name, Value::String(name), configurable)?;
         Ok(())
     }
 
@@ -2795,14 +3080,14 @@ impl Vm {
     /// as the arguments of a call. The count is capped so a huge spread can't flood the stack.
     #[inline(never)]
     fn spread_onto_stack(&mut self) -> R<u32> {
-        const MAX_SPREAD_ARGS: usize = 65_536;
         let Some(Value::Object(arr)) = self.stack.pop() else {
             unreachable!("an array of arguments")
         };
         let n = self.heap.array_len(arr);
-        if n > MAX_SPREAD_ARGS {
+        if n > MAX_ARGS {
             return Err(self.range_error("too many arguments in a spread call"));
         }
+        self.stack_room_beside(Value::Object(arr), n)?;
         for i in 0..n {
             let v = self.heap.array_get(arr, i);
             self.stack.push(v);
@@ -2831,6 +3116,18 @@ impl Vm {
                     return Err(self.type_error(&format!("Cannot delete property '{k}'")));
                 }
                 Ok(ok)
+            }
+            // The length and the units of a string are its own and cannot go.
+            Value::String(s) => {
+                let own = match key {
+                    Key::Index(i) => i < self.heap.str_len(s),
+                    Key::Atom(a) => a == self.atoms.length,
+                };
+                if own && strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot delete property '{k}'")));
+                }
+                Ok(!own)
             }
             _ => Ok(true),
         }

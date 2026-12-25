@@ -17,6 +17,11 @@ use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value, ARG_UNMAPPED};
 
+/// Room for the next arguments is asked for before each group of so many.
+const ARG_TURNS: usize = 8;
+/// What an argument takes at most as a property: the name of its index, a shape, and the tables as they grow.
+const ARG_ROOM: u64 = 1600;
+
 impl Vm {
     /// `CreateMappedArgumentsObject` / `CreateUnmappedArgumentsObject` for the running frame.
     #[inline(never)]
@@ -49,6 +54,9 @@ impl Vm {
         self.temp_roots.push(Value::Object(o));
         let r = (|| {
             for (i, v) in items.iter().enumerate() {
+                if (i % ARG_TURNS == 0 && items.len() >= ARG_TURNS) || self.is_eager() {
+                    self.expect_room(ARG_TURNS as u64 * ARG_ROOM);
+                }
                 let a = self.key_atom(Key::Index(i as u32))?;
                 self.heap.define(o, a, *v, PropFlags::DEFAULT)?;
             }

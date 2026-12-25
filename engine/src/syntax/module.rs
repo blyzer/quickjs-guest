@@ -1,6 +1,7 @@
 //! The module grammar: `import` and `export` declarations, `import.meta` and `import()`.
 
 use super::*;
+use crate::chars::DetSet;
 
 /// Parse `source` as a module, charging `meter` as `parse_text` does.
 pub fn parse_module(source: Rc<Vec<char>>, meter: &Meter) -> R<ModuleText> {
@@ -240,7 +241,10 @@ impl Parser {
         let s = self.statement_list_item()?;
         let mut names = Vec::new();
         match &s {
-            Stmt::Var(_, ds) => ds.iter().for_each(|d| d.target.bound(&mut names)),
+            Stmt::Var(_, ds) => {
+                let mut add = |n: &Name| names.push(n.clone());
+                ds.iter().try_for_each(|d| d.target.each_name(&self.meter, &mut add))?;
+            }
             Stmt::Function(f) => names.extend(f.name.clone()),
             Stmt::Class(c) => names.extend(c.name.clone()),
             _ => return Err(self.at(at, "expected a declaration after 'export'")),
@@ -337,15 +341,21 @@ impl Parser {
     /// exports. No name may be exported twice, nor imported twice.
     fn finish_exports(&mut self, exports: Vec<ExportEntry>, imports: &[ImportEntry]) -> R<Vec<ExportEntry>> {
         let n = (exports.len() + imports.len()) as u64;
-        self.meter.step(n)?;
+        let named = |e: &ExportEntry| match e {
+            ExportEntry::Local { name, local } => name.long() + local.long(),
+            ExportEntry::Indirect { name, .. } => name.long(),
+            ExportEntry::Star { .. } => 0,
+        };
+        self.meter
+            .step(n + imports.iter().map(|i| i.local.long()).sum::<u64>() + exports.iter().map(named).sum::<u64>())?;
         self.meter.hold(n * cost::HIDDEN)?;
-        let mut imported: DetMap<&Name, &ImportEntry> = DetMap::default();
+        let mut imported: NameMap<&ImportEntry> = NameMap::new();
         for i in imports {
-            if imported.insert(&i.local, i).is_some() {
+            if imported.insert(i.local.clone(), i).is_some() {
                 return Err(self.err(format!("Identifier '{}' has already been declared", i.local)));
             }
         }
-        let mut seen: DetSet<Name> = DetSet::default();
+        let mut seen = NameSet::new();
         let mut out = Vec::with_capacity(exports.len());
         for e in exports {
             let e = match e {

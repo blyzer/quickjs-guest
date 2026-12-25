@@ -3,6 +3,7 @@
 
 use super::{ErrKind, ParseError};
 use crate::budget::{Meter, Trap};
+use crate::num::digits_fuel;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -496,7 +497,7 @@ impl Lexer {
                 }
                 self.exponent(&mut s, at)?;
                 tok = Tok::Num {
-                    value: s.parse().unwrap_or(f64::NAN),
+                    value: self.decimal(&s, at)?,
                     legacy_octal: true,
                 };
             }
@@ -527,13 +528,20 @@ impl Lexer {
             self.exponent(&mut s, at)?;
             let s = if s.starts_with('.') { format!("0{s}") } else { s };
             tok = Tok::Num {
-                value: s.parse().map_err(|_| syntax("bad number", at))?,
+                value: self.decimal(&s, at)?,
                 legacy_octal: false,
             };
         }
         let _ = legacy;
         self.after_number(at)?;
         Ok(tok)
+    }
+
+    /// The value of the decimal literal `s`. Its characters are paid for already.
+    fn decimal(&self, s: &str, at: usize) -> R<f64> {
+        let x = s.parse().map_err(|_| syntax("bad number", at))?;
+        self.meter.step(digits_fuel(s.bytes().map(u16::from), x))?;
+        Ok(x)
     }
 
     fn exponent(&mut self, s: &mut String, at: usize) -> R<()> {
