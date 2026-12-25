@@ -59,6 +59,15 @@ impl Vm {
         Err(self.type_error("this is not a Uint8Array"))
     }
 
+    /// `this_u8` for a method that writes: the buffer is asked before any argument is read.
+    fn this_u8_write(&mut self, this: Value) -> R<Handle<Obj>> {
+        let h = self.this_u8(this)?;
+        if self.ta_immutable(h) {
+            return Err(self.type_error("the ArrayBuffer is immutable"));
+        }
+        Ok(h)
+    }
+
     /// The array as it is now; a `TypeError` if it is detached or out of bounds.
     fn u8_in_bounds(&mut self, h: Handle<Obj>) -> R<Ta> {
         self.validate_ta(Value::Object(h))
@@ -311,7 +320,7 @@ fn from_base64(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// `Uint8Array.prototype.setFromBase64(string, options)`.
 fn set_from_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let h = vm.this_u8(this)?;
+    let h = vm.this_u8_write(this)?;
     let text = vm.arg(args, 0);
     if !matches!(text, Value::String(_)) {
         return Err(vm.type_error("Uint8Array.prototype.setFromBase64 requires a string"));
@@ -394,7 +403,7 @@ fn from_hex(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// `Uint8Array.prototype.setFromHex(string)`.
 fn set_from_hex(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let h = vm.this_u8(this)?;
+    let h = vm.this_u8_write(this)?;
     let text = vm.arg(args, 0);
     if !matches!(text, Value::String(_)) {
         return Err(vm.type_error("Uint8Array.prototype.setFromHex requires a string"));

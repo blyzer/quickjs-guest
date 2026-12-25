@@ -295,6 +295,8 @@ pub const LEN_AUTO: u32 = u32::MAX;
 pub struct Buf {
     pub data: Vec<u8>,
     pub detached: bool,
+    /// Its bytes never change again, and it cannot be resized, detached or transferred.
+    pub immutable: bool,
     /// The most bytes a resizable buffer may grow to; `None` for a fixed-length buffer.
     pub max: Option<u32>,
 }

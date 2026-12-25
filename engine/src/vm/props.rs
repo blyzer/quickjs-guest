@@ -159,7 +159,12 @@ impl Vm {
             Class::Typed { .. } => match self.ta_key(h, key) {
                 TaKey::Index(i) => {
                     let v = self.ta_element(h, i)?;
-                    return Ok(Some(OwnProp::data(v, PropFlags::DEFAULT)));
+                    let flags = if self.ta_immutable(h) {
+                        PropFlags(PropFlags::ENUMERABLE)
+                    } else {
+                        PropFlags::DEFAULT
+                    };
+                    return Ok(Some(OwnProp::data(v, flags)));
                 }
                 TaKey::Invalid => return Ok(None),
                 TaKey::Ordinary => {}
@@ -445,6 +450,10 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
+                // A numeric key of an immutable array takes no value, whoever receives it.
+                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key), TaKey::Ordinary) {
+                    return Ok(false);
+                }
                 if cur == h && matches!(key, Key::Index(_)) {
                     self.ta_set_element(h, key, v)?;
                     return Ok(true);
