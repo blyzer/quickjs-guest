@@ -419,31 +419,29 @@ fn what_a_run_of_a_regexp_holds_is_counted() {
     );
 }
 
-/// A dropped value leaves its place behind when one made after it is alive. Places are of one kind each, so a
-/// program that goes from kind to kind could hold as many of each as the limit has room for.
+/// The storage of what was dropped is given back, or used by what comes next. Places are of one kind each, and those
+/// before a value that is alive stay, so a program that goes from kind to kind is the worst case.
 #[test]
-fn what_dropped_values_leave_behind_is_counted() {
+fn what_dropped_values_leave_behind_is_given_back() {
     let limit = 16 * MB;
-    let make = "function a(n, f) { var x = []; for (var i = 0; i < n; i++) x.push(f(i)); return x[n - 1] } var k = [];
-        k.push(a(300000, i => ({}))); k.push(a(260000, i => 'x' + i)); k.push(a(260000, i => BigInt(i) + 2n ** 60n));
-        k.push(a(350000, i => Symbol())); k.push(a(70000, i => ({ ['k' + i]: 1 }))); ";
-    // Small things take up to 3.3 times what they count for, and a list of them is copied to grow. This came to 164 MB.
-    let (r, real) = run(&format!("{make} k.length"), FUEL, limit);
-    assert!(real < 5 * limit, "{real} {:?}", r.outcome);
-    // With nothing after them there is room for something else.
-    let src = format!("{make} k = 0; for (var i = 0; i < 1e6; i++) [i]; new Uint8Array(28e6).fill(1).length");
-    let (r, _) = run(&src, FUEL, 2 * limit);
-    assert_eq!(value_of(&r, "kinds in turn"), "28000000");
-    // One kind, all of them dropped but the last: what that one holds is part of the count.
-    let last =
-        "function a(n) { var x = []; for (var i = 0; i < n; i++) x.push({}); return x[n - 1] } var k = a(300000);";
-    let (r, _) = run(&format!("{last} new Uint8Array(13e6).length"), FUEL, limit);
-    assert!(is_out_of_memory(&r), "{:?}", r.outcome);
-    // The next objects go there, so it is not lost for them.
-    let (r, _) = run(&format!("{last} a(300000); a(300000); typeof k"), FUEL, limit);
-    assert_eq!(value_of(&r, last), "\"object\"");
-    // Without the last the end comes free as soon as new values have gone below it.
-    let garbage = "k = 0; for (var i = 0; i < 1e6; i++) [i];";
-    let (r, _) = run(&format!("{last} {garbage} new Uint8Array(13e6).length"), FUEL, limit);
-    assert_eq!(value_of(&r, last), "13000000");
+    let list = "function a(n, f) { var x = []; for (var i = 0; i < n; i++) x.push(f(i)); return x[n - 1] } var k = [];";
+    let kinds = [
+        "a(300000, i => ({}))",
+        "a(260000, i => 'x' + i)",
+        "a(260000, i => BigInt(i) + 2n ** 60n)",
+        "a(350000, i => Symbol())",
+        "a(70000, i => ({ ['k' + i]: 1 }))",
+    ];
+    let each = |f: fn(&str) -> String| kinds.map(f).join(";");
+    // Small things take up to 3.3 times what they count for, and a list of them is copied to grow. Either came to 164 MB,
+    // and comes to 125 MB when the last of each kind stays and to 72 MB when none does.
+    for (src, most) in [
+        (each(|k| format!("k.push({k})")), 140 * MB),
+        (each(|k| format!("{k}; for (var i = 0; i < 9e5; i++) [i]")), 90 * MB),
+    ] {
+        let src = format!("{list}{src}; 0");
+        let (r, real) = run(&src, FUEL, limit);
+        assert_eq!(value_of(&r, &src), "0");
+        assert!(real < most, "{real} {src}");
+    }
 }

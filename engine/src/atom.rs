@@ -139,7 +139,7 @@ impl AtomTable {
             }
             return Ok(Atom(i));
         }
-        budget.reserve_slot(ATOM_BASE + chars.byte_size(), ATOM_BASE, self.free != 0)?;
+        budget.reserve(ATOM_BASE + chars.byte_size())?;
         let entry = Entry {
             chars: chars.clone(),
             hash,
@@ -188,7 +188,7 @@ impl AtomTable {
         budget: &mut Budget,
     ) -> Result<Atom, Trap> {
         let chars = description.cloned().unwrap_or_else(Chars::empty);
-        budget.reserve_slot(ATOM_BASE + chars.byte_size(), ATOM_BASE, self.free != 0)?;
+        budget.reserve(ATOM_BASE + chars.byte_size())?;
         let entry = Entry {
             chars,
             hash: 0,
@@ -205,7 +205,7 @@ impl AtomTable {
 
     /// A fresh private name `#x` (`description` is `#x`): a symbol that own-key listing skips.
     pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
-        budget.reserve_slot(ATOM_BASE + description.byte_size(), ATOM_BASE, self.free != 0)?;
+        budget.reserve(ATOM_BASE + description.byte_size())?;
         let entry = Entry {
             chars: description.clone(),
             hash: 0,

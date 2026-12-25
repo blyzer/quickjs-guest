@@ -272,8 +272,8 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
-/// The garbage leaves places between the values that stay. How many depends on the limit, and they take no room from
-/// what comes next.
+/// Dropped values leave free places in the heap, how many depends on the limit, and they take no room from what
+/// comes next.
 #[test]
 fn places_that_garbage_left_do_not_take_the_room() {
     works_from_there_on(
@@ -282,6 +282,8 @@ fn places_that_garbage_left_do_not_take_the_room() {
             "let k=[];for(let i=0;i<20000;i++){k.push({i});for(let j=0;j<3;j++)({j})}new Uint8Array(2e6).length",
             "let k=[];for(let i=0;i<40000;i++){let s='a'+i+'bcdefghijkl';if(i%50==0)k.push(s)}new Uint8Array(2e6).length",
             "let k=[];for(let i=0;i<150;i++){junk(400);k.push({i})}'p'.padStart(1500000,'q').length",
+            "let q=[];for(let i=0;i<20000;i++)q.push({i});let s=0;for(const x of q)s+=x.i;q=null;let l={s};('p'.repeat(6e5)+l.s).length",
+            "let k=[],q=[];for(let i=0;i<14000;i++)q.push({i});k.push(q[0]);q=[];for(let i=0;i<5000;i++)q.push('s'+i);k.push(q.at(-1));q=0;'p'.repeat(5e5).length",
         ],
     );
 }

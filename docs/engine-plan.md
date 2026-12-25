@@ -2405,24 +2405,21 @@ below. `tests/gc_limit.rs` covers this section.
 
 ## Free slots of the arenas
 
-A collection never moves a value, so one that is alive at the end of an arena holds the storage of every slot before it. Each arena
-has values of one kind, so a program that filled one after the other, dropped each list but its last value, and went on held 487 MB
-under a limit of 64 MB. It holds about 220 MB now, and no kind of value takes more than 3.3 times what it counts for (the constants are too low).
+A collection never moves a value, so one that is alive at the end of an arena holds the storage of every slot before it.
 
 - **A sweep drops the free slots at the end** and gives storage back beyond twice what is left. A slot that is added later starts at
   a generation above those of all dropped ones (`fresh_gen`), so an old handle to its place stays stale.
 - **Free slots are used again from the lowest up**, so that the end comes free. The list of them runs through the slots and is made
   anew by each sweep, so it takes no memory and names no slot that was dropped. The table of atoms does the same.
-- **Free slots count against the limit** (`Budget::holes`), each as much as the smallest value of its kind; a value that goes into one
-  takes that over. They count only beyond as many bytes as are alive (or 256 KB, if that is more). So much garbage may wait for a
-  collection, and how much does depends on the limit: when its slots counted as well, programs that worked at one limit failed
-  at a higher one (`tests/limits_grow.rs`). The price is that about half as much again can be held without being counted.
 - **Storage that grows** doubles, as a `Vec` does, but not beyond what the rest of the limit has room for.
+- **A collection visits free slots**, so where one arena has more of them than there are bytes alive, as many bytes as they stand for come
+  before the next one (`price_of_collection`). It charges fuel for those of the other arenas (`GC_FREE_BYTES_PER_FUEL`).
 
-`memPeak` includes free slots that count. No program of `bench/` has any. A program that has had several times more small values than it
-keeps does, and it can run out of memory where it asked for a large part of the limit at once afterwards: the storage really is
-taken. Garbage made meanwhile goes into the low slots, and the end comes free after a few collections. Which value is the last also depends
-on when collections come, so such a program can fail at a limit a little above one that works.
+**Free slots do not count as memory.** How many there are depends on when collections come, and so on the limit. When they counted,
+programs that worked at one limit failed at a higher one, and a program that had dropped a long list was refused a buffer that there was
+ample room for (`tests/limits_grow.rs`). So the limit is one on what a program holds, not on the memory of the process: small values take
+up to 3.3 times what they count for, and an arena can keep the storage of its fullest moment. That came to eight
+times the limit in the worst case measured (`tests/counted_memory.rs`). A host should allow for that, or use a limit of the platform as well, such as the maximum of a wasm memory.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
 frees one of theirs, and those of large objects when more keys are deleted than left. The cache of globals has 12 bytes for each place in the table of

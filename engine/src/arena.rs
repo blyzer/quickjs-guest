@@ -6,7 +6,7 @@
 //! as the object is reachable.
 //!
 //! A sweep drops the free slots at the end and their storage. The other free slots are used again from
-//! the lowest up, so that the end comes free sooner; the heap counts them (`Heap::hole_bytes`).
+//! the lowest up, so that the end comes free sooner.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -122,12 +122,6 @@ impl<T> Arena<T> {
     /// The slots there is storage for. Differs between targets, so for tests only.
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
-    }
-
-    /// Whether the next value goes in a slot that is there already.
-    #[inline]
-    pub fn has_free(&self) -> bool {
-        self.free != 0
     }
 
     /// Put `value` in the lowest free slot, or in a new one. `more` says how many others may follow at most: it

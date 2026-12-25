@@ -1405,7 +1405,7 @@ impl Vm {
                 tri!(self.heap.budget.charge_one().map_err(Ex::from));
                 if self.heap.should_collect() {
                     self.frames.last_mut().expect("a frame").pc = pc;
-                    self.collect_if_due();
+                    self.collect();
                 }
                 let op = ops[pc];
                 #[cfg(feature = "spike_count")]

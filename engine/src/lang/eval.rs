@@ -128,7 +128,7 @@ impl<'h> Interp<'h> {
     }
 
     fn safepoint(&mut self) {
-        if self.heap.should_collect() && self.heap.is_due() {
+        if self.heap.should_collect() {
             let last = self.last;
             self.heap.collect(&[last], &[]);
         }
