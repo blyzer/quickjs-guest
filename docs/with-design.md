@@ -1,8 +1,11 @@
 # The `with` statement in the engine: design proposal
 
-Status: **proposal, nothing built.** See `eval-design.md` for how counts were made.
+Status: **built** (`vm/with.rs`, and the lookup in `vm/compile_eval.rs`), after direct `eval`, whose run-time
+lookup it shares: a `with` scope is one more kind of object a name can be found in. The text below is the
+proposal as written. `corpus/with.js` agrees with QuickJS; `tests/with.rs` has the two places where the
+engine follows the specification and QuickJS does not. See `eval-design.md` for how counts were made.
 
-## What exists now
+## What existed before
 
 The parser accepts `with` in sloppy code and rejects it in strict code; the compiler answers
 `Unsupported`. The shipped QuickJS module runs it. Worth: **276** tests, and 20 more that also use

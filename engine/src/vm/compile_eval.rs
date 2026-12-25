@@ -14,6 +14,18 @@ use crate::syntax::ParseContext;
 /// not reach the object itself.
 pub(super) const ADDED: &str = "%vars";
 
+/// The hidden variable of the scope a `with` statement opens: its object. Names are looked up in it
+/// the way they are in an `ADDED` object, at the steps `Op::With` gives.
+const WITH: &str = "%with";
+
+/// An object a name may be found in when the code runs.
+#[derive(Clone, Copy)]
+struct Object {
+    with: bool,
+    /// Where the variable holding it is.
+    env: (u16, u16),
+}
+
 /// What a record costs in the memory model: fixed numbers, for the same count on every target.
 const SITE_BYTES: u64 = 96;
 const SCOPE_BYTES: u64 = 256;
@@ -553,7 +565,14 @@ impl Compiler<'_> {
         let a = self.atom(name)?;
         let there = self.label();
         let text = self.str_const(&Chars::from_text(name));
-        self.has_added(text, object);
+        self.has_added(
+            a,
+            text,
+            Object {
+                with: false,
+                env: object,
+            },
+        );
         self.emit(Op::JumpIfTrue(there));
         self.emit(Op::GetEnv(object.0, object.1));
         self.emit(Op::Undef);
@@ -593,45 +612,115 @@ impl Compiler<'_> {
         }
     }
 
-    /// Whether the variable `name` could be one that eval code added, so that it has to be looked up
-    /// when the code runs. Never where no direct call of `eval` is around.
+    /// Whether the variable `name` could be one that eval code added or a property of a `with` object,
+    /// so that it has to be looked up when the code runs. Never where neither is around.
     pub(super) fn may_be_added(&self, name: &str) -> bool {
-        let Some(&object) = self.sites.get(ADDED).and_then(|v| v.last()) else {
-            return false;
-        };
-        !name.starts_with(['%', '#']) && self.hides(object, name)
+        let closest = |hidden: &str| self.sites.get(hidden).and_then(|v| v.last()).copied();
+        let mut around = [closest(ADDED), closest(WITH)].into_iter().flatten().peekable();
+        around.peek().is_some() && !name.starts_with(['%', '#']) && around.any(|o| self.hides(o, name))
+    }
+
+    /// Whether a `with` object is among those `name` is looked up in.
+    pub(super) fn in_with(&self, name: &str) -> bool {
+        let closest = self.sites.get(WITH).and_then(|v| v.last());
+        !name.starts_with(['%', '#']) && closest.is_some_and(|&o| self.hides(o, name))
     }
 
     /// The objects to look for `name` in, innermost first.
-    fn added(&self, name: &str) -> CR<Vec<(u16, u16)>> {
-        let all = self.sites.get(ADDED).map_or(&[][..], |v| v);
-        let closer = all.iter().rev().take_while(|o| self.hides(**o, name));
-        closer.map(|o| self.env_at(*o, ADDED)).collect()
+    fn added(&self, name: &str) -> CR<Vec<Object>> {
+        let closer = |hidden: &str| {
+            let all = self.sites.get(hidden).map_or(&[][..], |v| v);
+            all.iter().rev().copied().take_while(|o| self.hides(*o, name))
+        };
+        let (mut vars, mut with) = (closer(ADDED).peekable(), closer(WITH).peekable());
+        let mut out = Vec::new();
+        loop {
+            // Places are ordered outside in, so the greater of the two is the closer one.
+            let is_with = match (vars.peek(), with.peek()) {
+                (None, None) => return Ok(out),
+                (v, w) => w > v,
+            };
+            let (at, hidden) = if is_with {
+                (with.next(), WITH)
+            } else {
+                (vars.next(), ADDED)
+            };
+            let env = self.env_at(at.expect("peeked"), hidden)?;
+            out.push(Object { with: is_with, env });
+        }
     }
 
-    /// Push whether the object at `object` has `name`, a string of the function.
-    fn has_added(&mut self, name: u32, object: (u16, u16)) {
-        self.emit(Op::Str(name));
-        self.emit(Op::GetEnv(object.0, object.1));
-        self.emit(Op::In);
+    // ---- `with` -----------------------------------------------------------------
+
+    pub(super) fn with(&mut self, object: &Expr, body: &Stmt) -> CR<()> {
+        self.set_completion_undefined();
+        self.expr(object)?;
+        let none = self.atom(WITH)?;
+        self.emit(Op::With(none, WITH_TO_OBJECT));
+        let name = Name::from(WITH);
+        let mut captured = DetSet::default();
+        captured.insert(name.clone());
+        self.open_scope(&[(name, BKind::Var)], &captured)?;
+        self.emit(Op::InitEnv(0, 0));
+        self.stmt(body)?;
+        self.close_scope();
+        Ok(())
+    }
+
+    /// Push `function this` for a call of `name` under a `with`.
+    pub(super) fn load_callee(&mut self, name: &Name) -> CR<()> {
+        let a = self.atom(name)?;
+        let get = if self.f().strict { WITH_GET_STRICT } else { WITH_GET };
+        self.look_up(
+            name,
+            |c, _, o| {
+                c.emit(Op::GetEnv(o.env.0, o.env.1));
+                if o.with {
+                    c.emit(Op::With(a, get));
+                    c.emit(Op::GetEnv(o.env.0, o.env.1));
+                } else {
+                    c.emit(Op::GetProp(a, 0));
+                    c.emit(Op::Undef);
+                }
+                Ok(())
+            },
+            |c, _| {
+                c.load_own(name)?;
+                c.emit(Op::Undef);
+                Ok(())
+            },
+        )
+    }
+
+    /// Push whether `object` has `name`, a string of the function.
+    fn has_added(&mut self, a: Atom, name: u32, object: Object) {
+        if object.with {
+            self.emit(Op::GetEnv(object.env.0, object.env.1));
+            self.emit(Op::With(a, WITH_HAS));
+        } else {
+            self.emit(Op::Str(name));
+            self.emit(Op::GetEnv(object.env.0, object.env.1));
+            self.emit(Op::In);
+        }
     }
 
     /// Run `then` for the first object that has `name`, or `other` if none does.
     fn look_up(
         &mut self,
         name: &Name,
-        then: impl Fn(&mut Self, u32, (u16, u16)) -> CR<()>,
+        then: impl Fn(&mut Self, u32, Object) -> CR<()>,
         other: impl FnOnce(&mut Self, u32) -> CR<()>,
     ) -> CR<()> {
         let objects = self.added(name)?;
         let end = self.label();
-        let text = match objects.is_empty() {
+        let a = self.atom(name)?;
+        let text = match objects.iter().all(|o| o.with) {
             true => 0,
             false => self.str_const(&Chars::from_text(name)),
         };
         for (i, object) in objects.iter().enumerate() {
             let next = self.label();
-            self.has_added(text, *object);
+            self.has_added(a, text, *object);
             self.emit(Op::JumpIfFalse(next));
             then(self, i as u32, *object)?;
             self.emit(Op::Jump(end));
@@ -645,11 +734,12 @@ impl Compiler<'_> {
     /// Push the value of `name`, or its `typeof`.
     pub(super) fn load_added(&mut self, name: &Name, of_type: bool) -> CR<()> {
         let a = self.atom(name)?;
+        let get = if self.f().strict { WITH_GET_STRICT } else { WITH_GET };
         self.look_up(
             name,
-            |c, _, (h, i)| {
-                c.emit(Op::GetEnv(h, i));
-                c.emit(Op::GetProp(a, 0));
+            |c, _, o| {
+                c.emit(Op::GetEnv(o.env.0, o.env.1));
+                c.emit(if o.with { Op::With(a, get) } else { Op::GetProp(a, 0) });
                 if of_type {
                     c.emit(Op::Typeof);
                 }
@@ -675,8 +765,8 @@ impl Compiler<'_> {
         let a = self.atom(name)?;
         self.look_up(
             name,
-            |c, _, (h, i)| {
-                c.emit(Op::GetEnv(h, i));
+            |c, _, o| {
+                c.emit(Op::GetEnv(o.env.0, o.env.1));
                 c.emit(Op::DeleteProp(a));
                 Ok(())
             },
@@ -712,7 +802,7 @@ impl Compiler<'_> {
         &mut self,
         name: &Name,
         at: Found,
-        then: impl Fn(&mut Self, (u16, u16)),
+        then: impl Fn(&mut Self, Object),
         other: impl FnOnce(&mut Self) -> CR<()>,
     ) -> CR<()> {
         let end = self.label();
@@ -733,12 +823,13 @@ impl Compiler<'_> {
 
     pub(super) fn load_found(&mut self, name: &Name, at: Found) -> CR<()> {
         let a = self.atom(name)?;
+        let get = if self.f().strict { WITH_GET_STRICT } else { WITH_GET };
         self.at_found(
             name,
             at,
-            |c, (h, i)| {
-                c.emit(Op::GetEnv(h, i));
-                c.emit(Op::GetProp(a, 0));
+            |c, o| {
+                c.emit(Op::GetEnv(o.env.0, o.env.1));
+                c.emit(if o.with { Op::With(a, get) } else { Op::GetProp(a, 0) });
             },
             |c| c.load_own(name),
         )
@@ -747,13 +838,14 @@ impl Compiler<'_> {
     /// Store the value on top of the stack, which stays there.
     pub(super) fn store_found(&mut self, name: &Name, at: Found) -> CR<()> {
         let a = self.atom(name)?;
+        let set = if self.f().strict { WITH_SET_STRICT } else { WITH_SET };
         self.at_found(
             name,
             at,
-            |c, (h, i)| {
-                c.emit(Op::GetEnv(h, i));
+            |c, o| {
+                c.emit(Op::GetEnv(o.env.0, o.env.1));
                 c.emit(Op::Swap);
-                c.emit(Op::SetProp(a, 0));
+                c.emit(if o.with { Op::With(a, set) } else { Op::SetProp(a, 0) });
             },
             |c| c.store_own(name),
         )
