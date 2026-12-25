@@ -171,8 +171,7 @@ fn listing_keys_costs_fuel_for_each() {
     let (hidden_indices, indices) = (&format!("{define} }})"), &format!("{define}, enumerable: true }})"));
     // Past the characters of a String object, and elements of an array that are properties.
     let far_indices = &hidden_indices.replace("{};", "new String('text');");
-    let hidden_elements =
-        "var o = []; for (var i = 0; i < N; i++) Object.defineProperty(o, i * 7919 % 20011, { value: i })";
+    let hidden_elements = "var o = []; for (var i = 0; i < N; i++) Object.defineProperty(o, N - 1 - i, { value: i })";
     let trap = "o = new Proxy(o, { ownKeys() { return [] } })";
     // What a call must cost for each key, in hundredths of a fuel.
     for (make, call, each) in [
@@ -352,4 +351,11 @@ fn a_list_of_keys_needs_room_with_those_already_held() {
     assert!(matches!(run(&nest.replace("DEPTH", "3"), limit).0, Outcome::Ok { value } if value == "4"));
     let (outcome, _) = run(&nest.replace("DEPTH", "50"), limit);
     assert!(matches!(outcome, Outcome::Trap(Trap::OutOfMemory)), "{outcome:?}");
+}
+
+/// Every object pays for the largest class, in memory and in time: a slot of another size is slower to find.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn an_object_takes_96_bytes() {
+    assert_eq!(std::mem::size_of::<fabric_engine::value::Obj>(), 96);
 }

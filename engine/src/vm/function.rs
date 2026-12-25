@@ -63,7 +63,7 @@ fn bind(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         Class::Bound {
             target,
             this: bound_this,
-            args: bound_args,
+            args: bound_args.into(),
             ctor: vm.is_constructor(target),
         },
     )?;

@@ -103,7 +103,7 @@ pub enum Class {
     Bound {
         target: Handle<Obj>,
         this: Value,
-        args: Vec<Value>,
+        args: Box<[Value]>,
         /// Whether the target can be used with `new`.
         ctor: bool,
     },

@@ -735,7 +735,7 @@ fn proxy_revocable(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             Class::Bound {
                 target: native,
                 this: Value::Object(p),
-                args: Vec::new(),
+                args: Box::default(),
                 ctor: false,
             },
         )?;

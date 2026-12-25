@@ -327,7 +327,7 @@ impl Vm {
             Class::Bound {
                 target,
                 this,
-                args,
+                args: args.into(),
                 ctor: false,
             },
         )?;

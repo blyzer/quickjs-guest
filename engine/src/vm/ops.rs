@@ -3,6 +3,7 @@
 use super::bigint::NumOp;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
+use crate::bigint::Big;
 use crate::budget::Budget;
 use crate::num::{number_to_chars, string_to_number};
 use crate::value::{Class, Obj, Str, Value};
@@ -250,12 +251,7 @@ impl Vm {
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
             (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
-            (Value::BigInt(x), Value::BigInt(y)) if x != y => {
-                let limbs = self.heap.big(x).limbs();
-                self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
-                self.heap.big(x) == self.heap.big(y)
-            }
-            (Value::BigInt(_), Value::BigInt(_)) => true,
+            (Value::BigInt(x), Value::BigInt(y)) => x == y || self.big_eq(x, y)?,
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             _ => false,
@@ -373,6 +369,13 @@ impl Vm {
         self.temp_roots.push(x);
         let y = self.to_numeric(pb)?;
         Ok(self.numeric_cmp(x, y)?.map(|o| o == Ordering::Less))
+    }
+
+    #[inline(never)]
+    fn big_eq(&mut self, x: Handle<Big>, y: Handle<Big>) -> R<bool> {
+        let limbs = self.heap.big(x).limbs();
+        self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
+        Ok(self.heap.big(x) == self.heap.big(y))
     }
 
     pub fn instance_of(&mut self, v: Value, mut ctor: Value) -> R<bool> {
