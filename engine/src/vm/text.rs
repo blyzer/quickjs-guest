@@ -27,7 +27,7 @@ pub(super) struct Compiled {
 
 impl Vm {
     /// The characters of `pieces`, one after another. A lone surrogate becomes U+FFFD. The copy is
-    /// charged; the bytes are counted from `compile_source` on.
+    /// charged; the bytes are counted from `compile_source` on. The strings are rooted by the caller.
     pub(super) fn source_text(&mut self, pieces: &[Piece]) -> R<Vec<char>> {
         let units: u64 = pieces
             .iter()
@@ -36,8 +36,14 @@ impl Vm {
                 Piece::Str(h) => u64::from(self.heap.str_len(*h)),
             })
             .sum();
-        self.heap.budget.check_fits(units.saturating_mul(SOURCE_CHAR_BYTES))?;
         self.heap.budget.charge(1 + Budget::copy_fuel(units))?;
+        for p in pieces {
+            if let Piece::Str(h) = p {
+                self.flatten_in_room(*h)?;
+            }
+        }
+        self.make_room(units.saturating_mul(SOURCE_CHAR_BYTES));
+        self.heap.budget.check_fits(units.saturating_mul(SOURCE_CHAR_BYTES))?;
         let mut out: Vec<char> = Vec::with_capacity(units as usize);
         for p in pieces {
             match p {
@@ -65,8 +71,17 @@ impl Vm {
         ctx: ParseContext,
         compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
+        self.compile_shared(Rc::new(source), ctx, compile)
+    }
+
+    fn compile_shared<T>(
+        &mut self,
+        source: Rc<Vec<char>>,
+        ctx: ParseContext,
+        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> Result<(Compiled, T), CompileError> {
         let meter = self.open_meter();
-        let r = self.compile_metered(Rc::new(source), ctx, compile, &meter);
+        let r = self.compile_metered(source, ctx, compile, &meter);
         // A limit reached on the way decides the result, even if the code that met it went on.
         self.heap.budget.close_meter(&meter)?;
         r
@@ -94,15 +109,27 @@ impl Vm {
     /// `compile_source` for text a script hands to a built-in (`what` names it for a construct the
     /// engine does not support): a syntax error is a `SyntaxError` the script can catch, and text
     /// nested too deeply a `RangeError`, like calls nested too deeply. Running out of fuel or memory
-    /// still ends the run.
+    /// still ends the run, but not because garbage was in the way: then the text is compiled once more, and
+    /// paid for once more, after a collection. All that the first time left behind are names, which stay.
     pub(super) fn compile_text<T>(
         &mut self,
         source: Vec<char>,
         ctx: ParseContext,
         what: &'static str,
-        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+        compile: impl Fn(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> R<(Compiled, T)> {
-        self.compile_source(source, ctx, compile).map_err(|e| match e {
+        let source = Rc::new(source);
+        let mut r = self.compile_shared(source.clone(), ctx.clone(), &compile);
+        if matches!(r, Err(CompileError::Trap(Trap::OutOfMemory))) {
+            // The text is not in the budget between the two. It is no more than it was then, and there.
+            drop(r);
+            r = if self.collect_for_retry() {
+                self.compile_shared(source, ctx, &compile)
+            } else {
+                Err(CompileError::Trap(Trap::OutOfMemory))
+            };
+        }
+        r.map_err(|e| match e {
             CompileError::Syntax(m) => self.syntax_error(&m),
             CompileError::Unsupported(_) => Ex::Unsupported(what),
             CompileError::Trap(Trap::TooDeep) => self.range_error("Maximum call stack size exceeded"),

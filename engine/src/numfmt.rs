@@ -459,8 +459,20 @@ pub fn to_radix_string(x: f64, radix: u32) -> String {
             // Below 2^53 the value is an integer already: drop the fractional bits.
             big = Big::from_u64((integer) as u64);
         }
+        // As many digits at a time as fit a division.
+        let (mut chunk, mut count) = (radix, 1);
+        while let Some(more) = chunk.checked_mul(radix) {
+            (chunk, count) = (more, count + 1);
+        }
         while !big.is_zero() {
-            int_digits.push(DIGITS[big.divrem_small(radix) as usize]);
+            let mut low = big.divrem_small(chunk);
+            for _ in 0..count {
+                if low == 0 && big.is_zero() {
+                    break;
+                }
+                int_digits.push(DIGITS[(low % radix) as usize]);
+                low /= radix;
+            }
         }
     } else {
         int_digits.push(b'0');

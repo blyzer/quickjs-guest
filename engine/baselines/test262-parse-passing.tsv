@@ -34338,7 +34338,7 @@ pass	language/expressions/object/S11.1.5_A4.1.js
 pass	language/expressions/object/S11.1.5_A4.2.js
 pass	language/expressions/object/S11.1.5_A4.3.js
 pass	language/expressions/object/__proto__-duplicate-computed.js
-fail	language/expressions/object/__proto__-duplicate.js
+pass	language/expressions/object/__proto__-duplicate.js
 pass	language/expressions/object/__proto__-fn-name.js
 pass	language/expressions/object/__proto__-permitted-dup-shorthand.js
 pass	language/expressions/object/__proto__-permitted-dup.js
@@ -35460,7 +35460,7 @@ pass	language/expressions/object/prop-def-id-eval-error-2.js
 pass	language/expressions/object/prop-def-id-eval-error.js
 pass	language/expressions/object/prop-def-id-get-error.js
 pass	language/expressions/object/prop-def-id-valid.js
-fail	language/expressions/object/prop-def-invalid-async-prefix.js
+pass	language/expressions/object/prop-def-invalid-async-prefix.js
 pass	language/expressions/object/prop-def-invalid-star-prefix.js
 pass	language/expressions/object/prop-dup-data-data.js
 pass	language/expressions/object/prop-dup-data-set.js

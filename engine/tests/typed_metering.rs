@@ -223,3 +223,88 @@ fn values_an_iterator_gave_survive_the_collections_of_its_later_steps() {
         r.outcome
     );
 }
+
+/// A name that starts like a number is read as one, and the number is written again to compare. That is paid
+/// for, and done once for a lookup however many typed arrays are on its way.
+#[test]
+fn a_name_that_looks_like_a_number_pays_for_the_reading() {
+    let each = |setup: &str, op: &str| {
+        let run = |n: u32| {
+            fuel(&format!(
+                "var a = new Uint8Array(4), o = {{}}; {setup}; for (var i = 0; i < {n}; i++) {{ {op} }} 0"
+            ))
+        };
+        (run(1100) - run(100)) / 1000
+    };
+    let two = "var x = ['3.7073486372809807e-0308', '1.5e-300']";
+    let slow = each(two, "x[i & 1] in a");
+    let plain = each("var x = ['ab', 'cd']", "x[i & 1] in a");
+    assert!(slow >= plain + 15, "{slow} {plain}");
+    for op in [
+        "a[x[i & 1]]",
+        "a[x[i & 1]] = 1",
+        "delete a[x[i & 1]]",
+        "Object.hasOwn(a, x[i & 1])",
+    ] {
+        let cost = each(two, op);
+        assert!(cost >= 15, "{op}: {cost}");
+    }
+    let chain = "for (var i = 0; i < 99; i++) { var b = new Uint8Array(4); Object.setPrototypeOf(b, a); a = b }";
+    let through = each(&format!("{two}; {chain}"), "x[0] in a");
+    // Two for each array on the way, and one reading at most.
+    assert!((99..300).contains(&through), "{through}");
+    // What the reading finds has not changed.
+    let r = run_with(
+        "var a = Object.setPrototypeOf(new Uint8Array([5]), { '-0': 1, 'Infinity': 1, 'NaN': 1, '1.5': 1, '1.50': 2, 'Inf': 3, '1e21': 4, \
+         '1e+21': 1, '-1': 1, 'N': 5, '00': 6, '0.1000000000000000055511151231257827': 7 }); \
+         ['-0', 'Infinity', 'NaN', '1.5', '1.50', 'Inf', '1e21', '1e+21', '-1', 'N', '00', \
+         '0.1000000000000000055511151231257827', '0'].map(k => a[k]).join()",
+        u64::MAX,
+        MEMORY,
+    );
+    assert!(
+        matches!(&r.outcome, Outcome::Ok { value } if value == "\",,,,2,3,4,,,5,6,7,5\""),
+        "{:?}",
+        r.outcome
+    );
+}
+
+/// A number written with more digits than a double holds is read again with exact arithmetic when the short way
+/// cannot decide, and the further it is from 1, the longer the numbers of that arithmetic. It pays for that
+/// wherever it is read.
+#[test]
+fn a_long_number_pays_for_exact_arithmetic() {
+    let cost = |op: &str, text: &str| {
+        let before = format!("var s = {text}; s.length; var j = '[' + s + ']'; j.length; ");
+        fuel(&format!("{before}{op}; 1")) - fuel(&format!("{before}1"))
+    };
+    let ops = [
+        "Number(s)",
+        "+s",
+        "parseFloat(s)",
+        "JSON.parse(j)",
+        "(0, eval)(s)",
+        "Function(s)",
+    ];
+    for op in ops {
+        // What a double holds is read the short way.
+        let short = cost(op, "'1234567.1234567'");
+        assert!(cost(op, "'1234567890.123456789'") <= short + 4, "{op}");
+        for (text, least) in [
+            ("'1'.repeat(30) + 'e-354'", 200),
+            (
+                "'2470328229206232720882843964341106861825299013071623822127928412503' + 'e-389'",
+                220,
+            ),
+            ("'4.' + '9'.repeat(300) + 'e-324'", 350),
+            ("'1'.repeat(760)", 600),
+            ("'0.' + '0'.repeat(300) + '7'.repeat(400)", 550),
+        ] {
+            let more = cost(op, text) - short;
+            assert!(more >= least, "{op} of {text}: {more}");
+        }
+    }
+    // A literal of the program itself.
+    let literal = |digits: usize| fuel(&format!("1; {}e-324; 1", "1".repeat(digits)));
+    assert!(literal(30) - literal(15) >= 200);
+}

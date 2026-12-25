@@ -3,8 +3,11 @@
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::bigint::Big;
+use crate::budget::Budget;
 use crate::chars::Chars;
+use crate::index::REACH;
 use crate::shape::Shape;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
@@ -100,7 +103,9 @@ pub enum Class {
     Bound {
         target: Handle<Obj>,
         this: Value,
-        args: Vec<Value>,
+        args: Box<[Value]>,
+        /// Whether the target can be used with `new`.
+        ctor: bool,
     },
     /// A Boolean, Number or String wrapper object.
     Primitive(Value),
@@ -272,6 +277,8 @@ impl PState {
     }
 }
 pub const COLL_SLOT_BYTES: u64 = 4;
+/// A key in the ordered index of a collection.
+pub const COLL_ORDERED_BYTES: u64 = 96;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
 /// An argument that no longer shares its parameter's variable.
@@ -301,15 +308,60 @@ pub struct Buf {
     pub max: Option<u32>,
 }
 
+/// A key by its contents, for a collection's ordered index. Equal keys (`SameValueZero`) are equal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CollKey {
+    /// A kind of value, and which one of that kind.
+    Word(u8, u64),
+    /// Shares its text with the string.
+    Text(Chars),
+    Big(bool, Vec<u32>),
+}
+
+impl CollKey {
+    /// What one key costs in the ordered index.
+    pub fn bytes(&self) -> u64 {
+        match self {
+            CollKey::Big(_, limbs) => COLL_ORDERED_BYTES + 4 * limbs.len() as u64,
+            _ => COLL_ORDERED_BYTES,
+        }
+    }
+
+    /// Fuel for finding this key: a dozen or more comparisons, each as long as the key.
+    pub fn fuel(&self) -> u64 {
+        8 + 8 * Budget::copy_fuel(match self {
+            CollKey::Word(..) => 0,
+            CollKey::Text(c) => c.len() as u64,
+            CollKey::Big(_, limbs) => limbs.len() as u64,
+        })
+    }
+}
+
+/// The index of a collection whose keys collide: positions in `entries` by key.
+#[derive(Default)]
+pub struct CollOrdered {
+    pub map: BTreeMap<CollKey, u32>,
+    /// The sum of the keys' `CollKey::bytes`.
+    pub bytes: u64,
+}
+
 /// The state of a `Map` or `Set`: entries in insertion order and an open-addressing index over
-/// them (indices into `entries`). Nothing here depends on addresses or on a random seed.
+/// them (indices into `entries`). Nothing here depends on addresses or on a random seed, so a script
+/// can choose keys that collide: an entry lies at most `REACH` places from home, and when one does
+/// not fit, an ordered index takes over from the table.
 pub struct Coll {
     pub map: bool,
     /// A `WeakMap` or `WeakSet`: the collector drops an entry once its key is unreachable.
     pub weak: bool,
     pub entries: Vec<CollEntry>,
+    /// Empty, or at most half full.
     pub table: Vec<u32>,
+    /// In use while `table` is empty.
+    pub ordered: Option<Box<CollOrdered>>,
     pub live: u32,
+    /// Every entry before this position is a deleted one, so that taking the oldest entry again and again
+    /// does not pass over the same ones each time.
+    pub first: u32,
     pub next_seq: u64,
     /// Bumped whenever entries move to other positions (compaction, `clear`).
     pub epoch: u32,
@@ -326,10 +378,44 @@ impl Coll {
             weak,
             entries: Vec::new(),
             table: Vec::new(),
+            ordered: None,
             live: 0,
+            first: 0,
             next_seq: 0,
             epoch: 0,
         }
+    }
+
+    /// Bytes of the entries and their index, in the cost model.
+    pub fn bytes(&self) -> u64 {
+        COLL_ENTRY_BYTES * self.entries.len() as u64
+            + COLL_SLOT_BYTES * self.table.len() as u64
+            + self.ordered.as_ref().map_or(0, |o| o.bytes)
+    }
+
+    /// Put position `i` into a table that is at most half full. False, with nothing changed, when
+    /// every place in reach is taken.
+    #[inline]
+    pub fn place(table: &mut [u32], hash: u32, i: u32) -> bool {
+        let mask = table.len() - 1;
+        for probe in 0..=REACH {
+            let slot = &mut table[(hash as usize).wrapping_add(probe) & mask];
+            if *slot == COLL_EMPTY {
+                *slot = i;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A table of `len` places for the positions `0, 1, ...` of entries with these hashes, or none when
+    /// one is out of reach.
+    pub fn table_for(hashes: impl Iterator<Item = u32>, len: usize) -> Option<Vec<u32>> {
+        let mut table = vec![COLL_EMPTY; len];
+        hashes
+            .enumerate()
+            .all(|(i, hash)| Coll::place(&mut table, hash, i as u32))
+            .then_some(table)
     }
 }
 
@@ -448,7 +534,7 @@ impl Class {
             Class::RegExp(r) => r.prog.mem_bytes(),
             Class::ReIter(_) => REITER_BYTES,
             Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
-            Class::Collection(c) => COLL_ENTRY_BYTES * c.entries.len() as u64 + COLL_SLOT_BYTES * c.table.len() as u64,
+            Class::Collection(c) => c.bytes(),
             Class::FinReg(f) => FIN_CELL_BYTES * f.cells.len() as u64,
             _ => 0,
         }

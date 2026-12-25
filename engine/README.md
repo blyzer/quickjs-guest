@@ -97,6 +97,9 @@ atoms and the base shape. The bytecode interpreter's value stack is the root set
 it collects at an instruction boundary, never inside a native, and a native that
 calls back into script keeps its live values on the stack or in `temp_roots`.
 
+That stack counts as memory once it holds more than 16,384 values: 32 bytes for each place, in steps that double
+(`stack_room` in `src/vm/interp.rs`), until a collection finds it shallow again.
+
 ## The interpreter and its limits
 
 `src/vm/` compiles the AST to stack bytecode and runs it: locals are frame slots,

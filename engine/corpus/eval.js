@@ -388,3 +388,7 @@ var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.na
 class O { #p = 'o'; m() { var t = this; class C extends (this.r = (function () { return eval('t.#p'); })() + t.#p, Object) { #p = 'i'; q(x) { return x.#p + eval('x.#p'); } } return this.r + new C().q(new C()); } } new O().m()
 //// eval: a private name of the class itself in its heritage
 var r = []; for (var t of ['class C extends (function () { return eval("#p in {}") }(), Object) { #p }', 'class C extends (x => x.#p, Object) { #p }']) try { r.push(typeof (0, eval)(t)); } catch (e) { r.push(e.name); } r.join()
+//// eval: computed names of fields, functions and classes
+var k = 'key'; var c = eval("new (class { [k] = function () {}; [k + 1] = class {}; [k + 2] = class { static name = 'own'; }; [k + 3] = () => eval('this.' + k + '.name'); static [k] = class { static n = this.name; }; })()"); [c.key.name, c.key1.name, c.key2.name, c.key3(), c.constructor.key.n].join()
+//// eval: fields with evals and computed names
+class A { ['a' + 1] = eval('() => {}'); ['b'] = eval('(class {})'); ['c' + 1] = (eval('1'), function () {}); } var a = new A(); [a.a1.name, a.b.name, a.c1.name].join('|')

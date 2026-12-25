@@ -42,6 +42,8 @@ var o = { ["x"]: class { static name() { return 1 } } }; typeof o.x.name
 var o = { ["x"]: class Y {} }; o.x.name
 //// case 21
 class C { ["f"] = class {}; static ["g"] = class {} }; [new C().f.name, C.g.name].join()
+//// names of classes with computed keys: static members that read the name or replace it
+var k='key',s=Symbol('sy'),r=[];var o={[k]:class{static x=this.name},[k+1]:class{static [k]=1},[s]:class{static x=this.name;static m(){}},[k+2]:class{static name(){}},[k+3]:class{static ['na'+'me']=7},get [k+4](){},get a(){},set 'b c'(v){},[k+5]:(class{}),[k+6]:class N{static x=this.name}};for(var q of [k,k+1,s,k+2,k+3,k+5,k+6])r.push(typeof o[q].name=='function'?'fn':o[q].name,o[q].x,Object.keys(o[q]).join('/'));for(var q of [k+4,'a','b c']){var d=Object.getOwnPropertyDescriptor(o,q);r.push((d.get||d.set).name)}r.join()
 //// case 23
 var log = []; Object.defineProperty(Number.prototype, "x", { configurable: true, set: function (v) { "use strict"; log.push(typeof this, this, v) } }); (1).x = 2; var k = "x"; (3)[k] = 4; log.join()
 //// case 24

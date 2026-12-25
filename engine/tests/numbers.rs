@@ -161,3 +161,12 @@ fn a_tie_between_shortest_digits_goes_to_the_even_one() {
         assert_eq!(ok(&format!("({x}).toExponential()")), format!("\"{exponential}\""));
     }
 }
+
+/// Digits in a radix come several at a time from the exact value, whatever it is.
+#[test]
+fn digits_in_a_radix_are_those_of_the_exact_integer() {
+    let wrong = "var bad = []; for (const x of [2 ** 53, 2 ** 53 + 2, 1e22, 123456789012345678901234567890, 2 ** 64, 36 ** 40, \
+                 7 ** 77, 10 ** 100, 2 ** 1023, Number.MAX_VALUE, 3 * 2 ** 500]) for (let r = 2; r <= 36; r++) if (r != 10) \
+                 if ((-x).toString(r) !== '-' + BigInt(x).toString(r)) bad.push([x, r]); bad.join()";
+    assert_eq!(ok(wrong), "\"\"");
+}
