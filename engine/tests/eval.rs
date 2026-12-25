@@ -6,7 +6,7 @@ use fabric_engine::heap::Heap;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::syntax::parse_script;
 use fabric_engine::vm::compile::compile_program;
-use fabric_engine::vm::run;
+use fabric_engine::vm::{run, Vm};
 
 /// A thread of a test has a small stack; the engine's own limits are for a large one.
 fn report(src: &str, fuel: u64, memory: u64) -> Report {
@@ -243,5 +243,54 @@ fn a_redeclaration_error_is_about_the_first_name_in_the_text() {
             format!("(function () {{ let {all}; try {{ {{ eval({text:?}) }} }} catch (e) {{ return e.message }} }})()");
         let message = format!("\"Identifier '{first}' has already been declared\"");
         assert_eq!(ok(&src), message);
+    }
+}
+
+fn fuel(src: &str) -> u64 {
+    let limits = Limits {
+        fuel: 1 << 32,
+        memory: 1 << 29,
+    };
+    let report = Vm::run(src, limits);
+    assert!(matches!(report.outcome, Outcome::Ok { .. }), "{:?}", report.outcome);
+    report.fuel_used
+}
+
+#[test]
+fn a_run_pays_for_the_length_of_the_names_in_sight() {
+    // Each run hashes every name around the call. A name of a million characters takes over a millisecond.
+    const LENGTH: u64 = 1_000_000;
+    let with_name = |times: u32, decl: &str| {
+        fuel(&format!(
+            "new Function({decl} + '; for (var i = 0; i < {times}; i++) try {{ eval(\"(\") }} catch (e) {{}}')()"
+        ))
+    };
+    for decl in [
+        "'var ' + 'q'.repeat(1e6)",
+        "'let ' + 'q'.repeat(1e6)",
+        "'class A { #' + 'q'.repeat(1e6) + '; static { for (var i = 0; i < 20; i++) try { eval(\"(\") } catch (e) {} } }'",
+    ] {
+        let used = if decl.contains("class") {
+            with_name(0, decl)
+        } else {
+            with_name(20, decl) - with_name(0, decl)
+        };
+        assert!(used > 20 * LENGTH / 16, "{decl}: {used}");
+    }
+}
+
+#[test]
+fn nested_blocks_pay_for_the_vars_in_them() {
+    // Each block with a `let` compares its names with those of every `var` inside.
+    let nested = |depth: usize, text: &str| {
+        let (open, close) = ("{let a;".repeat(depth), "}".repeat(depth));
+        fuel(&format!("{open}{text}{close}"))
+    };
+    for text in [
+        format!("var {};", "q".repeat(1_000_000)),
+        format!("var x{};", ",x".repeat(50_000)),
+    ] {
+        let used = nested(101, &text) - nested(1, &text);
+        assert!(used > 100 * 25_000, "{} characters: {used}", text.len());
     }
 }

@@ -35,6 +35,8 @@ pub struct EvalScope {
     /// Scopes, and names in them, from here outwards.
     depth: u32,
     total_names: u64,
+    /// Fuel for hashing the long ones among those names once.
+    long_names: u64,
 }
 
 /// The scopes around one are let go in a loop: a chain can be longer than the native stack is deep.
@@ -78,6 +80,11 @@ impl EvalSite {
     /// How many names are in sight.
     pub fn names(&self) -> u64 {
         self.scope.as_ref().map_or(0, |s| s.total_names + u64::from(s.depth))
+    }
+
+    /// What going through those names costs, for the long ones.
+    pub fn long_names(&self) -> u64 {
+        self.scope.as_ref().map_or(0, |s| s.long_names)
     }
 
     /// What the parser needs to know about the call's surroundings.
@@ -242,7 +249,10 @@ impl Compiler<'_> {
             let names: DetMap<Name, Binding> = names.map(|(n, b)| (n.clone(), *b)).collect();
             self.meter.step(1 + names.len() as u64)?;
             bytes += SCOPE_BYTES + names.keys().map(|n| NAME_BYTES + n.len() as u64).sum::<u64>();
-            let (depth, total) = outer.as_ref().map_or((0, 0), |o| (o.depth, o.total_names));
+            let long = names.keys().map(|n| long_name(n)).sum::<u64>();
+            self.meter.step(long)?;
+            let of_outer = |o: &Rc<EvalScope>| (o.depth, o.total_names, o.long_names);
+            let (depth, total, total_long) = outer.as_ref().map_or((0, 0, 0), of_outer);
             if depth >= MAX_SCOPES {
                 return Err(CompileError::Trap(Trap::TooDeep));
             }
@@ -250,6 +260,7 @@ impl Compiler<'_> {
                 outer,
                 func: shared,
                 total_names: total + names.len() as u64,
+                long_names: total_long + long,
                 names,
                 has_env: scope.has_env,
                 catch: scope.catch,
@@ -265,7 +276,7 @@ impl Compiler<'_> {
 
     /// Open the scopes recorded at `site` again.
     fn enter_site(&mut self, site: &EvalSite) -> CR<()> {
-        self.meter.step(1 + site.names() * NAME_FUEL)?;
+        self.meter.step(1 + site.names() * NAME_FUEL + site.long_names())?;
         self.meter.hold(site.names() * NAME_BYTES)?;
         let mut chain: Vec<&Rc<EvalScope>> = Vec::new();
         let mut next = site.scope.as_ref();
@@ -415,6 +426,7 @@ impl Compiler<'_> {
     /// SyntaxError when a `let` or the like is on the way. The error is about the first such name
     /// `in_order`: the order of a set is not the same on every target.
     fn var_scope<'a>(&mut self, mut names: DetSet<Name>, mut in_order: impl Iterator<Item = &'a Name>) -> CR<VarScope> {
+        let work = 1 + names.len() as u64 + names.iter().map(|n| long_name(n)).sum::<u64>();
         for f in (0..self.stack.len()).rev() {
             for s in (0..self.stack[f].scopes.len()).rev() {
                 let scope = &self.stack[f].scopes[s];
@@ -422,7 +434,7 @@ impl Compiler<'_> {
                 if scope.catch {
                     continue;
                 }
-                self.meter.step(1 + names.len() as u64)?;
+                self.meter.step(work)?;
                 let clash = |n: &&Name| match scope.names.get(*n) {
                     None => false,
                     Some(b) => !last || matches!(b.kind, BKind::Let | BKind::Const),
@@ -471,7 +483,7 @@ impl Compiler<'_> {
                 if at < last || scope.catch {
                     continue;
                 }
-                self.meter.step(1)?;
+                self.meter.step(1 + long_name(n))?;
                 let lexical = |b: &Binding| matches!(b.kind, BKind::Let | BKind::Const);
                 if scope.names.get(n).is_some_and(|b| !is_target || lexical(b)) {
                     return Ok(());
@@ -540,7 +552,8 @@ impl Compiler<'_> {
         let object = self.env_at(at, ADDED)?;
         let a = self.atom(name)?;
         let there = self.label();
-        self.has_added(name, object);
+        let text = self.str_const(&Chars::from_text(name));
+        self.has_added(text, object);
         self.emit(Op::JumpIfTrue(there));
         self.emit(Op::GetEnv(object.0, object.1));
         self.emit(Op::Undef);
@@ -596,10 +609,9 @@ impl Compiler<'_> {
         closer.map(|o| self.env_at(*o, ADDED)).collect()
     }
 
-    /// Push whether the object at `object` has `name`.
-    fn has_added(&mut self, name: &Name, object: (u16, u16)) {
-        let s = self.str_const(&Chars::from_text(name));
-        self.emit(Op::Str(s));
+    /// Push whether the object at `object` has `name`, a string of the function.
+    fn has_added(&mut self, name: u32, object: (u16, u16)) {
+        self.emit(Op::Str(name));
         self.emit(Op::GetEnv(object.0, object.1));
         self.emit(Op::In);
     }
@@ -613,9 +625,13 @@ impl Compiler<'_> {
     ) -> CR<()> {
         let objects = self.added(name)?;
         let end = self.label();
+        let text = match objects.is_empty() {
+            true => 0,
+            false => self.str_const(&Chars::from_text(name)),
+        };
         for (i, object) in objects.iter().enumerate() {
             let next = self.label();
-            self.has_added(name, *object);
+            self.has_added(text, *object);
             self.emit(Op::JumpIfFalse(next));
             then(self, i as u32, *object)?;
             self.emit(Op::Jump(end));

@@ -10,6 +10,6 @@ shapes change under a cached site	ce6bfb6d964c313f	748	12448
 locals loop with steps, compares and accumulators	95fa3a575d31d6d3	747	11654
 element reads and writes on locals	dd172de3f8b526cb	747	13552
 nested element reads	ec7c14d0e51352f3	747	13232
-element paths that leave the fast path	3b016f16460ebbf8	747	13809
-locals that are not numbers	b73988d04af7f5cb	747	11955
+element paths that leave the fast path	31065e0cc87bff40	747	13807
+locals that are not numbers	6fd6da0a0ff0defc	747	11953
 collection inside a fused op	97d8ced6581d39c5	3	0

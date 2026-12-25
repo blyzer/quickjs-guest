@@ -56,7 +56,12 @@ fn a_parameter_and_the_arguments_object_stay() {
     );
     let body = "function arguments() { return 1; } { function arguments() { return 2; } } return arguments();";
     assert_eq!(call(body), "2");
-    let program = parse_script("() => { { function arguments() {} } }", false).unwrap();
+    // In an arrow function it stays in its block, and code that could see the difference is refused.
+    assert_eq!(
+        ok("(() => { { function arguments() { return 5; } return arguments(); } })()"),
+        "5"
+    );
+    let program = parse_script("() => { { function arguments() {} } arguments }", false).unwrap();
     match compile_program(&mut Heap::new(Budget::unlimited()), &program) {
         Err(CompileError::Unsupported(w)) => assert!(w.contains("arguments"), "{w}"),
         other => panic!("{other:?}"),

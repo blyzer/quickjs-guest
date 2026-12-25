@@ -126,6 +126,13 @@ pub fn block_functions(stmts: &[Stmt], lexical: &[(Name, VarKind)]) -> Vec<Rc<Fu
     w.found
 }
 
+/// Whether a function named `arguments` in a block of the arrow function `f` should set a variable of
+/// `f`. It does not (`body_block_functions`).
+pub fn arrow_block_arguments(f: &Function) -> bool {
+    let named = |g: &Rc<Function>| g.name.as_deref() == Some("arguments");
+    f.arrow && !f.strict && block_functions(&f.body, &lexical_names(&f.body)).iter().any(named)
+}
+
 /// The same for a function's body: a parameter of the name keeps its value.
 pub fn body_block_functions(f: &Function) -> Vec<Rc<Function>> {
     if f.strict || !f.body.iter().any(has_block_function) {
@@ -134,13 +141,15 @@ pub fn body_block_functions(f: &Function) -> Vec<Rc<Function>> {
     let mut found = block_functions(&f.body, &lexical_names(&f.body));
     let params = param_names(f);
     // So does the arguments object. A function of that name at the top takes its place, if no
-    // parameter could have seen it first. (`function_inner` refuses the case of an arrow function.)
+    // parameter could have seen it first. In an arrow function the variable would exist only once the
+    // declaration is evaluated, and until then the name is the one outside: that is not built, and
+    // `function_inner` refuses an arrow function that could see it.
     let simple = f.defaults.iter().all(Option::is_none) && f.patterns.iter().all(Option::is_none);
-    let own = f.arrow
-        || (simple
-            && function_decls(&f.body)
-                .iter()
-                .any(|g| g.name.as_deref() == Some("arguments")));
+    let own = !f.arrow
+        && simple
+        && function_decls(&f.body)
+            .iter()
+            .any(|g| g.name.as_deref() == Some("arguments"));
     found.retain(|g| {
         let n = g.name.as_ref().expect("declarations are named");
         !params.contains(n) && (own || &**n != "arguments")
@@ -327,9 +336,11 @@ impl FreeCache {
             top.extend(p.names());
         }
         // A function expression's own name is visible inside it (a declaration's
-        // name belongs to the enclosing scope), and `arguments` is always declared.
+        // name belongs to the enclosing scope), unless it is `arguments`: that is the object.
         if let (true, Some(n)) = (is_expr, &f.name) {
-            top.insert(n.clone());
+            if &**n != "arguments" {
+                top.insert(n.clone());
+            }
         }
         // A function that is not an arrow takes `this` from its caller; an arrow reads the ones
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
@@ -560,12 +571,14 @@ impl Walker<'_> {
             let mut s: DetSet<Name> = DetSet::default();
             s.extend(c.name.iter().cloned());
             s.extend(c.field_keys.iter().cloned());
-            s.extend(c.privates.iter().cloned());
-            s.extend(c.priv_fns.iter().cloned());
             self.open(s);
         }
+        // The heritage sees the private names of the classes outside only.
         if let Some(h) = &c.heritage {
             self.expr(h);
+        }
+        if self.track {
+            self.open(c.privates.iter().chain(&c.priv_fns).cloned().collect());
         }
         for m in &c.members {
             if let PropKey::Computed(e) = &m.key {
@@ -585,6 +598,7 @@ impl Walker<'_> {
             self.function(f, false);
         }
         if self.track {
+            self.close();
             self.close();
             self.close();
         }
@@ -853,14 +867,14 @@ impl Walker<'_> {
             Expr::OptChain(e) => self.expr(e),
             Expr::Yield(a, _) => a.iter().for_each(|e| self.expr(e)),
             Expr::Await(a) => self.expr(a),
-            Expr::Array(items) => items.iter().flatten().for_each(|e| self.expr(e)),
+            Expr::Array(items) => {
+                // Holes are walked over too.
+                if !self.stops(items.len() as u64 / 8) {
+                    items.iter().flatten().for_each(|e| self.expr(e));
+                }
+            }
             Expr::Spread(e) => self.expr(e),
             Expr::Object(props) => {
-                // A method of the literal reads the literal itself as its home object, through a
-                // hidden variable the literal declares.
-                if self.track {
-                    self.open(std::iter::once(Name::from("%home")).collect());
-                }
                 for p in props {
                     let key = match p {
                         Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
@@ -871,11 +885,18 @@ impl Walker<'_> {
                     }
                     match p {
                         Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
-                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
+                        // A method reads the literal itself as its home object, through a hidden variable
+                        // the literal declares. Everything else in the literal sees the one outside.
+                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => {
+                            if self.track {
+                                self.open(std::iter::once(Name::from("%home")).collect());
+                            }
+                            self.function(f, true);
+                            if self.track {
+                                self.close();
+                            }
+                        }
                     }
-                }
-                if self.track {
-                    self.close();
                 }
             }
             Expr::Function(f) => self.function(f, true),

@@ -83,6 +83,12 @@ pub struct PatProp {
 pub struct NameList {
     list: Vec<Name>,
     seen: DetSet<Name>,
+    work: u64,
+}
+
+/// Fuel for hashing a name, on top of what is paid for each name: only a long one costs more.
+pub fn long_name(n: &str) -> u64 {
+    n.len() as u64 / 16
 }
 
 impl Stmt {
@@ -101,9 +107,15 @@ impl Stmt {
 
 impl NameList {
     pub fn add(&mut self, n: &Name) {
+        self.work += 1 + 2 * long_name(n);
         if self.seen.insert(n.clone()) {
             self.list.push(n.clone());
         }
+    }
+
+    /// What adding the names so far, repeated ones too, costs in fuel.
+    pub fn fuel(&self) -> u64 {
+        self.work / 2
     }
 
     /// The names `p` binds.

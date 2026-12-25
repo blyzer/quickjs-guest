@@ -878,6 +878,33 @@ impl Compiler<'_> {
         Ok(idx)
     }
 
+    /// Take the private names of the class whose scope was just opened out of sight: its heritage sees
+    /// only those of the classes outside.
+    fn hide_privates(&mut self, c: &Class) -> CR<Vec<(Name, Binding)>> {
+        self.meter.step((c.privates.len() + c.priv_fns.len()) as u64)?;
+        let scope = self.stack.last_mut().and_then(|f| f.scopes.last_mut());
+        let names = &mut scope.expect("the scope of the class").names;
+        let mut hidden = Vec::new();
+        for n in c.privates.iter().chain(&c.priv_fns) {
+            if let Some(b) = names.remove(n) {
+                self.sites.get_mut(n).and_then(Vec::pop).expect("the name has a site");
+                hidden.push((n.clone(), b));
+            }
+        }
+        Ok(hidden)
+    }
+
+    fn show_privates(&mut self, hidden: Vec<(Name, Binding)>) {
+        let at = (self.stack.len() as u32 - 1, self.f().scopes.len() as u32 - 1);
+        for (n, b) in hidden {
+            self.sites.entry(n.clone()).or_default().push(at);
+            let scope = self.f().scopes.last_mut().expect("the scope of the class");
+            scope.names.insert(n, b);
+            // A record made for an `eval` in the heritage does not have them.
+            scope.record = None;
+        }
+    }
+
     /// A class definition leaves the constructor on the stack.
     fn class_inner(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
         let has_init = c.init.is_some();
@@ -913,7 +940,9 @@ impl Compiler<'_> {
         // All of a class is strict code.
         let strict = std::mem::replace(&mut self.f().strict, true);
         if let Some(h) = &c.heritage {
+            let hidden = self.hide_privates(c)?;
             self.expr(h)?;
+            self.show_privates(hidden);
         }
         let name_atom = match &c.name {
             Some(n) => Some(self.atom(n)?),
@@ -1483,8 +1512,8 @@ impl Compiler<'_> {
         let reads = self.free.param_reads(func, &bound);
         let block_fns = body_block_functions(func);
         self.meter.step(block_fns.len() as u64)?;
-        if func.arrow && block_fns.iter().any(|g| g.name.as_deref() == Some("arguments")) {
-            // It would add the variable only when it is evaluated: until then the name is the one outside.
+        let outside = |own: &DetSet<Name>| own.contains("arguments") || own.contains(EVAL);
+        if func.arrow && outside(&self.free.free_of(func, is_expr)) && arrow_block_arguments(func) {
             return unsupported("a function named arguments in a block of an arrow function");
         }
         let block_names = || block_fns.iter().filter_map(|g| g.name.as_ref());
@@ -1649,6 +1678,7 @@ impl Compiler<'_> {
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             let taken = bound.contains(n)
+                || (uses_args && *n == arguments_name)
                 || (!split && (vars.contains(n) || func_names.contains(n) || lex.iter().any(|(l, _)| l == n)));
             if !taken {
                 decls.push((n.clone(), BKind::FnName));
@@ -1863,6 +1893,20 @@ impl Compiler<'_> {
     }
 
     /// A statement list in its own block scope.
+    /// Two functions of a block may have one name only in sloppy code, and only plain ones.
+    fn check_block_functions(&mut self, funcs: &[Rc<Function>]) -> CR<()> {
+        let strict = self.strict();
+        let mut plain: DetMap<&Name, bool> = DetMap::default();
+        for g in funcs {
+            let n = g.name.as_ref().expect("declarations are named");
+            let is_plain = !strict && !g.is_async && !g.generator;
+            if plain.insert(n, is_plain).is_some_and(|before| !(before && is_plain)) {
+                return syntax(format!("Identifier '{n}' has already been declared"));
+            }
+        }
+        Ok(())
+    }
+
     fn block(&mut self, stmts: &[Stmt]) -> CR<()> {
         let lex = lexical_names(stmts);
         let funcs = function_decls(stmts);
@@ -1872,6 +1916,7 @@ impl Compiler<'_> {
         let captured = self.free.nested_free(stmts);
         let mut hoisted = NameList::default();
         var_names(stmts, &mut hoisted);
+        self.meter.step(hoisted.fuel())?;
         let own = lex.iter().map(|(n, _)| n);
         let own: DetSet<&Name> = own.chain(funcs.iter().filter_map(|g| g.name.as_ref())).collect();
         if let Some(n) = hoisted.iter().find(|n| own.contains(n)) {
@@ -1884,6 +1929,7 @@ impl Compiler<'_> {
         for g in &funcs {
             decls.push((g.name.clone().expect("declarations are named"), BKind::Func));
         }
+        self.check_block_functions(&funcs)?;
         self.open_scope(&decls, &captured)?;
         for g in &funcs {
             let n = g.name.clone().expect("declarations are named");
@@ -2412,6 +2458,7 @@ impl Compiler<'_> {
     fn check_loop_var_conflict(&self, names: &[Name], body: &Stmt) -> CR<()> {
         let mut hoisted = NameList::default();
         var_names(std::slice::from_ref(body), &mut hoisted);
+        self.meter.step(hoisted.fuel())?;
         match names.iter().find(|n| hoisted.contains(n)) {
             Some(n) => syntax(format!("Identifier '{n}' has already been declared")),
             None => Ok(()),
@@ -2570,12 +2617,14 @@ impl Compiler<'_> {
                 funcs.push(g);
             }
         }
+        self.check_block_functions(&funcs)?;
         // The discriminant stays on the stack while the tests run, then is dropped.
         let scoped = !decls.is_empty();
         let mut hoisted = NameList::default();
         for c in cases {
             var_names(&c.body, &mut hoisted);
         }
+        self.meter.step(hoisted.fuel())?;
         if let Some((n, _)) = decls.iter().find(|(n, _)| hoisted.contains(n)) {
             return syntax(format!("Identifier '{n}' has already been declared"));
         }
@@ -2702,6 +2751,7 @@ impl Compiler<'_> {
                 let names = pat.names();
                 let mut body_vars = NameList::default();
                 var_names(&catch.body, &mut body_vars);
+                self.meter.step(body_vars.fuel())?;
                 let own = lexical_names(&catch.body).into_iter().map(|(n, _)| n);
                 let own: DetSet<Name> = own
                     .chain(function_decls(&catch.body).iter().filter_map(|g| g.name.clone()))

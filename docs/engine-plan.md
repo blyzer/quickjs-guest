@@ -2585,7 +2585,8 @@ a function compiles to the same ops: of 5,049 programs 61 changed, and every one
 new function instead of copying the block's value, sets the variable for only one branch of an `if`, and throws where the
 specification skips a name that is taken when the code is an `eval`. If `eval` code deletes the variable first, setting it makes it
 again in the calling function, where QuickJS and V8 make a global. Two functions of one name in one block set the variable to the last, as browsers
-do. A function named `arguments` in a block of an arrow function is `Unsupported`.
+do. A function named `arguments` in a block of an arrow function stays in the block, and the arrow function is `Unsupported` if it
+reads `arguments` outside that block or calls `eval`.
 
 test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 are not about functions in blocks: 18 need
 `$262.evalScript`, which the runner does not have; 5 end as they should, by throwing a `Test262Error`, which the runner does not
@@ -2638,13 +2639,13 @@ can add variables to the calling function. The cost must fall only on functions 
 A function that no direct call can see compiles to the code it had before.
 
 **Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run
-pays fuel for every name in sight, since the compiler is put back in that state each time. At most 1,000 scopes can be around one
+pays fuel for every name in sight, and more for a long one, since the compiler is put back in that state each time. At most 1,000 scopes can be around one
 call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level takes 3,920 bytes on wasm32), and
 its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a script can catch
 (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works in the
 methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
-**Results.** `corpus/eval.js` has 188 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
+**Results.** `corpus/eval.js` has 191 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
 evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the
 other three are `Unsupported` (two use `with`, one a construct in the text that is not built). Of 4,910 programs compared with the
 commit before the direct call, only the 73 with a direct `eval` in their text differ in result, fuel, peak memory or number of

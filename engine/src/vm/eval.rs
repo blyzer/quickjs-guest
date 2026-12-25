@@ -90,7 +90,7 @@ impl Vm {
         let ctx = match site {
             Some(s) => {
                 // Looking for private names passes every name in sight.
-                self.heap.budget.charge(s.names())?;
+                self.heap.budget.charge(s.names() + s.long_names())?;
                 s.context()
             }
             None => ParseContext::default(),

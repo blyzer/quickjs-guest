@@ -1236,9 +1236,10 @@ impl Parser {
 
     fn loop_body(&mut self) -> R<Stmt> {
         self.ctx.iteration += 1;
-        let r = self.sub_statement();
+        // After an error the context can be that of a function inside.
+        let body = self.sub_statement()?;
         self.ctx.iteration -= 1;
-        r
+        Ok(body)
     }
 
     fn jump(&mut self, kind: &str) -> R<Stmt> {
@@ -2211,10 +2212,10 @@ impl Parser {
     fn at_expression_start(&self) -> bool {
         match &self.cur.tok {
             Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "of" | "instanceof"),
-            Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } => true,
+            Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } | Tok::Template => true,
             Tok::Punct(p) => matches!(
                 *p,
-                "(" | "[" | "{" | "+" | "-" | "!" | "~" | "++" | "--" | "/" | "/=" | "`" | "..."
+                "(" | "[" | "{" | "+" | "-" | "!" | "~" | "++" | "--" | "/" | "/=" | "`" | "..." | "#"
             ),
             _ => false,
         }

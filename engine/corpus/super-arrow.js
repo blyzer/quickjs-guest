@@ -161,3 +161,9 @@ log.join()
 //// super in an arrow with a generator consumer
 function* g(f) { yield f(); yield 2; } class A { constructor() { this.v = 1; } }
 class B extends A { constructor() { var it = g(() => super()); it.next(); this.n = it.next().value; } } var b = new B(); [b.v, b.n].join()
+//// super in the values and keys of a literal inside a method
+var o = { __proto__: { k: 5 }, m() { return { a: super.k, ['b' + super.k]: () => super.k, ...{ c: super.k }, n() { return super.k; }, __proto__: { k: 7 } }; } }; var r = o.m(); [r.a, r.b5(), r.c, r.n()].join()
+//// super in a nested literal that is never made
+if (0) ({ m() { return { a: super.k }; } }); 1
+//// super in a nested literal through eval
+var o = { __proto__: { k: 5 }, m() { return { a: eval('super.k'), n() { return eval('super.k'); }, __proto__: { k: 7 } }; } }; var r = o.m(); [r.a, r.n()].join()
