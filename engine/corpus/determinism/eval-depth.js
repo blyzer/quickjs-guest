@@ -29,4 +29,4 @@ var n = 0, r = []; function f() { n++; try { eval('f()'); } catch (e) { r.push(e
 //// eval-depth: a chain of evals that each keep their scope
 var s = 'let x = n++; eval(s)', n = 0, r; (function () { try { eval(s); } catch (e) { r = e.name; } })(); [r, n].join()
 //// eval: which of many names an error is about
-var r = []; for (var n of [1, 7, 14, 28, 56, 112, 224, 448]) { var ns = []; for (var i = 0; i < n; i++) ns.push('n' + (2000 + i * 7).toString(36)); try { new Function('t', 'let ' + ns + '; { eval(t) }')('var ' + ns.slice().reverse()); } catch (e) { r.push(e.message); } try { new Function('t', 'let ' + ns + '; { eval(t) }')(ns.map(n => 'function ' + n + '() {}').join(' ')); } catch (e) { r.push(e.message); } } r.join()
+var r = []; for (var n of [7, 14, 28, 56, 112, 224, 448]) for (var from of [2000, 3000, 5000, 9000]) { var ns = []; for (var i = 0; i < n; i++) ns.push('n' + (from + i).toString(36)); try { new Function('t', 'let ' + ns + '; { eval(t) }')('var ' + ns); } catch (e) { r.push(e.message); } } r.join()
