@@ -282,6 +282,135 @@ pub struct Realm {
     pub fin_reg_proto: Value,
 }
 
+impl Realm {
+    /// Everything the realm keeps alive: script can delete each global that leads to one of these. The pattern names every
+    /// field, so that a new one does not compile before it is here (or is a permanent atom).
+    fn push_roots(&self, roots: &mut Vec<Value>) {
+        let Realm {
+            sym: _,
+            symbol_proto,
+            default_has_instance,
+            thrower,
+            array_values,
+            eval,
+            object_proto,
+            function_proto,
+            array_proto,
+            iterator_proto,
+            array_iter_proto,
+            generator_proto,
+            generator_function_proto,
+            async_iterator_proto,
+            async_generator_proto,
+            async_generator_function_proto,
+            async_from_sync_proto,
+            string_iter_proto,
+            map_proto,
+            date_proto,
+            regexp_proto,
+            regexp_iter_proto,
+            regexp_ctor,
+            regexp_exec,
+            array_buffer_proto,
+            data_view_proto,
+            typed_array_proto,
+            typed_protos,
+            typed_ctors,
+            typed_array_ctor,
+            object_ctor,
+            array_buffer_ctor,
+            set_proto,
+            map_iter_proto,
+            set_iter_proto,
+            string_proto,
+            number_proto,
+            bigint_proto,
+            boolean_proto,
+            error_proto,
+            type_error_proto,
+            range_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            eval_error_proto,
+            uri_error_proto,
+            aggregate_error_proto,
+            async_function_proto,
+            promise_proto,
+            promise_ctor,
+            promise_fns,
+            proxy_revoke,
+            iterator_ctor,
+            iterator_helper_proto,
+            wrap_iter_proto,
+            weak_ref_proto,
+            fin_reg_proto,
+        } = self;
+        roots.extend(
+            [
+                symbol_proto,
+                object_proto,
+                function_proto,
+                array_proto,
+                iterator_proto,
+                array_iter_proto,
+                generator_proto,
+                generator_function_proto,
+                async_iterator_proto,
+                async_generator_proto,
+                async_generator_function_proto,
+                async_from_sync_proto,
+                string_iter_proto,
+                map_proto,
+                date_proto,
+                regexp_proto,
+                regexp_iter_proto,
+                array_buffer_proto,
+                data_view_proto,
+                typed_array_proto,
+                set_proto,
+                map_iter_proto,
+                set_iter_proto,
+                string_proto,
+                number_proto,
+                bigint_proto,
+                boolean_proto,
+                error_proto,
+                type_error_proto,
+                range_error_proto,
+                reference_error_proto,
+                syntax_error_proto,
+                eval_error_proto,
+                uri_error_proto,
+                aggregate_error_proto,
+                async_function_proto,
+                promise_proto,
+            ]
+            .map(|&h| Value::Object(h)),
+        );
+        roots.extend(typed_protos.map(Value::Object));
+        roots.extend([
+            default_has_instance,
+            thrower,
+            array_values,
+            eval,
+            regexp_ctor,
+            regexp_exec,
+            typed_array_ctor,
+            object_ctor,
+            array_buffer_ctor,
+            promise_ctor,
+            proxy_revoke,
+            iterator_ctor,
+            iterator_helper_proto,
+            wrap_iter_proto,
+            weak_ref_proto,
+            fin_reg_proto,
+        ]);
+        roots.extend(typed_ctors);
+        roots.extend(promise_fns);
+    }
+}
+
 pub(crate) struct Handler {
     pub pc: u32,
     pub sp: usize,
@@ -468,6 +597,8 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 /// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
 /// made right after them, before the next instruction may collect.
 const ROOM_SLACK: u64 = 4096;
+/// How many turns of a loop `room_each` asks for at once.
+const ROOM_TURNS: u32 = 64;
 
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
@@ -680,71 +811,13 @@ impl Vm {
         }
         roots.push(Value::Object(self.global));
         roots.push(Value::Object(self.global_lex));
-        let r = &self.realm;
-        for h in [
-            r.object_proto,
-            r.function_proto,
-            r.array_proto,
-            r.iterator_proto,
-            r.array_iter_proto,
-            r.generator_proto,
-            r.generator_function_proto,
-            r.async_iterator_proto,
-            r.async_generator_proto,
-            r.async_generator_function_proto,
-            r.async_from_sync_proto,
-            r.string_iter_proto,
-            r.map_proto,
-            r.date_proto,
-            r.regexp_proto,
-            r.regexp_iter_proto,
-            r.array_buffer_proto,
-            r.data_view_proto,
-            r.typed_array_proto,
-            r.set_proto,
-            r.map_iter_proto,
-            r.set_iter_proto,
-            r.string_proto,
-            r.number_proto,
-            r.bigint_proto,
-            r.boolean_proto,
-            r.error_proto,
-            r.type_error_proto,
-            r.range_error_proto,
-            r.reference_error_proto,
-            r.syntax_error_proto,
-            r.eval_error_proto,
-            r.uri_error_proto,
-            r.aggregate_error_proto,
-            r.async_function_proto,
-            r.promise_proto,
-        ] {
-            roots.push(Value::Object(h));
-        }
-        roots.extend(self.realm.typed_protos.iter().map(|&h| Value::Object(h)));
-        roots.extend(self.realm.typed_ctors);
-        roots.push(self.realm.typed_array_ctor);
-        roots.push(self.realm.object_ctor);
-        roots.push(self.realm.array_buffer_ctor);
-        roots.push(self.realm.promise_ctor);
-        roots.push(self.realm.regexp_ctor);
+        self.realm.push_roots(&mut roots);
         roots.extend(self.template_cache.values().map(|&h| Value::Object(h)));
-        roots.push(self.realm.regexp_exec);
-        roots.extend(self.realm.promise_fns);
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
         roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
-        roots.push(self.realm.thrower);
-        roots.push(self.realm.array_values);
-        roots.push(self.realm.eval);
-        roots.push(self.realm.proxy_revoke);
-        roots.push(self.realm.iterator_ctor);
-        roots.push(self.realm.iterator_helper_proto);
-        roots.push(self.realm.wrap_iter_proto);
-        roots.push(self.realm.weak_ref_proto);
-        roots.push(self.realm.fin_reg_proto);
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list of names; its room is not kept for the next.
@@ -753,14 +826,82 @@ impl Vm {
         }
     }
 
+    /// Whether to collect before `bytes` more are taken: they do not fit now with `ROOM_SLACK` to spare. `exact` is
+    /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
+    /// Otherwise it has to be worth it (`Heap::is_short`).
+    #[inline(always)]
+    fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
+        (self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err())
+            && self.is_worth_a_collection(bytes, exact)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
+        self.heap.is_stressed() || !self.heap.is_short() || (exact && self.heap.budget.check_fits(bytes).is_err())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_for(&mut self, bytes: u64) {
+        self.collect_now();
+        // Barely enough is too little as well: the next request would find it gone.
+        let short = self
+            .heap
+            .budget
+            .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
+            .is_err();
+        self.heap.set_short(short);
+    }
+
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
     /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides:
     /// a limit that works keeps working when it is raised. Only where script could run as well: what the
     /// caller goes on with has to be rooted. A stress run (`Heap::stress_gc`) collects here every time.
     #[inline]
     pub(crate) fn make_room(&mut self, bytes: u64) {
-        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
-            self.collect_now();
+        if self.lacks_room(bytes, true) {
+            self.collect_for(bytes);
+        }
+    }
+
+    /// `make_room` for what may take less than `bytes`.
+    #[inline]
+    pub(crate) fn expect_room(&mut self, bytes: u64) {
+        if self.lacks_room(bytes, false) {
+            self.collect_for(bytes);
+        }
+    }
+
+    /// Whether a loop asks for room before it makes its value number `i`, for `ROOM_TURNS` at once. A stress run of a
+    /// debug build asks every time, as few tests have long loops.
+    #[inline(always)]
+    pub(crate) fn is_room_turn(&self, i: usize) -> bool {
+        (i as u32).is_multiple_of(ROOM_TURNS) || self.is_eager()
+    }
+
+    /// Whether what asks for room only now and then, or only for something large, is to do it always.
+    #[inline(always)]
+    pub(crate) fn is_eager(&self) -> bool {
+        cfg!(debug_assertions) && self.heap.is_stressed()
+    }
+
+    /// `expect_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
+    #[inline]
+    pub(crate) fn room_each(&mut self, i: usize, each: u64) {
+        if self.is_room_turn(i) {
+            self.expect_room(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    /// `room_each` where nothing else keeps `v`.
+    #[inline]
+    pub(crate) fn room_each_beside(&mut self, v: Value, i: usize, each: u64) {
+        if self.is_room_turn(i) {
+            let bytes = u64::from(ROOM_TURNS) * each;
+            if self.lacks_room(bytes, false) {
+                self.collect_beside(v, bytes);
+            }
         }
     }
 
@@ -776,16 +917,16 @@ impl Vm {
     /// `make_room` where nothing else keeps `v`.
     #[inline]
     pub(crate) fn room_beside(&mut self, v: Value, bytes: u64) {
-        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
-            self.collect_beside(v);
+        if self.lacks_room(bytes, true) {
+            self.collect_beside(v, bytes);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn collect_beside(&mut self, v: Value) {
+    fn collect_beside(&mut self, v: Value, bytes: u64) {
         self.temp_roots.push(v);
-        self.collect_now();
+        self.collect_for(bytes);
         self.temp_roots.pop();
     }
 

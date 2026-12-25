@@ -502,7 +502,8 @@ impl Vm {
         self.array_define_length(h, &d)
     }
 
-    /// `[[Set]]` with the object itself as receiver. False when it did not take.
+    /// `[[Set]]` with the object itself as receiver. False when it did not take. The caller may go on with `v`
+    /// even then, so `v` is kept wherever a collection can run.
     pub fn set_obj(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
         let mut cur = h;
         loop {
@@ -528,7 +529,12 @@ impl Vm {
                     TaKey::Invalid => return Ok(true),
                 }
             }
-            match self.own_prop_ordinary(cur, key)? {
+            let found = match self.heap.class(cur) {
+                // Its text is made flat for a look at one of the characters.
+                Class::Primitive(Value::String(_)) => self.with_root(v, |vm| vm.own_prop_ordinary(cur, key))?,
+                _ => self.own_prop_ordinary(cur, key)?,
+            };
+            match found {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
@@ -779,7 +785,7 @@ impl Vm {
         self.heap.budget.charge(elements as u64 / ELEMENTS_PER_FUEL)?;
         let named = self.heap.shape(self.heap.shape_of(h)).len();
         let bytes = KEY_BYTES * (elements + named) as u64;
-        if bytes > ROOMY_KEYS {
+        if bytes > ROOMY_KEYS || self.heap.is_stressed() {
             self.room_beside(Value::Object(h), 2 * bytes);
         }
         self.heap.budget.check_fits(bytes)?;

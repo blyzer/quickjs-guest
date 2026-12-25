@@ -1010,7 +1010,7 @@ fn json_gap(vm: &mut Vm, mut space: Value) -> R<Vec<u16>> {
             vec![0x20; n as usize]
         }
         Value::String(s) => {
-            let c = vm.heap.flat_ref(s)?;
+            let c = vm.flat_in_room(s)?;
             c.units_in(0, c.len().min(10)).collect()
         }
         _ => Vec::new(),

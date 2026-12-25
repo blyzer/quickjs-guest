@@ -3,6 +3,8 @@
 //! collection may run. The whole corpus and test262 run the same way with `tools/stress-gc.mjs` and
 //! `t262 --stress-gc`.
 
+mod stack;
+
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::vm::Vm;
 
@@ -299,4 +301,104 @@ fn a_native_that_makes_names_keeps_what_it_goes_on_with() {
         ("Function({ toString() { return 'a' + 1 } }, 'return a' + 1)([5])", "[5]"),
         ("({ get ['e' + 1]() { return [6] } }).e1", "[6]"),
     ]);
+}
+
+#[test]
+fn the_wrapper_of_a_string_is_kept_while_its_properties_are_listed() {
+    let rope =
+        "function R() { let s = 'x'.repeat(40); for (let i = 0; i < 30; i++) s += 'b'.repeat(40) + i; return s } ";
+    let with = |src: &str| format!("{rope}{src}");
+    let (values, entries, descriptors) = (
+        with("Object.values(R()).length"),
+        with("Object.entries(R()).length"),
+        with("Object.keys(Object.getOwnPropertyDescriptors(R())).length"),
+    );
+    check(&[(&values, "1290"), (&entries, "1290"), (&descriptors, "1291")]);
+    // Without the stress mode the same collection falls into the call when the memory is nearly used up.
+    let rope = "let s = ''; for (let i = 0; i < 10; i++) s += 'b'.repeat(2000); let g = 0; for (let i = 0; i < 3000; i++) g = { i }; ";
+    for f in ["values", "entries", "getOwnPropertyDescriptors"] {
+        let src = format!("{rope}Object.keys(Object.{f}(s)).length");
+        for memory in (680_000..730_000).step_by(4000) {
+            // It ends one way or the other; a stale handle would panic.
+            let limits = Limits {
+                fuel: 100_000_000,
+                memory,
+            };
+            stack::on_test_stack(|| Vm::run(&src, limits));
+        }
+    }
+}
+
+#[test]
+fn the_value_of_a_refused_element_write_is_kept() {
+    // The write finds a character of the String object, which is read-only; its text is made flat for that look.
+    let base =
+        "let S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o = Object.create(S()), v; ";
+    let with = |src: &str| format!("{base}{src}");
+    let programs = [
+        (with("v = (o[3] = { a: 1 }); v.a"), "1"),
+        (with("v = (o['3'] = { a: 1 }); v.a"), "1"),
+        (with("v = (o[3n] = { a: 1 }); v.a"), "1"),
+        (with("v = (o[{ toString: () => '3' }] = { a: 1 }); v.a"), "1"),
+        (with("v = (S()[3] = { a: 1 }); v.a"), "1"),
+        (
+            with("o[3] = o[4] = 'q'.repeat(40) + 1"),
+            "\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq1\"",
+        ),
+        (with("(o[3] = 5n ** 90n) === 5n ** 90n"), "true"),
+        (with("(o[3] = Symbol('s' + 1)).description"), "\"s1\""),
+        (with("(x => x.a)(Object.setPrototypeOf([], S())[3] = { a: 1 })"), "1"),
+    ];
+    check(&programs.iter().map(|(p, v)| (p.as_str(), *v)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_template_object_is_kept_while_its_pieces_are_frozen() {
+    check(&[
+        ("var t = x => x; eval('t`' + 'a${0}'.repeat(300) + '`').length", "301"),
+        (
+            "var t = x => x.raw.length + x[1] + x.raw[1]; t`a\\n${1}b\\t${2}`",
+            "\"3b\\tb\\\\t\"",
+        ),
+    ]);
+}
+
+#[test]
+fn what_the_engine_uses_outlives_the_globals_that_led_to_it() {
+    // Every global is deleted, and so is every way back to a prototype. Then garbage is collected, and what has no
+    // prototype of its own (primitives, literals, errors the engine throws) looks for one.
+    let gone = "const sy = Symbol.iterator, sd = Symbol('d'), keys = Reflect.ownKeys(globalThis), del = Reflect.deleteProperty; \
+        const g = globalThis; for (const k of keys) { try { del(g, k) } catch {} } \
+        for (let i = 0; i < 300; i++) 'x'.repeat(40000); const err = f => { try { f() } catch (e) { return e.name } }; ";
+    let with = |src: &str| format!("{gone}{src}");
+    let programs = [
+        (with("sy.toString()"), "\"Symbol(Symbol.iterator)\""),
+        (with("sd.description + sd.nothing"), "\"dundefined\""),
+        (
+            with("(5).toFixed(1) + true.toString() + 'a'.toUpperCase() + (7n).toString()"),
+            "\"5.0trueA7\"",
+        ),
+        (
+            with("[3, 1, 2].sort().join() + [...'ab'].length + [...[1, 2].entries()].length"),
+            "\"1,2,322\"",
+        ),
+        (
+            with("/a(b)/.exec('ab')[1] + 'ab'.replace(/b/g, 'c') + [...'aa'.matchAll(/a/g)].length"),
+            "\"bac2\"",
+        ),
+        (
+            with("(function () { return arguments.length + [...arguments].length })(1, 2)"),
+            "4",
+        ),
+        (with("[...(function* () { yield 1; yield 2 })()].join()"), "\"1,2\""),
+        (
+            with("err(() => null.x) + err(() => nope) + err(() => 'a'.repeat(-1))"),
+            "\"TypeErrorReferenceErrorRangeError\"",
+        ),
+        (
+            with("typeof (async () => 1)().then + typeof (async function* () {})().next"),
+            "\"functionfunction\"",
+        ),
+    ];
+    check(&programs.iter().map(|(p, v)| (p.as_str(), *v)).collect::<Vec<_>>());
 }

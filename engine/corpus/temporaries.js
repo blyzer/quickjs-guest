@@ -68,3 +68,19 @@ var p=new Proxy({},{get(t,k){for(var i=0;i<9;i++)({i});return [k.length,[t]]},ha
 var o={length:50000,2:'x',49999:'y'};[Array.prototype.shift.call(o),o.length,o[1],o[49998],Array.prototype.splice.call(o,0,2)[1],o[49996],Object.keys(o).join()].join()
 //// a joined iterator of temporaries
 var burn=()=>{for(var i=0;i<9;i++)({i});return 1};[(function*(){yield 'x'+burn();yield {toString(){return 'y'+burn()}};yield null;yield 7})().join({toString(){return '-'+burn()}})].join()
+//// the wrapper of a rope is kept while its properties are listed
+function R() { let s = 'x'.repeat(40); for (let i = 0; i < 30; i++) s += 'b'.repeat(40) + i; return s } [Object.values(R()).length, Object.entries(R()).length, Object.keys(Object.getOwnPropertyDescriptors(R())).length, Object.keys(R()).length, Object.getOwnPropertyNames(R()).length, Object.assign({}, R())[41], Object.getOwnPropertyDescriptor(R(), 5).value, Reflect.ownKeys(Object(R())).length].join()
+//// copies of arrays ask for room with everything they use kept
+var A = Array.from({ length: 300 }, (_, i) => ({ i })); var f = function (a, ...r) { return arguments.length + r.length }; [A.toReversed()[0].i, A.with(1, 7)[299].i, A.toSpliced(1, 2, { i: 9 }, { i: 8 }, { i: 7 })[3].i, A.slice(1)[0].i, A.concat([{ i: 3 }], A)[599].i, [A, [A]].flat(2)[599].i, A.splice(290, 5, ...A.slice(0, 9)).length, A.unshift(...A.slice(0, 40)), f.apply(null, A), Reflect.apply(f, null, A), Reflect.construct(function () { this.n = arguments.length }, A).n, new Array(300).fill({ i: 2 })[299].i, new Array(...A)[3].i].join()
+//// JSON.stringify with a rope for a gap
+var g = ''; for (var i = 0; i < 60; i++) g += '-' + i; JSON.stringify([1, { a: [2] }], null, g)
+//// the value of an element write that a String object on the chain refuses
+var S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o = Object.create(S()); [(o[3] = { a: 1 }).a, (o['3'] = { a: 2 }).a, (S()[3] = { a: 3 }).a, o[3] = 'q' + 1, (o[{ toString: () => '4' }] = [5])[0], Object.setPrototypeOf([], S())[2] = 'r' + 2].join()
+//// splice and unshift of more elements than an array may skip
+var A = Array.from({ length: 5000 }, (_, i) => i), q = [7, , 9]; q.unshift(...A); var r = [q.length, q[4999], q[5000], 5001 in q, q[5002]]; q = [7, , 9, 10]; q.splice(1, 1, ...A); r.concat(q.length, q[1], q[5000], q[5001], q[5002], Object.keys(q).length, q.indexOf(9)).join()
+//// a template object of many pieces
+var t = x => [x.length, x.raw.length, Object.isFrozen(x), Object.isFrozen(x.raw), x[299], x.raw[300]].join(); eval('t`' + 'a${0}'.repeat(300) + '`')
+//// a symbol finds its prototype after Symbol is gone
+const it = Symbol.iterator, d = Symbol('d'); delete globalThis.Symbol; for (let i = 0; i < 300; i++) "x".repeat(40000); [it.toString(), d.description, d.nothing].join()
+//// a symbol finds its prototype after Symbol was replaced
+var s = Symbol.iterator; Symbol = 0; for (var i = 0; i < 300; i++) "x".repeat(40000); s.description

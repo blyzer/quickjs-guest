@@ -18,7 +18,7 @@ use crate::chars::DetSet;
 use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, SLOT_BYTES};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -29,6 +29,8 @@ pub mod reg;
 const MAX_ARGS: usize = 65_536;
 /// A function with so many local variables pays for making them.
 pub(super) const MANY_LOCALS: u32 = 64;
+/// From so many arguments on, the arrays that a call makes of them ask for room first.
+const MANY_ARGS: usize = 32;
 /// A variable access that passes fewer scopes pays nothing for them, and one fuel for two from there on:
 /// each can be far away in memory.
 const FREE_HOPS: u16 = 8;
@@ -40,6 +42,10 @@ pub(super) const STACK_UNCOUNTED: usize = 16_384;
 const STACK_VALUE_BYTES: u64 = 32;
 /// Bytes of a name in the set of the names that `for (k in o)` has met.
 const SEEN_BYTES: u64 = 16;
+/// A `for-in` asks for the room of this many names at once, and what one takes at most besides its text: the name, its string,
+/// and its places in the lists.
+const NAME_TURNS: usize = 64;
+const NAME_BYTES: u64 = 256;
 
 /// What a stack with room for `n` values counts for.
 fn stack_bytes(n: usize) -> u64 {
@@ -221,7 +227,7 @@ impl Vm {
         if n > MAX_ARGS as f64 {
             return Err(self.range_error("too many arguments in function call"));
         }
-        self.stack_room(n as usize)?;
+        self.stack_room_beside(list, n as usize)?;
         for i in 0..n as u32 {
             self.heap.budget.charge(1)?;
             let x = self.get_obj(h, Key::Index(i), list)?;
@@ -593,6 +599,11 @@ impl Vm {
             self.heap.budget.charge(Budget::copy_fuel(u64::from(code.nlocals)))?;
         }
         let np = code.nparams as usize;
+        // Everything the call goes on with is on the stack, or is the callee's.
+        if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
+            let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
+            self.make_room(lists * SLOT_BYTES * argc as u64);
+        }
         // A rest parameter takes the arguments past the named ones, as an array.
         let rest = if code.rest_slot.is_some() {
             let extra = self.stack[(base + np).min(base + argc)..base + argc].to_vec();
@@ -852,6 +863,15 @@ impl Vm {
 
     // ---- the value stack as memory ----------------------------------------------------
 
+    /// `stack_room` where script could run as well, if `v` is kept.
+    fn stack_room_beside(&mut self, v: Value, n: usize) -> R<()> {
+        let want = self.stack.len() + n;
+        if want > self.stack_counted || self.is_eager() {
+            self.room_beside(v, stack_bytes(want.next_power_of_two()));
+        }
+        self.stack_room(n)
+    }
+
     /// The stack is about to get `n` more values. All an ordinary call pays for that is this test:
     /// the memory is counted in steps that double, and given back by `shrink_stack`. What single ops push
     /// goes without a test; the next call sees it.
@@ -1073,7 +1093,11 @@ impl Vm {
                 let keys = self.own_keys(o)?;
                 // Each one goes into `seen`, those of a built-in prototype for free.
                 self.heap.budget.charge(list_fuel(keys.len().saturating_sub(64)))?;
-                for (k, enumerable) in keys {
+                let count = keys.len();
+                for (i, (k, enumerable)) in keys.into_iter().enumerate() {
+                    if i % NAME_TURNS == 0 {
+                        self.expect_room(NAME_BYTES * NAME_TURNS.min(count - i) as u64);
+                    }
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;
@@ -1096,7 +1120,7 @@ impl Vm {
                     }
                     if fresh && enumerable {
                         let c = self.heap.atom_chars(a).clone();
-                        let s = Value::String(self.heap.new_str(c)?);
+                        let s = Value::String(self.new_str_in_room(c)?);
                         let n = self.heap.array_len(it);
                         self.heap.array_set(it, n, s)?;
                     }
@@ -2094,9 +2118,18 @@ impl Vm {
             });
             raw.push(Value::String(self.heap.new_str(code.strs[first + 1 + n + i].clone())?));
         }
-        // No script runs from here to the end, so nothing can collect what the locals hold.
+        // No script runs until both are made, so nothing can collect what the locals hold.
         let raw = self.new_array(raw)?;
         let template = self.new_array(cooked)?;
+        // It can from here on, as the lists of keys can be long.
+        self.with_root(Value::Object(raw), |vm| {
+            vm.with_root(Value::Object(template), |vm| {
+                vm.finish_template(code, site, raw, template)
+            })
+        })
+    }
+
+    fn finish_template(&mut self, code: &Rc<Code>, site: u32, raw: Handle<Obj>, template: Handle<Obj>) -> R<Value> {
         self.set_integrity(raw, true)?;
         let raw_key = self.heap.intern_permanent("raw")?;
         self.define_data(
@@ -3023,7 +3056,7 @@ impl Vm {
         if n > MAX_ARGS {
             return Err(self.range_error("too many arguments in a spread call"));
         }
-        self.stack_room(n)?;
+        self.stack_room_beside(Value::Object(arr), n)?;
         for i in 0..n {
             let v = self.heap.array_get(arr, i);
             self.stack.push(v);

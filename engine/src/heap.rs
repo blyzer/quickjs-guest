@@ -167,6 +167,8 @@ pub struct Heap {
     live: u64,
     /// The limit made the next collection due before the bytes in use have doubled.
     due_early: bool,
+    /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
+    short: bool,
     /// Collect at every point where a collection may run (`stress_gc`).
     stress: bool,
     /// The last string used as a property key and its atom: forgotten by every collection, which
@@ -199,6 +201,7 @@ impl Heap {
             soft_limit,
             live: 0,
             due_early: false,
+            short: false,
             stress: false,
             last_key: None,
             dead_registries: Vec::new(),
@@ -1199,6 +1202,20 @@ impl Heap {
         self.atoms.never_reuse();
     }
 
+    /// Say after a collection for want of room whether there is enough now.
+    pub(crate) fn set_short(&mut self, short: bool) {
+        self.short = short;
+    }
+
+    /// Whether another collection for want of room would gain little: the last one was such a one and made barely
+    /// enough or less, and less than a quarter of what it left has been taken since. Without this a program with a nearly full heap
+    /// would collect in every call that asks, though what the call makes fits.
+    pub(crate) fn is_short(&self) -> bool {
+        let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
+        let fresh = self.budget.mem_used().saturating_sub(self.live);
+        self.short && fresh < room.saturating_sub(self.live) / 4
+    }
+
     /// Whether `stress_gc` was called.
     #[inline]
     pub(crate) fn is_stressed(&self) -> bool {
@@ -1468,6 +1485,7 @@ impl Heap {
         self.live = self.budget.mem_used();
         self.soft_limit = self.live.saturating_mul(2).max(GC_MIN_SOFT);
         self.due_early = false;
+        self.short = false;
         self.keep_soft_limit_below_room();
         if self.stress {
             self.soft_limit = 0;

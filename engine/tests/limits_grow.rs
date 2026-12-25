@@ -12,11 +12,15 @@ const JUNK: &str = "function junk(k) { let a = []; for (let i = 0; i < k; i++) a
 /// A text of 600,000 units in 150 pieces, with garbage between them.
 const ROPE: &str = "let s = ''; for (let i = 0; i < 150; i++) { junk(400); s += 'p'.repeat(4000) } ";
 
+/// What is counted is the same in a debug build, which is slow: it tries some of the programs and limits, a release build all.
+const DEBUG: bool = cfg!(debug_assertions);
+
 /// Find the lowest limit (in steps of 3%) that `src` works under, and see that it works up to 1.6 times
 /// that, in steps smaller than the gaps there were.
 fn works_from_there_on(before: &str, programs: &[&str]) {
     let mut wrong = Vec::new();
-    for src in programs {
+    let step = if DEBUG { 5 } else { 1 };
+    for src in programs.iter().step_by(if DEBUG { 3 } else { 1 }) {
         let whole = format!("{JUNK}{before}{src}");
         let works = |memory: u64| {
             let r = on_test_stack(|| Vm::run(&whole, Limits { fuel: 1 << 40, memory }));
@@ -24,10 +28,14 @@ fn works_from_there_on(before: &str, programs: &[&str]) {
         };
         let mut first = 400_000;
         while !works(first) {
-            first += first / 33;
+            first += first * step as u64 / 33;
             assert!(first < 1 << 26, "{src}");
         }
-        let bad: Vec<u64> = (1..36).map(|i| first + first * i / 60).filter(|&m| !works(m)).collect();
+        let bad: Vec<u64> = (1..36)
+            .step_by(step)
+            .map(|i| first + first * i / 60)
+            .filter(|&m| !works(m))
+            .collect();
         if !bad.is_empty() {
             wrong.push(format!("{src}: works at {first}, not at {bad:?}"));
         }
@@ -57,6 +65,10 @@ fn a_rope_is_made_flat_at_every_higher_limit() {
             "let o={};o[s]=1;Object.keys(o)[0].length",
             "s in {}",
             "JSON.stringify(s).length",
+            "JSON.stringify([1],null,s).length",
+            "Object.values(s.slice(0,9000)+'q').length",
+            "Object.entries(s.slice(0,4000)+'q').length",
+            "Object.keys(Object.getOwnPropertyDescriptors(s.slice(0,2000)+'q')).length",
             "try{JSON.parse(s)}catch(e){1}",
         ],
     );
@@ -117,4 +129,119 @@ fn a_large_result_fits_at_every_higher_limit() {
         "let n=0;for(let i=0;i<20;i++){junk(1500);n+=new RegExp('(?:a|b)'.repeat(3000)+i).source.length}n",
         "let a=[];for(let i=0;i<20000;i++)a.push(i%7);let n=0;for(let i=0;i<10;i++){junk(1500);n+=a.toSorted((x,y)=>x-y).length}n",
     ]);
+}
+
+#[test]
+fn a_copy_of_an_array_fits_at_every_higher_limit() {
+    works_from_there_on(
+        "const A=new Array(9000).fill(1);let r=0;const f=function(){return arguments.length},g=(...a)=>a.length;\
+         const each=(h)=>{for(let i=0;i<30;i++){junk(300);r+=h()}return r};",
+        &[
+            "each(()=>A.toReversed().length)",
+            "each(()=>A.with(3,4).length)",
+            "each(()=>A.toSpliced(3,1,4,5).length)",
+            "each(()=>A.slice(1).length)",
+            "each(()=>A.concat(A).length)",
+            "each(()=>[A,A].flat().length)",
+            "each(()=>f.apply(null,A))",
+            "each(()=>Reflect.apply(g,null,A))",
+            "each(()=>new Array(4000).length)",
+            "each(()=>[1,2].concat().unshift(...A))",
+            "each(()=>A.toSpliced(0,2,...A).length)",
+            "each(()=>{const q=A.slice(0,4000);q.splice(0,0,...A);return q.length})",
+            "each(()=>{const q=A.slice(0,4000);q.unshift(...A);return q.length})",
+            "each(()=>Array.from({length:9000}).length)",
+            "each(()=>A.map(Number).length+A.filter(Boolean).length)",
+            "each(()=>Array.of(...A).length)",
+            "each(()=>[].push(...A))",
+            "each(()=>[].concat(...A).length)",
+            "each(()=>new Array(9000).fill(2).length)",
+            "each(()=>A.slice(0,4000).map(String).length)",
+            "const B=A.slice(0,63);each(()=>{let z=0;for(let j=0;j<63;j++)z+=f.apply(null,B);return z})",
+            "each(()=>{const [,...r]=A;return r.length})",
+            "each(()=>A.toSorted((a,b)=>b-a).length)",
+            "each(()=>A.slice(0,3000).sort().length)",
+            "each(()=>A.slice(0,3000).join().length)",
+            "const T=new Uint8Array(9000);each(()=>[].slice.call(T).length)",
+            "const M=new Map(A.slice(0,4000).entries());each(()=>[...M].length+Array.from(M).length)",
+            "let s='q'.repeat(3000);each(()=>[...s].length+Array.from(s).length)",
+            "let s='1'.repeat(3000);each(()=>Uint8Array.from(s).length)",
+        ],
+    );
+}
+
+#[test]
+fn the_names_of_a_for_in_fit_at_every_higher_limit() {
+    works_from_there_on(
+        "const o={};for(let i=0;i<40;i++)o['n'.repeat(3000)+i]=i;",
+        &[
+            "let n=0;for(let i=0;i<20;i++){junk(300);for(const k in o)n+=k.length}n",
+            "const a=new Array(3000).fill(0);let n=0;for(let i=0;i<20;i++)for(const k in a)n+=k.length;n",
+        ],
+    );
+}
+
+#[test]
+fn the_matches_of_a_regexp_fit_at_every_higher_limit() {
+    works_from_there_on(
+        "const s='ab-'.repeat(2500);let n=0;",
+        &[
+            "for(let i=0;i<20;i++)n+=s.match(/b/g).length;n",
+            "for(let i=0;i<20;i++)n+=s.split(/b/).length;n",
+            "for(let i=0;i<20;i++)n+=[...s.matchAll(/b/g)].length;n",
+            "for(let i=0;i<20;i++)n+=s.replace(/b/g,String).length;n",
+        ],
+    );
+}
+
+/// With a heap that leaves little room, calls that need little or nothing do not each collect all of it.
+#[test]
+fn small_calls_near_the_limit_do_not_collect_every_time() {
+    let mut wrong = Vec::new();
+    let kept = if DEBUG { 4000 } else { 20_000 };
+    let spares: &[u64] = if DEBUG {
+        &[10_000]
+    } else {
+        &[5000, 10_000, 14_000, 40_000]
+    };
+    for call in [
+        "new Array(5000)",
+        "a.fill(1)",
+        "a.slice()",
+        "a.concat(a)",
+        "a.splice(0, 1, 1)",
+        "[...a]",
+        "Object.values(o)",
+        "f(...a)",
+        "c.concat(1)",
+        "c.filter(Boolean)",
+        "('a' + r).slice(1)",
+    ] {
+        let src = format!(
+            "const k = []; for (let i = 0; i < {kept}; i++) k.push({{ i }}); const a = [1, 2, 3], c = new Array(130).fill(0), o = {{ a, b: 1 }}, f = (...r) => r;
+            let r = 0; for (let i = 0; i < 3000; i++) r += {call}.length; r"
+        );
+        let run = |memory| on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+        // The lowest limit that works, to 500 bytes.
+        let (mut low, mut memory) = (100_000, 16 << 20);
+        while memory - low > 500 {
+            let middle = (low + memory) / 2;
+            if matches!(run(middle).outcome, Outcome::Trap(_)) {
+                low = middle;
+            } else {
+                memory = middle;
+            }
+        }
+        for &spare in spares {
+            // What `c` is copied to takes 2 KB: it has to fit several times.
+            if call.starts_with("c.") && spare < 10_000 {
+                continue;
+            }
+            let n = run(memory + spare).collections;
+            if n > 1500 {
+                wrong.push(format!("{call}: {n} collections with {spare} bytes to spare"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
