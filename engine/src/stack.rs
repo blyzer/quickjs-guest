@@ -49,6 +49,10 @@ pub const PRIMARY: u32 = 170;
 pub const NEW: u32 = 450;
 pub const ARRAY: u32 = 290;
 pub const OBJECT: u32 = 520;
+/// The expression in a computed key of an object literal or a pattern, on top of those.
+pub const COMPUTED_KEY: u32 = 550;
+/// The same in a pattern that declares, such as a parameter: the function around it takes more than its number.
+pub const PATTERN_KEY: u32 = 750;
 pub const TEMPLATE: u32 = 310;
 pub const DEFAULT: u32 = 320;
 

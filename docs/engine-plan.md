@@ -2179,6 +2179,59 @@ moves in two of them (`interpreter` +50,529, `nbody` +66,665 bytes), because the
 parenthesis, and is skipped when the first tokens cannot start a parameter list. String constants, parameter names and the names a
 mapped `arguments` shows are looked up in maps. The search also reads a regular expression as one token: `(a = /[)]/) => a` was refused.
 
+**Names.** A name (`ast::Name`) keeps the hash of its text, and names are compared by it first, so what a lookup takes does not depend
+on how long the name is. Sets and maps of names (`NameSet`, `NameMap`) are search trees with the hash next to each pointer, so a search
+reads the text only of the name it finds. They are ordered, and the hash is SipHash-2-4 with a fixed key, so a script cannot make one
+slow by choosing names that collide. The names a scope declares and the check that none is declared twice use them, one lookup for each
+name. A block, a loop, a `switch` and a `catch` each walk everything inside for the `var`s declared there, so nested ones walk it again:
+every walk pays 1 for each statement and each name it passes (`free::each_var`), and stops where the meter does. A text of 10,000
+variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On the 21 benchmark programs all of this adds 8 to 134 fuel.
+
+**What a name means.** The compiler has one table for all the open scopes, from a name to its innermost declaration; a scope that
+closes puts back what it hid (`Compiler::names`). The walk for the names a function uses has one too (`Walker::bound`). So finding a name
+is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
+characters. 300 blocks with 100 names each around 100,000 uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take
+0.16 s, 20 ns. A scope keeps for each name the declaration it hides, so a rule that asks what a name meant further out (where the `var`
+of an `eval` goes, which `super` a computed key sees) follows those (`Compiler::bindings`) and does not search again; it pays 1
+for each 8 it passes. The private names that a class heritage cannot see are taken out of the table for that time
+(`hide_privates`).
+
+**Which variables go to the heap.** Every scope that declares something is walked for the functions inside that use its names, and
+nested scopes walk the same functions again. Such a walk (`free::Walker` with `among`) looks for the names of its own scope only, pays 2
+for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. (It makes
+the set of its names when it meets the first function.) It used to collect every free name of every function: a function that
+uses 60,000 names, in 400 blocks, had 255 MB counted, the limit, where 28 were used, and has 41 now. What a walk returns is
+counted until the scope it is for is open, and nothing with as many names as the text stays while the code inside is compiled.
+160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take 0.01 s for 0.58M, 20 ns. Of
+126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native and on wasm32; a
+plain loop takes 7.
+
+**Jumps through `finally`.** A `finally` has a table of what to do for each place that a `break`, `continue` or `return` goes to
+(`Code::fin_tables`). All jumps to one place share an entry, the compiler stops at the first `finally` that has one, and the table is in order, so
+that the end of the block finds its entry with a binary search. The tables count as code. With an entry for each jump, texts with many
+`break`s took much more memory than was counted, and a loop 8,600 ns for each fuel.
+
+**Object patterns.** `var {a, b} = x` made a string constant for each key, which only a rest element reads (`{a, ...r}` leaves the keys
+out). It took a fifth of the time and was not in the price. It is made only for a rest element now. The test that compares time with
+price measures a text and a plain loop in turns, so that other work on the machine meets both.
+
+**A `/` in the search for an arrow.** Whether it divides or starts a regular expression depends, after a `}`, on what the `{` began.
+`syntax/ahead.rs` follows where statements start to tell a block or a declaration from an object, a function expression or a class
+expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. It also follows
+which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. What has no bracket at its
+end (a condition, the head of a class, the body of an arrow function without braces, the value of a member) is on the same stack as the
+brackets, so which function a token is in follows from the grammar.
+
+Whether a new line ends a statement or a member depends on what ends before it. From an operand a `/`, a `(`, a `[` or a template goes
+on. From `x++` only the `/` does. Nothing goes on from an arrow function with braces, from a variable without a value (`var x`) or from
+the label of a `break`, so a `/` on the next line starts a regular expression there.
+
+In 1,000,000 random texts with such words, lines, regular expressions and divisions in parameters, and 300,000 more with tokens changed,
+the engine refuses one kind of text for being in parameters that Node accepts: `let` at the end of a line, right after `do ; while (x)`,
+`case x:` or `default:`, whose declaration ends without a value before a new line that starts with a regular expression. After the head
+of a statement or a label that `let` can be a name, and there the search takes it for one. What else it refuses and Node accepts, such as `f()++`, it refuses with or without the parameters around it. Node refuses
+`await` as a name in the value of a static field, and the engine does not.
+
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
 text is built from are the heap's account.
@@ -2241,8 +2294,10 @@ to 11 MB) functions nest at most 10 deep, arrays 11, object literals 12 and call
 none took more than 11% of the stack. 31 of the 37 compile, and six use a construct the engine does not support yet.
 
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
-over, from the top level and from inside other recursion, and reports the most that was used: 811,164 bytes, 77.4% of 1 MiB. It fails
-above 85%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
+over, from the top level and from inside other recursion, and reports the most that was used: 820,956 bytes, 78.3% of 1 MiB. It fails
+above 85%. The expression in a computed key of an object or a pattern (`{[{[1]: 1}]: 1}`, 218 levels) has a price of its own: without
+it that shape was accepted 256 levels deep and took 93.9%. In a pattern that declares it costs 200 more (`stack::PATTERN_KEY`): a
+function whose parameter has such a key (`function({[function({[1]: a}) {}]: a}) {}`, 157 levels) took 86.7%, and takes 83.5%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
 default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
 and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
 and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the tool after any change to a function that recurses. On x86-64 the
@@ -2677,22 +2732,26 @@ counts as native depth, so recursion through `eval` ends in a `RangeError`.
 **Direct: the design.** `eval(...)` written as a call of the plain name must see the caller's variables by name, and sloppy text
 can add variables to the calling function. The cost must fall only on functions that contain such a call.
 
-1. *What is captured.* The free-name walk (`free.rs`) reports three hidden names at a direct call. `%eval` is free in every
-   function around the call, so each scope that can see it puts all its variables in the heap, where running code can reach them;
-   those accesses are always checked, so the elision of dead-zone checks does not apply. `%evalthis` stops at the first function
-   that is not an arrow, which then keeps `this`, `new.target`, `arguments` and (in a derived constructor) itself in its scope,
-   exactly as it already does for an arrow that uses them. `%evalown` stops at the function that contains the call.
+1. *What is captured.* The free-name walk (`free.rs`) reports with the names a part of the program reads (`Reads`) three flags about
+   the direct calls in it (`Evals`). `any` holds in every function around the call, so each scope that can see it puts all its
+   variables in the heap, where running code can reach them; those accesses are always checked, so the elision of dead-zone checks
+   does not apply. A walk that looks for the names of one scope stops looking for them there, since all are taken. `this` stops at
+   the first function that is not an arrow, which then keeps `this`, `new.target`, `arguments` and (in a derived constructor) itself
+   in its scope, exactly as it already does for an arrow that uses them. `own` stops at the function that contains the call.
 2. *Compiling the text.* At a direct call the compiler records the scopes open there: each scope's names with their slots, and
    what each function around is (strict, arrow, the role a class gave it). When the call runs, the compiler is rebuilt in that
    state and the text is compiled as an arrow function at that place. Names, `this`, `super` and private names then resolve
    with the ordinary code, to ordinary `GetEnv` ops: there is no second kind of lookup. The parser is told what the
-   surroundings allow (`ParseContext`). A record is shared by all the calls in its scope.
+   surroundings allow (`ParseContext`). A record is shared by all the calls in its scope, and has the variables in the heap only.
+   It keeps the private names in sight as ordered sets, one for each class, so a text looks up those it uses and passes no others.
+   Every text pays 1 for each name in sight before it is parsed, one with a SyntaxError too, and 6 more when it is compiled.
 3. *Variables a text adds.* A sloppy function with a direct call of its own has one more hidden variable, `%vars`: an object with no
-   prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one,
-   and otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own
-   scopes declare is looked up in `%vars` first and then outside, which takes a few existing ops (`In`, `GetProp`); an assignment
-   looks before its right side is evaluated, as the specification orders it. At the top level the variables are global, as for the
-   indirect call.
+   prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one, and
+   otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own scopes
+   declare is looked up in `%vars` first and then outside, which takes a few existing ops (`In`, `GetProp`); an assignment looks before
+   its right side is evaluated, as the specification orders it. The compiler keeps the open `%vars` objects in a list of their own
+   (`Compiler::added`), so where there is none a name costs one look at an empty list. At the top level the variables are global, as for
+   the indirect call.
 4. *Conflicts.* A sloppy `var` that would pass a `let`, `const`, `class`, block function or parameter scope of the same name on its
    way out is a SyntaxError before anything runs. A `catch` parameter is the exception (Annex B).
 5. *Parameters.* With default values, the body gets a scope of its own inside the parameters' when it matters: when a default
@@ -2703,12 +2762,12 @@ can add variables to the calling function. The cost must fall only on functions 
 
 A function that no direct call can see compiles to the code it had before.
 
-**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run
-pays fuel for every name in sight, and more for a long one, since the compiler is put back in that state each time. At most 1,000 scopes can be around one
-call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level takes 3,920 bytes on wasm32), and
-its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a script can catch
-(`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works in the
-methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
+**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run pays fuel
+for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
+most 1,000 scopes can be around one call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level
+takes 3,920 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
+script can catch (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works
+in the methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
 **Results.** `corpus/eval.js` has 193 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
 evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the

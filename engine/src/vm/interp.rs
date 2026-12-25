@@ -56,6 +56,23 @@ fn stack_bytes(n: usize) -> u64 {
     }
 }
 
+/// What the `finally` with this table does for a pending jump. Apart from the loop, whose code is sensitive to its size.
+#[inline(never)]
+fn fin_action(code: &Code, table: u32, kind: u32) -> FinAction {
+    let actions = &code.fin_tables[table as usize];
+    match actions.binary_search_by_key(&kind, |a| a.kind) {
+        Ok(i) => actions[i],
+        Err(_) => FinAction {
+            kind,
+            leave: 0,
+            drop: 0,
+            envs: 0,
+            goto: GOTO_RETURN,
+            keep: false,
+        },
+    }
+}
+
 impl Vm {
     // ---- entry points -----------------------------------------------------------
 
@@ -1908,15 +1925,7 @@ impl Vm {
                             KIND_NORMAL => {}
                             KIND_THROW => tri!(Err::<(), Ex>(Ex::Throw(value))),
                             _ => {
-                                let action = code.fin_tables[table as usize].iter().find(|a| a.kind == kind).copied();
-                                let action = action.unwrap_or(FinAction {
-                                    kind,
-                                    leave: 0,
-                                    drop: 0,
-                                    envs: 0,
-                                    goto: GOTO_RETURN,
-                                    keep: false,
-                                });
+                                let action = fin_action(&code, table, kind);
                                 let f = self.frames.last_mut().expect("a frame");
                                 for _ in 0..action.leave {
                                     f.handlers.pop();
@@ -3085,6 +3094,18 @@ impl Vm {
                     return Err(self.type_error(&format!("Cannot delete property '{k}'")));
                 }
                 Ok(ok)
+            }
+            // The length and the units of a string are its own and cannot go.
+            Value::String(s) => {
+                let own = match key {
+                    Key::Index(i) => i < self.heap.str_len(s),
+                    Key::Atom(a) => a == self.atoms.length,
+                };
+                if own && strict {
+                    let k = self.key_text(key);
+                    return Err(self.type_error(&format!("Cannot delete property '{k}'")));
+                }
+                Ok(!own)
             }
             _ => Ok(true),
         }

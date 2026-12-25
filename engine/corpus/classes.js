@@ -258,3 +258,9 @@ var C = class extends Base { field = (during = this, fromProbe = probe()); const
 var i = new C(); [during === i, fromProbe === i, i.r].join()
 //// use strict directive over a non-simple parameter list in a class method
 class A { m(a, ...r) { 'use strict'; } }
+//// async before a name that is no method
+class A { async a
+ }
+//// async on a line of its own is a field
+class A { async
+ a() { return 1 } } var o = new A; [Object.keys(o), o.a()].join()

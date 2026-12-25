@@ -236,3 +236,29 @@ var { a = 1, ...r } = o; log.join() + ser(r)
 var [a = 1, b = a + 1, c = b + 1] = []; a + b + c
 //// a default that closes over an earlier binding
 var [a, f = function () { return a; }] = [5]; f()
+//// statements in a function after a shorthand default in an assignment pattern
+var a, b; ({a = 1, b = () => { a++ }} = {}); b(); a
+//// the same in an array pattern
+var a, b; [{a = 1}, b = () => { a++ }] = [{}]; b(); a
+//// the same in the head of a for-of
+var a, b; for ({a = 1, b = function () { a++ }} of [{}]) b(); a
+//// a for loop in a function after a shorthand default
+var a, b; for ({a = 1, b = function () { for (0; a < 3;) a++ }} of [{}]) b(); a
+//// a class with a method body after a shorthand default
+var d, O; ({d = 1, x: O = class { m() { 1 } }} = {}); d + typeof O
+//// a function in a parameter default after a shorthand default
+var d, O; ({d = 1, x: O = (e = function () { 1 }) => typeof e} = {}); d + O()
+//// a pattern of its own in the function
+var a, b, c; ({a = 1, b = () => { ({c = 2} = {}); }} = {}); b(); a + c
+//// a shorthand default outside a pattern, in a function in one
+var a, b; ({a = 1, b = () => { ({c = 1}); }} = {});
+//// a shorthand default in the head of a for loop
+for ({a = 1};;) break;
+//// a function after a shorthand default makes no pattern
+({a = 1, b = function () { a++ }});
+//// a shorthand default in a condition
+if ({a = 1}) 1;
+//// shorthand defaults for properties named get, set and async
+var get, set, async, r = []; ({ get = 1, set = 2 } = {}); r.push(get, set); ({ get = 3, set = 4 } = { get: 7, get x() { return 1 }, set y(v) {} }); r.push(get, set); [{ get = 5 }] = [{}]; for ({ set = 6 } of [{}]) r.push(get, set); r.join()
+//// a shorthand default for get in an object that is no pattern
+({ get = 1 })

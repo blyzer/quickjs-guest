@@ -7,7 +7,7 @@
 //! design is described in `docs/engine-plan.md`.
 
 use super::*;
-use crate::syntax::ParseContext;
+use crate::syntax::{ParseContext, PrivateNames};
 
 /// The hidden variable of a sloppy function with a direct call of `eval`: an object without a
 /// prototype whose properties are the variables that eval code added to the function. Scripts can
@@ -16,7 +16,14 @@ pub(super) const ADDED: &str = "%vars";
 
 /// The hidden variable of the scope a `with` statement opens: its object. Names are looked up in it
 /// the way they are in an `ADDED` object, at the steps `Op::With` gives.
-const WITH: &str = "%with";
+pub(super) const WITH: &str = "%with";
+
+/// A variable that holds an object names may be found in: `ADDED`, or `WITH`.
+#[derive(Clone, Copy)]
+pub(super) struct Holder {
+    pub with: bool,
+    pub at: Binding,
+}
 
 /// An object a name may be found in when the code runs.
 #[derive(Clone, Copy)]
@@ -30,8 +37,11 @@ struct Object {
 const SITE_BYTES: u64 = 96;
 const SCOPE_BYTES: u64 = 256;
 const NAME_BYTES: u64 = 96;
-/// Fuel for each name when a scope is opened again.
+/// Fuel for each name when a scope is opened again, and for each private name put in a set.
 const NAME_FUEL: u64 = 6;
+/// What the meter counts for an atom in a list of declarations, and for a function in `Func::block_fns`.
+pub(super) const ATOM_ITEM_BYTES: u64 = 4;
+pub(super) const BLOCK_FN_BYTES: u64 = 96;
 /// Scopes around one call, those of the evals it runs in included.
 const MAX_SCOPES: u32 = 1000;
 
@@ -41,13 +51,16 @@ pub struct EvalScope {
     outer: Option<Rc<EvalScope>>,
     /// The function the scope is in: scopes of one function share it.
     func: Rc<EvalFunc>,
-    names: DetMap<Name, Binding>,
+    /// The variables in the heap: name, slot and kind.
+    names: Vec<(Name, u16, BKind)>,
+    /// The private names in sight.
+    private: Option<Rc<PrivateNames>>,
     has_env: bool,
     catch: bool,
     /// Scopes, and names in them, from here outwards.
     depth: u32,
     total_names: u64,
-    /// Fuel for hashing the long ones among those names once.
+    /// Fuel for looking up the long ones among those names once.
     long_names: u64,
 }
 
@@ -101,12 +114,6 @@ impl EvalSite {
 
     /// What the parser needs to know about the call's surroundings.
     pub fn context(&self) -> ParseContext {
-        let mut private_names = DetSet::default();
-        let mut scope = self.scope.as_ref();
-        while let Some(s) = scope {
-            private_names.extend(s.names.keys().filter(|n| n.starts_with('#')).cloned());
-            scope = s.outer.as_ref();
-        }
         ParseContext {
             strict: self.strict,
             new_target: self.new_target,
@@ -116,7 +123,7 @@ impl EvalSite {
             },
             super_call: self.super_call,
             in_field: self.in_field,
-            private_names,
+            private_names: self.scope.as_ref().and_then(|s| s.private.clone()),
         }
     }
 }
@@ -133,13 +140,14 @@ pub struct GlobalDecls {
 }
 
 /// Where the `var`s and functions of eval code go.
+#[derive(Clone, Copy)]
 enum VarScope {
     /// The code is strict: its own scope.
     Own,
     Global,
-    /// The function scope at this place. The names it does not declare are properties of its
-    /// `ADDED` object.
-    Function((u32, u32), DetSet<Name>),
+    /// The function scope with this `ADDED` object. The names the scope does not declare are properties of
+    /// the object.
+    Function(Binding),
 }
 
 /// The variable that a function declared in a block of sloppy code sets when its declaration is
@@ -148,10 +156,10 @@ enum VarScope {
 pub(super) enum BlockFnVar {
     /// The global of its name, if the slot holds true.
     Global(u32),
-    /// The variable of its name in this scope.
-    Scope((u32, u32)),
-    /// A property of the `ADDED` object of this scope.
-    Added((u32, u32)),
+    /// This variable of its name.
+    Scope(Binding),
+    /// A property of this `ADDED` object.
+    Added(Binding),
 }
 
 /// The slot that says where a name was found: the position of an object among those `added` lists,
@@ -224,45 +232,47 @@ impl Compiler<'_> {
     /// The record of the innermost open scope. Those of the scopes around it that have none yet are
     /// made on the way; the number is their size.
     fn record_scopes(&mut self) -> CR<(Option<Rc<EvalScope>>, u64)> {
-        let mut todo: Vec<(usize, usize)> = Vec::new();
-        let mut outer = None;
-        'search: for f in (0..self.stack.len()).rev() {
-            for s in (0..self.stack[f].scopes.len()).rev() {
-                outer = self.stack[f].scopes[s].record.clone();
-                if outer.is_some() {
-                    break 'search;
-                }
-                todo.push((f, s));
-            }
-        }
-        let mut bytes = 0;
+        // The innermost scopes that have no record yet, and the one around them that has.
+        let recorded = self.scopes.iter().rposition(|s| s.record.is_some());
+        let mut outer = recorded.and_then(|s| self.scopes[s].record.clone());
+        let (mut bytes, mut f) = (0, 0);
         let mut func: Option<(usize, Rc<EvalFunc>)> = None;
-        for (f, s) in todo.into_iter().rev() {
-            let same = |o: &Rc<EvalScope>| s > 0 && o.depth > 0;
+        for s in recorded.map_or(0, |s| s + 1)..self.scopes.len() {
+            // The function the scope is in: the last that begins before it.
+            while self.stack.get(f + 1).is_some_and(|next| next.first_scope <= s) {
+                f += 1;
+            }
+            let of = &self.stack[f];
             let shared = match (&func, &outer) {
                 (Some((at, e)), _) if *at == f => e.clone(),
                 // The scope before this one, in the same function, was recorded earlier.
-                (_, Some(o)) if same(o) => o.func.clone(),
-                _ => {
-                    let of = &self.stack[f];
-                    Rc::new(EvalFunc {
-                        is_program: of.is_program,
-                        arrow: of.arrow,
-                        role: of.role,
-                        super_cell: of.super_cell,
-                    })
-                }
+                (_, Some(o)) if s > of.first_scope => o.func.clone(),
+                _ => Rc::new(EvalFunc {
+                    is_program: of.is_program,
+                    arrow: of.arrow,
+                    role: of.role,
+                    super_cell: of.super_cell,
+                }),
             };
             func = Some((f, shared.clone()));
-            let scope = &self.stack[f].scopes[s];
+            let scope = &self.scopes[s];
+            self.meter.step(1 + scope.names.len() as u64)?;
             // Only variables in the heap can be reached; the frame slots left are the compiler's own.
-            let in_heap = |b: &Binding| matches!(b.loc, Loc::Env(_));
-            let names = scope.names.iter().filter(|(_, b)| in_heap(b));
-            let names: DetMap<Name, Binding> = names.map(|(n, b)| (n.clone(), *b)).collect();
-            self.meter.step(1 + names.len() as u64)?;
-            bytes += SCOPE_BYTES + names.keys().map(|n| NAME_BYTES + n.len() as u64).sum::<u64>();
-            let long = names.keys().map(|n| long_name(n)).sum::<u64>();
-            self.meter.step(long)?;
+            let in_heap = scope.names.iter().filter_map(|d| match d.loc {
+                Loc::Env(i) => Some((d.name.clone(), i, d.kind)),
+                Loc::Local(_) => None,
+            });
+            let names: Vec<(Name, u16, BKind)> = in_heap.collect();
+            bytes += SCOPE_BYTES + names.iter().map(|(n, ..)| NAME_BYTES + n.len() as u64).sum::<u64>();
+            let private: NameSet = (names.iter().map(|(n, ..)| n).filter(|n| n.starts_with('#')))
+                .cloned()
+                .collect();
+            self.meter.step(private.len() as u64 * NAME_FUEL)?;
+            let around = outer.as_ref().and_then(|o| o.private.clone());
+            let private = match private.is_empty() {
+                true => around,
+                false => Some(Rc::new(PrivateNames::new(private, around))),
+            };
             let of_outer = |o: &Rc<EvalScope>| (o.depth, o.total_names, o.long_names);
             let (depth, total, total_long) = outer.as_ref().map_or((0, 0, 0), of_outer);
             if depth >= MAX_SCOPES {
@@ -272,13 +282,14 @@ impl Compiler<'_> {
                 outer,
                 func: shared,
                 total_names: total + names.len() as u64,
-                long_names: total_long + long,
+                long_names: total_long + names.iter().map(|(n, ..)| n.long()).sum::<u64>(),
                 names,
+                private,
                 has_env: scope.has_env,
                 catch: scope.catch,
                 depth: depth + 1,
             });
-            self.stack[f].scopes[s].record = Some(record.clone());
+            self.scopes[s].record = Some(record.clone());
             outer = Some(record);
         }
         Ok((outer, bytes))
@@ -312,47 +323,40 @@ impl Compiler<'_> {
                 }
                 last = Some(&s.func);
             }
-            let at = (self.stack.len() as u32 - 1, self.f().scopes.len() as u32);
-            for n in s.names.keys() {
-                self.sites.entry(n.clone()).or_default().push(at);
-            }
-            let scope = Scope {
-                names: s.names.clone(),
+            self.scopes.push(Scope {
+                names: Vec::new(),
                 has_env: s.has_env,
-                env_count: 0,
                 env_below: self.env_depth,
                 epoch: 1,
                 base_slot: 0,
                 held: 0,
                 catch: s.catch,
                 record: Some(s.clone()),
-            };
+            });
+            for (n, slot, kind) in &s.names {
+                self.declare(n.clone(), Loc::Env(*slot), *kind);
+            }
             self.env_depth += u32::from(s.has_env);
-            self.f().scopes.push(scope);
         }
         Ok(())
     }
 
     fn eval_code(&mut self, prog: &Program, site: Option<&EvalSite>) -> CR<GlobalDecls> {
         let mut vars = NameList::default();
-        var_names(&prog.body, &mut vars);
+        let blocks = each_var(&prog.body, &self.meter, &mut |n| vars.add(n, &self.meter))?;
         // Of two functions with one name only the last is ever seen.
         let functions = function_decls(&prog.body);
-        let mut last: DetMap<Name, usize> = DetMap::default();
+        let mut last: NameMap<usize> = NameMap::new();
         for (i, f) in functions.iter().enumerate() {
-            last.insert(f.name.clone().expect("declarations are named"), i);
+            last.insert(decl_name(f).clone(), i);
         }
-        let mut names: DetSet<Name> = last.keys().cloned().collect();
-        let lex = lexical_names(&prog.body);
-        if let Some((n, _)) = lex.iter().find(|(n, _)| vars.contains(n) || names.contains(n)) {
-            return syntax(format!("Identifier '{n}' has already been declared"));
+        let lex = lexical_names(&prog.body, &self.meter)?;
+        if let Some((n, _)) = lex.iter().find(|(n, _)| vars.contains(n) || last.contains_key(n)) {
+            return already_declared(n);
         }
-        names.extend(vars.iter().cloned());
-        let target = if prog.strict {
-            VarScope::Own
-        } else {
-            let in_order = functions.iter().filter_map(|f| f.name.as_ref()).chain(vars.iter());
-            self.var_scope(names, in_order)?
+        let target = match prog.strict {
+            true => VarScope::Own,
+            false => self.var_scope(functions.iter().map(|f| decl_name(f)).chain(vars.iter()))?,
         };
 
         // `this`, `new.target` and `super` are those of the code around, as in an arrow function.
@@ -371,61 +375,74 @@ impl Compiler<'_> {
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         if prog.strict {
             decls.extend(vars.iter().map(|n| (n.clone(), BKind::Var)));
-            decls.extend(functions.iter().filter_map(|f| Some((f.name.clone()?, BKind::Func))));
+            decls.extend(functions.iter().map(|f| (decl_name(f).clone(), BKind::Func)));
         }
-        let lexical = |k: VarKind| if k == VarKind::Const { BKind::Const } else { BKind::Let };
-        decls.extend(lex.iter().map(|(n, k)| (n.clone(), lexical(*k))));
-        let captured = self.free.nested_free(&prog.body);
+        decls.extend(lex.iter().map(|(n, k)| (n.clone(), lexical_kind(*k))));
+        let mut walk = self.free.used_among(names_of(&decls));
+        walk.stmts(&prog.body);
+        let captured = walk.used();
         self.open_scope(&decls, &captured)?;
+        captured.free(&self.meter);
+        drop(decls);
 
         let mut out = GlobalDecls::default();
-        if !prog.strict {
-            for f in block_functions(&prog.body, &lex) {
-                self.eval_block_fn(&f, &target)?;
+        if blocks && !prog.strict {
+            let found = block_functions(&prog.body, &lex, &self.meter)?;
+            for f in &found {
+                self.eval_block_fn(f, target)?;
             }
+            self.meter.free(found.capacity() as u64 * FOUND_BYTES);
         }
+        drop(lex);
         for (i, f) in functions.iter().enumerate() {
-            let n = f.name.as_ref().expect("declarations are named");
+            let n = decl_name(f);
             // The others are compiled too, for the errors in them.
             let idx = self.function(f, false, None)?;
-            if last[n] != i {
+            if last.get(n) != Some(&i) {
                 continue;
             }
             // Straight to the scope it is declared in: a `catch` parameter may have the same name.
-            match &target {
+            match target {
                 VarScope::Own => {
                     self.emit(Op::Closure(idx));
                     self.init_own(n, VarKind::Var)?;
                 }
                 VarScope::Global => {
                     let a = self.atom(n)?;
-                    out.functions.push(a);
+                    self.meter.push(&mut out.functions, a, ATOM_ITEM_BYTES)?;
                     self.emit(Op::Closure(idx));
                     self.emit(Op::SetGlobal(a, false));
                     self.emit(Op::Pop);
                 }
-                VarScope::Function(at, missing) if missing.contains(n) => {
-                    let a = self.atom(n)?;
-                    let (h, i) = self.env_at(*at, ADDED)?;
-                    self.emit(Op::GetEnv(h, i));
-                    self.emit(Op::Closure(idx));
-                    self.emit(Op::InitProp(a));
-                    self.emit(Op::Pop);
-                }
-                VarScope::Function(at, _) => {
-                    let (h, i) = self.env_at(*at, n)?;
-                    self.emit(Op::Closure(idx));
-                    self.emit(Op::InitEnv(h, i));
-                }
+                VarScope::Function(object) => match self.var_of(n, &object)? {
+                    Some(b) => {
+                        let (h, i) = self.env_of(&b)?;
+                        self.emit(Op::Closure(idx));
+                        self.emit(Op::InitEnv(h, i));
+                    }
+                    None => {
+                        let a = self.atom(n)?;
+                        let (h, i) = self.env_of(&object)?;
+                        self.emit(Op::GetEnv(h, i));
+                        self.emit(Op::Closure(idx));
+                        self.emit(Op::InitProp(a));
+                        self.emit(Op::Pop);
+                    }
+                },
             }
         }
-        for n in vars.iter().filter(|n| !last.contains_key(*n)) {
-            match &target {
-                VarScope::Global => out.vars.push(self.atom(n)?),
-                VarScope::Function(at, missing) if missing.contains(n) => self.add_var(n, *at)?,
+        for n in vars.iter().filter(|n| !last.contains_key(n)) {
+            match target {
+                VarScope::Global => {
+                    let a = self.atom(n)?;
+                    self.meter.push(&mut out.vars, a, ATOM_ITEM_BYTES)?;
+                }
+                VarScope::Function(object) if self.var_of(n, &object)?.is_none() => self.add_var(n, &object)?,
                 _ => {}
             }
         }
+        vars.free(&self.meter);
+        drop(last);
         self.stmts(&prog.body)?;
         self.emit(Op::GetLocal(c));
         self.emit(Op::Return);
@@ -435,88 +452,82 @@ impl Compiler<'_> {
     }
 
     /// Where the `names` that sloppy code declares go from the place the compiler is at, or the
-    /// SyntaxError when a `let` or the like is on the way. The error is about the first such name
-    /// `in_order`: the order of a set is not the same on every target.
-    fn var_scope<'a>(&mut self, mut names: DetSet<Name>, mut in_order: impl Iterator<Item = &'a Name>) -> CR<VarScope> {
-        let work = 1 + names.len() as u64 + names.iter().map(|n| long_name(n)).sum::<u64>();
-        for f in (0..self.stack.len()).rev() {
-            for s in (0..self.stack[f].scopes.len()).rev() {
-                let scope = &self.stack[f].scopes[s];
-                let last = scope.names.contains_key(ADDED);
-                if scope.catch {
-                    continue;
-                }
-                self.meter.step(work)?;
-                let clash = |n: &&Name| match scope.names.get(*n) {
-                    None => false,
-                    Some(b) => !last || matches!(b.kind, BKind::Let | BKind::Const),
-                };
-                if names.iter().any(|n| clash(&n)) {
-                    let n = in_order.find(clash).expect("the same names");
-                    return syntax(format!("Identifier '{n}' has already been declared"));
-                }
-                if last {
-                    names.retain(|n| {
-                        let there = scope.names.get(n);
-                        there.is_none_or(|b| b.kind == BKind::FnName)
-                    });
-                    return Ok(VarScope::Function((f as u32, s as u32), names));
-                }
+    /// SyntaxError when a `let` or the like is on the way.
+    fn var_scope<'a>(&self, names: impl Iterator<Item = &'a Name>) -> CR<VarScope> {
+        let object = self.objects.iter().rev().find(|o| !o.with).map(|o| o.at);
+        let target = object.map_or(VarScope::Global, VarScope::Function);
+        for n in names {
+            self.meter.step(1 + n.long())?;
+            if self.in_the_way(n, u32::MAX, target)? {
+                return already_declared(n);
             }
         }
-        Ok(VarScope::Global)
+        Ok(target)
+    }
+
+    /// Whether a `let` or the like of the scopes from `from` outwards keeps a `var` named `n` from
+    /// getting to `target`. The parameter of a `catch` does not.
+    fn in_the_way(&self, n: &Name, from: u32, target: VarScope) -> CR<bool> {
+        let last = match target {
+            VarScope::Function(object) => object.scope,
+            _ => 0,
+        };
+        let mut passed = 0;
+        let found = self
+            .bindings(n)
+            .inspect(|_| passed += 1)
+            .take_while(|b| b.scope >= last)
+            .filter(|b| b.scope <= from && !self.scope_of(b).catch)
+            .any(|b| b.scope > last || matches!(b.kind, BKind::Let | BKind::Const));
+        self.meter.step(passed / PASSED_PER_FUEL)?;
+        Ok(found)
+    }
+
+    /// The variable `name` that code declares in the function scope with the `ADDED` object `object`. The
+    /// name of a function expression is not one.
+    fn var_of(&self, name: &Name, object: &Binding) -> CR<Option<Binding>> {
+        let b = self.outside(name, object.scope)?;
+        Ok(b.filter(|b| b.scope == object.scope && b.kind != BKind::FnName)
+            .copied())
     }
 
     // ---- functions in blocks (Annex B.3.2) ------------------------------------------
 
     /// Declare the global that `f`, declared in a block, sets.
     pub(super) fn global_block_fn(&mut self, f: &Rc<Function>, deletable: bool) -> CR<()> {
-        let a = self.atom(f.name.as_ref().expect("declarations are named"))?;
+        let a = self.atom(decl_name(f))?;
         let slot = self.alloc_slot();
         self.emit(Op::DeclBlockFn(a, deletable));
         self.emit(Op::InitLocal(slot));
-        self.f().block_fns.insert(Rc::as_ptr(f), BlockFnVar::Global(slot));
+        self.add_block_fn(f, BlockFnVar::Global(slot))
+    }
+
+    fn add_block_fn(&mut self, f: &Rc<Function>, var: BlockFnVar) -> CR<()> {
+        self.meter.hold(BLOCK_FN_BYTES)?;
+        self.f().block_fns.insert(Rc::as_ptr(f), var);
         Ok(())
     }
 
     /// The same for one in eval code, whose `var`s go to `target`.
-    fn eval_block_fn(&mut self, f: &Rc<Function>, target: &VarScope) -> CR<()> {
-        let n = f.name.as_ref().expect("declarations are named");
+    fn eval_block_fn(&mut self, f: &Rc<Function>, target: VarScope) -> CR<()> {
+        let n = decl_name(f);
+        self.meter.step(1 + n.long())?;
         // The scopes of the text itself were looked at: these are those around the call.
-        let last = match target {
-            VarScope::Function(at, _) => *at,
-            _ => (0, 0),
-        };
-        let top = self.stack.len() - 1;
-        for (fi, func) in self.stack[..top].iter().enumerate().skip(last.0 as usize) {
-            for (si, scope) in func.scopes.iter().enumerate() {
-                let at = (fi as u32, si as u32);
-                let is_target = at == last && matches!(target, VarScope::Function(..));
-                if at < last || scope.catch {
-                    continue;
-                }
-                self.meter.step(1 + long_name(n))?;
-                let lexical = |b: &Binding| matches!(b.kind, BKind::Let | BKind::Const);
-                if scope.names.get(n).is_some_and(|b| !is_target || lexical(b)) {
-                    return Ok(());
-                }
-            }
+        let outside = self.f().first_scope as u32;
+        if self.in_the_way(n, outside, target)? {
+            return Ok(());
         }
-        let VarScope::Function(at, _) = target else {
+        let VarScope::Function(object) = target else {
             return self.global_block_fn(f, true);
         };
-        let scope = &self.stack[at.0 as usize].scopes[at.1 as usize];
-        let there = scope.names.get(n).is_some_and(|b| b.kind != BKind::FnName);
-        if !there {
-            self.add_var(n, *at)?;
-        }
-        let var = if there {
-            BlockFnVar::Scope(*at)
-        } else {
-            BlockFnVar::Added(*at)
+        let var = match self.var_of(n, &object)? {
+            Some(b) => BlockFnVar::Scope(b),
+            None => {
+                self.add_var(n, &object)?;
+                BlockFnVar::Added(object)
+            }
         };
-        self.f().block_fns.insert(Rc::as_ptr(f), var);
-        Ok(())
+        self.add_block_fn(f, var)
     }
 
     /// The declaration of `f` is evaluated: the variable outside the block gets the block's value.
@@ -524,7 +535,7 @@ impl Compiler<'_> {
         let Some(&var) = self.f().block_fns.get(&Rc::as_ptr(f)) else {
             return Ok(());
         };
-        let n = f.name.as_ref().expect("declarations are named");
+        let n = decl_name(f);
         match var {
             BlockFnVar::Global(slot) => {
                 let a = self.atom(n)?;
@@ -536,18 +547,17 @@ impl Compiler<'_> {
                 self.emit(Op::Pop);
                 self.bind(skip);
             }
-            BlockFnVar::Scope(at) => {
+            BlockFnVar::Scope(b) => {
                 self.load_own(n)?;
-                let scope = &self.stack[at.0 as usize].scopes[at.1 as usize];
-                let op = match scope.names[n].loc {
+                let op = match b.loc {
                     Loc::Local(s) => Op::InitLocal(s),
-                    Loc::Env(i) => Op::InitEnv(self.hops_to(scope)?, i),
+                    Loc::Env(i) => Op::InitEnv(self.hops_to(&b)?, i),
                 };
                 self.emit(op);
             }
-            BlockFnVar::Added(at) => {
+            BlockFnVar::Added(object) => {
                 let a = self.atom(n)?;
-                let (h, i) = self.env_at(at, ADDED)?;
+                let (h, i) = self.env_of(&object)?;
                 self.emit(Op::GetEnv(h, i));
                 self.load_own(n)?;
                 self.emit(Op::SetProp(a, 0));
@@ -559,9 +569,9 @@ impl Compiler<'_> {
 
     // ---- names that eval code can add ---------------------------------------------
 
-    /// Make `name` a variable of the `ADDED` object of the scope at `at`, if it is not one.
-    fn add_var(&mut self, name: &Name, at: (u32, u32)) -> CR<()> {
-        let object = self.env_at(at, ADDED)?;
+    /// Make `name` a variable of the `ADDED` object `object`, if it is not one.
+    fn add_var(&mut self, name: &Name, object: &Binding) -> CR<()> {
+        let object = self.env_of(object)?;
         let a = self.atom(name)?;
         let there = self.label();
         let text = self.str_const(&Chars::from_text(name));
@@ -590,64 +600,46 @@ impl Compiler<'_> {
         self.init_own(&ADDED.into(), VarKind::Var)
     }
 
-    /// The heap scope and slot of a variable of the scope at `at`.
-    fn env_at(&self, at: (u32, u32), name: &str) -> CR<(u16, u16)> {
-        let scope = &self.stack[at.0 as usize].scopes[at.1 as usize];
-        match scope.names[name].loc {
-            Loc::Env(i) => Ok((self.hops_to(scope)?, i)),
-            Loc::Local(_) => unsupported("a captured variable was not marked captured"),
-        }
-    }
-
-    /// Whether the `ADDED` object at `object` is closer than the variable `name` that code declares.
-    /// The name of a function expression is outside the variables of the function.
-    fn hides(&self, object: (u32, u32), name: &str) -> bool {
-        match self.sites.get(name).and_then(|v| v.last()) {
-            None => true,
-            Some(&at) if at == object => {
-                let scope = &self.stack[at.0 as usize].scopes[at.1 as usize];
-                scope.names[name].kind == BKind::FnName
-            }
-            Some(&at) => object > at,
-        }
+    /// Whether the object the variable `object` holds is closer than what `name` means here, `b`. The name of a
+    /// function expression is outside the variables of the function.
+    fn hides(object: &Binding, b: Option<&Binding>) -> bool {
+        b.is_none_or(|b| match b.scope == object.scope {
+            true => b.kind == BKind::FnName,
+            false => object.scope > b.scope,
+        })
     }
 
     /// Whether the variable `name` could be one that eval code added or a property of a `with` object,
     /// so that it has to be looked up when the code runs. Never where neither is around.
-    pub(super) fn may_be_added(&self, name: &str) -> bool {
-        let closest = |hidden: &str| self.sites.get(hidden).and_then(|v| v.last()).copied();
-        let mut around = [closest(ADDED), closest(WITH)].into_iter().flatten().peekable();
-        around.peek().is_some() && !name.starts_with(['%', '#']) && around.any(|o| self.hides(o, name))
+    pub(super) fn may_be_added(&self, name: &Name) -> bool {
+        // If an object is closer than the variable, so is the innermost one.
+        let Some(object) = self.objects.last() else {
+            return false;
+        };
+        !name.starts_with(['%', '#']) && Self::hides(&object.at, self.names.get(name))
     }
 
     /// Whether a `with` object is among those `name` is looked up in.
-    pub(super) fn in_with(&self, name: &str) -> bool {
-        let closest = self.sites.get(WITH).and_then(|v| v.last());
-        !name.starts_with(['%', '#']) && closest.is_some_and(|&o| self.hides(o, name))
+    pub(super) fn in_with(&self, name: &Name) -> bool {
+        self.may_be_added(name) && self.closer(name).any(|o| o.with)
+    }
+
+    /// The variables that hold the objects to look for `name` in, innermost first. Its caller pays: the
+    /// instructions for the name are as many.
+    fn closer(&self, name: &Name) -> impl Iterator<Item = &Holder> {
+        let b = self.names.get(name);
+        self.objects.iter().rev().take_while(move |o| Self::hides(&o.at, b))
     }
 
     /// The objects to look for `name` in, innermost first.
-    fn added(&self, name: &str) -> CR<Vec<Object>> {
-        let closer = |hidden: &str| {
-            let all = self.sites.get(hidden).map_or(&[][..], |v| v);
-            all.iter().rev().copied().take_while(|o| self.hides(*o, name))
+    fn added(&self, name: &Name) -> CR<Vec<Object>> {
+        let place = |o: &Holder| {
+            Ok(Object {
+                with: o.with,
+                env: self.env_of(&o.at)?,
+            })
         };
-        let (mut vars, mut with) = (closer(ADDED).peekable(), closer(WITH).peekable());
-        let mut out = Vec::new();
-        loop {
-            // Places are ordered outside in, so the greater of the two is the closer one.
-            let is_with = match (vars.peek(), with.peek()) {
-                (None, None) => return Ok(out),
-                (v, w) => w > v,
-            };
-            let (at, hidden) = if is_with {
-                (with.next(), WITH)
-            } else {
-                (vars.next(), ADDED)
-            };
-            let env = self.env_at(at.expect("peeked"), hidden)?;
-            out.push(Object { with: is_with, env });
-        }
+        self.closer(name).map(place).collect()
     }
 
     // ---- `with` -----------------------------------------------------------------
@@ -655,12 +647,13 @@ impl Compiler<'_> {
     pub(super) fn with(&mut self, object: &Expr, body: &Stmt) -> CR<()> {
         self.set_completion_undefined();
         self.expr(object)?;
-        let none = self.atom(WITH)?;
-        self.emit(Op::With(none, WITH_TO_OBJECT));
         let name = Name::from(WITH);
-        let mut captured = DetSet::default();
-        captured.insert(name.clone());
+        let none = self.atom(&name)?;
+        self.emit(Op::With(none, WITH_TO_OBJECT));
+        let mut captured = Reads::default();
+        captured.add(&name, &self.meter);
         self.open_scope(&[(name, BKind::Var)], &captured)?;
+        captured.free(&self.meter);
         self.emit(Op::InitEnv(0, 0));
         self.stmt(body)?;
         self.close_scope();

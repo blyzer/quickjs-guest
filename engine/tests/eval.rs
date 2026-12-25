@@ -258,7 +258,7 @@ fn fuel(src: &str) -> u64 {
 
 #[test]
 fn a_run_pays_for_the_length_of_the_names_in_sight() {
-    // Each run hashes every name around the call. A name of a million characters takes over a millisecond.
+    // Each run looks up every name around the call, and a long one costs more: a unit for 128 characters.
     const LENGTH: u64 = 1_000_000;
     let with_name = |times: u32, decl: &str| {
         fuel(&format!(
@@ -275,7 +275,57 @@ fn a_run_pays_for_the_length_of_the_names_in_sight() {
         } else {
             with_name(20, decl) - with_name(0, decl)
         };
-        assert!(used > 20 * LENGTH / 16, "{decl}: {used}");
+        assert!(used > 20 * LENGTH / 128, "{decl}: {used}");
+    }
+}
+
+#[test]
+fn a_function_pays_for_the_catch_scopes_its_name_passes() {
+    // On its way to the scope it is declared in, past the parameters of its name.
+    let with = |depth: usize, name: &str, block: bool| {
+        let function = match block {
+            true => format!("{{ function {name}() {{}} }}"),
+            false => format!("function {name}() {{}}"),
+        };
+        let (open, close) = ("try { throw 1 } catch (a) {".repeat(depth), "}".repeat(depth));
+        let src = format!("var t = '{function}'.repeat(1000); {open} eval(t) {close}");
+        let r = report(&src, u64::MAX, 1 << 30);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.fuel_used
+    };
+    for block in [false, true] {
+        let passes = |depth| with(depth, "a", block) - with(depth, "b", block);
+        let used = passes(161) - passes(1);
+        assert!(used >= 1000 * 160 / 8, "block: {block}, {used}");
+    }
+}
+
+#[test]
+fn a_private_name_is_found_in_every_class_around_an_eval() {
+    let src = |text: &str| {
+        format!(
+            "class A {{ #a = 1; #b = 2; m() {{
+                 class B {{ #b = 3; n(o) {{ return eval({text:?}) }} }}
+                 return new B().n(this)
+             }} }}
+             new A().m()"
+        )
+    };
+    assert_eq!(
+        ok(&src("[#a in this, #a in o, #b in this, #b in o, this.#b, o.#a].join()")),
+        "\"false,true,true,false,3,1\""
+    );
+    assert_eq!(
+        ok(&src("class C { #c = 4; r = [this.#c, o.#a] } new C().r.join()")),
+        "\"4,1\""
+    );
+    assert_eq!(ok(&src("eval('o.#a') + eval('this.#b')")), "4");
+    for text in ["o.#c", "class C { m() { this.#c } }"] {
+        assert_eq!(
+            ok(&format!("try {{ {} }} catch (e) {{ e.name }}", src(text))),
+            "\"SyntaxError\"",
+            "{text}"
+        );
     }
 }
 
@@ -286,13 +336,12 @@ fn nested_blocks_pay_for_the_vars_in_them() {
         let (open, close) = ("{let a;".repeat(depth), "}".repeat(depth));
         fuel(&format!("{open}{text}{close}"))
     };
-    for text in [
-        format!("var {};", "q".repeat(1_000_000)),
-        format!("var x{};", ",x".repeat(50_000)),
-    ] {
-        let used = nested(101, &text) - nested(1, &text);
-        assert!(used > 100 * 25_000, "{} characters: {used}", text.len());
-    }
+    let more = |text: &str| nested(101, text) - nested(1, text);
+    let used = more(&format!("var x{};", ",x".repeat(50_000)));
+    assert!(used > 100 * 25_000, "many names: {used}");
+    // Two names that differ are told apart by their hashes, so the length of one costs a block nothing. That
+    // it takes no time either is a case of `the_time_a_text_takes_is_in_proportion_to_its_price`.
+    assert_eq!(more(&format!("var {};", "q".repeat(1_000_000))), more("var q;"));
 }
 
 #[test]
@@ -303,11 +352,14 @@ fn nested_functions_pay_for_the_names_that_go_through_them() {
         fuel(&text)
     };
     let name = format!("() => {}", "q".repeat(1_000_000));
-    for open in ["function f() { ", "function f() { eval(1); ", "{ function f() {} "] {
+    for open in ["function f() { ", "function f() { eval(1); "] {
         let used = nested(101, open, &name) - nested(1, open, &name);
-        assert!(used > 100 * 1_000_000 / 16, "{open}: {used}");
+        assert!(used > 100 * 1_000_000 / 128, "{open}: {used}");
     }
-    // So are the holes of a pattern.
+    // A block only asks which of its own names are used in functions: the hash says that this is another.
+    let more = |name: &str| nested(101, "{ function f() {} ", name) - nested(1, "{ function f() {} ", name);
+    assert_eq!(more(&name), more("() => q"));
+    // The holes of a pattern are looked at again too.
     let holes = format!("var [{}q] = [];", ",".repeat(200_000));
     let used = nested(101, "{ let a;", &holes) - nested(1, "{ let a;", &holes);
     assert!(used > 100 * 200_000 / 8, "holes: {used}");

@@ -42753,8 +42753,8 @@ pass	language/statements/class/elements/syntax/valid/grammar-field-classelementn
 pass	language/statements/class/elements/syntax/valid/grammar-field-classelementname-initializer.js
 pass	language/statements/class/elements/syntax/valid/grammar-field-identifier-alt.js
 pass	language/statements/class/elements/syntax/valid/grammar-field-identifier.js
-fail	language/statements/class/elements/syntax/valid/grammar-field-named-get-followed-by-generator-asi.js
-fail	language/statements/class/elements/syntax/valid/grammar-field-named-set-followed-by-generator-asi.js
+pass	language/statements/class/elements/syntax/valid/grammar-field-named-get-followed-by-generator-asi.js
+pass	language/statements/class/elements/syntax/valid/grammar-field-named-set-followed-by-generator-asi.js
 pass	language/statements/class/elements/syntax/valid/grammar-fields-multi-line.js
 pass	language/statements/class/elements/syntax/valid/grammar-privatemeth-duplicate-get-set.js
 pass	language/statements/class/elements/syntax/valid/grammar-privatemeth-duplicate-meth-nestedclassmeth.js

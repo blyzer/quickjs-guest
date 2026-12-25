@@ -521,6 +521,14 @@ fn destructuring_syntax() {
         "[{a = 1}] = [{}]",
         "({a = 1}) => a",
         "x = [a = 1] = []",
+        // Statements in a function inside a pattern whose own shorthand waits for the `=`.
+        "({a = 1, b = () => { a++ }} = {})",
+        "[{a = 1}, b = () => { a++ }] = [{}]",
+        "for ({a = 1, b = function () { a++ }} of [{}]) ;",
+        "for ({a = 1, b = function () { for (0; a < 3;) a++ }} of [{}]) ;",
+        "({d = 1, x: O = class { m() { 1 } }} = {})",
+        "({d = 1, x: O = (e = function () { 1 }) => 1} = {})",
+        "({a = 1, b = () => { ({c = 2} = {}); for ({c = 2} of []) ; }} = {})",
     ]);
     must_reject(&[
         "var [a]",
@@ -533,6 +541,23 @@ fn destructuring_syntax() {
         "({a = 1})",
         "({a = 1}).b",
         "f({a = 1})",
+        "for ({a = 1};;) ;",
+        "for ({a = 1, b = function () { a++ }};;) ;",
+        "({a = 1, b = function () { a++ }})",
+        "({a = 1, b = () => { ({c = 1}); }} = {})",
+        "({a = 1, b = () => { for ({c = 1};;) ; }} = {})",
+        "({a = 1, b = () => { if ({c = 1}) ; }} = {})",
+        "({a = 1, b = () => { return {c = 1} }} = {})",
+        "({a = 1, b = () => [{c = 1}]} = {})",
+        // Wherever a statement has one, not only an expression statement.
+        "if ({a = 1}) ;",
+        "while ({a = 1}) ;",
+        "var x = {a = 1}",
+        "let x = [{a = 1}]; x",
+        "switch ({a = 1}) {}",
+        "for (x of {a = 1}) ;",
+        "function f(x = {a = 1}) {}",
+        "class A { x = {a = 1} }",
         "[({a})] = x",
         "[(a, b)] = x",
         "[...a,] = x",
@@ -611,6 +636,10 @@ fn class_syntax() {
         "x = { m() { super(); } }",
         "class { }",
         "class A { m() }",
+        "class A { async a }",
+        "class A { async a\n }",
+        "class A { async null\n new() {} }",
+        "class A { static async #a = 1 }",
         "class A { m() {} x y }",
         "class A { x = 1 y = 2 }",
         "class A extends { }",
@@ -628,6 +657,9 @@ fn class_syntax() {
     ]);
     must_parse(&[
         "class A { #p = 1 }",
+        "class A { async; a }",
+        "class A { async\n a() {} }",
+        "class A { static async #a() {} }",
         "class A { #m() {} }",
         "class A { static #s = 1 }",
         "class A { #p; m() { return this.#p; } }",
@@ -666,5 +698,19 @@ fn use_strict_over_a_non_simple_parameter_list_is_an_error_even_in_strict_code()
         "class A { m(a = 1) { } }",
         "class A { m(a, b) { 'use strict'; } }",
         "(a) => { 'use strict'; }",
+    ]);
+}
+
+#[test]
+fn a_private_name_at_the_end_of_an_optional_chain_can_not_be_deleted() {
+    must_reject(&[
+        "class A { #x; m() { delete this?.#x } }",
+        "class A { #x; m() { delete (this?.#x) } }",
+        "class A { #x; m() { delete this.y?.a.#x } }",
+        "class A { #x; m() { delete this.#x } }",
+    ]);
+    must_parse(&[
+        "class A { #x; m() { delete this?.#x.y } }",
+        "class A { #x; m() { delete this?.x } }",
     ]);
 }
