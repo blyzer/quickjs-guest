@@ -235,7 +235,7 @@ fn one_call_counts_what_it_builds() {
         "JSON.stringify('a'.repeat(4e6)).length",
         r"JSON.stringify('\u4e00'.repeat(4e6)).length",
         "var a = []; for (var i = 0; i < 100000; i++) a.push('abcdefghijklmnop'); JSON.stringify(a, null, 4).length",
-        "var o = {}; o['k'.repeat(4e6)] = 1; JSON.stringify([o, o, o]).length",
+        "var k = 'k'.repeat(4e6), o = {}; o[k] = 1; JSON.stringify([o, o, o]).length",
         "JSON.stringify([JSON.rawJSON('1'.repeat(3e6)), 1]).length",
         r#"JSON.parse('"' + '\\n'.repeat(3e6) + '"').length"#,
         r#"JSON.parse('"' + 'a'.repeat(6e6) + '\\n"').length"#,

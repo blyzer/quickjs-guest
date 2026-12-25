@@ -40,6 +40,10 @@ pub const DENSE_GAP: usize = 1 << 12;
 
 /// Bytes a listed key takes: in the list, and to keep it alive.
 const KEY_BYTES: u64 = 16;
+/// Copying a name of so many units is worth a look at the room for it.
+const LONG_NAME: usize = 256;
+/// A list of keys that takes no more bytes than this is not worth a look at the room for it.
+const ROOMY_KEYS: u64 = 4096;
 /// Array elements, typed array elements and characters of a string that are listed for one fuel.
 /// They are not looked up, unlike the keys of a shape.
 const ELEMENTS_PER_FUEL: u64 = 8;
@@ -58,7 +62,12 @@ impl Vm {
         let class = self.error_class()?;
         let o = self.heap.new_object_of(Some(proto), class)?;
         if !msg.is_empty() {
-            let m = self.heap.new_str_from(msg)?;
+            // The parts a script chose are cut already, but a message of the parser can repeat what it read.
+            const MAX_MESSAGE: usize = 4096;
+            let cut = (0..=MAX_MESSAGE.min(msg.len()))
+                .rev()
+                .find(|&i| msg.is_char_boundary(i));
+            let m = self.heap.new_str_from(&msg[..cut.unwrap_or(0)])?;
             let flags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
             self.heap.define(o, self.atoms.message, Value::String(m), flags)?;
         }
@@ -88,13 +97,14 @@ impl Vm {
         self.error(self.realm.syntax_error_proto, msg)
     }
 
+    /// The name `key` for a message.
     pub fn key_text(&self, key: Key) -> String {
         match key {
             Key::Index(i) => i.to_string(),
             Key::Atom(a) if self.heap.atoms.is_symbol(a) => {
                 format!("Symbol({})", self.heap.symbol_description_text(a))
             }
-            Key::Atom(a) => self.heap.atom_chars(a).to_rust_string(),
+            Key::Atom(a) => self.heap.atom_chars(a).excerpt(),
         }
     }
 
@@ -107,8 +117,49 @@ impl Vm {
         }
     }
 
+    /// The atom of `key` if there is one: `None` says that no ordinary object has the property. To make a name
+    /// for the question would fill the memory while a method looks at the places of an array-like that has
+    /// few: names are freed by a collection, and none runs before the method returns.
+    #[inline(always)]
+    fn known_atom(&self, key: Key) -> Option<Atom> {
+        match key {
+            Key::Atom(a) => Some(a),
+            Key::Index(i) => self.known_index(i),
+        }
+    }
+
+    #[inline(never)]
+    fn known_index(&self, i: u32) -> Option<Atom> {
+        if !self.heap.atoms.has_index_atoms() {
+            return None;
+        }
+        self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string()))
+    }
+
+    /// `key` as a value, with room made for the copy of a long name: a collection can run first, and nothing
+    /// but `v` is kept for the caller.
+    pub(super) fn key_value_beside(&mut self, key: Key, v: Value) -> R<Value> {
+        if let Key::Atom(a) = key {
+            let long = !self.heap.atoms.is_symbol(a) && self.heap.atom_chars(a).len() >= LONG_NAME;
+            if long || (cfg!(debug_assertions) && self.heap.is_stressed()) {
+                let bytes = 2 * self.heap.atom_chars(a).len() as u64;
+                self.room_beside(v, bytes);
+            }
+        }
+        self.key_value(key)
+    }
+
+    /// `key` as a value. Nothing is collected for it.
     pub fn key_value(&mut self, key: Key) -> R<Value> {
-        let a = self.key_atom(key)?;
+        let a = match key {
+            Key::Atom(a) => a,
+            // The string alone will do.
+            Key::Index(i) => {
+                self.heap.budget.charge(1)?;
+                let c = crate::chars::Chars::from_text(&i.to_string());
+                return Ok(Value::String(self.heap.new_str(c)?));
+            }
+        };
         if self.heap.atoms.is_symbol(a) {
             return Ok(Value::Symbol(a));
         }
@@ -179,7 +230,7 @@ impl Vm {
                 let s = *s;
                 match key {
                     Key::Index(i) if i < self.heap.str_len(s) => {
-                        let c = self.heap.flat(s)?;
+                        let c = self.flat_in_room(s)?;
                         let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
                         let v = Value::String(self.heap.new_str(ch)?);
                         return Ok(Some(OwnProp::data(v, PropFlags(PropFlags::ENUMERABLE))));
@@ -193,14 +244,8 @@ impl Vm {
             }
             _ => {}
         }
-        let atom = match key {
-            Key::Atom(a) => a,
-            // No atom spells an index, so no ordinary object has this property.
-            Key::Index(_) if !self.heap.atoms.has_index_atoms() => return Ok(None),
-            Key::Index(i) => match self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string())) {
-                Some(a) => a,
-                None => return Ok(None),
-            },
+        let Some(atom) = self.known_atom(key) else {
+            return Ok(None);
         };
         let Some((v, flags)) = self.heap.get_own(h, atom) else {
             return Ok(None);
@@ -294,7 +339,7 @@ impl Vm {
             Value::String(s) => {
                 match key {
                     Key::Index(i) if i < self.heap.str_len(s) => {
-                        let c = self.heap.flat(s)?;
+                        let c = self.flat_in_room(s)?;
                         let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
                         return Ok(Value::String(self.heap.new_str(ch)?));
                     }
@@ -684,7 +729,14 @@ impl Vm {
             }
             _ => {}
         }
-        let a = self.key_atom(key)?;
+        let Some(a) = self.known_atom(key) else {
+            self.heap.budget.charge(2)?;
+            return Ok(true);
+        };
+        if let Key::Index(_) = key {
+            // The text of the index was made and hashed.
+            self.heap.budget.charge(1)?;
+        }
         let done = self.heap.delete(h, a)?;
         if done && matches!(self.heap.class(h), Class::Arguments { .. }) {
             self.arg_unmap(h, key);
@@ -705,9 +757,10 @@ impl Vm {
         if self.is_proxy(h) {
             let keys = self.proxy_own_keys(h)?;
             self.heap.budget.charge(list_fuel(keys.len()))?;
-            self.room_for_keys(keys.len())?;
+            // Nothing keeps the names before `keep_listed`, so nothing may collect here.
+            self.heap.budget.check_fits(KEY_BYTES * keys.len() as u64)?;
             let keys: Vec<(Key, bool)> = keys.into_iter().map(|k| (k, true)).collect();
-            self.keep_listed(0, &keys);
+            self.keep_listed(0, &keys)?;
             return Ok(keys);
         }
         let strings = !matches!(kind, KeyKind::Symbols);
@@ -725,7 +778,11 @@ impl Vm {
         // The keys of the shape are charged for in `list_keys`.
         self.heap.budget.charge(elements as u64 / ELEMENTS_PER_FUEL)?;
         let named = self.heap.shape(self.heap.shape_of(h)).len();
-        self.room_for_keys(elements + named)?;
+        let bytes = KEY_BYTES * (elements + named) as u64;
+        if bytes > ROOMY_KEYS {
+            self.room_beside(Value::Object(h), 2 * bytes);
+        }
+        self.heap.budget.check_fits(bytes)?;
         let keys = self.heap.list_keys(h, strings, symbols)?;
         let mut out: Vec<(Key, bool)> = Vec::with_capacity(elements + keys.indices.len() + keys.named.len() + 1);
         match self.heap.class(h) {
@@ -740,7 +797,7 @@ impl Vm {
             out.push((Key::Atom(self.atoms.length), false));
         }
         out.extend(keys.named.iter().map(|&(a, e)| (Key::Atom(a), e)));
-        self.keep_listed(out.len() - keys.named.len(), &out);
+        self.keep_listed(out.len() - keys.named.len(), &out)?;
         Ok(out)
     }
 
@@ -787,20 +844,14 @@ impl Vm {
 
     /// Keep the atoms of `keys` alive, and count the indices. The first `skip` keys are indices, or `length`,
     /// whose atom is permanent.
-    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) {
+    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
         let before = self.temp_atoms.len();
         self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
             Key::Atom(a) => Some(*a),
             Key::Index(_) => None,
         }));
         self.listed_indices += keys.len() - (self.temp_atoms.len() - before);
-    }
-
-    /// Whether a list of `n` more keys would fit in memory next to those held now, by calls around this
-    /// one too.
-    fn room_for_keys(&self, n: usize) -> R<()> {
-        let all = self.temp_atoms.len() as u64 + self.listed_indices as u64 + n as u64;
-        Ok(self.heap.budget.check_fits(KEY_BYTES * all)?)
+        self.count_kept(KEY_BYTES * keys.len() as u64)
     }
 
     // ---- constructing -------------------------------------------------------------

@@ -9,7 +9,7 @@ use super::realm::HIDDEN;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
-use crate::chars::Chars;
+use crate::chars::{Chars, EXCERPT};
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Str, Value};
 
@@ -26,17 +26,18 @@ impl Vm {
         if self.frames.is_empty() {
             return Ok(None);
         }
-        // A name can be as long as any string, so the text is paid for before it is put together.
-        let named = |f: &super::Frame| f.code.name.map_or(0, |a| self.heap.atom_chars(a).len());
+        // A name can be as long as any string. Only its start is shown, so a trace never needs much memory.
+        let named = |f: &super::Frame| f.code.name.map_or(0, |a| self.heap.atom_chars(a).len().min(EXCERPT));
         let len: usize = self.frames.iter().rev().take(MAX_TRACE).map(|f| 20 + named(f)).sum();
         self.heap.budget.charge(Budget::copy_fuel(len as u64))?;
-        self.heap.budget.check_fits(4 * len as u64)?;
         let mut out: Vec<u16> = Vec::with_capacity(len);
         for f in self.frames.iter().rev().take(MAX_TRACE) {
             out.extend("    at ".encode_utf16());
             match f.code.name {
                 _ if f.code.is_program => out.extend("<eval>".encode_utf16()),
-                Some(a) if !self.heap.atom_chars(a).is_empty() => out.extend(self.heap.atom_chars(a).to_units()),
+                Some(a) if !self.heap.atom_chars(a).is_empty() => {
+                    out.extend(self.heap.atom_chars(a).excerpt().encode_utf16())
+                }
                 _ => out.extend("<anonymous>".encode_utf16()),
             }
             out.push(0x0a);

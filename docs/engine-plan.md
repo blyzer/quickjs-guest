@@ -1606,9 +1606,9 @@ the specification.
 order: the index (`ToIndex`), then `ToBigInt(value)`, then `ToBoolean(littleEndian)`, then the view is read again and the
 range checked, so a value that throws is seen before an out-of-range index.
 
-**GC.** Creating a value never collects; a collection runs only while user code does. The one place a fresh BigInt has to be rooted by hand is
-`filter`: the kept elements wait in a `Vec` while later callbacks run, so each is pushed on `temp_roots`. The comparator's two
-arguments are rooted by the call. `the_values_filter_keeps_survive_the_collections_its_callback_starts` fails without that root. The `toLocaleString` test
+**GC.** Creating a value of ordinary size never collects. The elements that
+`filter` keeps are fresh BigInts and wait in a list on the heap while later callbacks run. The comparator's two
+arguments are rooted by the call. `the_values_filter_keeps_survive_the_collections_its_callback_starts` fails if they are not kept. The `toLocaleString` test
 guards behaviour but passes either way, because the property lookup roots its receiver.
 
 **Differences from QuickJS 0.18, kept on purpose.**
@@ -2031,7 +2031,7 @@ negative or above 2^53 - 1 is `RangeError`, `Infinity` skips everything; `unders
 the iterator when a conversion throws. A `chunks` or `windows` helper that finds its iterator
 exhausted never steps it again and does not forward `return`.
 
-Limits: the text `join` builds is held outside the heap, so each step checks it against the budget
+Limits: the text `join` builds is held outside the heap and counts as memory while it grows, separator included
 (`tests/iterator_chunking.rs`: an endless `join`, `chunks` and `includes` stop on memory or fuel; the
 same check went into the URI functions). test262: 129 more tests pass, none lost.
 
@@ -2290,7 +2290,7 @@ converted or moved costs 1 (`fill`, `reverse`, `toReversed`, `with`, `set` and t
 bytes costs `copy_fuel` (same-type `set`, `slice`, `copyWithin`, `ArrayBuffer` `slice`, `transfer`, `resize`). `sort` without a
 comparator costs one an element and `copy_fuel(n * (log2 n + 1))`, and sorts the elements as integers of their own width whose
 order is the order wanted; with a comparator it costs one a comparison, as before. `join` also pays for the characters it makes.
-A list kept in Rust memory is checked against the memory limit. A typed array made from an array-like is allocated first and then
+A list kept while script runs counts as memory (see "What native code holds"). A typed array made from an array-like is allocated first and then
 filled one element at a time, as the specification orders it.
 
 **`ta[i] = v`** converts `v` and only then checks `i`, because `valueOf` may resize the buffer (`ta_set_element`; also `Reflect.set`,
@@ -2299,8 +2299,8 @@ A typed array over a resizable buffer cannot be made non-extensible: `freeze`, `
 
 ## Roots, and the GC stress mode
 
-A collection runs only between two instructions of `run_loop`. Native code that calls script must therefore root what it still
-needs afterwards: values on `temp_roots`, property names on `temp_atoms`. `with_root`, `with_desc` and `call_setter` do it for one
+A collection runs between two instructions of `run_loop`, and where native code makes room for something large (see "A limit that
+works stays enough"). Native code that calls script or makes room must therefore root what it still needs afterwards: values on `temp_roots`, property names on `temp_atoms`. `with_root`, `with_desc` and `call_setter` do it for one
 value, for the values of a property descriptor, and for the value of an assignment. `iterate` drops what its callback pushed, so a
 list of iterated values is kept in an array, or built with `iterator_step`.
 
@@ -2313,7 +2313,7 @@ Two rules remain:
   list back themselves after `own_keys` (`unroot_atoms`).
 - Code that takes an atom from the heap itself (`intern`, `atom_of_str`) and runs script before using it calls `keep_atom`.
 
-The list is checked against the memory limit as it grows.
+The list counts against the memory limit as it grows (4 bytes a name, taken 4 KiB at a time).
 
 A missing root shows only when a collection falls into that one call. `Heap::stress_gc` makes that certain: `should_collect` is
 true at every instruction, and the slot of a freed atom is never used again. `collect` sets the soft limit to 0 for this, so a normal
@@ -2324,6 +2324,8 @@ run does not test for the mode. Nothing but fuel, memory and the number of colle
 - `tools/stress-gc.mjs` runs the corpus both ways and compares; `t262 --stress-gc --shard I/N` does test262. Use a small
   `--fuel`, since a unit of fuel may be a collection.
 - `tests/gc_roots.rs` runs a small set under `cargo test`.
+- A build with debug assertions also collects wherever a string is made flat or becomes a name, though it would not need room: few
+  texts of a test are ropes or large, and every caller has to be ready for one. `JSR=<debug build>` for `tools/stress-gc.mjs`.
 
 ## Collections near the memory limit
 
@@ -2337,8 +2339,61 @@ missing part is charged when one starts (`charge_collection`): one fuel for each
 objects. Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
 125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
 
-Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
-above the garbage, and a heap in which not one byte is free after a collection. `tests/gc_limit.rs` covers this section.
+Two cases still stop a run while garbage is left: one instruction (a native call included) that makes many small things, more than
+what is left above the garbage, and a heap in which not one byte is free after a collection. Large ones make room first, see
+below. `tests/gc_limit.rs` covers this section.
+
+## What native code holds
+
+What a native keeps in Rust memory while script runs, or while it grows with its input, **counts** as memory for as long as it is
+held; to check that it would fit is not enough, because the script can call the same native again from inside. Sizes are fixed
+constants. The means are few:
+
+- `with_external(bytes, f)` reserves, runs `f`, and releases on every way out: the entries of a sort, with or without a comparator.
+- `new_list`/`list_push`: a list on the heap that no script sees: `new Uint8Array(iterable)`, `TypedArray.from`, the values
+  `filter` keeps.
+- `Text`, the builder: the text of `Iterator.prototype.join`, `replace`, `String.raw`. `JSON.stringify` has one made of pieces.
+- `count_kept`, next to the names on `temp_atoms` and released with them by `unroot_atoms`: the names themselves, the key lists of
+  `Object.keys`, `assign`, spread and the rest (16 bytes a key), the descriptors of `Object.defineProperties` (160), the names a
+  `for-in` has seen (16).
+
+`Vm::run_steps_with` asserts that nothing is left counted when a program ends. `tests/counted_memory.rs` measures these with a
+counting allocator, nested in themselves.
+
+**The text of the result.** The completion value and the name and message of an uncaught error are texts for the host. They cost
+`copy_fuel` of their length, one unit for each value and what a number's digits cost, they count as memory while they grow and until the jobs
+have run, and they end in `OutOfFuel`, `OutOfMemory` or `StringTooLong` like the output of `JSON.stringify`, whose writer they
+use. A list with 1,500 references to one string of a megabyte used to become 1.5 GB of text for no fuel under any limit.
+
+**Places with nothing in them.** `shift`, `splice`, `copyWithin` and `reverse` on `{ length: 1000000 }` delete and look for places
+that are not there. An index is only looked up in the table of names (`known_atom`); it is not added for a question.
+
+## A limit that works stays enough
+
+A program that ends well under one memory limit must do so under every higher one. How much garbage waits depends on the limit, so
+native code that needs much at once does not refuse before a collection has shown what is alive:
+
+- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave 4 KiB for the small
+  things made next to the large one.
+- `flat_in_room` makes a rope flat after that. Everything that reads the text of a string goes through it (or through
+  `flatten_pair` for two): element and character reads, comparisons, collection keys, `in`, regexps, conversions, `Symbol()`,
+  `eval` and `Function`, JSON, URI functions, the result of the program. `atom_in_room` does it for a string that becomes a name.
+- New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
+  a JSON text and each property of `defineProperties` ask `make_room`.
+- Work that only reads (compiling a regexp or a text, matching) is done again, once, if it ran out of memory and a collection freed
+  something. It is paid for again.
+
+A pending "collect, then run this instruction again" would need fewer edits and is not sound here: operands are popped before the
+work, natives have called script and written by the time they run out, and the fuel would have to be given back.
+
+Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
+`JSON.parse`, the elements of `concat` or `split('')`, numbers made into strings by a long search, and the digits of a BigInt.
+`tests/limits_grow.rs` runs 52 programs from the lowest limit that works and at 35 above it.
+
+**The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
+costs 155 ns for each unit of fuel (15 to 35 now). A number of 20 digits or more may need exact arithmetic on up to 1,100 bits; it is charged
+`100 + |binary exponent| / 6 + digits / 2` (at most 800 digits), in a literal, `Number()`, `parseFloat` and `JSON.parse` alike. That was up to
+190 ns for each unit and is 50 at most.
 
 ## Generators on the frame stack
 

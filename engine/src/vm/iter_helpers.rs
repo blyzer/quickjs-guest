@@ -18,6 +18,7 @@
 use super::desc::Desc;
 use super::iter::{HELPER, WRAP};
 use super::realm::HIDDEN;
+use super::string::Text;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
@@ -558,17 +559,14 @@ fn iter_windows(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let size = size_arg(vm, o, vm.arg(args, 0), "windows")?;
     let allow_partial = match vm.arg(args, 1) {
         Value::Undefined => false,
-        Value::String(h) => {
-            let c = vm.heap.flat(h)?;
-            match c.to_rust_string().as_str() {
-                "only-full" => false,
-                "allow-partial" => true,
-                _ => {
-                    let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
-                    return close_err(vm, o, e);
-                }
+        Value::String(h) => match vm.short_text(h)?.as_str() {
+            "only-full" => false,
+            "allow-partial" => true,
+            _ => {
+                let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
+                return close_err(vm, o, e);
             }
-        }
+        },
         _ => {
             let e = vm.type_error("windows: undersized must be 'only-full' or 'allow-partial'");
             return close_err(vm, o, e);
@@ -740,7 +738,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
             match m {
                 Value::Undefined => {}
                 Value::String(h) => {
-                    mode = match vm.heap.to_rust_string(h)?.as_str() {
+                    mode = match vm.short_text(h)?.as_str() {
                         "shortest" => SHORTEST,
                         "longest" => LONGEST,
                         "strict" => STRICT,
@@ -1300,50 +1298,49 @@ fn iter_includes(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 /// separator (a comma when it is `undefined`). The separator is converted before `next` is read;
 /// a conversion that throws closes the iterator.
 fn iter_join(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    use crate::budget::Budget;
     let o = receiver(vm, this, "join")?;
     let sep_arg = vm.arg(args, 0);
-    let sep: Vec<u16> = if matches!(sep_arg, Value::Undefined) {
-        vec![b',' as u16]
-    } else {
-        match vm.to_string(sep_arg) {
-            Ok(h) => {
-                let c = vm.heap.flat(h)?;
-                c.to_units()
-            }
+    let sep = match sep_arg {
+        Value::Undefined => None,
+        _ => match vm.to_string(sep_arg) {
+            Ok(h) => Some(h),
             Err(e) => return close_err(vm, o, e),
-        }
+        },
     };
-    let next = next_of(vm, o)?;
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(o);
-    vm.temp_roots.push(next);
+    vm.temp_roots.extend(sep.map(Value::String));
     let r = (|| {
-        let mut out: Vec<u16> = Vec::new();
-        let mut first = true;
-        while let Some(value) = vm.iterator_step(o, next)? {
-            if !first {
-                out.extend_from_slice(&sep);
-            }
-            first = false;
-            if !matches!(value, Value::Undefined | Value::Null) {
-                let h = match vm.with_root(value, |vm| vm.to_string(value)) {
-                    Ok(h) => h,
-                    Err(e) => return close_err(vm, o, e),
+        let next = next_of(vm, o)?;
+        vm.temp_roots.push(next);
+        let sep_len = sep.map_or(1, |h| vm.heap.str_len(h) as usize);
+        Text::build_near(vm, 0, true, |vm, out| {
+            let mut first = true;
+            while let Some(value) = vm.iterator_step(o, next)? {
+                let item = match value {
+                    Value::Undefined | Value::Null => None,
+                    _ => match vm.with_root(value, |vm| vm.to_string(value)) {
+                        Ok(h) => Some(h),
+                        Err(e) => return close_err(vm, o, e),
+                    },
                 };
-                let c = vm.heap.flat(h)?;
-                vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
-                out.extend_from_slice(&c.to_units());
+                let more = item.map_or(0, |h| vm.heap.str_len(h) as usize) + if first { 0 } else { sep_len };
+                if more > crate::value::MAX_STRING_LEN - out.len() {
+                    let e = vm.range_error("Invalid string length");
+                    return close_err(vm, o, e);
+                }
+                vm.with_root(item.map_or(Value::Undefined, Value::String), |vm| {
+                    match sep {
+                        _ if first => {}
+                        Some(h) => out.push_str(vm, h)?,
+                        None => out.push_units(vm, &[b',' as u16])?,
+                    }
+                    item.map_or(Ok(()), |h| out.push_str(vm, h))
+                })?;
+                first = false;
             }
-            if out.len() > crate::value::MAX_STRING_LEN {
-                let e = vm.range_error("Invalid string length");
-                return close_err(vm, o, e);
-            }
-            // The text built so far is held outside the heap: it must still fit the budget.
-            vm.heap.budget.check_fits(2 * out.len() as u64)?;
-        }
-        let h = vm.heap.new_str(crate::chars::Chars::from_vec(out))?;
-        Ok(Value::String(h))
+            Ok(())
+        })
     })();
     vm.temp_roots.truncate(keep);
     r

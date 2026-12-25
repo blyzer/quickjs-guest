@@ -5,6 +5,7 @@
 use super::{Argv, Atoms, Key, NativeEntry, NativeFn, Realm, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
+use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
@@ -196,6 +197,8 @@ impl Vm {
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
             listed_indices: 0,
+            kept_bytes: 0,
+            kept_counted: 0,
             numeric_name: None,
             template_cache: Default::default(),
             symbol_registry: Default::default(),
@@ -204,7 +207,6 @@ impl Vm {
             native_depth: 0,
             native_stack: 0,
             eval_sites: Vec::new(),
-            native_calls: 0,
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
@@ -478,10 +480,11 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<
         };
         let tag = vm.get_obj(o, Key::Atom(vm.realm.sym.to_string_tag), Value::Object(o))?;
         let tag = match tag {
-            Value::String(t) => vm.heap.to_rust_string(t)?,
-            _ => builtin.to_string(),
+            Value::String(t) => vm.flat_in_room(t)?,
+            _ => Chars::from_text(builtin),
         };
-        vm.new_str(&format!("[object {tag}]"))
+        let parts = [&Chars::from_text("[object "), &tag, &Chars::from_text("]")];
+        Ok(Value::String(vm.join_in_room(&parts)?))
     })
 }
 

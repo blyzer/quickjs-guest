@@ -1,0 +1,295 @@
+//! What native code holds outside the heap counts as memory for as long as it is held, whatever holds it: the
+//! lists of a sort, of an iterable, of keys and of descriptors, the text of a join, and the text that the
+//! completion value or an uncaught error becomes. A counting allocator measures what there really is.
+
+mod stack;
+
+use fabric_engine::budget::Trap;
+use fabric_engine::lang::{Limits, Outcome, Report};
+use fabric_engine::vm::Vm;
+use stack::on_test_stack;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+const FUEL: u64 = 1 << 40;
+const MB: u64 = 1_000_000;
+
+thread_local! {
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+fn add(n: usize) {
+    let _ = LIVE.try_with(|l| {
+        l.set(l.get() + n);
+        let _ = PEAK.try_with(|p| p.set(p.get().max(l.get())));
+    });
+}
+
+fn remove(n: usize) {
+    let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n)));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters are plain thread-local cells
+// that never allocate.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        add(l.size());
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        remove(l.size());
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        // The old and the new block both exist while the contents move.
+        add(new);
+        let q = System.realloc(p, l, new);
+        remove(l.size());
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Run `src`: the report, and the most bytes that were allocated at once.
+fn run(src: &str, fuel: u64, memory: u64) -> (Report, u64) {
+    // The counters are the thread's own.
+    on_test_stack(|| {
+        let before = LIVE.get();
+        PEAK.set(before);
+        let r = Vm::run(src, Limits { fuel, memory });
+        (r, (PEAK.get() - before) as u64)
+    })
+}
+
+fn value_of(r: &Report, src: &str) -> String {
+    match &r.outcome {
+        Outcome::Ok { value, .. } => value.clone(),
+        other => panic!("{src}: {other:?}"),
+    }
+}
+
+fn is_out_of_memory(r: &Report) -> bool {
+    matches!(r.outcome, Outcome::Trap(Trap::OutOfMemory))
+}
+
+/// Uses `n` bytes or so of live arrays.
+const FILL: &str =
+    "function fill(n) { var a = []; for (var i = 0; i < n / 16000; i++) a.push(new Array(1000).fill(i)); return a } ";
+
+/// Programs that hold several lists or texts at once, more of them than the limit has room for.
+const HELD: &[(&str, &str)] = &[
+    (
+        "a sort with a comparator, nested",
+        "var t = new Uint8Array(300000), d = 0;
+         function c(a, b) { if (++d < 30) new Uint8Array(t.buffer).sort(c); throw 1 } try { t.sort(c) } catch (e) {} d",
+    ),
+    (
+        "toSorted with a comparator, nested",
+        "var t = new Float64Array(200000), d = 0;
+         function c(a, b) { if (++d < 30) t.toSorted(c); throw 1 } try { t.toSorted(c) } catch (e) {} d",
+    ),
+    (
+        "the text of a join, nested",
+        "var S = 'x'.repeat(1000000), d = 0;
+         function go() { var it = { __proto__: Iterator.prototype, i: 0, next() { if (this.i++ == 1) { if (++d < 100) go(); \
+         return { done: true } } return { value: S } } }; it.join('') } go(); d",
+    ),
+    (
+        "what an iterable gives a typed array",
+        "function* g() { for (var i = 0; i < 600000; i++) yield 0; keep = fill(13e6) } var keep; new Uint8Array(g()).length",
+    ),
+    (
+        "what an iterable gives TypedArray.from",
+        "function* g() { for (var i = 0; i < 600000; i++) yield 0; keep = fill(13e6) } var keep; Uint8Array.from(g()).length",
+    ),
+    (
+        "what a filter keeps",
+        "var keep, n = 0; new Uint8Array(600000).filter(() => { if (++n == 600000) keep = fill(13e6); return true }).length",
+    ),
+    (
+        "descriptors",
+        "var d = 0, o = {}; for (var i = 1; i < 5000; i++) o['k' + i] = { value: 1 };
+         Object.defineProperty(o, 'z', { get() { if (d++ < 40) Object.defineProperties({}, o); throw 1 }, enumerable: true });
+         try { Object.defineProperties({}, o) } catch (e) { d }",
+    ),
+    (
+        "names that are copied",
+        "var d = 0, o = { get a() { if (d++ < 60) Object.assign({}, o); throw 1 } };
+         for (var i = 1; i < 20000; i++) o['k' + i] = 1; try { Object.assign({}, o) } catch (e) { d }",
+    ),
+    (
+        "indices that are read",
+        "var d = 0, o = new Array(40000).fill(1);
+         Object.defineProperty(o, 'z', { get() { if (d++ < 60) ({ ...o }); throw 1 }, enumerable: true });
+         try { ({ ...o }) } catch (e) { d }",
+    ),
+    (
+        "names of a loop",
+        "var d = 0, o = {}; for (var i = 1; i < 20000; i++) o['k' + i] = 1;
+         Object.setPrototypeOf(o, new Proxy({}, { ownKeys() { if (d++ < 60) for (var k in o); throw 1 } }));
+         try { for (var k in o); } catch (e) { d }",
+    ),
+];
+
+#[test]
+fn what_natives_hold_while_script_runs_is_counted() {
+    for (name, src) in HELD {
+        let src = format!("{FILL}{src}");
+        let (r, real) = run(&src, FUEL, 20 * MB);
+        assert!(is_out_of_memory(&r), "{name}: {:?}", r.outcome);
+        // An iterable leaves result objects behind, which take more than they count for.
+        if name.starts_with("what an iterable") {
+            continue;
+        }
+        assert!(real < 28 * MB, "{name}: {real} bytes under a limit of 20 MB");
+        // With room for all of it the program ends, and what was counted is about what there was. Small strings
+        // take more than they count for.
+        let (r, real) = run(&src, FUEL, 4000 * MB);
+        value_of(&r, name);
+        assert!(real < 2 * r.mem_peak + 4 * MB, "{name}: {real} of {}", r.mem_peak);
+    }
+}
+
+/// Everything held is given back, on every way out: a loop of calls that return, throw or run into an
+/// iterator that does ends with the memory it began with. A stress run checks the counts themselves.
+#[test]
+fn what_natives_held_is_given_back() {
+    for call in [
+        "t.sort((a, b) => 0)",
+        "t.sort(() => { throw 1 })",
+        "t.toSorted(() => { throw 1 })",
+        "g().join('-')",
+        "g(1).join('-')",
+        "Iterator.from([{ toString() { throw 1 } }]).join()",
+        "new Uint8Array(g())",
+        "new Uint8Array(g(1))",
+        "Uint8Array.from(g(1))",
+        "Uint8Array.from(g(), () => { throw 1 })",
+        "t.filter(x => { if (++n % t.length == 0) throw 1; return true })",
+        "Object.defineProperties({}, o)",
+        "Object.defineProperties({}, { ...o, get z() { throw 1 } })",
+        "Object.assign({}, o, { get z() { throw 1 } })",
+        "for (var k in o) { if (k == 'k9') throw 1 }",
+        "Object.keys(new Proxy(o, { getOwnPropertyDescriptor() { throw 1 } }))",
+        "JSON.stringify(o, (k, v) => { if (k == 'k10') throw 1; return v })",
+    ] {
+        let src = |times: u32, size: u32| {
+            format!(
+                "var t = new Uint8Array({size}0), n = 0, o = {{}}; for (var i = 0; i < {size}; i++) o['k' + i] = {{ value: i }};
+                 function* g(x) {{ for (var i = 0; i < {size}0; i++) yield i; if (x) throw 1 }}
+                 for (var i = 0; i < {times}; i++) try {{ {call} }} catch (e) {{ if (e !== 1) throw e }} 1"
+            )
+        };
+        let (r, _) = run(&src(200, 1000), FUEL, 8 * MB);
+        assert_eq!(value_of(&r, call), "1");
+        let limits = Limits {
+            fuel: FUEL,
+            memory: 64 * MB,
+        };
+        let r = on_test_stack(|| Vm::run_steps_with(&[&src(1, 40)], limits, true));
+        assert_eq!(value_of(&r, call), "1");
+    }
+}
+
+#[test]
+fn the_text_of_the_result_is_paid_for_and_counted() {
+    let big = "var s = 'x'.repeat(100000), a = []; for (var i = 0; i < 300; i++) a.push(s); ";
+    for value in [
+        "a",
+        "({ a })",
+        "a.map(x => ({ x }))",
+        "a.map(x => ({ get x() { return x + 1 } }))",
+    ] {
+        let src = format!("{big}{value}");
+        let (r, real) = run(&src, FUEL, 4 * MB);
+        assert!(is_out_of_memory(&r), "{value}: {:?}", r.outcome);
+        assert!(real < 7 * MB, "{value}: {real} bytes under a limit of 4 MB");
+        // Nothing of the kind is free, so a little fuel is a little work.
+        let (r, real) = run(&src, 1_000_000, 4000 * MB);
+        assert!(
+            matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)),
+            "{value}: {:?}",
+            r.outcome
+        );
+        assert!(real < 40 * MB, "{value}: {real}");
+        let (r, real) = run(&src, FUEL, 4000 * MB);
+        assert!(value_of(&r, value).len() > 30_000_000);
+        assert!(r.fuel_used > 30_000_000 / 16, "{value}: {}", r.fuel_used);
+        assert!(real < r.mem_peak + r.mem_peak / 8, "{value}: {real} of {}", r.mem_peak);
+    }
+    // Numbers, and a list of nothing much.
+    for value in ["new Array(1000000).fill(0.1)", "var a = []; a.length = 4000000; a"] {
+        let (r, real) = run(value, FUEL, 4000 * MB);
+        value_of(&r, value);
+        assert!(
+            real < r.mem_peak + r.mem_peak / 8 + MB,
+            "{value}: {real} of {}",
+            r.mem_peak
+        );
+        let (r, _) = run(value, FUEL, r.mem_peak - 1);
+        assert!(is_out_of_memory(&r), "{value}: {:?}", r.outcome);
+    }
+    // It counts as long as jobs run.
+    let src = format!("{FILL}var keep; Promise.resolve().then(() => {{ keep = fill(9e6) }}); 'x'.repeat(3e6)");
+    assert!(is_out_of_memory(&run(&src, FUEL, 11 * MB).0));
+    assert_eq!(value_of(&run(&src, FUEL, 14 * MB).0, &src).len(), 3_000_002);
+}
+
+#[test]
+fn the_text_of_an_uncaught_error_is_paid_for_and_counted() {
+    for (src, texts) in [
+        ("throw 'x'.repeat(4e6)", 1),
+        ("throw new Error('x'.repeat(4e6))", 1),
+        ("throw { toString() { return 'x'.repeat(4e6) } }", 1),
+        ("var e = new Error('x'.repeat(4e6)); e.name = e.message; throw e", 2),
+        (
+            "var e = new Error('x'); e.name = { toString() { return '\\u4e00'.repeat(2e6) } }; throw e",
+            1,
+        ),
+    ] {
+        let (r, real) = run(src, FUEL, 7 * MB);
+        assert!(is_out_of_memory(&r), "{src}: {:?}", r.outcome);
+        assert!(real < 9 * MB, "{src}: {real} bytes under a limit of 7 MB");
+        let (r, _) = run(src, 200_000, 4000 * MB);
+        assert!(
+            matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)),
+            "{src}: {:?}",
+            r.outcome
+        );
+        let (r, _) = run(src, FUEL, 4000 * MB);
+        let Outcome::Error { name, message } = &r.outcome else {
+            panic!("{src}")
+        };
+        assert!(name.len() + message.len() >= texts * 4_000_000, "{src}");
+        assert!(r.mem_peak > (1 + texts as u64) * 4_000_000, "{src}: {}", r.mem_peak);
+    }
+}
+
+/// An index that an array-like does not have gets no name: nothing could free it before the method returns.
+#[test]
+fn a_place_with_nothing_in_it_makes_no_name() {
+    for call in [
+        "Array.prototype.shift.call({ length: 1000000 })",
+        "Array.prototype.unshift.call({ length: 1000000 }, 1)",
+        "Array.prototype.splice.call({ length: 1000000 }, 0, 1)",
+        "Array.prototype.splice.call({ length: 1000000 }, 0, 0, 1)",
+        "Array.prototype.copyWithin.call({ length: 1000000 }, 0, 1)",
+        "Array.prototype.reverse.call({ length: 1000000 })",
+        "Array.prototype.indexOf.call({ length: 1000000 }, 1)",
+        "Array.prototype.forEach.call({ length: 1000000 }, x => 1)",
+        // One name that is an index makes every other one looked for.
+        "var o = { 5: 1 }; Array.prototype.shift.call({ length: 1000000 })",
+        "var a = []; a[100000000] = 1; Array.prototype.shift.call({ length: 1000000 })",
+        "Array.prototype.shift.call(new Proxy({ length: 200000 }, {}))",
+        "Array.prototype.shift.call(Object.create({ 7: 1 }, { length: { value: 1000000, writable: true } }))",
+    ] {
+        let (r, _) = run(call, FUEL, 16 * MB);
+        value_of(&r, call);
+        assert!(r.mem_peak < MB, "{call}: {}", r.mem_peak);
+    }
+}

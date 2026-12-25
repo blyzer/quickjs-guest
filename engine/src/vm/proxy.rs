@@ -329,7 +329,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_get_own_property_descriptor)? else {
                 return vm.own_prop(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             if !matches!(r, Value::Object(_) | Value::Undefined) {
                 return Err(vm.proxy_invariant("getOwnPropertyDescriptor trap must return an object or undefined"));
@@ -387,7 +387,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_define_property)? else {
                 return vm.define_own_property(target, key, d);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let obj = vm.desc_to_object(d)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k, obj])?;
             if !vm.to_boolean(r) {
@@ -429,7 +429,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_has)? else {
                 return vm.has_property(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             let b = vm.to_boolean(r);
             if !b {
@@ -453,7 +453,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.get)? else {
                 return vm.get_obj(target, key, receiver);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let v = vm.trap_call(trap, handler, &[Value::Object(target), k, receiver])?;
             vm.with_root(v, |vm| {
                 if let Some(t) = vm.own_prop(target, key)? {
@@ -481,7 +481,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.set)? else {
                 return vm.set_with_receiver(target, key, v, receiver);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k, v, receiver])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -508,7 +508,7 @@ impl Vm {
             let Some(trap) = vm.proxy_trap(handler, vm.atoms.t_delete_property)? else {
                 return vm.delete_property(target, key);
             };
-            let k = vm.key_value(key)?;
+            let k = vm.key_value_beside(key, trap)?;
             let r = vm.trap_call(trap, handler, &[Value::Object(target), k])?;
             if !vm.to_boolean(r) {
                 return Ok(false);
@@ -553,7 +553,7 @@ impl Vm {
                 let e = self.get_obj(o, Key::Index(i), v)?;
                 let k = match e {
                     Value::String(s) => {
-                        let a = self.heap.atom_of_str(s)?;
+                        let a = self.atom_in_room(s)?;
                         self.keep_atom(a)?;
                         self.key_of_atom(a)
                     }

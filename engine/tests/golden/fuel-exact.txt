@@ -5,11 +5,11 @@ recursion	7c8ab52fcb78d92d	745	10354
 exceptions	759c80ac2da68720	747	10639
 allocation and collection	1a8683f223a62017	753	199239
 out of memory	38bbd0302c5d43c4	753	235961
-string building	ca9266882078f3a2	748	14040
+string building	c642603d44e3983a	748	14040
 shapes change under a cached site	ce6bfb6d964c313f	748	12448
 locals loop with steps, compares and accumulators	95fa3a575d31d6d3	747	11654
 element reads and writes on locals	dd172de3f8b526cb	747	13552
 nested element reads	ec7c14d0e51352f3	747	13232
 element paths that leave the fast path	31065e0cc87bff40	747	13807
-locals that are not numbers	a933f46c8db09c4a	747	11954
+locals that are not numbers	3a83cee9036b90a8	747	11956
 collection inside a fused op	97d8ced6581d39c5	3	0
