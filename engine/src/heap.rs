@@ -599,6 +599,15 @@ impl Heap {
         o.class = class;
     }
 
+    /// How many values and open handlers a suspended generator has saved.
+    #[inline]
+    pub fn gen_saved(&self, h: Handle<Obj>) -> (usize, usize) {
+        match &self.obj(h).class {
+            Class::Generator(b) => (b.stack.len(), b.handlers.len()),
+            _ => panic!("a generator"),
+        }
+    }
+
     /// Take a generator's saved state to run it, leaving a `Running` placeholder and giving the
     /// payload's bytes back to the budget.
     pub fn gen_take(&mut self, h: Handle<Obj>) -> GenState {

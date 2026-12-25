@@ -204,6 +204,22 @@ fn the_handlers_of_open_try_blocks_fit_at_every_higher_limit() {
     );
 }
 
+/// What a generator saved goes back on the stacks when it is resumed: its handlers, and its variables.
+#[test]
+fn a_generator_goes_on_at_every_higher_limit() {
+    works_from_there_on(
+        "const deep=Function('f','n','k','if(n>0){'+'try{'.repeat(400)+'return f(f,n-1,k)'+'}finally{}'.repeat(400)+'}else return k()'), \
+         wide=(f,n,k,...a)=>n>0?f(f,n-1,k,...a):k(), many=new Array(400).fill(0), \
+         g=Function('return function*(){'+'try{'.repeat(400)+'yield 1;yield 2'+'}finally{}'.repeat(400)+'}')()(), \
+         h=Function('return function*(){let '+many.map((_,i)=>'v'+i+'='+i).join()+';yield 1;yield v399}')()(); g.next(); h.next(); ",
+        &[
+            "deep(deep,10,()=>{junk(20000);return g.next().value})",
+            "deep(deep,20,()=>{junk(20000);for(const v of g)return v})",
+            "wide(wide,40,()=>{junk(20000);return h.next().value},...many)",
+        ],
+    );
+}
+
 /// With a heap that leaves little room, calls that need little or nothing do not each collect all of it.
 #[test]
 fn small_calls_near_the_limit_do_not_collect_every_time() {

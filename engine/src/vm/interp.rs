@@ -965,6 +965,31 @@ impl Vm {
         self.handler_room(1)
     }
 
+    /// Before a generator puts `n` values and `open` handlers back, and is given `v`: the garbage is out of the
+    /// way if there is no room for them.
+    #[inline]
+    pub(super) fn room_to_resume(&mut self, g: Handle<Obj>, v: Value, n: usize, open: usize) {
+        let (n, open) = (self.stack.len() + n, self.handlers.len() + open);
+        if n > self.stack_counted || open > self.handlers_counted || self.is_eager() {
+            self.collect_to_resume(g, v, n, open);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_to_resume(&mut self, g: Handle<Obj>, v: Value, n: usize, open: usize) {
+        let mut bytes = 0;
+        if n > self.stack_counted {
+            bytes += stack_bytes(n.next_power_of_two());
+        }
+        if open > self.handlers_counted {
+            bytes += handler_bytes(open.next_power_of_two());
+        }
+        self.temp_roots.push(v);
+        self.room_beside(Value::Object(g), bytes);
+        self.temp_roots.pop();
+    }
+
     #[cold]
     #[inline(never)]
     fn grow_handlers(&mut self, n: usize) -> R<()> {

@@ -292,11 +292,12 @@ impl Vm {
     }
 
     /// Put the frame of a suspended or not yet started generator (or async function) back on the
-    /// stacks, handing it `v` as `mode` says. On failure nothing has changed.
+    /// stacks, handing it `v` as `mode` says. A collection can run first. On failure nothing has changed.
     fn gen_push(&mut self, g: Handle<Obj>, mode: u8, v: Value, kind: u8) -> R<()> {
+        let (n, open) = self.heap.gen_saved(g);
+        self.room_to_resume(g, v, n + 2, open);
         let st = self.heap.gen_take(g);
         // Copying the saved stack back costs what saving it did, and so does copying the handlers.
-        let (n, open) = (st.stack.len(), st.handlers.len());
         let fuel = Budget::copy_fuel(n as u64) + Budget::copy_fuel(open as u64);
         let paid = self.heap.budget.charge(fuel).map_err(Ex::from);
         let room = paid.and_then(|()| self.stack_room(n + 2));
