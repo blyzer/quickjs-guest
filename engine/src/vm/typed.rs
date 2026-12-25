@@ -161,14 +161,14 @@ ctor_fns! {
 }
 
 fn typed_array_abstract(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
-    vm.take_new_target();
+    vm.take_new_target(true);
     Err(vm.type_error("Abstract class TypedArray not directly constructable"))
 }
 
 // ---- construction --------------------------------------------------------------------
 
 fn typed_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool, kind: u8) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let name = KINDS[kind as usize].0;
     if !construct {
         return Err(vm.type_error(&format!("Constructor {name} requires 'new'")));

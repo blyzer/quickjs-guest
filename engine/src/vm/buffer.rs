@@ -514,10 +514,15 @@ impl Vm {
         }
     }
 
-    /// The `new.target` a lazy constructor was called with. Take it first thing: running script
-    /// (a `valueOf`) may enter another constructor and replace it.
-    pub(super) fn take_new_target(&mut self) -> Value {
-        std::mem::replace(&mut self.lazy_nt, Value::Undefined)
+    /// The `new.target` a lazy constructor was called with, `undefined` for a plain call. Take it first
+    /// thing: running script (a `valueOf`) may enter another constructor and replace it.
+    pub(super) fn take_new_target(&mut self, construct: bool) -> Value {
+        let nt = std::mem::replace(&mut self.lazy_nt, Value::Undefined);
+        if construct {
+            nt
+        } else {
+            Value::Undefined
+        }
     }
 
     /// `GetPrototypeFromConstructor(nt, default)`.
@@ -670,7 +675,7 @@ fn this_buffer(vm: &mut Vm, this: Value) -> R<Handle<Obj>> {
 }
 
 fn array_buffer_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor ArrayBuffer requires 'new'"));
     }
@@ -844,7 +849,7 @@ fn ab_transfer_fixed(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> 
 // ---- DataView ----------------------------------------------------------------
 
 fn data_view_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor DataView requires 'new'"));
     }

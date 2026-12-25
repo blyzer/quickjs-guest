@@ -341,7 +341,7 @@ fn advance(s: &Chars, index: f64, unicode: bool) -> f64 {
 // ---- the constructor -------------------------------------------------------------------
 
 fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let (pattern, flags) = (vm.arg(args, 0), vm.arg(args, 1));
     let pattern_is_regexp = vm.is_regexp(pattern)?;
     let o = if !construct {

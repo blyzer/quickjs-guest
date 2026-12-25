@@ -131,6 +131,9 @@ impl Vm {
             }
             _ => self.realm.generator_proto,
         };
+        self.heap
+            .budget
+            .charge(Budget::copy_fuel((self.stack.len() - ret_sp) as u64))?;
         let f = self.frames.last().expect("a frame is running");
         let state = GenState {
             phase: GenPhase::Start,
@@ -147,7 +150,6 @@ impl Vm {
             stack: self.stack[ret_sp..].to_vec(),
             ag: None,
         };
-        self.heap.budget.charge(Budget::copy_fuel(state.stack.len() as u64))?;
         let g = self
             .heap
             .new_object_of(Some(proto), Class::Generator(Box::new(state)))?;
@@ -291,9 +293,11 @@ impl Vm {
     fn gen_push(&mut self, g: Handle<Obj>, mode: u8, v: Value, kind: u8) -> R<()> {
         let st = self.heap.gen_take(g);
         // Copying the saved stack back costs what saving it did.
-        if let Err(t) = self.heap.budget.charge(Budget::copy_fuel(st.stack.len() as u64)) {
+        let n = st.stack.len();
+        let paid = self.heap.budget.charge(Budget::copy_fuel(n as u64)).map_err(Ex::from);
+        if let Err(e) = paid.and_then(|()| self.stack_room(n + 2)) {
             let _ = self.heap.gen_put(g, st);
-            return Err(t.into());
+            return Err(e);
         }
         let f_idx = self.stack.len();
         self.stack.extend_from_slice(&st.stack);

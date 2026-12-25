@@ -362,7 +362,7 @@ fn substring_value(vm: &mut Vm, c: &Chars, from: usize, to: usize) -> R<Value> {
 // ---- the constructor and statics ---------------------------------------------------------
 
 fn string_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let s = if args.len == 0 {
         vm.heap.new_str(Chars::empty())?
     } else {

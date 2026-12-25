@@ -357,6 +357,9 @@ pub struct Coll {
     /// In use while `table` is empty.
     pub ordered: Option<Box<CollOrdered>>,
     pub live: u32,
+    /// Every entry before this position is a deleted one, so that taking the oldest entry again and again
+    /// does not pass over the same ones each time.
+    pub first: u32,
     pub next_seq: u64,
     /// Bumped whenever entries move to other positions (compaction, `clear`).
     pub epoch: u32,
@@ -375,6 +378,7 @@ impl Coll {
             table: Vec::new(),
             ordered: None,
             live: 0,
+            first: 0,
             next_seq: 0,
             epoch: 0,
         }

@@ -171,7 +171,7 @@ impl Vm {
 }
 
 fn weak_ref_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let (true, Value::Object(o)) = (construct, this) else {
         return Err(vm.type_error("Constructor WeakRef requires 'new'"));
     };
@@ -217,7 +217,7 @@ fn weak_ref_deref(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let (true, Value::Object(o)) = (construct, this) else {
         return Err(vm.type_error("Constructor FinalizationRegistry requires 'new'"));
     };

@@ -375,26 +375,34 @@ impl Vm {
         Ok(self.numeric_cmp(x, y)?.map(|o| o == Ordering::Less))
     }
 
-    pub fn instance_of(&mut self, v: Value, ctor: Value) -> R<bool> {
-        let Value::Object(c) = ctor else {
-            return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
-        };
-        // `ctor[@@hasInstance]` decides, and the default one is the ordinary algorithm.
-        let method = self.get_obj(c, Key::Atom(self.realm.sym.has_instance), ctor)?;
-        if !matches!(method, Value::Undefined | Value::Null) {
-            if !self.is_callable(method) {
-                return Err(self.type_error("Symbol.hasInstance is not a function"));
+    pub fn instance_of(&mut self, v: Value, mut ctor: Value) -> R<bool> {
+        loop {
+            let Value::Object(c) = ctor else {
+                return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
+            };
+            // `ctor[@@hasInstance]` decides, and the default one is the ordinary algorithm.
+            let method = self.get_obj(c, Key::Atom(self.realm.sym.has_instance), ctor)?;
+            if !matches!(method, Value::Undefined | Value::Null) {
+                if !self.is_callable(method) {
+                    return Err(self.type_error("Symbol.hasInstance is not a function"));
+                }
+                let default = self.realm.default_has_instance;
+                if !self.strict_equals(method, default)? {
+                    let r = self.call_value(method, ctor, &[v])?;
+                    return Ok(self.to_boolean(r));
+                }
             }
-            let default = self.realm.default_has_instance;
-            if !self.strict_equals(method, default)? {
-                let r = self.call_value(method, ctor, &[v])?;
-                return Ok(self.to_boolean(r));
+            if !self.is_callable(ctor) {
+                return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
             }
+            // A bound function asks `instanceof` of its target. A chain of them is a loop here, not a
+            // recursion.
+            let Class::Bound { target, .. } = self.heap.class(c) else {
+                return self.ordinary_has_instance(ctor, v);
+            };
+            ctor = Value::Object(*target);
+            self.heap.budget.charge(1)?;
         }
-        if !self.is_callable(ctor) {
-            return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
-        }
-        self.ordinary_has_instance(ctor, v)
     }
 
     /// `OrdinaryHasInstance(ctor, v)`.
@@ -403,12 +411,8 @@ impl Vm {
         if !self.is_callable(ctor) {
             return Ok(false);
         }
-        // A bound function answers for its target.
-        let (mut c, mut ctor) = (c, ctor);
-        while let Class::Bound { target, .. } = self.heap.class(c) {
-            c = *target;
-            self.heap.budget.charge(1)?;
-            ctor = Value::Object(c);
+        if let Class::Bound { target, .. } = self.heap.class(c) {
+            return self.instance_of(v, Value::Object(*target));
         }
         let Value::Object(mut o) = v else { return Ok(false) };
         let proto = self.get_obj(c, Key::Atom(self.atoms.prototype), ctor)?;

@@ -340,6 +340,8 @@ pub struct Vm {
     pub heap: Heap,
     pub(crate) codes: Vec<Rc<Code>>,
     pub(crate) stack: Vec<Value>,
+    /// How many values `stack` has room for that is counted as memory (`stack_room`).
+    pub(crate) stack_counted: usize,
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
@@ -614,6 +616,7 @@ impl Vm {
                 }
             }
             c.source = source_id;
+            c.rare_entry |= c.nlocals >= interp::MANY_LOCALS;
             self.codes.push(Rc::new(c));
         }
         Ok(base)
@@ -632,12 +635,15 @@ impl Vm {
     }
 
     /// Run the collector on everything it must keep.
+    #[inline(never)]
     pub(crate) fn collect(&mut self) {
+        self.shrink_stack();
         let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
         roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
         roots.extend_from_slice(&self.nt_stack);
+        roots.extend([self.pending_nt, self.lazy_nt]);
         for f in &self.frames {
             roots.push(f.this);
             roots.push(f.callee);

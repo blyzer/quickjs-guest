@@ -249,18 +249,32 @@ fn cost(setup: &str, body: &str) -> u64 {
     (fuel(30) - fuel(10)) / 20
 }
 
+/// `n` deleted entries before a live one, all behind what `front` puts first.
+fn with_deleted(front: &str, n: u32) -> String {
+    format!(
+        "var m = new Map; {front}; for (var i = 0; i < {n}; i++) m.set(i, i); m.set('last', 1); \
+         for (var i = 0; i < {n}; i++) m.delete(i); function all() {{ m.forEach(function () {{}}); }}"
+    )
+}
+
 #[test]
 fn passing_over_deleted_entries_is_charged() {
-    let setup = |n: u32| {
-        format!(
-            "var m = new Map; for (var i = 0; i < {n}; i++) m.set(i, i); m.set('last', 1); \
-             for (var i = 0; i < {n}; i++) m.delete(i); function first() {{ m.forEach(function () {{}}); }}"
-        )
-    };
-    let (few, many) = ("m.keys().next()", "first()");
+    let front = "m.set('first', 1)";
+    let (few, many) = ("var k = m.keys(); k.next(); k.next()", "all()");
     for body in [few, many] {
-        let more = cost(&setup(4000), body) - cost(&setup(10), body);
-        assert!((240..=260).contains(&more), "{body:?}: {more}");
+        let more = cost(&with_deleted(front, 4000), body) - cost(&with_deleted(front, 10), body);
+        assert!((120..=130).contains(&more), "{body:?}: {more}");
+    }
+}
+
+#[test]
+fn deleted_entries_in_front_are_passed_over_once() {
+    for body in ["m.keys().next()", "all()"] {
+        assert_eq!(
+            cost(&with_deleted("", 4000), body),
+            cost(&with_deleted("", 10), body),
+            "{body:?}"
+        );
     }
 }
 

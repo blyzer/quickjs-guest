@@ -25,6 +25,28 @@ use std::rc::Rc;
 #[path = "reg/mod.rs"]
 pub mod reg;
 
+/// The most arguments a call takes from a list: a spread, `apply`, `Reflect.apply` and `Reflect.construct`.
+const MAX_ARGS: usize = 65_536;
+/// A function with so many local variables pays for making them.
+pub(super) const MANY_LOCALS: u32 = 64;
+/// How many scopes a variable access passes for one fuel.
+const HOPS_PER_FUEL: u16 = 8;
+/// Values the stack holds without counting as memory: more than calls nested as deep as they may be need
+/// when the functions are small.
+pub(super) const STACK_UNCOUNTED: usize = 16_384;
+/// A value on the stack, and again in a list: the collector's list of roots, or the copy a built-in makes
+/// of its arguments.
+const STACK_VALUE_BYTES: u64 = 32;
+
+/// What a stack with room for `n` values counts for.
+fn stack_bytes(n: usize) -> u64 {
+    if n <= STACK_UNCOUNTED {
+        0
+    } else {
+        n as u64 * STACK_VALUE_BYTES
+    }
+}
+
 impl Vm {
     // ---- entry points -----------------------------------------------------------
 
@@ -37,6 +59,7 @@ impl Vm {
         let nlocals = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nlocals = code.nlocals as usize;
+        self.stack_room(nlocals)?;
         self.stack.resize(base + nlocals, Value::Undefined);
         let frames_before = self.frames.len();
         self.frames.push(Frame {
@@ -70,9 +93,15 @@ impl Vm {
         self.stack.push(f);
         self.stack.push(this);
         self.stack.extend_from_slice(args);
+        self.call_pushed(f_idx, args.len(), None)
+    }
+
+    /// `call_value` and its like, with the callee, `this` and the arguments on the stack from `f_idx`.
+    #[inline(always)]
+    fn call_pushed(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), None);
+        let r = self.call_nested(f_idx, argc, construct);
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
@@ -89,13 +118,7 @@ impl Vm {
         self.stack.push(f);
         self.stack.push(this);
         self.stack.extend_from_slice(args);
-        self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), Some(this));
-        self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
-        self.stack.truncate(f_idx);
-        r
+        self.call_pushed(f_idx, args.len(), Some(this))
     }
 
     /// `Reflect.construct(f, args, nt)`: `new f(...args)` with `new.target` set to `nt`.
@@ -103,21 +126,82 @@ impl Vm {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let nt = self.unbound_new_target(f, nt)?;
-        let this = self.new_this_for(f, nt)?;
+        let f_idx = self.stack.len();
+        self.stack.push(f);
+        self.stack.push(Value::Undefined);
+        self.stack.extend_from_slice(args);
+        self.construct_pushed(f_idx, nt)
+    }
+
+    /// `construct_with` with the constructor and the arguments on the stack from `f_idx`, and room for
+    /// `this` between them.
+    fn construct_pushed(&mut self, f_idx: usize, nt: Value) -> R<Value> {
+        let f = self.stack[f_idx];
+        let made = self
+            .unbound_new_target(f, nt)
+            .and_then(|nt| Ok((nt, self.new_this_for(f, nt)?)));
+        let (nt, this) = match made {
+            Ok(made) => made,
+            Err(e) => {
+                self.stack.truncate(f_idx);
+                return Err(e);
+            }
+        };
+        self.stack[f_idx + 1] = this;
+        self.pending_nt = nt;
+        let r = self.call_pushed(f_idx, self.stack.len() - f_idx - 2, Some(this));
+        self.pending_nt = Value::Undefined;
+        r
+    }
+
+    /// `f.apply(this, list)`: a call with the elements of an array-like for arguments. They go straight
+    /// onto the stack, where they are roots while the getters of the later ones run and count as memory.
+    pub(super) fn call_list(&mut self, f: Value, this: Value, list: Value) -> R<Value> {
+        let f_idx = self.push_list(f, this, list)?;
+        self.call_pushed(f_idx, self.stack.len() - f_idx - 2, None)
+    }
+
+    /// `Reflect.construct(f, list, nt)`.
+    pub(super) fn construct_list(&mut self, f: Value, list: Value, nt: Value) -> R<Value> {
+        let f_idx = self.push_list(f, Value::Undefined, list)?;
+        self.construct_pushed(f_idx, nt)
+    }
+
+    /// Put `f`, `this` and the elements of `list` (`CreateListFromArrayLike`) on the stack, and give the
+    /// place of `f`. On an error the stack is as it was.
+    fn push_list(&mut self, f: Value, this: Value, list: Value) -> R<usize> {
         let f_idx = self.stack.len();
         self.stack.push(f);
         self.stack.push(this);
-        self.stack.extend_from_slice(args);
-        self.pending_nt = nt;
-        self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, args.len(), Some(this));
-        self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
-        self.pending_nt = Value::Undefined;
-        self.stack.truncate(f_idx);
+        let r = self.push_elements(list).and_then(|()| {
+            if self.may_call() {
+                Ok(f_idx)
+            } else {
+                Err(self.range_error("Maximum call stack size exceeded"))
+            }
+        });
+        if r.is_err() {
+            self.stack.truncate(f_idx);
+        }
         r
+    }
+
+    fn push_elements(&mut self, list: Value) -> R<()> {
+        let Value::Object(h) = list else {
+            return Err(self.type_error("CreateListFromArrayLike called on non-object"));
+        };
+        let len = self.get_obj(h, Key::Atom(self.atoms.length), list)?;
+        let n = self.to_number(len)?;
+        let n = if n.is_nan() || n < 0.0 { 0.0 } else { n.trunc() };
+        if n > MAX_ARGS as f64 {
+            return Err(self.range_error("too many arguments in function call"));
+        }
+        self.stack_room(n as usize)?;
+        for i in 0..n as u32 {
+            let x = self.get_obj(h, Key::Index(i), list)?;
+            self.stack.push(x);
+        }
+        Ok(())
     }
 
     /// The new target `[[Construct]]` of `f` passes on: a bound function that is its own new target
@@ -151,6 +235,7 @@ impl Vm {
         };
         let (call, ctor) = (*call, *ctor);
         let this = self.stack[f_idx + 1];
+        self.room_for_args(argc)?;
         let args: Vec<Value> = self.stack[f_idx + 2..f_idx + 2 + argc].to_vec();
         match construct {
             None if call => self.proxy_call(h, this, &args),
@@ -262,6 +347,7 @@ impl Vm {
                     let (target, this, args) = (*target, *this, args.clone());
                     let moved = Budget::copy_fuel((argc + args.len()) as u64);
                     self.heap.budget.charge(1 + moved)?;
+                    self.stack_room(args.len())?;
                     self.stack[f_idx] = Value::Object(target);
                     if construct.is_none() {
                         self.stack[f_idx + 1] = this;
@@ -446,6 +532,40 @@ impl Vm {
         }
     }
 
+    /// What entering a function with `rare_entry` needs before its frame is made: the array of its rest
+    /// parameter, and that of all its arguments.
+    #[inline(never)]
+    fn enter_rare(
+        &mut self,
+        code: &Code,
+        base: usize,
+        argc: usize,
+        construct: bool,
+    ) -> R<(Option<Value>, Option<Value>)> {
+        if code.class_kind != 0 && !construct {
+            return Err(self.class_call_error(code.name));
+        }
+        if code.nlocals >= MANY_LOCALS {
+            self.heap.budget.charge(Budget::copy_fuel(u64::from(code.nlocals)))?;
+        }
+        let np = code.nparams as usize;
+        // A rest parameter takes the arguments past the named ones, as an array.
+        let rest = if code.rest_slot.is_some() {
+            let extra = self.stack[(base + np).min(base + argc)..base + argc].to_vec();
+            Some(Value::Object(self.new_array(extra)?))
+        } else {
+            None
+        };
+        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
+        let all_args = if code.args_slot.is_some() {
+            let list = self.stack[base..base + argc].to_vec();
+            Some(Value::Object(self.new_array(list)?))
+        } else {
+            None
+        };
+        Ok((rest, all_args))
+    }
+
     /// Push the frame for a call whose callee, `this` and arguments are on the stack.
     fn push_frame(
         &mut self,
@@ -459,28 +579,12 @@ impl Vm {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         let code = self.codes[code_idx as usize].clone();
-        if code.rare_entry && code.class_kind != 0 && !construct {
-            return Err(self.class_call_error(code.name));
-        }
         let base = f_idx + 2;
         let np = code.nparams as usize;
-        // A rest parameter takes the arguments past the named ones, as an array.
-        let rest = if code.rare_entry && code.rest_slot.is_some() {
-            let extra: Vec<Value> = if argc > np {
-                self.stack[base + np..base + argc].to_vec()
-            } else {
-                Vec::new()
-            };
-            Some(Value::Object(self.new_array(extra)?))
+        let (rest, all_args) = if code.rare_entry {
+            self.enter_rare(&code, base, argc, construct)?
         } else {
-            None
-        };
-        // A function that uses `arguments` keeps all its arguments in an array until the object is made.
-        let all_args = if code.rare_entry && code.args_slot.is_some() {
-            let list: Vec<Value> = self.stack[base..base + argc].to_vec();
-            Some(Value::Object(self.new_array(list)?))
-        } else {
-            None
+            (None, None)
         };
         if argc > np {
             self.stack.truncate(base + np);
@@ -491,6 +595,7 @@ impl Vm {
         let nslots = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
+        self.stack_room(nslots)?;
         self.stack.resize(base + nslots, Value::Undefined);
         if code.rare_entry {
             if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
@@ -547,6 +652,7 @@ impl Vm {
             _ => return Err(ex),
         };
         self.pending_nt = Value::Undefined;
+        self.lazy_nt = Value::Undefined;
         loop {
             let f = self.frames.last_mut().expect("a frame is running");
             if let Some(h) = f.handlers.pop() {
@@ -586,6 +692,18 @@ impl Vm {
                 }
             }
             self.stack.truncate(f.ret_sp);
+        }
+    }
+
+    /// The `GenStart` op, with the pc saved, its errors included: `Some` is what the loop returns. The
+    /// frame may be gone when an error comes (`gen_start` took it off to make a generator of it), and with
+    /// it the last frame of this loop.
+    #[inline(never)]
+    fn gen_start_op(&mut self, entry: usize) -> Option<R<Value>> {
+        match self.gen_start(entry) {
+            Ok(v) => v.map(Ok),
+            Err(ex) if self.frames.len() >= entry => self.unwind(ex, entry).err().map(Err),
+            Err(ex) => Some(Err(ex)),
         }
     }
 
@@ -664,12 +782,80 @@ impl Vm {
 
     // ---- scopes ---------------------------------------------------------------------
 
-    fn env_at(&self, env: Option<Handle<Obj>>, hops: u16) -> Handle<Obj> {
-        let mut e = env.expect("a scope exists");
+    /// The scope `hops` levels out from `env`.
+    #[inline(always)]
+    fn env_at(&mut self, env: Option<Handle<Obj>>, hops: u16) -> Handle<Obj> {
+        let e = env.expect("a scope exists");
+        if hops == 0 {
+            e
+        } else {
+            self.env_out(e, hops)
+        }
+    }
+
+    /// The walk to a scope far out costs more than the op that asks for it. When this charge crosses the
+    /// limit the next op stops the run, because every charge after it fails too.
+    #[inline(never)]
+    fn env_out(&mut self, mut e: Handle<Obj>, hops: u16) -> Handle<Obj> {
+        if hops >= HOPS_PER_FUEL {
+            let _ = self.heap.budget.charge(u64::from(hops / HOPS_PER_FUEL));
+        }
         for _ in 0..hops {
             e = self.heap.env_parent(e).expect("the scope chain is deep enough");
         }
         e
+    }
+
+    // ---- the value stack as memory ----------------------------------------------------
+
+    /// The stack is about to get `n` more values. All an ordinary call pays for that is this test:
+    /// the memory is counted in steps that double, and given back by `shrink_stack`. What single ops push
+    /// goes without a test; the next call sees it.
+    #[inline(always)]
+    pub(super) fn stack_room(&mut self, n: usize) -> R<()> {
+        if self.stack.len() + n > self.stack_counted {
+            self.grow_stack(n)?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_stack(&mut self, n: usize) -> R<()> {
+        let len = self.stack.len();
+        let (old, new) = (self.stack_counted, (len + n).next_power_of_two());
+        self.heap.budget.charge(Budget::copy_fuel(len as u64))?;
+        // The old storage and the new one both count while the values are copied.
+        self.heap.reserve_external(stack_bytes(new))?;
+        self.stack.reserve_exact(new - len);
+        self.heap.budget.release_external(stack_bytes(old));
+        self.stack_counted = new;
+        Ok(())
+    }
+
+    /// Before a collection: give back the storage of a stack that was deep and no longer is, and pay for
+    /// the look at a deep one, which the collector does not count.
+    pub(super) fn shrink_stack(&mut self) {
+        let len = self.stack.len();
+        if self.stack_counted > STACK_UNCOUNTED && len < self.stack_counted / 4 {
+            let keep = (2 * len).next_power_of_two().max(STACK_UNCOUNTED);
+            self.stack.shrink_to(keep);
+            self.heap
+                .budget
+                .release_external(stack_bytes(self.stack_counted) - stack_bytes(keep));
+            self.stack_counted = keep;
+        }
+        if len > STACK_UNCOUNTED {
+            // Past the limit the next op stops the run.
+            let _ = self.heap.budget.charge(Budget::copy_fuel(len as u64));
+        }
+    }
+
+    /// Before `n` arguments, as many as a script likes, go on the stack once more from native code.
+    /// `call_value` itself does not ask: most built-ins pass it three at most.
+    pub(super) fn room_for_args(&mut self, n: usize) -> R<()> {
+        self.heap.budget.charge(Budget::copy_fuel(n as u64))?;
+        self.stack_room(n + 2)
     }
 
     // ---- globals ----------------------------------------------------------------------
@@ -1382,8 +1568,8 @@ impl Vm {
                         self.frames.last_mut().expect("a frame").pc = pc;
                         // Out of line: this loop is one function, and code added to an arm
                         // moves its register allocation.
-                        if let Some(g) = tri!(self.gen_start(entry)) {
-                            return Ok(g);
+                        if let Some(r) = self.gen_start_op(entry) {
+                            return r;
                         }
                         continue 'frames;
                     }
@@ -2136,7 +2322,8 @@ impl Vm {
                 self.stack.push(v);
             }
             Op::SetFnName(prefix) => {
-                let n = self.stack.len();
+                // The prototype of a class lies on top of it.
+                let n = self.stack.len() - usize::from(prefix == NAME_CLASS);
                 let (key, f) = (self.stack[n - 2], self.stack[n - 1]);
                 if let Value::Object(fo) = f {
                     self.name_function(fo, key, prefix)?;
@@ -2719,14 +2906,14 @@ impl Vm {
     /// as the arguments of a call. The count is capped so a huge spread can't flood the stack.
     #[inline(never)]
     fn spread_onto_stack(&mut self) -> R<u32> {
-        const MAX_SPREAD_ARGS: usize = 65_536;
         let Some(Value::Object(arr)) = self.stack.pop() else {
             unreachable!("an array of arguments")
         };
         let n = self.heap.array_len(arr);
-        if n > MAX_SPREAD_ARGS {
+        if n > MAX_ARGS {
             return Err(self.range_error("too many arguments in a spread call"));
         }
+        self.stack_room(n)?;
         for i in 0..n {
             let v = self.heap.array_get(arr, i);
             self.stack.push(v);

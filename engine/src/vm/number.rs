@@ -111,7 +111,7 @@ fn boolean_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 // ---- Number ----------------------------------------------------------------------------
 
 fn number_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     let n = if args.len == 0 {
         0.0
     } else {
