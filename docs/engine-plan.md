@@ -2196,16 +2196,24 @@ variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On t
 **What a name means.** The compiler has one table for all the open scopes, from a name to its innermost declaration; a scope that
 closes puts back what it hid (`Compiler::names`). The walk for the names a function uses has one too (`Walker::bound`). So finding a name
 is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
-characters. A function pays 2 for each of its free names in every block walked around it. 300 blocks with 100 names each around 100,000
-uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take 0.15 s, 19 ns. Of 77 such shapes the worst takes 65 ns for
-each fuel, on wasm32; a plain loop takes 7.
+characters. 300 blocks with 100 names each around 100,000 uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take
+0.16 s, 20 ns.
+
+**Which variables go to the heap.** Every scope that declares something is walked for the functions inside that use its names, and
+nested scopes walk the same functions again. Such a walk (`free::Walker` with `among`) looks for the names of its own scope only, pays 2
+for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. It used to collect
+every free name of every function: 160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take
+0.01 s for 0.58M, 20 ns. Of 126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native
+and on wasm32; a plain loop takes 7.
 
 **A `/` in the search for an arrow.** Whether it divides or starts a regular expression depends, after a `}`, on what the `{` began.
 `syntax/ahead.rs` follows where statements start to tell a block or a declaration from an object, a function expression or a class
 expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. It also follows
-which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. One case is left: an arrow
-function without braces has no bracket at its end, so with one of them inside another, in the middle of a condition, `await` can be
-taken for a name or the other way round.
+which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. What has no bracket at its
+end (a condition, the head of a class, the body of an arrow function without braces, the value of a member) is on the same stack as the
+brackets, so which function a token is in follows from the grammar. In 600,000 random texts with such words, regular expressions and
+divisions in parameters the engine refuses no text that Node accepts, except for the early error of `f()++`, which it reports with or
+without the parameters around it. Node refuses `await` as a name in the value of a static field, and the engine does not.
 
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the

@@ -79,6 +79,21 @@ impl NameSet {
         self.0.insert(Key::from(n))
     }
 
+    /// The names that are in `other` too, in order: one search for each name of the smaller set.
+    pub fn common<'a>(&'a self, other: &'a NameSet) -> impl Iterator<Item = &'a Name> + 'a {
+        let (few, many) = if self.len() < other.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        few.0.iter().filter(|k| many.0.contains(k)).map(|k| &k.name)
+    }
+
+    /// Whether the name was there.
+    pub fn remove(&mut self, n: &Name) -> bool {
+        self.0.remove(&Key::from(n))
+    }
+
     /// The names that are not in `other`, in order.
     pub fn not_in<'a>(&'a self, other: &'a NameSet) -> impl Iterator<Item = &'a Name> + 'a {
         // Two sets of about one size are gone through side by side, which takes less than a search each.

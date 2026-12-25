@@ -1717,7 +1717,12 @@ impl Parser {
         while let Ok(mut t) = lex.next_token() {
             if !ahead.divides() && matches!(t.tok, Tok::Punct("/" | "/=")) {
                 match lex.regex_from(t.start) {
-                    Ok(re) => t = re,
+                    Ok(re) => {
+                        t = Token {
+                            nl_before: t.nl_before,
+                            ..re
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -1983,7 +1988,11 @@ impl Parser {
             let was_gen = std::mem::replace(&mut self.ctx.in_generator, false);
             let was_async = std::mem::replace(&mut self.ctx.in_async, is_async);
             let was_block = std::mem::replace(&mut self.ctx.static_block, false);
+            // The body is not part of the parameters it may stand in.
+            let was_params = (self.ctx.in_gen_params, self.ctx.in_async_params);
+            (self.ctx.in_gen_params, self.ctx.in_async_params) = (false, false);
             let e = self.assign(allow_in);
+            (self.ctx.in_gen_params, self.ctx.in_async_params) = was_params;
             self.ctx.in_generator = was_gen;
             self.ctx.in_async = was_async;
             self.ctx.static_block = was_block;
@@ -2643,7 +2652,9 @@ impl Parser {
                     let is_async = name == "async";
                     let is_get = name == "get";
                     let next = self.peek()?;
-                    if !ends_name(&next.tok) {
+                    // `get *` is a field and, on the next line, a generator.
+                    let field = next.nl_before && matches!(next.tok, Tok::Punct("*"));
+                    if !ends_name(&next.tok) && !field {
                         if is_async {
                             if !next.nl_before {
                                 is_async_method = true;

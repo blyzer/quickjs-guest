@@ -43,6 +43,10 @@ fn already_declared<T>(name: &Name) -> CR<T> {
     syntax(format!("Identifier '{name}' has already been declared"))
 }
 
+fn names_of(decls: &[(Name, BKind)]) -> impl Iterator<Item = &Name> {
+    decls.iter().map(|(n, _)| n)
+}
+
 /// Most captured variables in one scope (an operand is a u16).
 const MAX_ENV: usize = 60_000;
 
@@ -725,7 +729,9 @@ impl Compiler<'_> {
         for k in c.privates.iter().chain(c.priv_fns.iter()) {
             decls.push((k.clone(), BKind::Var));
         }
-        let mut captured = self.free.nested_free_class(c);
+        let mut walk = self.free.used_among(names_of(&decls));
+        walk.class(c);
+        let mut captured = walk.used();
         if has_init {
             captured.insert(init_n.clone());
         }
@@ -1069,7 +1075,9 @@ impl Compiler<'_> {
                 let mut names = NameList::default();
                 pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
                 self.check_loop_var_conflict(&names, body)?;
-                let captured = self.free.nested_free(std::slice::from_ref(whole));
+                let mut walk = self.free.used_among(names.iter());
+                walk.stmt(whole);
+                let captured = walk.used();
                 let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
                 let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), kind)).collect();
                 names.free(&self.meter);
@@ -1343,13 +1351,25 @@ impl Compiler<'_> {
                 }
             }
         }
-        let mut captured = self.free.nested_free(&func.body);
+        // An arrow function inside this one reads its `this` and `new.target` through hidden variables.
+        let this_name: Name = Name::from("%this");
+        let nt_name: Name = Name::from("%nt");
+        let hidden = [&arguments_name, &this_name, &nt_name];
+        let mut walk = self.free.used_among(
+            (func.params.iter().chain(&func.rest).chain(vars.iter()))
+                .chain(funcs.iter().filter_map(|g| g.name.as_ref()))
+                .chain(lex.iter().map(|(n, _)| n))
+                .chain(func.name.as_ref().filter(|_| is_expr))
+                .chain(hidden.into_iter().filter(|_| !func.arrow)),
+        );
+        walk.stmts(&func.body);
         for e in func.defaults.iter().flatten() {
-            captured.add_all(self.free.nested_free_expr(e));
+            walk.expr(e);
         }
         for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-            captured.add_all(self.free.nested_free_pattern(pat));
+            walk.pattern(pat);
         }
+        let mut captured = walk.used();
         if mapped_args {
             // A mapped arguments object shares the parameters' variables, so they live in the heap.
             captured.extend(func.params.iter().cloned());
@@ -1359,16 +1379,12 @@ impl Compiler<'_> {
         if uses_args {
             decls.push((arguments_name.clone(), BKind::Var));
         }
-        // An arrow function inside this one reads its `this` through a hidden captured variable.
-        let this_name: Name = Name::from("%this");
         let capture_this = !func.arrow && captured.contains(&this_name);
         if capture_this {
             // In a derived constructor `this` does not exist until `super(...)` returns.
             decls.push((this_name.clone(), if derived { BKind::Let } else { BKind::Var }));
         }
         self.f().this_cell = capture_this;
-        // And its `new.target`, the same way.
-        let nt_name: Name = Name::from("%nt");
         let capture_nt = !func.arrow && captured.contains(&nt_name);
         if capture_nt {
             decls.push((nt_name.clone(), BKind::Var));
@@ -1586,7 +1602,6 @@ impl Compiler<'_> {
         if lex.is_empty() && funcs.is_empty() {
             return self.stmts(stmts);
         }
-        let captured = self.free.nested_free(stmts);
         let mut own = NameList::default();
         lex.iter()
             .map(|(n, _)| n)
@@ -1595,6 +1610,9 @@ impl Compiler<'_> {
         if let Some(n) = self.vars_among(&own, [stmts])?.iter().next() {
             return already_declared(n);
         }
+        let mut walk = self.free.used_among(own.iter());
+        walk.stmts(stmts);
+        let captured = walk.used();
         own.free(&self.meter);
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         for (n, k) in &lex {
@@ -2044,9 +2062,11 @@ impl Compiler<'_> {
             _ => None,
         };
         if let Some((k, ds)) = lexical {
-            let captured = self.free.nested_free(std::slice::from_ref(whole));
             let mut names = NameList::default();
             each_declared(ds, &self.meter, &mut |n| names.add(n, &self.meter))?;
+            let mut walk = self.free.used_among(names.iter());
+            walk.stmt(whole);
+            let captured = walk.used();
             let bk = if k == VarKind::Const { BKind::Const } else { BKind::Let };
             let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
             self.check_loop_var_conflict(&names, body)?;
@@ -2304,8 +2324,10 @@ impl Compiler<'_> {
             if let Some(n) = own.iter().find(|n| both.contains(n)) {
                 return already_declared(n);
             }
+            let mut walk = self.free.used_among(own.iter());
+            walk.stmt(whole);
+            let captured = walk.used();
             own.free(&self.meter);
-            let captured = self.free.nested_free(std::slice::from_ref(whole));
             self.open_scope(&decls, &captured)?;
             for g in &funcs {
                 let n = g.name.clone().expect("declarations are named");
@@ -2422,8 +2444,10 @@ impl Compiler<'_> {
                 if let Some(n) = names.iter().find(|n| both.contains(n)) {
                     return already_declared(n);
                 }
-                let mut captured = self.free.nested_free(&catch.body);
-                captured.add_all(self.free.nested_free_pattern(pat));
+                let mut walk = self.free.used_among(names.iter());
+                walk.stmts(&catch.body);
+                walk.pattern(pat);
+                let captured = walk.used();
                 let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), BKind::Var)).collect();
                 names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
@@ -2828,7 +2852,11 @@ impl Compiler<'_> {
                 let has_methods = props
                     .iter()
                     .any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
-                let home = has_methods && self.free.nested_free_expr(e).contains(&home_n);
+                let home = has_methods && {
+                    let mut walk = self.free.used_among([&home_n]);
+                    walk.expr(e);
+                    !walk.used().is_empty()
+                };
                 if home {
                     let mut cap = NameSet::new();
                     cap.insert(home_n.clone());

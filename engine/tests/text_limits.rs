@@ -316,12 +316,33 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
                 list(3000, "'n' + i + ';'")
             ),
         ),
+        (
+            "small functions with names of their own, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(80) + {} + '}}'.repeat(80)",
+                list(
+                    320,
+                    "'()=>' + Array.from({length: 25}, (_, j) => 'x' + i + '_' + j).join('+') + ';'"
+                )
+            ),
+        ),
+        (
+            "empty methods, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(300) + 'class A {{' + {} + '}}' + '}}'.repeat(300)",
+                list(10000, "'a(){}'")
+            ),
+        ),
+        (
+            "conditions and arrow functions in parameters",
+            "'(a = () => {' + 'b ? c => d ? 1 : e : { f: 2 }\\n'.repeat(10000) + '}) => 1'".into(),
+        ),
     ] {
         // What a plain loop takes for a thousand fuel, measured each time: the machine may do other work.
         let plain = time("for (var i = 0; i < 300000; i++); 0");
         let took = time(&format!("Function({text}); 0"));
         assert!(
-            took < plain * 12,
+            took < plain * 9,
             "{what}: {took:?} for a thousand fuel, a loop {plain:?}"
         );
     }

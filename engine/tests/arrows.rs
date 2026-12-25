@@ -117,6 +117,11 @@ fn a_regular_expression_may_follow_a_block_in_parameters() {
         "x = { async m() { await\n{} / 2; await /[)]/ }, *g() { yield /[)]/; yield\n{} /[)]/ } }",
         "class Q { async\n m() { await } static async *g() { await\n{} / 2; yield /[)]/ } m2() { var q\n{} /[)]/ } }",
         "async function* q() { x = await\nfunction () {} / 2; yield\nfunction f() {} /[)]/ }",
+        "for (const async of /[)]/g.source) ;",
+        "for (let async of /[)]/g.source) ;",
+        "for (var let of /[)]/g.source) ;",
+        "async () => { for await (async of /[)]/) ; for await (let of of /[)]/) ; }",
+        "x = class { get\n*m() { yield /[)]/ } }",
     ] {
         let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
         assert!(
@@ -147,6 +152,15 @@ fn a_division_may_follow_any_operand_in_parameters() {
         "x = a ? async b => await b : await / (1)",
         "x = { async: 1, m() { await / (1) } }",
         "x = { async() { await / (1) } }",
+        "x = { a: async * 2, m() { yield / (1) } }",
+        // In parameters and in the value of a field they are not those of the function around.
+        "x = async () => { x = { m(a = await / (1)) {} } }",
+        "x = function* () { x = { m(a = yield / (1)) {} } }",
+        "x = async () => { x = class { m(a = await / (1)) {} } }",
+        "x = async () => { x = class { a = await / (1) } }",
+        "x = async () => { x = class { a = async b => 1; c = await / (1) } }",
+        "x = async () => { x = { async m(a = b => await / (1)) {} } }",
+        "x = function* () { x = { *m(a = b => yield / (1)) {} } }",
     ] {
         for (text, what) in [
             (
@@ -184,6 +198,79 @@ fn a_division_may_follow_any_operand_in_parameters() {
     // Where the look-ahead starts inside such a function, too.
     let o = run("async function f() { return ((d = x ? 1 : async () => 1) => 1)(await\n{} / (2)) } f(); 1");
     assert!(matches!(&o, Outcome::Ok { value } if value == "1"), "{o:?}");
+}
+
+#[test]
+fn an_arrow_function_without_braces_ends_where_the_grammar_says() {
+    // `W` is an operator before `/[)]/` and a name before `/ (1)`. What is around it says which, once the
+    // arrow functions before it are over: those there are of the other kind.
+    for body in [
+        "for (x = ARROW b; W;) ;",
+        "for (x = ARROW b; x; W) ;",
+        "for (; x = ARROW b, W;) ;",
+        "x = [ARROW b, W]",
+        "x = `${ARROW b}${W}`",
+        "x = { a: ARROW b, c: W }",
+        "x = { ...ARROW b, [W]: 1 }",
+        "x = a ? ARROW b : W",
+        "x = a ? ARROW b ? ARROW c : d : W",
+        "x = a ? b ? ARROW c : W : d",
+        "x = a ? ARROW b ? c : ARROW d ? e : f : W",
+        "x = ARROW b\nW",
+        "x = ARROW b\n!W",
+        "if (x) x = ARROW b\nelse W",
+        "do x = ARROW b\nwhile (W)",
+        "switch (x) { case ARROW b: W }",
+        "x = ARROW {}\n[W]",
+        "x = ARROW ARROW {}\n[W]",
+        "x = ARROW ARROW {}\n/[)]/ / W",
+        "x = class { a = ARROW b; [W] = 1 }",
+        "x = class { a = ARROW b\nc\n[W] = 1 }",
+        "x = class { a = ARROW {}\n[W] = 1 }",
+        "x = class extends f(ARROW b, W) {}",
+    ] {
+        for (outer, inner, word) in [
+            ("async () =>", "a =>", "await /[)]/"),
+            ("() =>", "async a =>", "await / (1)"),
+            ("function* ()", "a =>", "typeof (yield /[)]/)"),
+        ] {
+            let body = body.replace("ARROW", inner).replace('W', word);
+            let o = run(&format!("((d = {outer} {{ {body} }}) => 1)()"));
+            assert!(
+                matches!(&o, Outcome::Ok { value } if value == "1"),
+                "{outer} {body}: {o:?}"
+            );
+        }
+    }
+    // And it does not end sooner. The word is the arrow function's.
+    for body in [
+        "x = ARROW ? b : W",
+        "x = ARROW b ? ARROW c : W",
+        "x = ARROW b\n? c : W",
+        "x = ARROW class A\n{ [W]() {} }",
+        "x = ARROW class extends class { a = b => 1 } { [W] = 1 }",
+        "x = class { a = ARROW b\n* W }",
+        "x = ARROW (b => 1, W)",
+        "x = b => ARROW W",
+    ] {
+        for (outer, inner, word) in [
+            ("() =>", "async a =>", "await /[)]/"),
+            ("async () =>", "a =>", "await / (1)"),
+            ("function* ()", "a =>", "yield / (1)"),
+        ] {
+            // Class code is strict, and `yield` is no name there.
+            if body.contains("class") && word.starts_with("yield") {
+                continue;
+            }
+            let body = body.replace("ARROW ?", &format!("{inner} a ?"));
+            let body = body.replace("ARROW", inner).replace('W', word);
+            let o = run(&format!("((d = {outer} {{ {body} }}) => 1)()"));
+            assert!(
+                matches!(&o, Outcome::Ok { value } if value == "1"),
+                "{outer} {body}: {o:?}"
+            );
+        }
+    }
 }
 
 #[test]
