@@ -19,8 +19,8 @@ engine; 357 only QuickJS; 396 neither. Module tests are skipped on both sides.
 **Wall time, wasm32** (`node bench/bench.mjs --programs workloads`, six runs of best-of-5): geometric mean
 1.60x, standard deviation 0.05, range 1.54 to 1.66. Over 2x: `text-processing` 2.33x, `objects-oop` 2.01x.
 QuickJS's own timings varied by a median 20% between runs, so single-program ratios are rough. The seven
-micro programs gave 1.17x to 1.35x over six runs. The workload set predates `JSON`, `RegExp`, classes and
-promises in the engine and has none of them.
+micro programs gave 1.17x to 1.35x over six runs. These 14 have no `JSON`, `RegExp`, classes or promises;
+the programs that do are below.
 
 **Instructions retired** (`tools/irbench.mjs`, native): 1.35x over the same 14 workloads.
 
@@ -29,6 +29,25 @@ promises in the engine and has none of them.
 
 **Size and startup** (`node bench/startup.mjs`): 2,547,492 B against 1,324,534 B raw (1.92x), 784,743
 against 470,892 gzipped (1.67x). Median startup 0.331 ms against 0.236 ms (1.40x).
+
+**Programs that use the library** (`bench/library/`: JSON round trips, two `RegExp` programs, a class
+hierarchy, promise chains, async functions with `for await`; added the same day, same machine):
+
+| program | wall, wasm32 (mean of 6, sd) | instructions | memory |
+|---|---|---|---|
+| regexp-replace | 1.87x (0.22) | 1.57x | 2.59x |
+| classes | 1.84x (0.28) | 1.64x | 2.45x |
+| regexp-scan | 1.52x (0.36) | 1.02x | 4.28x |
+| promise-chain | 1.36x (0.26) | 0.99x | 3.58x |
+| json-roundtrip | 1.11x (0.10) | 0.93x | 2.31x |
+| async-await | 1.03x (0.20) | 0.76x | 2.38x |
+| **geometric mean** | **1.40x** (0.05) | **1.11x** | **2.85x** |
+
+Over all 20 programs: wall time 1.54x (sd 0.02), instructions 1.27x. None of the six is over 2x.
+
+A program's value is taken before its queued jobs run, in both engines, so the two promise programs store
+their total and read it in a second step (a line `//@@`), and every runner runs the steps in turn. Without
+that both engines print `{}` and nothing is compared. These six are not part of the CI gates.
 
 ## Conformance: the same test262 revision, the same rules
 
