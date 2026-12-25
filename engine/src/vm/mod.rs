@@ -44,6 +44,7 @@ mod text;
 mod typed;
 mod uri;
 mod weakref;
+mod with;
 #[cfg(feature = "spike")]
 pub use interp::reg;
 mod object;

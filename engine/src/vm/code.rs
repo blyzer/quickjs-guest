@@ -190,6 +190,8 @@ pub enum Op {
     /// them): `callee this a1 .. an -> value true` when the callee is the intrinsic `eval`, having run
     /// the text at this site of the machine's `eval_sites`; else push `false`.
     DirectEval(u32, u32),
+    /// A step of a `with` statement, by one of the `WITH_` kinds, on the name that is its atom.
+    With(Atom, u8),
     /// `value -> value`, in a plain async function or a generator just before `Return`: when the body
     /// runs inline on its caller's frame stack, an async function settles its promise with the value
     /// and leaves the promise as the call's result, and a generator ends here (its frame goes and
@@ -407,6 +409,17 @@ pub const BIGINT_SITE: u32 = u32::MAX;
 /// among the code's strings (a string of one `0` or `1` per piece, `1` where the cooked text is undefined,
 /// then the cooked pieces, then the raw ones).
 pub const TEMPLATE_SITE_BIT: u32 = 0x8000_0000;
+
+/// Kinds of `Op::With`. `TO_OBJECT`: the value on top becomes an object. `HAS`: the object on top is
+/// replaced by whether it takes the name (it has it, and `Symbol.unscopables` does not hide it).
+/// `GET`: the object is replaced by the property. `SET`: `[object, value]` leaves the value. The strict
+/// kinds throw a `ReferenceError` if the property has gone since the object was chosen.
+pub const WITH_TO_OBJECT: u8 = 0;
+pub const WITH_HAS: u8 = 1;
+pub const WITH_GET: u8 = 2;
+pub const WITH_GET_STRICT: u8 = 3;
+pub const WITH_SET: u8 = 4;
+pub const WITH_SET_STRICT: u8 = 5;
 
 /// The argument count of `Op::DirectEval` when the arguments are in an array.
 pub const EVAL_SPREAD: u32 = u32::MAX;

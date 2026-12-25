@@ -14,7 +14,7 @@ use crate::num::number_to_string;
 use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
-use eval::{BlockFnVar, Found, GlobalDecls, ADDED, ATOM_ITEM_BYTES, BLOCK_FN_BYTES};
+use eval::{BlockFnVar, Found, GlobalDecls, Holder, ADDED, ATOM_ITEM_BYTES, BLOCK_FN_BYTES, WITH};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -279,9 +279,9 @@ struct Compiler<'h> {
     /// What every name means here. One table for all the open scopes: a name is looked up once, however
     /// many there are, and what it meant further out is found from there (`bindings`).
     names: NameMap<Binding>,
-    /// The variables `ADDED` of the open scopes, the innermost last. There are none where no direct call of
-    /// `eval` is around, and then no name has to be looked for among them.
-    added: Vec<Binding>,
+    /// The variables `ADDED` and `WITH` of the open scopes, the innermost last. There are none where no
+    /// direct call of `eval` and no `with` is around, and then no name has to be looked for among them.
+    objects: Vec<Holder>,
     free: FreeCache,
     /// The atoms of the names met so far. (A map ordered by name: see `NameMap`.)
     atoms: NameMap<Atom>,
@@ -367,7 +367,7 @@ impl<'h> Compiler<'h> {
             scopes: Vec::new(),
             env_depth: 0,
             names: NameMap::new(),
-            added: Vec::new(),
+            objects: Vec::new(),
             free: FreeCache::new(meter),
             atoms: NameMap::new(),
             depth: 0,
@@ -577,8 +577,9 @@ impl Compiler<'_> {
             at: scope.names.len() as u32,
             ready: 0,
         };
-        if &*name == ADDED {
-            self.added.push(binding);
+        let with = &*name == WITH;
+        if with || &*name == ADDED {
+            self.objects.push(Holder { with, at: binding });
         }
         let hidden = self.names.insert(name.clone(), binding);
         scope.names.push(Declared {
@@ -621,8 +622,8 @@ impl Compiler<'_> {
         for d in std::mem::take(&mut scope.names) {
             self.forget(&d);
         }
-        if self.added.last().is_some_and(|b| b.scope == place) {
-            self.added.pop();
+        if self.objects.last().is_some_and(|o| o.at.scope == place) {
+            self.objects.pop();
         }
         self.env_depth -= u32::from(scope.has_env);
         self.meter.free(scope.held);
@@ -2215,7 +2216,7 @@ impl Compiler<'_> {
                 Ok(())
             }
             Stmt::Block(b) => self.block(b),
-            Stmt::With(..) => unsupported("with statement"),
+            Stmt::With(object, body) => self.with(object, body),
         }
     }
 
@@ -2960,6 +2961,8 @@ impl Compiler<'_> {
                 }
                 // A parenthesized chain, `(a?.b)()`, still calls with `this`.
                 Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Callee)?,
+                // A name a `with` object gives is called with that object as `this`.
+                Expr::Ident(n) if self.in_with(n) => self.load_callee(n)?,
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Undef);

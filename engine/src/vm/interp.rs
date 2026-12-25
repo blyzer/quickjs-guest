@@ -1528,6 +1528,7 @@ impl Vm {
                     | Op::SuperBind
                     | Op::BodyDone
                     | Op::DirectEval(..)
+                    | Op::With(..)
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -2203,6 +2204,7 @@ impl Vm {
                 let r = self.regexp_from_program(prog, code.strs[p as usize].clone())?;
                 self.stack.push(r);
             }
+            Op::With(name, kind) => self.with_step(name, kind)?,
             Op::DirectEval(argc, site) => {
                 let done = self.direct_eval(argc, site)?;
                 self.stack.push(Value::Bool(done));

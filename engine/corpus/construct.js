@@ -67,8 +67,10 @@ var o = {get '\ud800x'() { return 1; }, set '\u{1f600}'(v) {}}; var a = Object.g
 //// accessor names: the name is not a binding
 var a = 'outer'; var o = {get a() { return typeof a + a; }}; o.a
 //// super() in an arrow function and a built-in or bound parent
-var r = []; for (var P of [Array, Map, Error, Array.bind(null, 3), (class { constructor() { this.nt = new.target; } }), (function () { this.nt = new.target; }).bind(null, 1)]) { class C extends P { constructor() { var f = () => super(); f(); } m() { return 1; } } try { var c = new C(); r.push(c instanceof C, Object.getPrototypeOf(c) === C.prototype, c.m(), c.nt === C || c.nt === undefined); } catch (e) { r.push(e.name); } } r.join()
+var bound = (P, ...a) => { var b = P.bind(null, ...a); b.prototype = P.prototype; return b; }; var r = []; for (var P of [Array, Map, Error, bound(Array, 3), (class { constructor() { this.nt = new.target; } }), bound(function () { this.nt = new.target; }, 1), bound(bound(Set))]) { class C extends P { constructor() { var f = () => super(); f(); } m() { return 1; } } var c = new C(); r.push(c instanceof C, Object.getPrototypeOf(c) === C.prototype, c.m(), c.nt === C || c.nt === undefined); } r.join()
 //// super() through eval and a built-in or bound parent
-var r = []; for (var P of [Array, Set, Uint8Array, Array.bind(null, 3), (function () { this.nt = new.target; }).bind(null, 1)]) { class C extends P { constructor(n) { eval('super(n)'); this.x = n; } } var c = new C(2); r.push(c instanceof C, c.x, c.length, c.nt === C); } r.join()
+var bound = (P, ...a) => { var b = P.bind(null, ...a); b.prototype = P.prototype; return b; }; var r = []; for (var P of [Array, WeakSet, Uint8Array, bound(Array, 3), bound(function () { this.nt = new.target; }, 1)]) { class C extends P { constructor(n) { eval('super(n)'); this.x = n; } } var c = new C(P === WeakSet ? undefined : 2); r.push(c instanceof C, c.x, c.length, c.nt === C); } r.join()
 //// super() in an arrow function takes its prototype from new.target once
 var n = 0; class C extends Array { constructor() { (() => super())(); } } var nt = new Proxy(C, { get(t, k) { if (k === 'prototype') n++; return t[k]; } }); var c = Reflect.construct(C, [], nt); [n, c instanceof C, Array.isArray(c)].join()
+//// a buffer or a view without the tag of its prototype is an [object Object]
+class Other {} var o = [Reflect.construct(ArrayBuffer, [8], Other), Reflect.construct(DataView, [new ArrayBuffer(8)], Other), new ArrayBuffer(1), new DataView(new ArrayBuffer(1))]; o.map(x => Object.prototype.toString.call(x)).join()
