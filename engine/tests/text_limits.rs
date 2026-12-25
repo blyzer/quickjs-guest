@@ -231,10 +231,12 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
             .max(Duration::from_nanos(1))
     };
     let list = |n: u32, item: &str| format!("Array.from({{length: {n}}}, (_, i) => {item}).join('')");
-    // What a plain loop takes, for a thousand fuel.
-    let plain = time("for (var i = 0; i < 300000; i++); 0");
     let many = list(8000, "'var b' + i + ';'");
     let long = "'q'.repeat(3000)";
+    let many_scopes = list(
+        250,
+        "'{let ' + Array.from({length: 100}, (_, j) => 'v' + i + '_' + j) + ';'",
+    );
     for (what, text) in [
         ("variables", many.clone()),
         (
@@ -293,11 +295,66 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
                 list(50, &format!("'this.#' + {long} + i + ';'"))
             ),
         ),
+        (
+            "names used in a function, with many names in each scope around it",
+            format!(
+                "{many_scopes} + '()=>{{' + {} + '}}' + '}}'.repeat(250)",
+                list(40000, "'z' + i % 50 + ';'")
+            ),
+        ),
+        (
+            "names of functions, with many names in each scope around them",
+            format!(
+                "{many_scopes} + ('()=>{{' + {} + '}};').repeat(5) + '}}'.repeat(250)",
+                list(2000, "'n' + i + ';'")
+            ),
+        ),
+        (
+            "the same names in functions, in many blocks",
+            format!(
+                "'{{ let a;'.repeat(300) + ('()=>{{' + {} + '}};').repeat(10) + '}}'.repeat(300)",
+                list(3000, "'n' + i + ';'")
+            ),
+        ),
     ] {
+        // What a plain loop takes for a thousand fuel, measured each time: the machine may do other work.
+        let plain = time("for (var i = 0; i < 300000; i++); 0");
         let took = time(&format!("Function({text}); 0"));
         assert!(
             took < plain * 12,
             "{what}: {took:?} for a thousand fuel, a loop {plain:?}"
         );
     }
+}
+
+/// A script cannot choose names that take longer to look up than others.
+#[test]
+fn names_that_collide_take_no_longer_than_others() {
+    // Pairs of three letters after which a simple hash is in the same state, as far as its low bits go: one
+    // more pair makes twice as many names.
+    let collide = "var names = ['v'], state = 0x2325 ^ 118;
+        var next = (s, b) => { for (var i = 0; i < 3; i++) s = (s ^ b.charCodeAt(i)) * 0x1b3 & 0xffff; return s; };
+        state = state * 0x1b3 & 0xffff;
+        while (names.length < 32768) {
+            for (var seen = {}, i = 1296; ; i++) {
+                var block = i.toString(36), to = next(state, block);
+                if (to in seen) break;
+                seen[to] = block;
+            }
+            names = names.map(n => n + seen[to]).concat(names.map(n => n + block));
+            state = to;
+        }";
+    let differ = "var names = Array.from({length: 32768}, (_, i) => 'v' + String(i).padStart(45, '0'));";
+    let time = |names: &str| {
+        let src = format!("{names} Function(names.join(';') + ';' + names.join(';')); names[9].length");
+        let start = Instant::now();
+        assert_eq!(value_of(&run(&src, FUEL, 1 << 32), &src), "46");
+        start.elapsed()
+    };
+    // In turns, and the least of each, since the machine may do other work. A table that can be made slow
+    // took nine times as long.
+    let times: Vec<_> = (0..4).map(|_| (time(collide), time(differ))).collect();
+    let collide = times.iter().map(|t| t.0).min().unwrap();
+    let differ = times.iter().map(|t| t.1).min().unwrap();
+    assert!(collide < differ * 4, "{collide:?}, and {differ:?} for others");
 }

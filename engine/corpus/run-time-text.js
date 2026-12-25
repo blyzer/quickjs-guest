@@ -63,3 +63,11 @@ JSON.parse(t, function (k, v) { n++; return v; });
   "((d = () => { x = 1 ? {} / 2 : {} / 3 }, e = ')') => e)()", "((d = () => { switch (1) { case {} / 2: case 1 ? {} / 2 : 3: } }, e = ')') => e)()",
   "((d = [{a(){}, function(){}, class: 1, get if(){ return 1 }} / 2], e = ')') => e)()", "((d = `${{} / 2}`, e = ')') => e)()", "((d = () => { a: b = {} / 2 }, e = ')') => e)()"
 ].map(function (t) { try { return Function("return " + t)(); } catch (e) { return e.name; } }).join();
+
+//// a slash after a word that is sometimes an operator divides in arrow parameters
+[
+  "((d = () => { if (1) { var a = 1, of = 2; a = 3\n of = a / (1) } }) => 1)()",
+  "((d = async () => { y = await\n{} / (2) }) => 1)()", "((d = async () => { y = await\nfunction () {} / (2) }) => 1)()",
+  "((d = () => { y = await / (2) }) => 1)()", "((d = () => { y++ / (2) }) => 1)()",
+  "((d = async x => await x, e = await / (2)) => e)()", "((d = { async m() { y = await\n{} / (2) }, async() { y = await / (2) } }) => 1)()"
+].map(function (t) { try { return Function("var await = 4, y; return " + t)(); } catch (e) { return e.name; } }).join();

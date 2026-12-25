@@ -3,7 +3,7 @@
 //! arrow functions, generators, async, destructuring, spread, templates, ...) are
 //! reported as *unsupported*, never mis-parsed.
 
-use super::ahead::{Ahead, Closed};
+use super::ahead::{Ahead, Closed, AWAIT, YIELD};
 use super::ast::*;
 use super::lexer::{stopped, Lexer, Tok, Token};
 use super::{ErrKind, ParseContext, ParseError};
@@ -635,10 +635,12 @@ impl Parser {
         let next = self.peek()?;
         Ok(match &next.tok {
             Tok::Name { name, .. } => {
-                // `let in x` and `let instanceof x` use `let` as a name; a name on
-                // the next line is only a declaration in strict code or if it is not
-                // a keyword that continues an expression.
-                !matches!(name.as_str(), "in" | "instanceof" | "of") || self.strict
+                // `let in x` and `let instanceof x` use `let` as a name, and so does a
+                // `let` with a keyword on the next line. (`let of` declares `of`, also in
+                // the head of a `for`.)
+                let name_here = matches!(name.as_str(), "in" | "instanceof")
+                    || (next.nl_before && KEYWORDS.contains(&name.as_str()));
+                !name_here || self.strict
             }
             Tok::Punct("[") | Tok::Punct("{") => true,
             _ => false,
@@ -941,7 +943,7 @@ impl Parser {
                     break;
                 }
                 let key_tok = self.cur.clone();
-                let key = self.prop_key(stack::COMPUTED_KEY)?;
+                let key = self.prop_key(stack::PATTERN_KEY)?;
                 if self.eat_punct(":")? {
                     let target = self.binding_pattern(lexical)?;
                     let default = if self.eat_punct("=")? {
@@ -1706,7 +1708,10 @@ impl Parser {
         }
         let mut lex = self.lex.clone();
         lex.pos = open;
-        let mut ahead = Ahead::new();
+        let c = &self.ctx;
+        let awaits = c.in_async || c.in_async_params || c.static_block;
+        let yields = c.in_generator || c.in_gen_params;
+        let mut ahead = Ahead::new((awaits as u8 * AWAIT) | (yields as u8 * YIELD));
         // The `(` whose `)` is the token just read.
         let mut closed: Option<usize> = None;
         while let Ok(mut t) = lex.next_token() {
@@ -2074,11 +2079,11 @@ impl Parser {
     /// `yield` has an operand.
     fn at_expression_start(&self) -> bool {
         match &self.cur.tok {
-            Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "of" | "instanceof"),
-            Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } => true,
+            Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "instanceof"),
+            Tok::Num { .. } | Tok::BigInt(_) | Tok::Str { .. } | Tok::Regex { .. } | Tok::Template => true,
             Tok::Punct(p) => matches!(
                 *p,
-                "(" | "[" | "{" | "+" | "-" | "!" | "~" | "++" | "--" | "/" | "/=" | "`" | "..."
+                "(" | "[" | "{" | "+" | "-" | "!" | "~" | "++" | "--" | "/" | "/=" | "#" | "..."
             ),
             _ => false,
         }
@@ -2740,7 +2745,7 @@ impl Parser {
                     self.meter.hold(cost::HIDDEN)?;
                     let next = priv_methods.len();
                     let slot = match accessor {
-                        Some(_) => *priv_accessors.entry(pn.clone()).or_insert(next),
+                        Some(_) => *priv_accessors.get_or_insert(pn.clone(), next),
                         None => next,
                     };
                     match (accessor, priv_methods.get_mut(slot)) {

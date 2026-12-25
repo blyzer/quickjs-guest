@@ -2186,18 +2186,26 @@ parenthesis, and is skipped when the first tokens cannot start a parameter list.
 mapped `arguments` shows are looked up in maps. The search also reads a regular expression as one token: `(a = /[)]/) => a` was refused.
 
 **Names.** A name (`ast::Name`) keeps the hash of its text, and names are compared by it first, so what a lookup takes does not depend
-on how long the name is. Sets and maps of names are ordered (`NameSet`, `NameMap`): a script cannot make one slow by choosing names that
-collide. The names a scope declares and the check that none is declared twice use them, one lookup for each name. A block, a loop, a
-`switch` and a `catch` each walk everything inside for the `var`s declared there, so nested ones walk it again: every walk pays 1
-for each statement and each name it passes (`free::each_var`), and stops where the meter does. Finding where a name lives pays 1 for each
-4 scopes searched. On the 21 benchmark programs all this adds 7 to 136 fuel. A text of 10,000 variables in 400 blocks took a minute
-for 7M fuel, and takes 0.2 s for 15M.
+on how long the name is. Sets and maps of names (`NameSet`, `NameMap`) are search trees with the hash next to each pointer, so a search
+reads the text only of the name it finds. They are ordered, and the hash is SipHash-2-4 with a fixed key, so a script cannot make one
+slow by choosing names that collide. The names a scope declares and the check that none is declared twice use them, one lookup for each
+name. A block, a loop, a `switch` and a `catch` each walk everything inside for the `var`s declared there, so nested ones walk it again:
+every walk pays 1 for each statement and each name it passes (`free::each_var`), and stops where the meter does. A text of 10,000
+variables in 400 blocks took a minute for 7M fuel, and takes 0.2 s for 15M. On the 21 benchmark programs the names add 7 to 71 fuel.
+
+**What a name means.** The compiler has one table for all the open scopes, from a name to its innermost declaration; a scope that
+closes puts back what it hid (`Compiler::names`). The walk for the names a function uses has one too (`Walker::bound`). So finding a name
+is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
+characters. A function pays 2 for each of its free names in every block walked around it. 300 blocks with 100 names each around 100,000
+uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take 0.15 s, 19 ns. Of 77 such shapes the worst takes 65 ns for
+each fuel, on wasm32; a plain loop takes 7.
 
 **A `/` in the search for an arrow.** Whether it divides or starts a regular expression depends, after a `}`, on what the `{` began.
 `syntax/ahead.rs` follows where statements start to tell a block or a declaration from an object, a function expression or a class
-expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. One case is left:
-`await` and `yield` are taken for ordinary names there, so a regular expression right after one of them, with an unbalanced bracket or a
-quote in it, is still a SyntaxError inside arrow parameters.
+expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. It also follows
+which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. One case is left: an arrow
+function without braces has no bracket at its end, so with one of them inside another, in the middle of a condition, `await` can be
+taken for a name or the other way round.
 
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
@@ -2263,7 +2271,8 @@ none took more than 11% of the stack. 31 of the 37 compile, and six use a constr
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
 over, from the top level and from inside other recursion, and reports the most that was used: 878,192 bytes, 83.8% of 1 MiB. It fails
 above 85%. The expression in a computed key of an object or a pattern (`{[{[1]: 1}]: 1}`, 218 levels) has a price of its own: without
-it that shape was accepted 256 levels deep and took 93.9%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
+it that shape was accepted 256 levels deep and took 93.9%. In a pattern that declares it costs 200 more (`stack::PATTERN_KEY`): a
+function whose parameter has such a key (`function({[function({[1]: a}) {}]: a}) {}`, 157 levels) took 86.7%, and takes 83.5%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
 default of 984 KiB to 800, with either of V8's compilers. That depends on the version of V8: with the first numbers for JSON, `flat`
 and `static { }` blocks, taken on Node 22, optimized code needed 1,065 KiB on Node 20 and 1,056 on Node 24. Now the most is 748, 607
 and 756 KiB on Node 20, 22 and 24, and CI runs the tool on all three. Run the tool after any change to a function that recurses. On x86-64 the

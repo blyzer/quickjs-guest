@@ -485,7 +485,15 @@ var shapes = {
   tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
   patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
   asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
-  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n)
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
 };
 function attempt(text) {
   try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
@@ -508,7 +516,15 @@ var shapes = {
   tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
   patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
   asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
-  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n)
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
 };
 function attempt(text) {
   try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
@@ -531,7 +547,15 @@ var shapes = {
   tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
   patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
   asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
-  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n)
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
 };
 function attempt(text) {
   try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
@@ -554,7 +578,15 @@ var shapes = {
   tmplobjkey: n=>'x='+r('`${{[',n)+'1'+r(']:1}}`',n),
   patkey: n=>'var '+r('{[function(){var ',n)+'b'+r('}]:a}=1',n),
   asspatkey: n=>r('({[',n)+'1'+r(']:a}=1)',n),
-  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n)
+  objclasskey: n=>'x='+r('{[class{[',n)+'1'+r(']=1}]:1}',n),
+  parkey: n=>'x='+r('function({[',n)+'1'+r(']:a}){}',n),
+  agenparkey: n=>'x='+r('async function*({[',n)+'1'+r(']:a}){}',n),
+  newparkey: n=>'x='+r('new function({[',n)+'1'+r(']:a}){}',n),
+  binparkey: n=>'x='+r('1+function({[',n)+'1'+r(']:a}){}',n),
+  parenparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}){})',n),
+  restparkey: n=>'x='+r('(function(...{[',n)+'1'+r(']:a}){})',n),
+  defparkey: n=>'x='+r('(function({[',n)+'1'+r(']:a}={}){})',n),
+  pardefkey: n=>'x='+r('(function({a={[',n)+'1'+r(']:1}}){})',n)
 };
 function attempt(text) {
   try { Function(text); return 'ok'; } catch (e) { return e.name === 'RangeError' ? 'deep' : e.name + ': ' + e.message; }
@@ -689,3 +721,12 @@ x=class{[class{[class{[class{[class{[class{[class{[class{[class{[class{[class{[c
 
 //// the script itself: paramfn 125
 (function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=(function(a=1){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})){})
+
+//// the script itself: parkey 156
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}
+
+//// the script itself: parkey 157
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}
+
+//// the script itself: parkey 158
+x=function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[function({[1]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}]:a}){}

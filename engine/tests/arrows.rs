@@ -109,6 +109,14 @@ fn a_regular_expression_may_follow_a_block_in_parameters() {
         "return\n{} /[)]/.test(x)",
         "x = () => {}\n{} /[)]/.test(x)",
         "for (x of /[)]/.source) ;",
+        "x\n++/[)]/.lastIndex",
+        "x = [++/[)]/.lastIndex, --/[(]/.lastIndex]",
+        "for (async of => {}; x;) /[)]/.test(x)",
+        "x = async () => await /[)]/.test(x)",
+        "x = async a => x ? await\n{} / 2 : await /[(]/",
+        "x = { async m() { await\n{} / 2; await /[)]/ }, *g() { yield /[)]/; yield\n{} /[)]/ } }",
+        "class Q { async\n m() { await } static async *g() { await\n{} / 2; yield /[)]/ } m2() { var q\n{} /[)]/ } }",
+        "async function* q() { x = await\nfunction () {} / 2; yield\nfunction f() {} /[)]/ }",
     ] {
         let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
         assert!(
@@ -119,4 +127,87 @@ fn a_regular_expression_may_follow_a_block_in_parameters() {
     // A property may have any name, and a `/` after it divides.
     let o = run("((d = { if: 6 }.if / 2, e = ')') => d)()");
     assert!(matches!(&o, Outcome::Ok { value } if value == "3"), "{o:?}");
+}
+
+#[test]
+fn a_division_may_follow_any_operand_in_parameters() {
+    // Each was taken for a regular expression that never ends, or for a statement.
+    for body in [
+        // `of` is a name but in the head of a `for`.
+        "if (1) { a\n of / (1) }",
+        "function f() { var of = 4; x = of\nof / (2) }",
+        "switch (a) { case 1: a\nof / (1) }",
+        "for (let of = 4; of / (2) > 2; of--) ;",
+        "x = a++ / (1)",
+        // `await` and `yield` are names outside the functions they belong to.
+        "a = await / (1)",
+        "a = yield / (1)",
+        "async function f() { return () => { await / (1); yield / (1) } }",
+        "async function f() { [async b => await b, x => await / (1)] }",
+        "x = a ? async b => await b : await / (1)",
+        "x = { async: 1, m() { await / (1) } }",
+        "x = { async() { await / (1) } }",
+    ] {
+        for (text, what) in [
+            (
+                format!("var a = 1, x, await = 1, yield = 1; ((d = () => {{ {body} }}) => 1)()"),
+                body,
+            ),
+            (
+                format!("var a = 1, x, await = 1, yield = 1; ((d = () => {{ {body}\n{{}} /[)]/ }}) => 1)()"),
+                "with a regular expression after it",
+            ),
+        ] {
+            let o = run(&text);
+            assert!(
+                matches!(&o, Outcome::Ok { value } if value == "1"),
+                "{body} ({what}): {o:?}"
+            );
+        }
+    }
+    // An `await` goes on where the line ends, in every kind of asynchronous function.
+    for head in ["async () =>", "async function ()", "async function* ()", "async x =>"] {
+        for operand in [
+            "{} / (2)",
+            "function () {} / (2)",
+            "class {} / (2)",
+            "/[)]/ / (2)",
+            "x / (2)",
+        ] {
+            let o = run(&format!("((d = {head} {{ y = await\n{operand} }}) => 1)()"));
+            assert!(
+                matches!(&o, Outcome::Ok { value } if value == "1"),
+                "{head} {operand}: {o:?}"
+            );
+        }
+    }
+    // Where the look-ahead starts inside such a function, too.
+    let o = run("async function f() { return ((d = x ? 1 : async () => 1) => 1)(await\n{} / (2)) } f(); 1");
+    assert!(matches!(&o, Outcome::Ok { value } if value == "1"), "{o:?}");
+}
+
+#[test]
+fn words_that_are_sometimes_names_are_names() {
+    for (src, value) in [
+        ("function* g() { yield `a${1}b` } g().next().value", "\"a1b\""),
+        ("var of = 3; function* g() { yield of } g().next().value", "3"),
+        (
+            "class A { #x; *g() { yield #x in this } } new A().g().next().value",
+            "true",
+        ),
+        ("var n = 0; for (let of = 4; of / 2 > 1; of--) n++; n", "2"),
+        ("var n = 0; for (let of of [1, 2]) n += of; n", "3"),
+        ("var let = 1; let\nclass A {} typeof A", "\"function\""),
+    ] {
+        let o = run(src);
+        assert!(matches!(&o, Outcome::Ok { value: v } if v == value), "{src}: {o:?}");
+    }
+    for src in [
+        "for (let of [1]) ;",
+        "\"use strict\"; let\nclass A {}",
+        "function* g() { yield ...a }",
+    ] {
+        let o = run(src);
+        assert!(!matches!(&o, Outcome::Ok { .. }), "{src}: {o:?}");
+    }
 }

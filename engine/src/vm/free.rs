@@ -134,8 +134,9 @@ pub fn function_decls(stmts: &[Stmt]) -> Vec<Rc<Function>> {
 
 struct Walker<'a> {
     cache: &'a mut FreeCache,
-    /// With `track`, names bound by the scopes being walked; without it, empty.
-    scopes: Vec<NameSet>,
+    /// With `track`, the names bound by the scopes being walked, each with how many of them bind it;
+    /// without it, empty. One table for all of them: a name is looked up once, however deep it is used.
+    bound: NameMap<u32>,
     track: bool,
     out: NameSet,
 }
@@ -156,36 +157,35 @@ impl FreeCache {
         }
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: true,
             out: NameSet::new(),
         };
-        let mut top = NameSet::new();
-        top.extend(f.params.iter().cloned());
-        top.extend(f.rest.iter().cloned());
+        let mut top: Vec<Name> = f.params.iter().chain(f.rest.iter()).cloned().collect();
         for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
             w.bound_by(p, &mut top);
         }
         let _ = each_var(&f.body, &w.cache.meter, &mut |n| {
-            top.insert(n.clone());
+            top.push(n.clone());
         });
         w.declared_in(&f.body, &mut top);
         // A function expression's own name is visible inside it (a declaration's
         // name belongs to the enclosing scope), and `arguments` is always declared.
         if let (true, Some(n)) = (is_expr, &f.name) {
-            top.insert(n.clone());
+            top.push(n.clone());
         }
         // A function that is not an arrow takes `this` from its caller; an arrow reads the ones
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
-            top.insert("%this".into());
-            top.insert("%nt".into());
+            top.push("%this".into());
+            top.push("%nt".into());
         }
         let held = top.len() as u64 * cost::HIDDEN;
         if w.stops(top.len() as u64) || w.cache.meter.hold(held).is_err() {
             return Rc::default();
         }
-        w.scopes.push(top);
+        // The function's walk ends with its scope, so nothing takes the names out again.
+        w.open(&top);
         // A default initializer runs in the function's own scope, so what it reads counts too.
         for e in f.defaults.iter().flatten() {
             w.expr(e);
@@ -206,7 +206,7 @@ impl FreeCache {
     pub fn expr_free(&mut self, e: &Expr) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: true,
             out: NameSet::new(),
         };
@@ -218,7 +218,7 @@ impl FreeCache {
     pub fn nested_free_expr(&mut self, e: &Expr) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: false,
             out: NameSet::new(),
         };
@@ -230,7 +230,7 @@ impl FreeCache {
     pub fn nested_free_pattern(&mut self, p: &Pattern) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: false,
             out: NameSet::new(),
         };
@@ -242,7 +242,7 @@ impl FreeCache {
     pub fn pattern_reads(&mut self, p: &Pattern) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: true,
             out: NameSet::new(),
         };
@@ -254,7 +254,7 @@ impl FreeCache {
     pub fn nested_free_class(&mut self, c: &Rc<Class>) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: false,
             out: NameSet::new(),
         };
@@ -265,7 +265,7 @@ impl FreeCache {
     pub fn nested_free(&mut self, stmts: &[Stmt]) -> NameSet {
         let mut w = Walker {
             cache: self,
-            scopes: Vec::new(),
+            bound: NameMap::new(),
             track: false,
             out: NameSet::new(),
         };
@@ -288,41 +288,55 @@ impl Walker<'_> {
     }
 
     /// Add the names `p` binds to `scope`.
-    fn bound_by(&self, p: &Pattern, scope: &mut NameSet) {
-        let _ = p.each_name(&self.cache.meter, &mut |n| {
-            scope.insert(n.clone());
-        });
+    fn bound_by(&self, p: &Pattern, scope: &mut Vec<Name>) {
+        let _ = p.each_name(&self.cache.meter, &mut |n| scope.push(n.clone()));
     }
 
     /// Add the names of the declarations directly in `stmts` to `scope`: `let`, `const`, classes and
     /// functions.
-    fn declared_in(&self, stmts: &[Stmt], scope: &mut NameSet) {
+    fn declared_in(&self, stmts: &[Stmt], scope: &mut Vec<Name>) {
         if let Ok(names) = lexical_names(stmts, &self.cache.meter) {
             scope.extend(names.into_iter().map(|(n, _)| n));
             scope.extend(function_decls(stmts).iter().filter_map(|g| g.name.clone()));
         }
     }
 
-    fn bound(&self, n: &Name) -> bool {
-        self.scopes.iter().any(|s| s.contains(n))
+    /// Go into a scope that binds `names`, a repeated one repeated.
+    fn open(&mut self, names: &[Name]) {
+        for n in names {
+            *self.bound.get_or_insert(n.clone(), 0) += 1;
+        }
+    }
+
+    /// Come back out of it.
+    fn close(&mut self, names: &[Name]) {
+        for n in names {
+            match self.bound.get_mut(n) {
+                Some(scopes) if *scopes > 1 => *scopes -= 1,
+                _ => {
+                    self.bound.remove(n);
+                }
+            }
+        }
     }
 
     fn reference(&mut self, n: &Name) {
-        if self.track && !self.stops(1 + (self.scopes.len() as u64 >> 1)) && !self.bound(n) {
+        if self.track && !self.stops(1 + n.long()) && !self.bound.contains_key(n) {
             self.found(n);
         }
     }
 
     fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
         let free = self.cache.free_of(f, is_expr);
-        if self.stops(free.len() as u64 * (1 + self.scopes.len() as u64 / 2)) {
+        // Two searches for each name.
+        if self.stops(free.iter().map(|n| 2 + n.long()).sum()) {
             return;
         }
         // A function that is not an arrow has its own `arguments`.
         let new: Vec<Name> = free
-            .iter()
+            .not_in(&self.out)
             .filter(|n| f.arrow || &***n != "arguments")
-            .filter(|n| !self.out.contains(n) && !(self.track && self.bound(n)))
+            .filter(|n| !self.bound.contains_key(n))
             .cloned()
             .collect();
         if self.cache.meter.hold(new.len() as u64 * cost::HIDDEN).is_err() {
@@ -339,16 +353,12 @@ impl Walker<'_> {
     /// A class: its heritage and computed keys, and its functions, inside a scope of the hidden
     /// variables the compiler declares for it.
     fn class(&mut self, c: &Rc<Class>) {
+        let mut own: Vec<Name> = Vec::new();
         if self.track {
-            let mut s = NameSet::new();
-            s.extend(c.name.iter().cloned());
-            for h in ["%proto", "%ctor", "%init", "%sinit"] {
-                s.insert(h.into());
-            }
-            s.extend(c.field_keys.iter().cloned());
-            s.extend(c.privates.iter().cloned());
-            s.extend(c.priv_fns.iter().cloned());
-            self.scopes.push(s);
+            own.extend(c.name.iter().cloned());
+            own.extend(["%proto", "%ctor", "%init", "%sinit"].map(Name::from));
+            own.extend(c.field_keys.iter().chain(&c.privates).chain(&c.priv_fns).cloned());
+            self.open(&own);
         }
         if let Some(h) = &c.heritage {
             self.expr(h);
@@ -365,9 +375,7 @@ impl Walker<'_> {
         for f in c.init.iter().chain(c.static_init.iter()) {
             self.function(f, false);
         }
-        if self.track {
-            self.scopes.pop();
-        }
+        self.close(&own);
     }
 
     /// `this`, and the two hidden variables a `super.x` reads its home object from.
@@ -379,11 +387,11 @@ impl Walker<'_> {
 
     fn block(&mut self, stmts: &[Stmt]) {
         if self.track {
-            let mut s = NameSet::new();
-            self.declared_in(stmts, &mut s);
-            self.scopes.push(s);
+            let mut own = Vec::new();
+            self.declared_in(stmts, &mut own);
+            self.open(&own);
             self.stmts(stmts);
-            self.scopes.pop();
+            self.close(&own);
         } else {
             self.stmts(stmts);
         }
@@ -507,14 +515,14 @@ impl Walker<'_> {
                 body,
             } => {
                 let lexical = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
+                let mut own = Vec::new();
                 if self.track && lexical {
-                    let mut s = NameSet::new();
                     if let Some(ForInit::Var(_, ds)) = init {
                         for d in ds {
-                            self.bound_by(&d.target, &mut s);
+                            self.bound_by(&d.target, &mut own);
                         }
                     }
-                    self.scopes.push(s);
+                    self.open(&own);
                 }
                 match init {
                     Some(ForInit::Var(_, ds)) => self.decls(ds),
@@ -528,18 +536,16 @@ impl Walker<'_> {
                     self.expr(u);
                 }
                 self.stmt(body);
-                if self.track && lexical {
-                    self.scopes.pop();
-                }
+                self.close(&own);
             }
             Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body, .. } => {
                 self.expr(right);
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
+                let mut own = Vec::new();
                 if self.track && lexical {
                     if let ForTarget::Var(_, p, _) = left {
-                        let mut s = NameSet::new();
-                        self.bound_by(p, &mut s);
-                        self.scopes.push(s);
+                        self.bound_by(p, &mut own);
+                        self.open(&own);
                     }
                 }
                 match left {
@@ -553,9 +559,7 @@ impl Walker<'_> {
                     ForTarget::Pattern(p) => self.pattern(p),
                 }
                 self.stmt(body);
-                if self.track && lexical {
-                    self.scopes.pop();
-                }
+                self.close(&own);
             }
             Stmt::While(c, b) => {
                 self.expr(c);
@@ -568,20 +572,18 @@ impl Walker<'_> {
             Stmt::Try { block, catch, finally } => {
                 self.block(block);
                 if let Some(c) = catch {
+                    let mut own = Vec::new();
                     if self.track {
-                        let mut s = NameSet::new();
                         if let Some(p) = &c.param {
-                            self.bound_by(p, &mut s);
+                            self.bound_by(p, &mut own);
                         }
-                        self.scopes.push(s);
+                        self.open(&own);
                     }
                     if let Some(p) = &c.param {
                         self.pattern(p);
                     }
                     self.block(&c.body);
-                    if self.track {
-                        self.scopes.pop();
-                    }
+                    self.close(&own);
                 }
                 if let Some(f) = finally {
                     self.block(f);
@@ -589,12 +591,12 @@ impl Walker<'_> {
             }
             Stmt::Switch(d, cases) => {
                 self.expr(d);
+                let mut own = Vec::new();
                 if self.track {
-                    let mut s = NameSet::new();
                     for c in cases {
-                        self.declared_in(&c.body, &mut s);
+                        self.declared_in(&c.body, &mut own);
                     }
-                    self.scopes.push(s);
+                    self.open(&own);
                 }
                 for c in cases {
                     if let Some(t) = &c.test {
@@ -602,9 +604,7 @@ impl Walker<'_> {
                     }
                     self.stmts(&c.body);
                 }
-                if self.track {
-                    self.scopes.pop();
-                }
+                self.close(&own);
             }
             Stmt::Labeled(_, b) => self.stmt(b),
             Stmt::Block(b) => self.block(b),
@@ -664,11 +664,8 @@ impl Walker<'_> {
             Expr::Object(props) => {
                 // A method of the literal reads the literal itself as its home object, through a
                 // hidden variable the literal declares.
-                if self.track {
-                    let mut s = NameSet::new();
-                    s.insert("%home".into());
-                    self.scopes.push(s);
-                }
+                let own = self.track.then(|| Name::from("%home"));
+                self.open(own.as_slice());
                 for p in props {
                     let key = match p {
                         Prop::Init(k, _) | Prop::Method(k, _) | Prop::Get(k, _) | Prop::Set(k, _) => Some(k),
@@ -682,9 +679,7 @@ impl Walker<'_> {
                         Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function(f, true),
                     }
                 }
-                if self.track {
-                    self.scopes.pop();
-                }
+                self.close(own.as_slice());
             }
             Expr::Function(f) => self.function(f, true),
             Expr::Unary(_, a) | Expr::Update { target: a, .. } => self.expr(a),

@@ -8,7 +8,7 @@ use super::charset::{self, Set};
 use super::parse::{ClassData, Mods, Node, INF};
 use super::{Error, Flags, INST_BYTES, NODE_BYTES};
 use crate::budget::Meter;
-use crate::chars::DetMap;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Inst {
@@ -121,13 +121,13 @@ struct C<'a> {
     cur: Mods,
     unicode: bool,
     /// The groups of each name.
-    names: DetMap<&'a str, Vec<u32>>,
+    names: BTreeMap<&'a str, Vec<u32>>,
     ncap: u32,
     meter: &'a Meter,
 }
 
 pub fn compile(node: &Node, ncap: u32, names: &[(String, u32)], flags: Flags, meter: &Meter) -> Result<Out, Error> {
-    let mut groups: DetMap<&str, Vec<u32>> = DetMap::default();
+    let mut groups: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
     for (n, g) in names {
         groups.entry(n).or_default().push(*g);
     }
