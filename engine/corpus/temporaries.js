@@ -81,6 +81,6 @@ var A = Array.from({ length: 5000 }, (_, i) => i), q = [7, , 9]; q.unshift(...A)
 //// a template object of many pieces
 var t = x => [x.length, x.raw.length, Object.isFrozen(x), Object.isFrozen(x.raw), x[299], x.raw[300]].join(); eval('t`' + 'a${0}'.repeat(300) + '`')
 //// a symbol finds its prototype after Symbol is gone
-const it = Symbol.iterator, d = Symbol('d'); delete globalThis.Symbol; for (let i = 0; i < 300; i++) new Array(4000).fill(i); [it.toString(), d.description, d.nothing].join()
+const it = Symbol.iterator, d = Symbol('d'); delete globalThis.Symbol; for (let i = 0; i < 300; i++) "x".repeat(40000); [it.toString(), d.description, d.nothing].join()
 //// a symbol finds its prototype after Symbol was replaced
-var s = Symbol.iterator; Symbol = 0; for (var i = 0; i < 300; i++) new Array(4000).fill(i); s.description
+var s = Symbol.iterator; Symbol = 0; for (var i = 0; i < 300; i++) "x".repeat(40000); s.description

@@ -367,9 +367,9 @@ fn a_template_object_is_kept_while_its_pieces_are_frozen() {
 fn what_the_engine_uses_outlives_the_globals_that_led_to_it() {
     // Every global is deleted, and so is every way back to a prototype. Then garbage is collected, and what has no
     // prototype of its own (primitives, literals, errors the engine throws) looks for one.
-    let gone = "const A = Array, sy = Symbol.iterator, sd = Symbol('d'), keys = Reflect.ownKeys(globalThis), del = Reflect.deleteProperty; \
+    let gone = "const sy = Symbol.iterator, sd = Symbol('d'), keys = Reflect.ownKeys(globalThis), del = Reflect.deleteProperty; \
         const g = globalThis; for (const k of keys) { try { del(g, k) } catch {} } \
-        for (let i = 0; i < 300; i++) new A(4000).fill(i); const err = f => { try { f() } catch (e) { return e.name } }; ";
+        for (let i = 0; i < 300; i++) 'x'.repeat(40000); const err = f => { try { f() } catch (e) { return e.name } }; ";
     let with = |src: &str| format!("{gone}{src}");
     let programs = [
         (with("sy.toString()"), "\"Symbol(Symbol.iterator)\""),
