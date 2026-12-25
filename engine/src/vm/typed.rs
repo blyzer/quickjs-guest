@@ -306,11 +306,21 @@ fn iterator_list(vm: &mut Vm, it: Value, next: Value) -> R<Vec<Value>> {
     Ok(values)
 }
 
+/// Whether the caller will write into the array it asks a constructor for.
+#[derive(Clone, Copy)]
+enum Access {
+    Read,
+    Write,
+}
+
 /// `TypedArrayCreateFromConstructor`: construct, then check the result is a typed array (and
 /// long enough, when asked for one length).
-fn create_from(vm: &mut Vm, ctor: Value, args: &[Value]) -> R<Ta> {
+fn create_from(vm: &mut Vm, ctor: Value, args: &[Value], access: Access) -> R<Ta> {
     let made = vm.construct_value(ctor, args)?;
-    let t = vm.with_root(made, |vm| vm.validate_ta(made))?;
+    let t = vm.with_root(made, |vm| match access {
+        Access::Read => vm.validate_ta(made),
+        Access::Write => vm.validate_ta_write(made),
+    })?;
     if let [Value::Number(n)] = args {
         if (t.len as f64) < *n {
             return Err(vm.type_error("the new typed array is too short"));
@@ -320,10 +330,10 @@ fn create_from(vm: &mut Vm, ctor: Value, args: &[Value]) -> R<Ta> {
 }
 
 /// `TypedArraySpeciesCreate`.
-fn species_create(vm: &mut Vm, o: &Ta, args: &[Value]) -> R<Ta> {
+fn species_create(vm: &mut Vm, o: &Ta, args: &[Value], access: Access) -> R<Ta> {
     let default = vm.realm.typed_ctors[o.kind as usize];
     let ctor = vm.species_constructor(o.obj, default)?;
-    let made = vm.with_root(ctor, |vm| create_from(vm, ctor, args))?;
+    let made = vm.with_root(ctor, |vm| create_from(vm, ctor, args, access))?;
     if is_big_kind(made.kind) != is_big_kind(o.kind) {
         return Err(vm.type_error("Cannot mix BigInt and other types, use explicit conversions"));
     }
@@ -367,7 +377,7 @@ fn typed_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             Some((_, l)) => l,
             None => values.len() as f64,
         };
-        let target = create_from(vm, this, &[Value::Number(len)])?;
+        let target = create_from(vm, this, &[Value::Number(len)], Access::Write)?;
         vm.temp_roots.push(Value::Object(target.obj));
         let roots = vm.temp_roots.len();
         #[allow(clippy::needless_range_loop)]
@@ -396,7 +406,7 @@ fn typed_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     }
     let items = vm.args_vec(args);
     scoped(vm, |vm| {
-        let target = create_from(vm, this, &[Value::Number(items.len() as f64)])?;
+        let target = create_from(vm, this, &[Value::Number(items.len() as f64)], Access::Write)?;
         vm.temp_roots.push(Value::Object(target.obj));
         for (k, v) in items.into_iter().enumerate() {
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), v, true)?;
@@ -586,7 +596,7 @@ fn ta_reduce_right(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn ta_map(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let (t, f, th) = callback(vm, this, args)?;
     scoped(vm, |vm| {
-        let a = species_create(vm, &t, &[Value::Number(t.len as f64)])?;
+        let a = species_create(vm, &t, &[Value::Number(t.len as f64)], Access::Write)?;
         vm.temp_roots.push(Value::Object(a.obj));
         for k in 0..t.len {
             let v = element(vm, &t, k)?;
@@ -610,7 +620,7 @@ fn ta_filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 keep_value(vm, &mut kept, v)?;
             }
         }
-        let a = species_create(vm, &t, &[Value::Number(kept.len() as f64)])?;
+        let a = species_create(vm, &t, &[Value::Number(kept.len() as f64)], Access::Write)?;
         vm.temp_roots.push(Value::Object(a.obj));
         for (n, v) in kept.into_iter().enumerate() {
             vm.put_value(Value::Object(a.obj), Key::Index(n as u32), v, true)?;
@@ -783,7 +793,7 @@ fn join_elements(vm: &mut Vm, t: &Ta, sep: Handle<Str>, mut f: impl FnMut(&mut V
 // ---- writing in place ------------------------------------------------------------------------
 
 fn ta_fill(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let t = vm.validate_ta(this)?;
+    let t = vm.validate_ta_write(this)?;
     let n = vm.coerce_element(t.kind, vm.arg(args, 0))?;
     let len = t.len as f64;
     let start = relative(vm, vm.arg(args, 1), len, 0.0)?;
@@ -800,7 +810,7 @@ fn ta_fill(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn ta_reverse(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
-    let t = vm.validate_ta(this)?;
+    let t = vm.validate_ta_write(this)?;
     vm.heap.budget.charge(t.len as u64)?;
     let (mut lo, mut hi) = (0usize, t.len);
     while lo + 1 < hi {
@@ -814,7 +824,7 @@ fn ta_reverse(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 fn ta_copy_within(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    let t = vm.validate_ta(this)?;
+    let t = vm.validate_ta_write(this)?;
     let len = t.len as f64;
     let to = relative(vm, vm.arg(args, 0), len, 0.0)?;
     let from = relative(vm, vm.arg(args, 1), len, 0.0)?;
@@ -844,6 +854,9 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     };
     if vm.ta_of(target_obj).is_none() {
         return Err(vm.type_error("this is not a typed array"));
+    }
+    if vm.ta_immutable(target_obj) {
+        return Err(vm.type_error("the ArrayBuffer is immutable"));
     }
     let offset = to_integer(vm, vm.arg(args, 1))?;
     if offset < 0.0 {
@@ -895,7 +908,7 @@ fn ta_slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let end = relative(vm, vm.arg(args, 1), len, len)?;
     let count = (end - start).max(0.0);
     scoped(vm, |vm| {
-        let a = species_create(vm, &t, &[Value::Number(count)])?;
+        let a = species_create(vm, &t, &[Value::Number(count)], Access::Write)?;
         vm.temp_roots.push(Value::Object(a.obj));
         if count > 0.0 {
             let t = vm.validate_ta(this)?;
@@ -946,12 +959,18 @@ fn ta_subarray(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let tracking = matches!(vm.heap.class(t.obj), Class::Typed { len, .. } if *len == LEN_AUTO);
     scoped(vm, |vm| {
         let a = if tracking && end_arg.is_undefined() {
-            species_create(vm, &t, &[Value::Object(t.buf), Value::Number(byte_offset)])?
+            species_create(
+                vm,
+                &t,
+                &[Value::Object(t.buf), Value::Number(byte_offset)],
+                Access::Read,
+            )?
         } else {
             species_create(
                 vm,
                 &t,
                 &[Value::Object(t.buf), Value::Number(byte_offset), Value::Number(new_len)],
+                Access::Read,
             )?
         };
         Ok(Value::Object(a.obj))
@@ -1140,7 +1159,7 @@ fn sort_comparator(vm: &mut Vm, args: Argv) -> R<Value> {
 
 fn ta_sort(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let cmp = sort_comparator(vm, args)?;
-    let t = vm.validate_ta(this)?;
+    let t = vm.validate_ta_write(this)?;
     if cmp.is_undefined() {
         sort_default(vm, &t)?;
         return Ok(this);

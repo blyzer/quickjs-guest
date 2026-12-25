@@ -305,6 +305,12 @@ fn is_reserved_word(name: &str, strict: bool) -> bool {
     KEYWORDS.contains(&name) || (strict && STRICT_RESERVED.contains(&name))
 }
 
+/// Out of `primary_inner`, whose frame every level of nesting has on the stack (`tools/stack.mjs`).
+#[inline(never)]
+fn string_literal(value: &[u16]) -> Expr {
+    Expr::Str(Chars::from_units(value))
+}
+
 impl Parser {
     fn new(source: Rc<Vec<char>>, outer: ParseContext, meter: &Meter) -> R<Parser> {
         let mut lex = Lexer::new(source.clone(), meter.clone());
@@ -3166,7 +3172,7 @@ impl Parser {
                     return Err(self.err("octal escape sequences are not allowed in strict code"));
                 }
                 self.advance()?;
-                Ok(Expr::Str(Chars::from_vec(value.clone())))
+                Ok(string_literal(value))
             }
             Tok::Template => self.template_literal(),
             Tok::Punct("/") | Tok::Punct("/=") => {
