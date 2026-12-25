@@ -183,6 +183,15 @@ struct SplitParams {
     rest_pattern: Option<Pattern>,
 }
 
+/// Whether `k` is `__proto__`, written as a name or a string.
+fn is_proto_key(k: &PropKey) -> bool {
+    match k {
+        PropKey::Name(n) => &**n == "__proto__",
+        PropKey::Str(c) => c.to_rust_string() == "__proto__",
+        _ => false,
+    }
+}
+
 impl ParamList {
     /// No defaults, no rest and no patterns: the only kind in which a `"use strict"` directive
     /// is allowed.
@@ -1107,6 +1116,11 @@ impl Parser {
                 let n = props.len();
                 let mut out = Vec::new();
                 let mut rest = None;
+                let protos = props
+                    .iter()
+                    .filter(|p| matches!(p, Prop::Init(k, _) if is_proto_key(k)))
+                    .count();
+                self.cover_inits -= protos.saturating_sub(1);
                 for (i, p) in props.into_iter().enumerate() {
                     match p {
                         Prop::Init(key, v) => {
@@ -3345,6 +3359,7 @@ impl Parser {
     fn object_literal_inner(&mut self) -> R<Expr> {
         self.advance()?;
         let mut props: Vec<Prop> = Vec::new();
+        let mut has_proto = false;
         while !self.is_punct("}") {
             if self.is_punct("...") {
                 self.advance()?;
@@ -3415,8 +3430,19 @@ impl Parser {
             } else {
                 let key_tok = self.cur.clone();
                 let key = self.prop_key()?;
+                if is_async_method && !self.is_punct("(") {
+                    return Err(self.err("expected '(' after an async method name"));
+                }
                 if self.is_punct(":") {
                     self.advance()?;
+                    // Two `__proto__:` are an error in a literal and fine in a pattern, so this
+                    // is settled like `{ a = 1 }`: by whether the literal becomes a pattern.
+                    if is_proto_key(&key) {
+                        if has_proto {
+                            self.cover_inits += 1;
+                        }
+                        has_proto = true;
+                    }
                     let value = self.assign(true)?;
                     self.push(&mut props, Prop::Init(key, value), cost::PROP)?;
                 } else if self.is_punct("(") {
@@ -3436,6 +3462,12 @@ impl Parser {
                             format!("'{name}' is reserved")
                         }));
                     }
+                    // Shorthand `__proto__` defines an ordinary property, as a computed key does.
+                    let key = if is_proto_key(&key) {
+                        PropKey::Computed(Box::new(Expr::Str(Chars::from_vec(name.encode_utf16().collect()))))
+                    } else {
+                        key
+                    };
                     let p = Prop::Init(key, Expr::Ident(name.as_str().into()));
                     self.push(&mut props, p, cost::PROP)?;
                 } else if let (Tok::Name { name, escaped }, true) = (&key_tok.tok, self.is_punct("=")) {

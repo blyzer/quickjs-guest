@@ -3102,7 +3102,7 @@ impl Compiler<'_> {
                             _ => None,
                         };
                         self.field_value(v, hint)?;
-                        if hint.is_none() && matches!(&**v, Expr::Function(f) if f.name.is_none()) {
+                        if hint.is_none() && takes_name(v) {
                             self.emit(Op::SetFnName(0));
                         }
                     }
@@ -3200,7 +3200,7 @@ impl Compiler<'_> {
                             self.expr(ke)?;
                             self.emit(Op::ToKey);
                             self.expr(v)?;
-                            if matches!(v, Expr::Function(f) if f.name.is_none()) {
+                            if takes_name(v) {
                                 self.emit(Op::SetFnName(0));
                             }
                             self.emit(Op::InitElem);
@@ -3256,12 +3256,20 @@ impl Compiler<'_> {
                                 home: 3,
                                 ..FnRole::default()
                             };
-                            let idx = self.function(f, true, None)?;
+                            let get = matches!(p, Prop::Get(..));
+                            let name = match a {
+                                Some(a) => {
+                                    let text = self.heap.atom_chars(a).to_rust_string();
+                                    let prefix = if get { "get" } else { "set" };
+                                    Some(self.atom(&format!("{prefix} {text}"))?)
+                                }
+                                None => None,
+                            };
+                            let idx = self.function(f, true, name)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
                             }
                             self.emit(Op::Closure(idx));
-                            let get = matches!(p, Prop::Get(..));
                             match a {
                                 Some(a) => self.emit(if get { Op::InitGetter(a) } else { Op::InitSetter(a) }),
                                 None => {
@@ -3784,6 +3792,27 @@ impl Compiler<'_> {
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
+    }
+}
+
+/// Whether `e`, as the value of a computed key, is named after the key: an anonymous
+/// function, or an anonymous class with no static member that could be its own `name`.
+fn takes_name(e: &Expr) -> bool {
+    match e {
+        Expr::Function(f) => f.name.is_none(),
+        Expr::Class(c) => {
+            c.name.is_none()
+                && !c.members.iter().any(|m| {
+                    m.is_static
+                        && match &m.key {
+                            PropKey::Name(n) => &**n == "name",
+                            PropKey::Str(s) => s.to_rust_string() == "name",
+                            PropKey::Computed(_) => true,
+                            _ => false,
+                        }
+                })
+        }
+        _ => false,
     }
 }
 

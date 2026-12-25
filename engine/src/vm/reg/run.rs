@@ -259,6 +259,14 @@ impl Vm {
                     let r = tri!(self.delete_op(b, Key::Atom(a), strict));
                     reg!(d) = Value::Bool(r);
                 }
+                RI::ElemKey(d, o, k) => {
+                    let (b, mut kv) = (reg!(o), reg!(k));
+                    if matches!(kv, Value::Object(_)) && !matches!(b, Value::Undefined | Value::Null) {
+                        let key = tri!(self.to_key_once(kv));
+                        kv = tri!(self.key_value(key));
+                    }
+                    reg!(d) = kv;
+                }
                 RI::DeleteElem(d, o, k) => {
                     let (b, kv) = (reg!(o), reg!(k));
                     let key = tri!(self.to_key_once(kv));
