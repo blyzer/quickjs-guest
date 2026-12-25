@@ -80,3 +80,7 @@ var S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o =
 var A = Array.from({ length: 5000 }, (_, i) => i), q = [7, , 9]; q.unshift(...A); var r = [q.length, q[4999], q[5000], 5001 in q, q[5002]]; q = [7, , 9, 10]; q.splice(1, 1, ...A); r.concat(q.length, q[1], q[5000], q[5001], q[5002], Object.keys(q).length, q.indexOf(9)).join()
 //// a template object of many pieces
 var t = x => [x.length, x.raw.length, Object.isFrozen(x), Object.isFrozen(x.raw), x[299], x.raw[300]].join(); eval('t`' + 'a${0}'.repeat(300) + '`')
+//// a symbol finds its prototype after Symbol is gone
+const it = Symbol.iterator, d = Symbol('d'); delete globalThis.Symbol; for (let i = 0; i < 300; i++) new Array(4000).fill(i); [it.toString(), d.description, d.nothing].join()
+//// a symbol finds its prototype after Symbol was replaced
+var s = Symbol.iterator; Symbol = 0; for (var i = 0; i < 300; i++) new Array(4000).fill(i); s.description

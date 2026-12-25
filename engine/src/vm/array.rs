@@ -458,6 +458,7 @@ fn join_values(vm: &mut Vm, o: Handle<Obj>, sep: Value) -> R<Value> {
     let slot = vm.temp_roots.len() - 1;
     let mut k = 0.0;
     while k < len {
+        vm.room_each(k as u32 as usize, MADE_BYTES);
         if k > 0.0 {
             out = vm.heap.concat(out, sep)?;
             vm.temp_roots[slot] = Value::String(out);
@@ -501,6 +502,7 @@ fn to_locale_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         let method = name_key(vm, "toLocaleString")?;
         let mut k = 0.0;
         while k < len {
+            vm.room_each(k as u32 as usize, MADE_BYTES);
             if k > 0.0 {
                 out = vm.heap.concat(out, sep)?;
                 vm.temp_roots[slot] = Value::String(out);
@@ -1235,6 +1237,7 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
                 undefined += 1.0;
             } else {
                 strings &= matches!(v, Value::String(_));
+                vm.room_each_beside(v, vm.heap.array_len(list), SLOT_BYTES);
                 list_push(vm, list, v)?;
             }
         }
@@ -1259,6 +1262,7 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
     if !strings {
         keys = new_list(vm)?;
         for i in 0..n {
+            vm.room_each(i, MADE_BYTES);
             let s = vm.to_string(vm.heap.array_get(list, i))?;
             list_push(vm, keys, Value::String(s))?;
         }

@@ -42,6 +42,10 @@ pub(super) const STACK_UNCOUNTED: usize = 16_384;
 const STACK_VALUE_BYTES: u64 = 32;
 /// Bytes of a name in the set of the names that `for (k in o)` has met.
 const SEEN_BYTES: u64 = 16;
+/// A `for-in` asks for the room of this many names at once, and what one takes at most besides its text: the name, its string,
+/// and its places in the lists.
+const NAME_TURNS: usize = 64;
+const NAME_BYTES: u64 = 256;
 
 /// What a stack with room for `n` values counts for.
 fn stack_bytes(n: usize) -> u64 {
@@ -1089,7 +1093,11 @@ impl Vm {
                 let keys = self.own_keys(o)?;
                 // Each one goes into `seen`, those of a built-in prototype for free.
                 self.heap.budget.charge(list_fuel(keys.len().saturating_sub(64)))?;
-                for (k, enumerable) in keys {
+                let count = keys.len();
+                for (i, (k, enumerable)) in keys.into_iter().enumerate() {
+                    if i % NAME_TURNS == 0 {
+                        self.expect_room(NAME_BYTES * NAME_TURNS.min(count - i) as u64);
+                    }
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;

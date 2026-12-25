@@ -20,7 +20,7 @@ use crate::value::{Class, Obj, Value, ARG_UNMAPPED};
 /// Room for the next arguments is asked for before each group of so many.
 const ARG_TURNS: usize = 8;
 /// What an argument takes at most as a property: the name of its index, a shape, and the tables as they grow.
-const ARG_ROOM: u64 = 1024;
+const ARG_ROOM: u64 = 1600;
 
 impl Vm {
     /// `CreateMappedArgumentsObject` / `CreateUnmappedArgumentsObject` for the running frame.
