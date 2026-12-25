@@ -233,6 +233,10 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
     let texts = [
         ("variables", many.clone()),
         (
+            "jumps out of many finally",
+            "'for (;;) {' + 'try {'.repeat(400) + 'break;'.repeat(5000) + '} finally {}'.repeat(400) + '}'".into(),
+        ),
+        (
             "a pattern",
             format!("'var {{' + {} + '}} = 1'", list(8000, "'a' + i + ','")),
         ),
@@ -386,6 +390,12 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
         ),
     ];
     let texts = texts.map(|(what, text)| (what, format!("Function({text}); 0")));
+    // Running it: a `finally` that many jumps leave through.
+    let programs = programs.into_iter().chain([(
+        "a finally that many jumps leave through",
+        "Function('for (let i = 0; i < 20000; i++) { try { if (i < 0) {' + 'break;'.repeat(20000) + '} continue } finally {} }')(); 0"
+            .into(),
+    )]);
     for (what, text) in texts.into_iter().chain(programs) {
         // Next to what a plain loop takes for a thousand fuel. In turns, and the least of each, since the
         // machine may do other work, which only makes them longer.

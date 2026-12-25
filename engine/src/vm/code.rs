@@ -432,8 +432,8 @@ pub const SUPER_CELL: u32 = 0x8000_0000;
 /// scopes up the constructor's is, and its slot 0 takes the result as `this`, once.
 pub const SUPER_CELL_BIND: u32 = 0x4000_0000;
 
-/// Completion kinds of a `finally` record. Kinds from [`KIND_FIRST_JUMP`] up are
-/// registered per `break`, `continue` or `return` that crosses a `finally`.
+/// Completion kinds of a `finally` record. Kinds from [`KIND_FIRST_JUMP`] up are the places that a
+/// `break` or `continue` goes to across a `finally`.
 pub const KIND_NORMAL: u32 = 0;
 pub const KIND_THROW: u32 = 1;
 pub const KIND_RETURN: u32 = 2;
@@ -496,6 +496,7 @@ pub struct Code {
     /// The compiled programs of this function's regular-expression literals, shared by every
     /// object a literal makes.
     pub regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
+    /// For each `finally` what it does for each kind, in the order of the kinds.
     pub fin_tables: Vec<Vec<FinAction>>,
     /// Source text range, for `Function.prototype.toString`.
     pub src: (u32, u32),

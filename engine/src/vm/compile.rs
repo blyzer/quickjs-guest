@@ -4,7 +4,7 @@
 
 use super::code::*;
 use super::free::*;
-use super::{CODE_BASE_BYTES, CODE_OP_BYTES};
+use super::{CODE_BASE_BYTES, CODE_OP_BYTES, FIN_ACTION_BYTES, FIN_TABLE_BYTES};
 use crate::atom::Atom;
 use crate::budget::{Meter, Trap};
 use crate::chars::Chars;
@@ -168,11 +168,12 @@ const LABEL_BYTES: u64 = 8;
 const STR_BYTES: u64 = 112;
 const ATOM_BYTES: u64 = 112;
 const DECL_BYTES: u64 = 300;
-const FIN_ACTION_BYTES: u64 = 24;
 /// Fuel for each instruction emitted: choosing it, patching its jumps, fusing it.
 const OP_FUEL: u64 = 3;
 /// How many meanings of a name, each in a scope around the last, a search passes for one fuel.
 const PASSED_PER_FUEL: u64 = 8;
+/// Fuel for what one `finally` does for one place that is jumped to.
+const FIN_ACTION_FUEL: u64 = 2;
 /// Fuel for each function: the walk for its free names, and its tables.
 const FUNC_FUEL: u64 = 100;
 
@@ -225,7 +226,6 @@ struct Func {
     in_field: bool,
     /// The functions declared in its blocks that also set a variable outside, and which.
     block_fns: DetMap<*const Function, BlockFnVar>,
-    next_kind: u32,
     /// What the function is to a class (see [`FnRole`]).
     role: FnRole,
     /// An arrow function inside reads `this` through the hidden variable `%this`.
@@ -1465,7 +1465,6 @@ impl Compiler<'_> {
             completion: None,
             in_field: false,
             block_fns: DetMap::default(),
-            next_kind: KIND_FIRST_JUMP,
             role: FnRole::default(),
             this_cell: false,
             super_cell: false,
@@ -1519,18 +1518,13 @@ impl Compiler<'_> {
                 other => other,
             })
             .collect();
-        let fin_tables = f
-            .fin_tables
-            .iter()
-            .map(|t| {
-                t.iter()
-                    .map(|a| FinAction {
-                        goto: if a.goto == GOTO_RETURN { a.goto } else { pc(a.goto) },
-                        ..*a
-                    })
-                    .collect()
-            })
-            .collect();
+        for t in &mut f.fin_tables {
+            for a in t.iter_mut().filter(|a| a.goto != GOTO_RETURN) {
+                a.goto = pc(a.goto);
+            }
+            t.shrink_to_fit();
+        }
+        f.fin_tables.shrink_to_fit();
         Code {
             name,
             nparams,
@@ -1552,7 +1546,7 @@ impl Compiler<'_> {
             ops,
             strs: f.strs,
             regexps: f.regexps,
-            fin_tables,
+            fin_tables: f.fin_tables,
             src,
         }
     }
@@ -2297,14 +2291,22 @@ impl Compiler<'_> {
             iter: bool,
         }
         let lo = target.map_or(0, |i| i + 1);
-        self.meter
-            .step(self.stack.last().map_or(0, |f| f.ctl.len() - lo) as u64 >> 2)?;
+        // All jumps to one place have one kind. What a `finally` does for it depends on where its `try` is, so
+        // one that knows this kind has all that is outside it done as well.
+        let kind = if is_return {
+            KIND_RETURN
+        } else {
+            KIND_FIRST_JUMP + label
+        };
+        let mut known = false;
         let mut segs = vec![Seg::default()];
         let mut fins: Vec<(u32, Label)> = Vec::new();
         // A constructor that keeps its `this` in its scope is read from there as it returns, so that
         // scope (the function's own, the first entry) stays.
         let keep = is_return && self.f().super_cell;
-        for (at, c) in self.f().ctl[lo..].iter().enumerate().rev() {
+        let f = self.stack.last().expect("a function is being compiled");
+        for (at, c) in f.ctl[lo..].iter().enumerate().rev() {
+            self.meter.step(u64::from(at % 4 == 3))?;
             if keep && at == 0 {
                 break;
             }
@@ -2342,6 +2344,13 @@ impl Compiler<'_> {
                 }
                 Ctl::FinTry { table, entry } => {
                     fins.push((*table, *entry));
+                    if f.fin_tables[*table as usize]
+                        .binary_search_by_key(&kind, |a| a.kind)
+                        .is_ok()
+                    {
+                        known = true;
+                        break;
+                    }
                     segs.push(Seg::default());
                 }
                 _ => {}
@@ -2408,17 +2417,13 @@ impl Compiler<'_> {
             }
             return Ok(());
         }
-        let kind = if is_return {
-            KIND_RETURN
-        } else {
+        if !is_return {
             self.emit(Op::Undef);
-            let f = self.f();
-            f.next_kind += 1;
-            f.next_kind - 1
-        };
+        }
         self.emit(Op::Num(kind as f64));
         self.emit(Op::Jump(fins[0].1));
-        for (i, (table, _)) in fins.iter().enumerate() {
+        for (i, (table, _)) in fins[..fins.len() - usize::from(known)].iter().enumerate() {
+            self.meter.step(FIN_ACTION_FUEL)?;
             let next = &segs[i + 1];
             let last = i + 1 == fins.len();
             let action = if next.iter {
@@ -2462,13 +2467,12 @@ impl Compiler<'_> {
                     keep: !last,
                 }
             };
-            self.meter.hold(2 * FIN_ACTION_BYTES)?;
             let f = self.stack.last_mut().expect("a function is being compiled");
             let t = &mut f.fin_tables[*table as usize];
-            self.meter.step(is_return as u64 * (t.len() as u64 >> 3))?;
-            if !(is_return && t.iter().any(|a| a.kind == KIND_RETURN)) {
-                t.push(action);
-            }
+            // In order of the kinds. There are no more than places around the `try` to jump to.
+            let place = t.partition_point(|a| a.kind < kind);
+            self.meter.push(t, action, FIN_ACTION_BYTES)?;
+            t[place..].rotate_right(1);
         }
         Ok(())
     }
@@ -2859,8 +2863,9 @@ impl Compiler<'_> {
         let Some(fin) = finally else {
             return self.try_catch(block, catch.expect("a try has a catch or a finally"));
         };
-        let table = self.f().fin_tables.len() as u32;
-        self.f().fin_tables.push(Vec::new());
+        let f = self.stack.last_mut().expect("a function is being compiled");
+        let table = f.fin_tables.len() as u32;
+        self.meter.push(&mut f.fin_tables, Vec::new(), FIN_TABLE_BYTES)?;
         let (entry, handler) = (self.label(), self.label());
         self.f().ctl.push(Ctl::FinTry { table, entry });
         self.emit(Op::TryEnter(handler));

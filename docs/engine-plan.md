@@ -2206,6 +2206,11 @@ counted until the scope it is for is open, and nothing with as many names as the
 126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native and on wasm32; a
 plain loop takes 7.
 
+**Jumps through `finally`.** A `finally` has a table of what to do for each place that a `break`, `continue` or `return` goes to
+(`Code::fin_tables`). All jumps to one place share an entry, the compiler stops at the first `finally` that has one, and the table is in order, so
+that the end of the block finds its entry with a binary search. The tables count as code. With an entry for each jump, texts with many
+`break`s took much more memory than was counted, and a loop 8,600 ns for each fuel.
+
 **Object patterns.** `var {a, b} = x` made a string constant for each key, which only a rest element reads (`{a, ...r}` leaves the keys
 out). It took a fifth of the time and was not in the price. It is made only for a rest element now. The test that compares time with
 price measures a text and a plain loop in turns, so that other work on the machine meets both.

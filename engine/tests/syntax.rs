@@ -700,3 +700,17 @@ fn use_strict_over_a_non_simple_parameter_list_is_an_error_even_in_strict_code()
         "(a) => { 'use strict'; }",
     ]);
 }
+
+#[test]
+fn a_private_name_at_the_end_of_an_optional_chain_can_not_be_deleted() {
+    must_reject(&[
+        "class A { #x; m() { delete this?.#x } }",
+        "class A { #x; m() { delete (this?.#x) } }",
+        "class A { #x; m() { delete this.y?.a.#x } }",
+        "class A { #x; m() { delete this.#x } }",
+    ]);
+    must_parse(&[
+        "class A { #x; m() { delete this?.#x.y } }",
+        "class A { #x; m() { delete this?.x } }",
+    ]);
+}

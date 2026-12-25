@@ -722,7 +722,10 @@ impl Parser {
             if matches!(next.tok, Tok::Punct("[")) {
                 return Err(self.err("a lexical declaration is not allowed here"));
             }
-            if matches!(&next.tok, Tok::Name { .. }) && !next.nl_before {
+            // `let in x` and `let instanceof x` use `let` as a name.
+            if matches!(&next.tok, Tok::Name { name, .. } if !matches!(name.as_str(), "in" | "instanceof"))
+                && !next.nl_before
+            {
                 return Err(self.err("a lexical declaration is not allowed here"));
             }
         }
@@ -2402,7 +2405,11 @@ impl Parser {
             if op == UnaryOp::Delete && self.strict && matches!(operand, Expr::Ident(_)) {
                 return Err(self.err("'delete' of an identifier in strict code"));
             }
-            if op == UnaryOp::Delete && matches!(&operand, Expr::Index(_, k) if matches!(**k, Expr::PrivKey(_))) {
+            let last = match &operand {
+                Expr::OptChain(chain) => chain,
+                other => other,
+            };
+            if op == UnaryOp::Delete && matches!(last, Expr::Index(_, k) if matches!(**k, Expr::PrivKey(_))) {
                 return Err(self.err("private fields can not be deleted"));
             }
             self.last_unary_end = self.prev_end;
@@ -3346,7 +3353,7 @@ impl Parser {
                 if is_async_method && !self.is_punct("(") {
                     return Err(self.err("expected '(' after an async method name"));
                 }
-                if self.is_punct(":") {
+                if self.is_punct(":") && !generator {
                     self.advance()?;
                     // Two `__proto__:` are an error in a literal and fine in a pattern, so this
                     // is settled like `{ a = 1 }`: by whether the literal becomes a pattern.
