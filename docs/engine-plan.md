@@ -2192,17 +2192,19 @@ closes puts back what it hid (`Compiler::names`). The walk for the names a funct
 is one search, however many scopes are around it, and it pays no more than the instruction or the step it is for, and 1 for each 128
 characters. 300 blocks with 100 names each around 100,000 uses took 4.2 s with a search in every scope, 233 ns for each fuel, and take
 0.16 s, 20 ns. A scope keeps for each name the declaration it hides, so a rule that asks what a name meant further out (where the `var`
-of an `eval` goes, which `super` a computed key sees) follows those (`Compiler::bindings`) and does not search again. The private names
-that a class heritage cannot see are taken out of the table for that time (`hide_privates`).
+of an `eval` goes, which `super` a computed key sees) follows those (`Compiler::bindings`) and does not search again; it pays 1
+for each 8 it passes. The private names that a class heritage cannot see are taken out of the table for that time
+(`hide_privates`).
 
 **Which variables go to the heap.** Every scope that declares something is walked for the functions inside that use its names, and
 nested scopes walk the same functions again. Such a walk (`free::Walker` with `among`) looks for the names of its own scope only, pays 2
-for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. It used to collect
-every free name of every function: a function that uses 60,000 names, in 400 blocks, had 255 MB counted, the limit, where 28 were used,
-and has 41 now. What a walk returns is counted until the scope it is for is open, and nothing with as many names as the text
-stays while the code inside is compiled. 160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take
-0.01 s for 0.58M, 20 ns. Of 126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native
-and on wasm32; a plain loop takes 7.
+for each function and 2 for each name of the smaller set, the scope's or the function's, and ends when all are found. (It makes
+the set of its names when it meets the first function.) It used to collect every free name of every function: a function that
+uses 60,000 names, in 400 blocks, had 255 MB counted, the limit, where 28 were used, and has 41 now. What a walk returns is
+counted until the scope it is for is open, and nothing with as many names as the text stays while the code inside is compiled.
+160 functions with 50 names each in 80 blocks took 0.15 s for 1.8M fuel, 82 ns for each, and take 0.01 s for 0.58M, 20 ns. Of
+126 shapes of names, scopes, functions, classes and parameters the worst takes 45 ns for each fuel, native and on wasm32; a
+plain loop takes 7.
 
 **Object patterns.** `var {a, b} = x` made a string constant for each key, which only a rest element reads (`{a, ...r}` leaves the keys
 out). It took a fifth of the time and was not in the price. It is made only for a rest element now. The test that compares time with
@@ -2672,6 +2674,8 @@ can add variables to the calling function. The cost must fall only on functions 
    state and the text is compiled as an arrow function at that place. Names, `this`, `super` and private names then resolve
    with the ordinary code, to ordinary `GetEnv` ops: there is no second kind of lookup. The parser is told what the
    surroundings allow (`ParseContext`). A record is shared by all the calls in its scope, and has the variables in the heap only.
+   It keeps the private names in sight as ordered sets, one for each class, so a text looks up those it uses and passes no others.
+   Every text pays 1 for each name in sight before it is parsed, one with a SyntaxError too, and 6 more when it is compiled.
 3. *Variables a text adds.* A sloppy function with a direct call of its own has one more hidden variable, `%vars`: an object with no
    prototype, empty at first. A `var` or function of a sloppy text goes to the variable of that name if the function declares one, and
    otherwise becomes a property of `%vars`, so `delete` can remove it. A name used inside that function that none of its own scopes

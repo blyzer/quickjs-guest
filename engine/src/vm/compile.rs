@@ -16,6 +16,7 @@ use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
 use eval::{BlockFnVar, Found, GlobalDecls, Holder, ADDED, ATOM_ITEM_BYTES, BLOCK_FN_BYTES, WITH};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 #[path = "compile_eval.rs"]
@@ -170,6 +171,8 @@ const DECL_BYTES: u64 = 300;
 const FIN_ACTION_BYTES: u64 = 24;
 /// Fuel for each instruction emitted: choosing it, patching its jumps, fusing it.
 const OP_FUEL: u64 = 3;
+/// How many meanings of a name, each in a scope around the last, a search passes for one fuel.
+const PASSED_PER_FUEL: u64 = 8;
 /// Fuel for each function: the walk for its free names, and its tables.
 const FUNC_FUEL: u64 = 100;
 
@@ -506,6 +509,11 @@ impl Compiler<'_> {
     /// Open a scope declaring `decls`. Names in `captured` get a slot in a heap
     /// scope; the rest get a frame slot. Returns nothing: closing is `close_scope`.
     fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &Reads) -> CR<()> {
+        self.open_scope_with(decls, captured, 0..0)
+    }
+
+    /// `open_scope` for `decls` of which those in the range `shared` are captured too.
+    fn open_scope_with(&mut self, decls: &[(Name, BKind)], captured: &Reads, shared: Range<usize>) -> CR<()> {
         self.meter.step(decls.len() as u64)?;
         let held = decls.len() as u64 * DECL_BYTES;
         self.meter.hold(held)?;
@@ -522,7 +530,7 @@ impl Compiler<'_> {
         let mut env_count = 0u16;
         let mut clears = Vec::new();
         let mut env_vars = Vec::new();
-        for (name, kind) in decls {
+        for (at, (name, kind)) in decls.iter().enumerate() {
             if let Some(old) = self.declared_here(name) {
                 let both_var = matches!(old.kind, BKind::Var | BKind::Func) && matches!(kind, BKind::Var | BKind::Func);
                 if !both_var {
@@ -530,7 +538,7 @@ impl Compiler<'_> {
                 }
                 continue;
             }
-            let loc = if captured.contains(name) {
+            let loc = if shared.contains(&at) || captured.contains(name) {
                 if env_count as usize >= MAX_ENV {
                     return unsupported("too many captured variables");
                 }
@@ -648,14 +656,17 @@ impl Compiler<'_> {
     /// where the class whose `super` this code uses keeps `%proto`, `%ctor` and `%init`; a class still being
     /// defined closer in (this code is in its heritage or in a computed key) has its own.
     fn resolve_home(&self, name: &Name) -> CR<Res> {
-        let outside = self.home_func().first_scope;
-        let mut closer = 0;
-        let b = self.bindings(name).find(|b| {
-            closer += 1;
-            b.scope as usize <= outside
-        });
-        self.meter.step(closer / 8)?;
+        let b = self.outside(name, self.home_func().first_scope as u32)?;
         self.place(b)
+    }
+
+    /// What `name` means in the scope `place`, counted like [`Binding::scope`]: a search that passes what it
+    /// means in every scope closer in.
+    fn outside(&self, name: &Name, place: u32) -> CR<Option<&Binding>> {
+        let mut passed = 0;
+        let b = self.bindings(name).inspect(|_| passed += 1).find(|b| b.scope <= place);
+        self.meter.step(passed / PASSED_PER_FUEL)?;
+        Ok(b)
     }
 
     fn place(&self, b: Option<&Binding>) -> CR<Res> {
@@ -1679,10 +1690,13 @@ impl Compiler<'_> {
         let hidden = [&arguments_name, &this_name, &nt_name, &func_name];
         let body_names = || {
             let functions = funcs.iter().map(|g| decl_name(g));
-            vars.iter().chain(functions).chain(lex.iter().map(|(n, _)| n))
+            vars.sorted().chain(functions).chain(lex.iter().map(|(n, _)| n))
         };
+        // A mapped arguments object shares the parameters' variables, so they live in the heap whether a
+        // function uses them or not.
+        let params_sought = if mapped_args { 0 } else { bound.len() };
         let mut walk = self.free.used_among(
-            (func.params.iter().chain(&func.rest).chain(bound.iter()))
+            (bound.sorted().take(params_sought))
                 .chain(body_names())
                 .chain(func.name.as_ref().filter(|_| is_expr))
                 .chain(hidden.into_iter().filter(|_| !func.arrow)),
@@ -1694,7 +1708,8 @@ impl Compiler<'_> {
         let body_adds = !func.strict && walk.evals().own;
         let params_add = !func.strict && reads.all.evals.own;
         walk.parameters(func);
-        let mut captured = walk.used();
+        let captured = walk.used();
+        let in_heap = |p: &Name| mapped_args || dead_zone || captured.contains(p);
         // The body has a scope of its own, inside the parameters', when a single one would show: a
         // default reads a name that only the body declares, or a function in it a name that both do.
         // A direct call of `eval` can show it too.
@@ -1717,10 +1732,6 @@ impl Compiler<'_> {
                     any
                 })
         };
-        if mapped_args {
-            // A mapped arguments object shares the parameters' variables, so they live in the heap.
-            func.params.iter().for_each(|p| captured.add(p, &self.meter));
-        }
         let eval_this = captured.evals.this;
         // Declarations of the function's top scope, in a fixed order.
         let mut decls: Vec<(Name, BKind)> = Vec::new();
@@ -1747,28 +1758,37 @@ impl Compiler<'_> {
         }
         self.f().this_cell = capture_this;
         self.f().super_cell = super_cell;
-        let mut param_slot: NameMap<u32> = NameMap::new();
-        for (i, p) in func.params.iter().enumerate() {
-            param_slot.insert(p.clone(), i as u32);
-        }
-        if let Some(r) = &func.rest {
-            param_slot.insert(r.clone(), nparams);
-        }
+        // Every parameter arrives in the slot of its place in the list. `last_at` says which place counts
+        // for each name if that is not plain: names repeat, or patterns have hidden names of their own.
+        let params = || func.params.iter().chain(&func.rest);
+        let param_count = func.params.len() + usize::from(func.rest.is_some());
+        let patterns = func.patterns.iter().any(Option::is_some) || func.rest_pattern.is_some();
+        let last_at: Option<NameMap<u32>> = (patterns || bound.len() != param_count).then(|| {
+            let mut last = NameMap::new();
+            last.extend(params().cloned().zip(0..));
+            last
+        });
+        let is_param = |n: &Name| {
+            last_at
+                .as_ref()
+                .map_or_else(|| bound.contains(n), |l| l.contains_key(n))
+        };
+        let counts = |p: &Name, i: usize| last_at.as_ref().is_none_or(|l| l.get(p) == Some(&(i as u32)));
         // Those of the body's own scope, if it has one.
         let mut body_decls: Vec<(Name, BKind)> = Vec::new();
         // Parameters that are captured need a heap slot; the others are the
         // frame's own argument slots.
-        let mut names_seen = NameSet::new();
         let param_kind = if dead_zone { BKind::Let } else { BKind::Var };
-        for p in func.params.iter().chain(func.rest.iter()) {
-            if bound.contains(p) && (captured.contains(p) || dead_zone) && names_seen.insert(p.clone()) {
-                decls.push((p.clone(), param_kind));
-            }
+        let first_param = decls.len();
+        for p in bound.iter().filter(|p| in_heap(p) && (!patterns || is_param(p))) {
+            decls.push((p.clone(), param_kind));
         }
-        drop(names_seen);
+        let shared_params = if mapped_args { first_param..decls.len() } else { 0..0 };
         // The names a parameter pattern binds are variables of the function.
-        for n in bound.iter().filter(|n| !param_slot.contains_key(n)) {
-            decls.push((n.clone(), param_kind));
+        if patterns {
+            for n in bound.iter().filter(|n| !is_param(n)) {
+                decls.push((n.clone(), param_kind));
+            }
         }
         for v in vars.iter() {
             if split {
@@ -1782,7 +1802,7 @@ impl Compiler<'_> {
             func_names.add(n, &self.meter);
             if split {
                 body_decls.push((n.clone(), BKind::Func));
-            } else if param_slot.contains_key(n) && !captured.contains(n) {
+            } else if is_param(n) && !(mapped_args || captured.contains(n)) {
                 // A function declaration replaces a parameter of the same name.
             } else {
                 decls.push((n.clone(), BKind::Func));
@@ -1823,16 +1843,19 @@ impl Compiler<'_> {
         let self_name = func.name.as_ref().filter(|_| is_expr);
         let read_early = self_name.is_some_and(|n| reads.all.contains(n));
         reads.all.free(&self.meter);
-        self.open_scope(&decls, &captured)?;
+        self.open_scope_with(&decls, &captured, shared_params)?;
         drop(decls);
         let self_name = self_name.filter(|n| self.declared_here(n).is_some_and(|b| b.kind == BKind::FnName));
         // Uncaptured parameters are frame slots named in the same scope.
-        let held = param_slot.len() as u64 * DECL_BYTES;
+        let held = last_at.as_ref().map_or(param_count, NameMap::len) as u64 * DECL_BYTES;
         self.meter.hold(held)?;
         self.scopes.last_mut().expect("a scope is open").held += held;
-        for (p, i) in param_slot.iter() {
-            if self.declared_here(p).is_none() {
-                self.declare(p.clone(), Loc::Local(*i), BKind::Var);
+        for ((i, p), pat) in params()
+            .enumerate()
+            .zip(func.patterns.iter().chain([&func.rest_pattern]))
+        {
+            if (pat.is_some() || !in_heap(p)) && counts(p, i) {
+                self.declare(p.clone(), Loc::Local(i as u32), BKind::Var);
             }
         }
         if params_add || (body_adds && !split) {
@@ -1870,8 +1893,7 @@ impl Compiler<'_> {
                 // Argument `i` shares the variable of parameter `i`, unless a later parameter has the
                 // same name (the last one wins).
                 for (i, p) in func.params.iter().enumerate() {
-                    let last = param_slot.get(p) == Some(&(i as u32));
-                    args_map.push(match (last, self.resolve(p)?) {
+                    args_map.push(match (counts(p, i), self.resolve(p)?) {
                         (true, Res::Env(0, slot, _)) => u32::from(slot),
                         _ => ARG_UNMAPPED,
                     });
@@ -1906,8 +1928,7 @@ impl Compiler<'_> {
                 self.emit(Op::GetLocal(i as u32));
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
-            let set = func.patterns[i].is_none() && (captured.contains(p) || dead_zone);
-            if set && param_slot.get(p) == Some(&(i as u32)) {
+            if func.patterns[i].is_none() && in_heap(p) && counts(p, i) {
                 self.emit(Op::GetLocal(i as u32));
                 self.init_name(p, VarKind::Var)?;
             }
@@ -1916,7 +1937,7 @@ impl Compiler<'_> {
             self.emit(Op::GetLocal(nparams));
             self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
         } else if let Some(r) = &func.rest {
-            if captured.contains(r) || dead_zone {
+            if in_heap(r) {
                 self.emit(Op::GetLocal(nparams));
                 self.init_name(r, VarKind::Var)?;
             }
@@ -1945,7 +1966,7 @@ impl Compiler<'_> {
                 self.make_added()?;
             }
         }
-        drop((body_decls, param_slot));
+        drop((body_decls, last_at));
         captured.free(&self.meter);
         for g in &funcs {
             let gi = self.function(g, false, None)?;

@@ -280,6 +280,56 @@ fn a_run_pays_for_the_length_of_the_names_in_sight() {
 }
 
 #[test]
+fn a_function_pays_for_the_catch_scopes_its_name_passes() {
+    // On its way to the scope it is declared in, past the parameters of its name.
+    let with = |depth: usize, name: &str, block: bool| {
+        let function = match block {
+            true => format!("{{ function {name}() {{}} }}"),
+            false => format!("function {name}() {{}}"),
+        };
+        let (open, close) = ("try { throw 1 } catch (a) {".repeat(depth), "}".repeat(depth));
+        let src = format!("var t = '{function}'.repeat(1000); {open} eval(t) {close}");
+        let r = report(&src, u64::MAX, 1 << 30);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.fuel_used
+    };
+    for block in [false, true] {
+        let passes = |depth| with(depth, "a", block) - with(depth, "b", block);
+        let used = passes(161) - passes(1);
+        assert!(used >= 1000 * 160 / 8, "block: {block}, {used}");
+    }
+}
+
+#[test]
+fn a_private_name_is_found_in_every_class_around_an_eval() {
+    let src = |text: &str| {
+        format!(
+            "class A {{ #a = 1; #b = 2; m() {{
+                 class B {{ #b = 3; n(o) {{ return eval({text:?}) }} }}
+                 return new B().n(this)
+             }} }}
+             new A().m()"
+        )
+    };
+    assert_eq!(
+        ok(&src("[#a in this, #a in o, #b in this, #b in o, this.#b, o.#a].join()")),
+        "\"false,true,true,false,3,1\""
+    );
+    assert_eq!(
+        ok(&src("class C { #c = 4; r = [this.#c, o.#a] } new C().r.join()")),
+        "\"4,1\""
+    );
+    assert_eq!(ok(&src("eval('o.#a') + eval('this.#b')")), "4");
+    for text in ["o.#c", "class C { m() { this.#c } }"] {
+        assert_eq!(
+            ok(&format!("try {{ {} }} catch (e) {{ e.name }}", src(text))),
+            "\"SyntaxError\"",
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn nested_blocks_pay_for_the_vars_in_them() {
     // Each block with a `let` compares its names with those of every `var` inside.
     let nested = |depth: usize, text: &str| {

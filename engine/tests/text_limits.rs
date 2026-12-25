@@ -230,7 +230,7 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
         250,
         "'{let ' + Array.from({length: 100}, (_, j) => 'v' + i + '_' + j) + ';'",
     );
-    for (what, text) in [
+    let texts = [
         ("variables", many.clone()),
         (
             "a pattern",
@@ -338,10 +338,57 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
             "conditions and arrow functions in parameters",
             "'(a = () => {' + 'b ? c => d ? 1 : e : { f: 2 }\\n'.repeat(10000) + '}) => 1'".into(),
         ),
-    ] {
+        (
+            "parameters a mapped arguments object shows",
+            format!(
+                "'!function(z,' + {} + 'y){{ arguments }}'",
+                list(20000, "'a' + i + ','")
+            ),
+        ),
+        (
+            "parameters after one with a default",
+            format!(
+                "'!function(z = a1,' + {} + 'y){{ () => arguments }}'",
+                list(20000, "'a' + i + ','")
+            ),
+        ),
+    ];
+    // Texts that run others, in many scopes or with many names in sight.
+    let private = |class: u32| list(20000, &format!("'#p{class}_' + i + ';'"));
+    let in_catches = |text: &str| {
+        // Ten evals in one another, each in 95 more scopes.
+        format!(
+            "var t = {text}, n = 0;
+             var s = 'try {{ throw 1 }} catch (a) {{'.repeat(95)
+                 + 'if (++n < 10) eval(s); else {{ let b; try {{ eval(t) }} catch (e) {{}} }}' + '}}'.repeat(95);
+             eval(s); 0"
+        )
+    };
+    let programs = [
+        (
+            "a text with a SyntaxError, with many private names in sight",
+            format!(
+                "var s = 'for (var i = 0; i < 100; i++) try {{ eval(\"(\") }} catch (e) {{}}';
+                 for (var c of [{}, {}, {}]) s = 'new class {{' + c + 'm() {{' + s + '}} }}().m()';
+                 eval(s); 0",
+                private(1),
+                private(2),
+                private(3)
+            ),
+        ),
+        (
+            "functions with the name of the catch parameters around an eval",
+            in_catches("'function a() {}'.repeat(20000) + 'function b() {}'"),
+        ),
+        (
+            "functions in blocks with the name of the catch parameters around an eval",
+            in_catches("'{ function a() {} }'.repeat(10000)"),
+        ),
+    ];
+    let texts = texts.map(|(what, text)| (what, format!("Function({text}); 0")));
+    for (what, text) in texts.into_iter().chain(programs) {
         // Next to what a plain loop takes for a thousand fuel. In turns, and the least of each, since the
         // machine may do other work, which only makes them longer.
-        let text = format!("Function({text}); 0");
         let turns = (0..5).map(|_| (time("for (var i = 0; i < 300000; i++); 0"), time(&text)));
         let least = |a: (Duration, Duration), b: (Duration, Duration)| (a.0.min(b.0), a.1.min(b.1));
         let (plain, took) = turns.reduce(least).unwrap();

@@ -97,8 +97,7 @@ pub struct NameList {
 impl NameList {
     /// Add `n` unless it is there. The meter counts what a name takes here until `free`.
     pub fn add(&mut self, n: &Name, meter: &Meter) {
-        if !self.seen.contains(n) && meter.hold(cost::HIDDEN).is_ok() {
-            self.seen.insert(n.clone());
+        if meter.check().is_ok() && self.seen.insert(n.clone()) && meter.hold(cost::HIDDEN).is_ok() {
             self.list.push(n.clone());
         }
     }
@@ -109,6 +108,11 @@ impl NameList {
 
     pub fn iter(&self) -> std::slice::Iter<'_, Name> {
         self.list.iter()
+    }
+
+    /// The names in the order of a `NameSet`, which takes the least time to put in another set.
+    pub fn sorted(&self) -> impl Iterator<Item = &Name> + '_ {
+        self.seen.iter()
     }
 
     pub fn len(&self) -> usize {
@@ -419,10 +423,39 @@ pub struct Walker<'a> {
     bound: NameMap<u32>,
     /// The names of the scope no function was seen to use yet. A block is walked again for every scope
     /// around it, so such a walk must not collect what the scope does not declare.
-    among: Option<NameSet>,
+    among: Option<Among<'a>>,
     /// A walk with `among` goes on until it has seen a direct call of `eval` in the code itself.
     until_own_eval: bool,
     out: Reads,
+}
+
+/// The names of a scope, a set only once there is something to look for: most scopes have no function in
+/// them.
+enum Among<'a> {
+    List(Vec<&'a Name>),
+    Set(NameSet),
+}
+
+impl Among<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Among::List(names) => names.len(),
+            Among::Set(names) => names.len(),
+        }
+    }
+
+    /// The names as a set. The list may repeat some, which `meter` counted.
+    fn set(&mut self, meter: &Meter) -> &mut NameSet {
+        if let Among::List(names) = self {
+            let set: NameSet = names.iter().copied().cloned().collect();
+            meter.free((names.len() - set.len()) as u64 * cost::HIDDEN);
+            *self = Among::Set(set);
+        }
+        match self {
+            Among::Set(names) => names,
+            Among::List(_) => unreachable!("made a set above"),
+        }
+    }
 }
 
 impl FreeCache {
@@ -561,13 +594,13 @@ impl FreeCache {
 
     /// A walk that finds which of `names`, those a scope declares, the functions inside it use: what the
     /// scope must keep in the heap. The caller goes over all parts of the scope and calls `used`.
-    pub fn used_among<'n>(&mut self, names: impl IntoIterator<Item = &'n Name>) -> Walker<'_> {
-        let names: NameSet = names.into_iter().cloned().collect();
+    pub fn used_among<'c, 'n: 'c>(&'c mut self, names: impl IntoIterator<Item = &'n Name>) -> Walker<'c> {
+        let names: Vec<&Name> = names.into_iter().collect();
         let _ = self.meter.hold(names.len() as u64 * cost::HIDDEN);
-        self.walk(Some(names))
+        self.walk(Some(Among::List(names)))
     }
 
-    fn walk(&mut self, among: Option<NameSet>) -> Walker<'_> {
+    fn walk<'n>(&'n mut self, among: Option<Among<'n>>) -> Walker<'n> {
         Walker {
             cache: self,
             bound: NameMap::new(),
@@ -614,7 +647,7 @@ impl Walker<'_> {
 
     /// All the names looked for are found.
     fn done(&self) -> bool {
-        self.among.as_ref().is_some_and(NameSet::is_empty) && (!self.until_own_eval || self.out.evals.own)
+        self.among.as_ref().is_some_and(|n| n.len() == 0) && (!self.until_own_eval || self.out.evals.own)
     }
 
     /// Direct calls of `eval`: a walk with `among` need not look for what they can read any more.
@@ -623,6 +656,7 @@ impl Walker<'_> {
         self.out.evals.add(e);
         let news = (e.any && !before.any) || (e.this && !before.this);
         if let (true, Some(among)) = (news, &mut self.among) {
+            let among = among.set(&self.cache.meter);
             let all = among.len();
             // Those that a function which is not an arrow has for itself.
             let own = ["%this", "%nt", "%func"].map(Name::from);
@@ -722,6 +756,7 @@ impl Walker<'_> {
         // A function that is not an arrow has its own `arguments`.
         let passes = |n: &&Name| f.arrow || &***n != "arguments";
         if let Some(among) = &mut self.among {
+            let among = among.set(&self.cache.meter);
             let searches = among.len().min(free.len()) as u64;
             if self.cache.meter.step(2 * searches).is_err() {
                 return;

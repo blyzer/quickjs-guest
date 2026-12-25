@@ -71,7 +71,7 @@ impl NameSet {
     }
 
     pub fn contains(&self, n: &Name) -> bool {
-        self.0.contains(&Key::from(n))
+        !self.is_empty() && self.0.contains(&Key::from(n))
     }
 
     /// Whether the name was not there.

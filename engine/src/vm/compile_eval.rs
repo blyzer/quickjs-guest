@@ -7,7 +7,7 @@
 //! design is described in `docs/engine-plan.md`.
 
 use super::*;
-use crate::syntax::ParseContext;
+use crate::syntax::{ParseContext, PrivateNames};
 
 /// The hidden variable of a sloppy function with a direct call of `eval`: an object without a
 /// prototype whose properties are the variables that eval code added to the function. Scripts can
@@ -37,7 +37,7 @@ struct Object {
 const SITE_BYTES: u64 = 96;
 const SCOPE_BYTES: u64 = 256;
 const NAME_BYTES: u64 = 96;
-/// Fuel for each name when a scope is opened again.
+/// Fuel for each name when a scope is opened again, and for each private name put in a set.
 const NAME_FUEL: u64 = 6;
 /// What the meter counts for an atom in a list of declarations, and for a function in `Func::block_fns`.
 pub(super) const ATOM_ITEM_BYTES: u64 = 4;
@@ -53,6 +53,8 @@ pub struct EvalScope {
     func: Rc<EvalFunc>,
     /// The variables in the heap: name, slot and kind.
     names: Vec<(Name, u16, BKind)>,
+    /// The private names in sight.
+    private: Option<Rc<PrivateNames>>,
     has_env: bool,
     catch: bool,
     /// Scopes, and names in them, from here outwards.
@@ -112,12 +114,6 @@ impl EvalSite {
 
     /// What the parser needs to know about the call's surroundings.
     pub fn context(&self) -> ParseContext {
-        let mut private_names = NameSet::new();
-        let mut scope = self.scope.as_ref();
-        while let Some(s) = scope {
-            private_names.extend(s.names.iter().map(|(n, ..)| n).filter(|n| n.starts_with('#')).cloned());
-            scope = s.outer.as_ref();
-        }
         ParseContext {
             strict: self.strict,
             new_target: self.new_target,
@@ -127,7 +123,7 @@ impl EvalSite {
             },
             super_call: self.super_call,
             in_field: self.in_field,
-            private_names,
+            private_names: self.scope.as_ref().and_then(|s| s.private.clone()),
         }
     }
 }
@@ -268,6 +264,15 @@ impl Compiler<'_> {
             });
             let names: Vec<(Name, u16, BKind)> = in_heap.collect();
             bytes += SCOPE_BYTES + names.iter().map(|(n, ..)| NAME_BYTES + n.len() as u64).sum::<u64>();
+            let private: NameSet = (names.iter().map(|(n, ..)| n).filter(|n| n.starts_with('#')))
+                .cloned()
+                .collect();
+            self.meter.step(private.len() as u64 * NAME_FUEL)?;
+            let around = outer.as_ref().and_then(|o| o.private.clone());
+            let private = match private.is_empty() {
+                true => around,
+                false => Some(Rc::new(PrivateNames::new(private, around))),
+            };
             let of_outer = |o: &Rc<EvalScope>| (o.depth, o.total_names, o.long_names);
             let (depth, total, total_long) = outer.as_ref().map_or((0, 0, 0), of_outer);
             if depth >= MAX_SCOPES {
@@ -279,6 +284,7 @@ impl Compiler<'_> {
                 total_names: total + names.len() as u64,
                 long_names: total_long + names.iter().map(|(n, ..)| n.long()).sum::<u64>(),
                 names,
+                private,
                 has_env: scope.has_env,
                 catch: scope.catch,
                 depth: depth + 1,
@@ -408,7 +414,7 @@ impl Compiler<'_> {
                     self.emit(Op::SetGlobal(a, false));
                     self.emit(Op::Pop);
                 }
-                VarScope::Function(object) => match self.var_of(n, &object) {
+                VarScope::Function(object) => match self.var_of(n, &object)? {
                     Some(b) => {
                         let (h, i) = self.env_of(&b)?;
                         self.emit(Op::Closure(idx));
@@ -431,7 +437,7 @@ impl Compiler<'_> {
                     let a = self.atom(n)?;
                     self.meter.push(&mut out.vars, a, ATOM_ITEM_BYTES)?;
                 }
-                VarScope::Function(object) if self.var_of(n, &object).is_none() => self.add_var(n, &object)?,
+                VarScope::Function(object) if self.var_of(n, &object)?.is_none() => self.add_var(n, &object)?,
                 _ => {}
             }
         }
@@ -449,26 +455,40 @@ impl Compiler<'_> {
     /// SyntaxError when a `let` or the like is on the way.
     fn var_scope<'a>(&self, names: impl Iterator<Item = &'a Name>) -> CR<VarScope> {
         let object = self.objects.iter().rev().find(|o| !o.with).map(|o| o.at);
-        let last = object.map_or(0, |b| b.scope);
+        let target = object.map_or(VarScope::Global, VarScope::Function);
         for n in names {
             self.meter.step(1 + n.long())?;
-            for b in self.bindings(n).take_while(|b| b.scope >= last) {
-                if self.scope_of(b).catch {
-                    continue;
-                }
-                if b.scope > last || matches!(b.kind, BKind::Let | BKind::Const) {
-                    return already_declared(n);
-                }
+            if self.in_the_way(n, u32::MAX, target)? {
+                return already_declared(n);
             }
         }
-        Ok(object.map_or(VarScope::Global, VarScope::Function))
+        Ok(target)
+    }
+
+    /// Whether a `let` or the like of the scopes from `from` outwards keeps a `var` named `n` from
+    /// getting to `target`. The parameter of a `catch` does not.
+    fn in_the_way(&self, n: &Name, from: u32, target: VarScope) -> CR<bool> {
+        let last = match target {
+            VarScope::Function(object) => object.scope,
+            _ => 0,
+        };
+        let mut passed = 0;
+        let found = self
+            .bindings(n)
+            .inspect(|_| passed += 1)
+            .take_while(|b| b.scope >= last)
+            .filter(|b| b.scope <= from && !self.scope_of(b).catch)
+            .any(|b| b.scope > last || matches!(b.kind, BKind::Let | BKind::Const));
+        self.meter.step(passed / PASSED_PER_FUEL)?;
+        Ok(found)
     }
 
     /// The variable `name` that code declares in the function scope with the `ADDED` object `object`. The
     /// name of a function expression is not one.
-    fn var_of(&self, name: &Name, object: &Binding) -> Option<Binding> {
-        let b = self.bindings(name).find(|b| b.scope <= object.scope)?;
-        (b.scope == object.scope && b.kind != BKind::FnName).then_some(*b)
+    fn var_of(&self, name: &Name, object: &Binding) -> CR<Option<Binding>> {
+        let b = self.outside(name, object.scope)?;
+        Ok(b.filter(|b| b.scope == object.scope && b.kind != BKind::FnName)
+            .copied())
     }
 
     // ---- functions in blocks (Annex B.3.2) ------------------------------------------
@@ -494,20 +514,13 @@ impl Compiler<'_> {
         self.meter.step(1 + n.long())?;
         // The scopes of the text itself were looked at: these are those around the call.
         let outside = self.f().first_scope as u32;
-        let last = match target {
-            VarScope::Function(object) => object.scope,
-            _ => 0,
-        };
-        let around = self.bindings(n).skip_while(|b| b.scope > outside);
-        let in_the_way =
-            |b: &Binding| !self.scope_of(b).catch && (b.scope > last || matches!(b.kind, BKind::Let | BKind::Const));
-        if around.take_while(|b| b.scope >= last).any(in_the_way) {
+        if self.in_the_way(n, outside, target)? {
             return Ok(());
         }
         let VarScope::Function(object) = target else {
             return self.global_block_fn(f, true);
         };
-        let var = match self.var_of(n, &object) {
+        let var = match self.var_of(n, &object)? {
             Some(b) => BlockFnVar::Scope(b),
             None => {
                 self.add_var(n, &object)?;

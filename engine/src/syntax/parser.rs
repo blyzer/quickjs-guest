@@ -6,7 +6,7 @@
 use super::ahead::{Ahead, Closed, AWAIT, YIELD};
 use super::ast::*;
 use super::lexer::{stopped, Lexer, Tok, Token};
-use super::{ErrKind, ParseContext, ParseError};
+use super::{ErrKind, ParseContext, ParseError, PrivateNames};
 use crate::bigint;
 use crate::budget::Meter;
 use crate::chars::{Chars, DetMap};
@@ -124,7 +124,7 @@ pub struct Parser {
     /// The private names each enclosing class body declares and the ones it uses.
     priv_scopes: Vec<PrivScope>,
     /// The private names of the classes around the whole text.
-    outer_private: NameSet,
+    outer_private: Option<Rc<PrivateNames>>,
     meter: Meter,
     /// For each `(` a look-ahead has gone over, by position: whether `=>` follows its `)`. One pass
     /// over a parenthesis answers for every one inside it, so nested ones are not read once per level.
@@ -133,6 +133,8 @@ pub struct Parser {
 
 /// Fuel for parsing one token, on top of the lexer's.
 const PARSE_FUEL: u64 = 13;
+
+const NOT_A_PATTERN: &str = "a shorthand property initializer is only valid in a pattern";
 
 /// The private names of one class body: what it declares and what the code in it refers to
 /// (checked at the end of the body, since a name may be used before its declaration).
@@ -326,7 +328,7 @@ impl Parser {
     fn private_ref(&mut self, n: &Name, pos: usize) -> R<()> {
         match self.priv_scopes.last_mut() {
             Some(s) => Ok(self.meter.push(&mut s.refs, (n.clone(), pos), PRIV_REF_BYTES)?),
-            None if self.outer_private.contains(n) => Ok(()),
+            None if PrivateNames::declare(&self.outer_private, n, &self.meter)? => Ok(()),
             None => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: format!("private name {n} is not defined"),
@@ -592,8 +594,13 @@ impl Parser {
 
     fn statement_list_item(&mut self) -> R<Stmt> {
         self.enter(stack::ITEM)?;
+        // The item may be in a function inside a pattern that has such shorthands of its own.
+        let before = self.cover_inits;
         let r = self.statement_list_item_inner();
         self.leave(stack::ITEM);
+        if r.is_ok() && self.cover_inits != before {
+            return Err(self.err(NOT_A_PATTERN));
+        }
         r
     }
 
@@ -875,9 +882,6 @@ impl Parser {
             return self.labeled(pending);
         }
         let e = self.expression(true)?;
-        if self.cover_inits != 0 {
-            return Err(self.err("a shorthand property initializer is only valid in a pattern"));
-        }
         self.semicolon()?;
         Ok(Stmt::Expr(e))
     }
@@ -1359,9 +1363,6 @@ impl Parser {
                         body: Box::new(body),
                     }
                 });
-            }
-            if self.cover_inits != 0 {
-                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
             }
             init = Some(ForInit::Expr(Box::new(e)));
         }
@@ -2080,7 +2081,7 @@ impl Parser {
         if self.cover_inits > before {
             let open = matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end;
             if !open {
-                return Err(self.err("a shorthand property initializer is only valid in a pattern"));
+                return Err(self.err(NOT_A_PATTERN));
             }
         }
         Ok(e)
@@ -2745,6 +2746,9 @@ impl Parser {
                     self.err("expected '(' after a generator method name")
                 });
             }
+            if is_async_method && !self.is_punct("(") {
+                return Err(self.err("expected '(' after an async method name"));
+            }
             if self.is_punct("(") || accessor.is_some() {
                 let flags_call = is_ctor_name && accessor.is_none() && derived;
                 self.class_fn = Some((true, flags_call));
@@ -2905,7 +2909,7 @@ impl Parser {
             }
             match self.priv_scopes.last_mut() {
                 Some(outer) => self.meter.push(&mut outer.refs, (n, pos), PRIV_REF_BYTES)?,
-                None if self.outer_private.contains(&n) => {}
+                None if PrivateNames::declare(&self.outer_private, &n, &self.meter)? => {}
                 None => {
                     return Err(ParseError {
                         kind: ErrKind::Syntax,
