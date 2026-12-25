@@ -2289,7 +2289,7 @@ to 11 MB) functions nest at most 10 deep, arrays 11, object literals 12 and call
 none took more than 11% of the stack. 31 of the 37 compile, and six use a construct the engine does not support yet.
 
 **Margin.** `tools/stack.mjs` fills the stack of the release probe with a pattern, runs every shape at its limit, one under and one
-over, from the top level and from inside other recursion, and reports the most that was used: 878,192 bytes, 83.8% of 1 MiB. It fails
+over, from the top level and from inside other recursion, and reports the most that was used: 820,956 bytes, 78.3% of 1 MiB. It fails
 above 85%. The expression in a computed key of an object or a pattern (`{[{[1]: 1}]: 1}`, 218 levels) has a price of its own: without
 it that shape was accepted 256 levels deep and took 93.9%. In a pattern that declares it costs 200 more (`stack::PATTERN_KEY`): a
 function whose parameter has such a key (`function({[function({[1]: a}) {}]: a}) {}`, 157 levels) took 86.7%, and takes 83.5%. A wasm engine keeps part of each frame on a stack of its own; the same programs pass in Node with that stack cut from its
