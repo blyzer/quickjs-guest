@@ -3,7 +3,7 @@ property reads and writes	4cd49f61db4da952	747	11381
 method on a prototype	867a645e5abf4362	746	11152
 recursion	ea58a5f156073d5e	745	10359
 exceptions	5906b7df096f71ea	745	10652
-allocation and collection	f58a055dbecfabe2	753	199249
+allocation and collection	d7588ef3a0979bd7	753	199163
 out of memory	a070b180910a6d73	753	235966
 string building	a8b2f45cb238fb24	748	14047
 shapes change under a cached site	331ff5444662ffd7	746	12466
