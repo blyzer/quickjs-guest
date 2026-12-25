@@ -50,6 +50,8 @@ impl Drop for EvalScope {
 /// A function around a direct call of `eval`.
 #[derive(Debug)]
 pub struct EvalFunc {
+    /// Not a function but the script, for the variables of its blocks.
+    is_program: bool,
     arrow: bool,
     role: FnRole,
     super_cell: bool,
@@ -225,6 +227,7 @@ impl Compiler<'_> {
                 _ => {
                     let of = &self.stack[f];
                     Rc::new(EvalFunc {
+                        is_program: of.is_program,
                         arrow: of.arrow,
                         role: of.role,
                         super_cell: of.super_cell,
@@ -276,7 +279,7 @@ impl Compiler<'_> {
         for s in chain.into_iter().rev() {
             if !last.is_some_and(|f| Rc::ptr_eq(f, &s.func)) {
                 let home = self.f().home;
-                self.new_func(false, false, 0);
+                self.new_func(false, s.func.is_program, 0);
                 let f = self.f();
                 f.role = s.func.role;
                 f.super_cell = s.func.super_cell;
@@ -325,7 +328,8 @@ impl Compiler<'_> {
         let target = if prog.strict {
             VarScope::Own
         } else {
-            self.var_scope(names)?
+            let in_order = functions.iter().filter_map(|f| f.name.as_ref()).chain(vars.iter());
+            self.var_scope(names, in_order)?
         };
 
         // `this`, `new.target` and `super` are those of the code around, as in an arrow function.
@@ -408,8 +412,9 @@ impl Compiler<'_> {
     }
 
     /// Where the `names` that sloppy code declares go from the place the compiler is at, or the
-    /// SyntaxError when a `let` or the like is on the way.
-    fn var_scope(&mut self, mut names: DetSet<Name>) -> CR<VarScope> {
+    /// SyntaxError when a `let` or the like is on the way. The error is about the first such name
+    /// `in_order`: the order of a set is not the same on every target.
+    fn var_scope<'a>(&mut self, mut names: DetSet<Name>, mut in_order: impl Iterator<Item = &'a Name>) -> CR<VarScope> {
         for f in (0..self.stack.len()).rev() {
             for s in (0..self.stack[f].scopes.len()).rev() {
                 let scope = &self.stack[f].scopes[s];
@@ -422,7 +427,8 @@ impl Compiler<'_> {
                     None => false,
                     Some(b) => !last || matches!(b.kind, BKind::Let | BKind::Const),
                 };
-                if let Some(n) = names.iter().find(clash) {
+                if names.iter().any(|n| clash(&n)) {
+                    let n = in_order.find(clash).expect("the same names");
                     return syntax(format!("Identifier '{n}' has already been declared"));
                 }
                 if last {

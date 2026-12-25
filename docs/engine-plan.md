@@ -2644,7 +2644,7 @@ its text is compiled with what is left, so recursion and text nested too deeply 
 (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works in the
 methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
-**Results.** `corpus/eval.js` has 185 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
+**Results.** `corpus/eval.js` has 188 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
 evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the
 other three are `Unsupported` (two use `with`, one a construct in the text that is not built). Of 4,910 programs compared with the
 commit before the direct call, only the 73 with a direct `eval` in their text differ in result, fuel, peak memory or number of
@@ -2656,3 +2656,6 @@ a `catch (e)` writes the parameter and declares the function's `e`; class herita
 `const` in its dead zone is a ReferenceError; the body of a function with default values shares the parameters; the name of a
 function expression can be redeclared by a text; `const a; function a() {}` in one text is a SyntaxError; an empty `catch` clause
 gives `undefined` as the completion value, not the value of the `try` block.
+
+**Not as specified, like QuickJS.** A strict assignment to a variable that a text added, and that its own right side deletes, makes
+the variable again instead of throwing a ReferenceError.

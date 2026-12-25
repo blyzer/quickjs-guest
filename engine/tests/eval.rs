@@ -228,3 +228,20 @@ fn a_catch_clause_forgets_the_value_of_the_block() {
         assert_eq!(ok(text), value.replace("undefined", ""), "{text}");
     }
 }
+
+#[test]
+fn a_redeclaration_error_is_about_the_first_name_in_the_text() {
+    // Functions first, as they are declared first. The order may not come from a hash table: that
+    // is not the same on every target (`corpus/determinism/eval-depth.js` compares them).
+    let names: Vec<String> = (0..200).map(|i| format!("n{i}")).collect();
+    let all = names.join(", ");
+    for (text, first) in [
+        (format!("var q, n77, {all}"), "n77"),
+        (format!("var {all}; function p() {{}} function n99() {{}}"), "n99"),
+    ] {
+        let src =
+            format!("(function () {{ let {all}; try {{ {{ eval({text:?}) }} }} catch (e) {{ return e.message }} }})()");
+        let message = format!("\"Identifier '{first}' has already been declared\"");
+        assert_eq!(ok(&src), message);
+    }
+}
