@@ -10,7 +10,6 @@
 //! `delete_property` call in here).
 
 use super::desc::Desc;
-use super::interp::MANY_ARGS;
 use super::realm::HIDDEN;
 use super::{Key, Vm, R};
 use crate::arena::Handle;
@@ -18,8 +17,10 @@ use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value, ARG_UNMAPPED};
 
-/// What an argument takes as a property of the object, with the name of its index and while the tables grow.
-const ARG_ROOM: u64 = 192;
+/// Room for the next arguments is asked for before each group of so many.
+const ARG_TURNS: usize = 8;
+/// What an argument takes at most as a property: the name of its index, a shape, and the tables as they grow.
+const ARG_ROOM: u64 = 1024;
 
 impl Vm {
     /// `CreateMappedArgumentsObject` / `CreateUnmappedArgumentsObject` for the running frame.
@@ -44,10 +45,6 @@ impl Vm {
         // An argument without a parameter (or a duplicate parameter) is not mapped.
         map.truncate(items.len());
         self.heap.budget.charge(Budget::copy_fuel(items.len() as u64))?;
-        if items.len() >= MANY_ARGS {
-            // A property and the name of an index, or more than that.
-            self.make_room(ARG_ROOM * items.len() as u64);
-        }
         let class = Class::Arguments {
             env: if mapped { env } else { None },
             map,
@@ -57,6 +54,9 @@ impl Vm {
         self.temp_roots.push(Value::Object(o));
         let r = (|| {
             for (i, v) in items.iter().enumerate() {
+                if (i % ARG_TURNS == 0 && items.len() >= ARG_TURNS) || self.is_eager() {
+                    self.expect_room(ARG_TURNS as u64 * ARG_ROOM);
+                }
                 let a = self.key_atom(Key::Index(i as u32))?;
                 self.heap.define(o, a, *v, PropFlags::DEFAULT)?;
             }

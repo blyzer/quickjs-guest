@@ -469,7 +469,7 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 /// made right after them, before the next instruction may collect.
 const ROOM_SLACK: u64 = 4096;
 /// How many turns of a loop `room_each` asks for at once.
-pub(crate) const ROOM_TURNS: usize = 64;
+const ROOM_TURNS: u32 = 64;
 
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
@@ -755,13 +755,32 @@ impl Vm {
         }
     }
 
-    /// Whether `bytes` do not fit now with something to spare. That is no more than a few times the request: what asks
-    /// for little asks often, and near the limit it would otherwise collect every time and gain nothing. Little things
-    /// fit without asking, as an ordinary collection is due when half of the room is used up.
-    #[inline]
-    fn lacks_room(&self, bytes: u64) -> bool {
-        let spare = bytes.saturating_mul(4).min(ROOM_SLACK);
-        self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(spare)).is_err()
+    /// Whether to collect before `bytes` more are taken: they do not fit now with `ROOM_SLACK` to spare. `exact` is
+    /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
+    /// Otherwise it has to be worth it (`Heap::is_short`).
+    #[inline(always)]
+    fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
+        (self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err())
+            && self.is_worth_a_collection(bytes, exact)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
+        self.heap.is_stressed() || !self.heap.is_short() || (exact && self.heap.budget.check_fits(bytes).is_err())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_for(&mut self, bytes: u64) {
+        self.collect_now();
+        // Barely enough is too little as well: the next request would find it gone.
+        let short = self
+            .heap
+            .budget
+            .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
+            .is_err();
+        self.heap.set_short(short);
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
@@ -770,25 +789,48 @@ impl Vm {
     /// caller goes on with has to be rooted. A stress run (`Heap::stress_gc`) collects here every time.
     #[inline]
     pub(crate) fn make_room(&mut self, bytes: u64) {
-        if self.lacks_room(bytes) {
-            self.collect_now();
+        if self.lacks_room(bytes, true) {
+            self.collect_for(bytes);
         }
     }
 
-    /// `make_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`. It asks for the
-    /// turns after the first few, so that a short loop costs nothing.
+    /// `make_room` for what may take less than `bytes`.
+    #[inline]
+    pub(crate) fn expect_room(&mut self, bytes: u64) {
+        if self.lacks_room(bytes, false) {
+            self.collect_for(bytes);
+        }
+    }
+
+    /// Whether a loop asks for room before it makes its value number `i`, for `ROOM_TURNS` at once. A stress run of a
+    /// debug build asks every time, as few tests have long loops.
+    #[inline(always)]
+    pub(crate) fn is_room_turn(&self, i: usize) -> bool {
+        (i as u32).is_multiple_of(ROOM_TURNS) || self.is_eager()
+    }
+
+    /// Whether what asks for room only now and then, or only for something large, is to do it always.
+    #[inline(always)]
+    pub(crate) fn is_eager(&self) -> bool {
+        cfg!(debug_assertions) && self.heap.is_stressed()
+    }
+
+    /// `expect_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
     #[inline]
     pub(crate) fn room_each(&mut self, i: usize, each: u64) {
-        if i.is_multiple_of(ROOM_TURNS) && (i > 0 || self.heap.is_stressed()) {
-            self.make_room(ROOM_TURNS as u64 * each);
+        if self.is_room_turn(i) {
+            self.expect_room(u64::from(ROOM_TURNS) * each);
         }
     }
 
     /// `room_each` where nothing else keeps `v`.
     #[inline]
     pub(crate) fn room_each_beside(&mut self, v: Value, i: usize, each: u64) {
-        if i.is_multiple_of(ROOM_TURNS) && (i > 0 || self.heap.is_stressed()) {
-            self.room_beside(v, ROOM_TURNS as u64 * each);
+        if self.is_room_turn(i) {
+            let bytes = u64::from(ROOM_TURNS) * each;
+            if self.lacks_room(bytes, false) {
+                self.collect_beside(v, bytes);
+            }
         }
     }
 
@@ -804,16 +846,16 @@ impl Vm {
     /// `make_room` where nothing else keeps `v`.
     #[inline]
     pub(crate) fn room_beside(&mut self, v: Value, bytes: u64) {
-        if self.lacks_room(bytes) {
-            self.collect_beside(v);
+        if self.lacks_room(bytes, true) {
+            self.collect_beside(v, bytes);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn collect_beside(&mut self, v: Value) {
+    fn collect_beside(&mut self, v: Value, bytes: u64) {
         self.temp_roots.push(v);
-        self.collect_now();
+        self.collect_for(bytes);
         self.temp_roots.pop();
     }
 

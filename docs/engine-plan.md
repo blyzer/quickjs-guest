@@ -2373,7 +2373,7 @@ that are not there. An index is only looked up in the table of names (`known_ato
 A program that ends well under one memory limit must do so under every higher one. How much garbage waits depends on the limit, so
 native code that needs much at once does not refuse before a collection has shown what is alive:
 
-- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave up to 4 KiB for the small
+- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave 4 KiB for the small
   things made next to the large one.
 - `flat_in_room` makes a rope flat after that. Everything that reads the text of a string goes through it (or through
   `flatten_pair` for two): element and character reads, comparisons, collection keys, `in`, regexps, conversions, `Symbol()`,
@@ -2386,15 +2386,15 @@ native code that needs much at once does not refuse before a collection has show
 A pending "collect, then run this instruction again" would need fewer edits and is not sound here: operands are popped before the
 work, natives have called script and written by the time they run out, and the fuel would have to be given back.
 
-- The list of a call (`apply`, spread, a rest parameter, `arguments`) and the names of a `for-in` ask for the whole of it. Copies of
-  an array and other loops that fill one ask every 64 elements for the next 64 (`room_for_element`, `room_each`), so a short one costs
-  nothing.
-- A request leaves at most four times itself to spare, so that what asks for little does not collect every time near the limit.
-  Ordinary collections are due when half of the room is used up, which is enough for little things.
+- The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
+  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), an `arguments` object every 8.
+- A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
+  left is taken (`Heap::is_short`), unless what is really needed does not fit. Without that, small calls would each collect the whole
+  heap when it is nearly full. The price is that within about 2 KB above the lowest limit that works a program can still fail.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
 `JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, and the entries of
-`Object.fromEntries` or of a `Map` made from another. `tests/limits_grow.rs` runs about 80 programs from the lowest limit that works and at
+`Object.fromEntries` or of a `Map` made from another. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer

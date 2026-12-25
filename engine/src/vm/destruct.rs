@@ -5,7 +5,7 @@
 //! the iterator marked done and it is not closed, while an error from storing a value or running a
 //! default leaves it open and it is.
 
-use super::array::ITEM_BYTES;
+use super::array::MADE_BYTES;
 use super::{Ex, Key, Vm, R};
 use crate::value::Value;
 
@@ -53,6 +53,7 @@ impl Vm {
     /// after every value a generator gives (`gen_deliver`), and goes on from there.
     pub(super) fn d_rest(&mut self, it: u32, nx: u32, dn: u32) -> R<()> {
         while !self.is_done(dn) {
+            self.room_to_append(0);
             self.set_slot(dn, Value::Bool(true));
             let (iter, next) = (self.slot(it), self.slot(nx));
             let v = self.iterator_step_inline(iter, next)?;
@@ -70,6 +71,14 @@ impl Vm {
         Ok(())
     }
 
+    /// Now and then ask for the room of the next values of an array on the stack (see `append_at`). All else is there too.
+    #[inline]
+    fn room_to_append(&mut self, above: usize) {
+        if let Value::Object(arr) = self.stack[self.stack.len() - 1 - above] {
+            self.room_each(self.heap.array_len(arr), MADE_BYTES);
+        }
+    }
+
     /// Append `v` to the array that has `above` values above it on the stack.
     pub(super) fn append_at(&mut self, above: usize, v: Value) -> R<()> {
         let Value::Object(arr) = self.stack[self.stack.len() - 1 - above] else {
@@ -82,9 +91,8 @@ impl Vm {
     /// The `ArraySpread` op, `array iterator next -> array`: append everything the iterator yields.
     /// Like `d_rest`, it runs again after every value a generator gives.
     pub(super) fn array_spread(&mut self) -> R<()> {
-        for i in 0usize.. {
-            // Everything is on the stack.
-            self.room_each(i, ITEM_BYTES);
+        loop {
+            self.room_to_append(2);
             let n = self.stack.len();
             let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
             let v = self.iterator_step_inline(it, next)?;
@@ -92,7 +100,6 @@ impl Vm {
                 return Ok(());
             }
         }
-        unreachable!("a list that long does not fit")
     }
 
     /// One value of an `ArraySpread`, or its end; true when there may be more.

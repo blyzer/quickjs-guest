@@ -785,7 +785,7 @@ impl Vm {
         self.heap.budget.charge(elements as u64 / ELEMENTS_PER_FUEL)?;
         let named = self.heap.shape(self.heap.shape_of(h)).len();
         let bytes = KEY_BYTES * (elements + named) as u64;
-        if bytes > ROOMY_KEYS {
+        if bytes > ROOMY_KEYS || self.heap.is_stressed() {
             self.room_beside(Value::Object(h), 2 * bytes);
         }
         self.heap.budget.check_fits(bytes)?;

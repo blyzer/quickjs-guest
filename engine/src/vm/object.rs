@@ -1,6 +1,6 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
-use super::array::ITEM_BYTES;
+use super::array::MADE_BYTES;
 use super::desc::Desc;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
@@ -260,12 +260,12 @@ impl Vm {
                     for x in d.values() {
                         vm.temp_roots.push(x);
                     }
-                    vm.make_room(KEPT_STEP);
+                    vm.expect_room(KEPT_STEP);
                     vm.count_kept(DESC_BYTES)?;
                     descs.push((k, d));
                 }
                 for (k, d) in &descs {
-                    vm.make_room(KEPT_STEP);
+                    vm.expect_room(KEPT_STEP);
                     vm.define_or_throw(o, *k, d)?;
                 }
                 Ok(())
@@ -431,7 +431,7 @@ fn enumerate_object(vm: &mut Vm, o: Handle<Obj>, entries: bool) -> R<Value> {
     vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
         // An entry has the text of its key as well.
-        let each = ITEM_BYTES + u64::from(entries) * (STR_BASE + 32);
+        let each = MADE_BYTES + u64::from(entries) * (STR_BASE + 32);
         for (i, k) in keys.into_iter().enumerate() {
             vm.room_each(i, each);
             let Some(p) = vm.listed_prop(o, k)? else { continue };

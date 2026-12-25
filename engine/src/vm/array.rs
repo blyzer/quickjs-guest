@@ -10,7 +10,6 @@
 
 use super::desc::Desc;
 use super::props::DENSE_GAP;
-use super::ROOM_TURNS;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
@@ -106,14 +105,15 @@ pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))
 }
 
-/// What an element takes that a copy makes, with the pair of an entry or a character of a string for its value.
-pub(super) const ITEM_BYTES: u64 = SLOT_BYTES + OBJ_BASE + 3 * SLOT_BYTES;
+/// What a loop takes for each value that it gets from native code and puts in an array: a pair with its slot, and the
+/// result object of the iterator it came from.
+pub(super) const MADE_BYTES: u64 = 2 * OBJ_BASE + 5 * SLOT_BYTES;
 
-/// A loop is about to give `o` an element `i` with the value `v`: now and then it asks for the room of the next ones.
-/// All else that the caller goes on with has to be rooted.
+/// A loop is about to give `o` an element `i` with the value `v`, which it only copies: now and then it asks for the room
+/// of the next ones. All else that the caller goes on with has to be rooted.
 #[inline(always)]
 fn room_for_element(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) {
-    if (i as u32).is_multiple_of(ROOM_TURNS as u32) {
+    if vm.is_room_turn(i as u32 as usize) {
         room_for_next(vm, o, i as usize, v);
     }
 }
@@ -125,14 +125,21 @@ fn room_for_next(vm: &mut Vm, o: Handle<Obj>, i: usize, v: Value) {
         Class::Typed { .. } => false,
         _ => true,
     };
-    if is_new {
-        vm.room_each_beside(v, i, ITEM_BYTES);
+    if is_new || vm.is_eager() {
+        vm.room_each_beside(v, i, SLOT_BYTES);
     }
 }
 
 /// `create_i` in a loop over all the elements.
 fn add_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     room_for_element(vm, o, i, v);
+    create_i(vm, o, i, v)
+}
+
+/// `add_i` where native code makes the values.
+#[inline(always)]
+fn add_made_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    vm.room_each_beside(v, i as u32 as usize, MADE_BYTES);
     create_i(vm, o, i, v)
 }
 
@@ -400,7 +407,7 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 if mapping {
                     v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
                 }
-                add_i(vm, a, k, v)?;
+                add_made_i(vm, a, k, v)?;
                 k += 1.0;
                 Ok(())
             })?;
@@ -416,7 +423,7 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if mapping {
                 v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
             }
-            add_i(vm, a, k, v)?;
+            add_made_i(vm, a, k, v)?;
             k += 1.0;
         }
         set_len(vm, a, len)?;
@@ -677,7 +684,7 @@ fn map(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
                 let r = call3(vm, f, t, v, k, o)?;
-                add_i(vm, a, k, r)?;
+                add_made_i(vm, a, k, r)?;
             }
             k += 1.0;
         }
@@ -860,7 +867,9 @@ fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if let Value::Object(o) = this {
         if plain_dense_array(vm, o) && vm.heap.array_len(o) + args.len < (1 << 28) {
             for k in 0..args.len {
-                vm.room_each(k, ITEM_BYTES);
+                if k > 0 {
+                    vm.room_each(k, SLOT_BYTES);
+                }
                 let v = vm.stack[args.base + k];
                 vm.heap.budget.charge(1)?;
                 let i = vm.heap.array_len(o);
@@ -1442,7 +1451,7 @@ fn flatten_into(
                 if target_index >= MAX_SAFE {
                     return Err(vm.type_error("Invalid array length"));
                 }
-                add_i(vm, cx.target, target_index, el)?;
+                add_made_i(vm, cx.target, target_index, el)?;
                 target_index += 1.0;
             }
         }

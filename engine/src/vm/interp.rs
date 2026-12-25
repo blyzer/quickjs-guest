@@ -30,7 +30,7 @@ const MAX_ARGS: usize = 65_536;
 /// A function with so many local variables pays for making them.
 pub(super) const MANY_LOCALS: u32 = 64;
 /// From so many arguments on, the arrays that a call makes of them ask for room first.
-pub(super) const MANY_ARGS: usize = 32;
+const MANY_ARGS: usize = 32;
 /// A variable access that passes fewer scopes pays nothing for them, and one fuel for two from there on:
 /// each can be far away in memory.
 const FREE_HOPS: u16 = 8;
@@ -596,7 +596,7 @@ impl Vm {
         }
         let np = code.nparams as usize;
         // Everything the call goes on with is on the stack, or is the callee's.
-        if argc >= MANY_ARGS && (code.rest_slot.is_some() || code.args_slot.is_some()) {
+        if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
             let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
             self.make_room(lists * SLOT_BYTES * argc as u64);
         }
@@ -862,7 +862,7 @@ impl Vm {
     /// `stack_room` where script could run as well, if `v` is kept.
     fn stack_room_beside(&mut self, v: Value, n: usize) -> R<()> {
         let want = self.stack.len() + n;
-        if want > self.stack_counted {
+        if want > self.stack_counted || self.is_eager() {
             self.room_beside(v, stack_bytes(want.next_power_of_two()));
         }
         self.stack_room(n)
@@ -2110,9 +2110,18 @@ impl Vm {
             });
             raw.push(Value::String(self.heap.new_str(code.strs[first + 1 + n + i].clone())?));
         }
-        // No script runs from here to the end, so nothing can collect what the locals hold.
+        // No script runs until both are made, so nothing can collect what the locals hold.
         let raw = self.new_array(raw)?;
         let template = self.new_array(cooked)?;
+        // It can from here on, as the lists of keys can be long.
+        self.with_root(Value::Object(raw), |vm| {
+            vm.with_root(Value::Object(template), |vm| {
+                vm.finish_template(code, site, raw, template)
+            })
+        })
+    }
+
+    fn finish_template(&mut self, code: &Rc<Code>, site: u32, raw: Handle<Obj>, template: Handle<Obj>) -> R<Value> {
         self.set_integrity(raw, true)?;
         let raw_key = self.heap.intern_permanent("raw")?;
         self.define_data(

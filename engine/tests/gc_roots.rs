@@ -351,3 +351,14 @@ fn the_value_of_a_refused_element_write_is_kept() {
     ];
     check(&programs.iter().map(|(p, v)| (p.as_str(), *v)).collect::<Vec<_>>());
 }
+
+#[test]
+fn a_template_object_is_kept_while_its_pieces_are_frozen() {
+    check(&[
+        ("var t = x => x; eval('t`' + 'a${0}'.repeat(300) + '`').length", "301"),
+        (
+            "var t = x => x.raw.length + x[1] + x.raw[1]; t`a\\n${1}b\\t${2}`",
+            "\"3b\\tb\\\\t\"",
+        ),
+    ]);
+}

@@ -78,3 +78,5 @@ var g = ''; for (var i = 0; i < 60; i++) g += '-' + i; JSON.stringify([1, { a: [
 var S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o = Object.create(S()); [(o[3] = { a: 1 }).a, (o['3'] = { a: 2 }).a, (S()[3] = { a: 3 }).a, o[3] = 'q' + 1, (o[{ toString: () => '4' }] = [5])[0], Object.setPrototypeOf([], S())[2] = 'r' + 2].join()
 //// splice and unshift of more elements than an array may skip
 var A = Array.from({ length: 5000 }, (_, i) => i), q = [7, , 9]; q.unshift(...A); var r = [q.length, q[4999], q[5000], 5001 in q, q[5002]]; q = [7, , 9, 10]; q.splice(1, 1, ...A); r.concat(q.length, q[1], q[5000], q[5001], q[5002], Object.keys(q).length, q.indexOf(9)).join()
+//// a template object of many pieces
+var t = x => [x.length, x.raw.length, Object.isFrozen(x), Object.isFrozen(x.raw), x[299], x.raw[300]].join(); eval('t`' + 'a${0}'.repeat(300) + '`')
