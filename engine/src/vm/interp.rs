@@ -1304,7 +1304,12 @@ impl Vm {
                         let v = *self.stack.last().expect("a value");
                         self.stack.push(v);
                     }
+                    // `o[k] += v` and the like: `k` becomes a property key once, so that an
+                    // object's `toString` runs once for both the read and the write.
                     Op::Dup2 => {
+                        if matches!(self.stack.last(), Some(Value::Object(_))) {
+                            tri!(self.convert_elem_key());
+                        }
                         let n = self.stack.len();
                         let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
                         self.stack.push(a);
@@ -2939,6 +2944,20 @@ impl Vm {
             return Err(self.type_error(&format!("Private method '{name}' is not writable")));
         }
         self.heap.set_slot(h, idx, v);
+        Ok(())
+    }
+
+    /// `base k -> base key`. A `base` of `null` or `undefined` is left to the read to
+    /// reject, which the specification does before it converts the key.
+    #[cold]
+    #[inline(never)]
+    fn convert_elem_key(&mut self) -> R<()> {
+        let n = self.stack.len();
+        let (base, k) = (self.stack[n - 2], self.stack[n - 1]);
+        if !matches!(base, Value::Undefined | Value::Null) {
+            let key = self.to_key_once(k)?;
+            self.stack[n - 1] = self.key_value(key)?;
+        }
         Ok(())
     }
 

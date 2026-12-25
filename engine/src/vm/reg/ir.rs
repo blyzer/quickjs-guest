@@ -85,6 +85,8 @@ pub enum RI {
     SetElem(Reg, Reg, Reg),
     DeleteProp(Reg, Reg, Atom),
     DeleteElem(Reg, Reg, Reg),
+    /// `dst, obj, key`: the key converted once, for a compound assignment to an element.
+    ElemKey(Reg, Reg, Reg),
     NewObject(Reg),
     InitProp(Reg, Reg, Atom),
     InitElem(Reg, Reg, Reg),
@@ -162,6 +164,7 @@ impl RI {
             | GetElem(x, _, _)
             | DeleteProp(x, _, _)
             | DeleteElem(x, _, _)
+            | ElemKey(x, _, _)
             | NewObject(x)
             | NewArray(x)
             | Closure(x, _)

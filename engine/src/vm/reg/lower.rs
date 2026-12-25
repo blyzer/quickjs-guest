@@ -427,6 +427,11 @@ impl<'a> Lw<'a> {
             Op::Dup if self.method_prep(pc, is_target) => return Ok(3),
             Op::Dup => self.dup_entry(d - 1),
             Op::Dup2 => {
+                let b = self.opnd(d - 2);
+                let k = self.opnd(d - 1);
+                let dst = self.r(d - 1);
+                self.vs[d - 1] = Ve::Reg;
+                self.emit_def(RI::ElemKey(dst, b, k));
                 self.dup_entry(d - 2);
                 self.dup_entry(d - 1);
             }
