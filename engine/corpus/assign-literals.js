@@ -42,3 +42,15 @@ var o = { ["x"]: class { static name() { return 1 } } }; typeof o.x.name
 var o = { ["x"]: class Y {} }; o.x.name
 //// case 21
 class C { ["f"] = class {}; static ["g"] = class {} }; [new C().f.name, C.g.name].join()
+//// case 23
+var log = []; Object.defineProperty(Number.prototype, "x", { configurable: true, set: function (v) { "use strict"; log.push(typeof this, this, v) } }); (1).x = 2; var k = "x"; (3)[k] = 4; log.join()
+//// case 24
+var seen; Object.defineProperty(String.prototype, "y", { configurable: true, set: function (v) { seen = typeof this } }); "s".y = 1; seen
+//// case 25
+var log = []; Object.setPrototypeOf(Boolean.prototype, new Proxy({}, { set: function (t, k, v, r) { log.push(k, v, typeof r); return true } })); true.z = 1; log.join()
+//// case 26
+Object.setPrototypeOf(Symbol.prototype, new Proxy({}, { set: () => false })); (function () { "use strict"; try { Symbol().q = 1 } catch (e) { return e.name } })()
+//// case 28
+(function () { "use strict"; var r = []; for (var f of [() => { "ab".length = 1 }, () => { "ab"[1] = 1 }, () => { (1).nothing = 1 }, () => { (1).toString = 1 }, () => { 10n.w = 1 }]) try { f(); r.push("set") } catch (e) { r.push(e.name) } return r.join() })()
+//// case 29
+(1).nothing = 5; "s".length = 9; [(1).nothing, "s".length].join()
