@@ -2,13 +2,13 @@
 
 For the owner of omp-fabric, who has to decide whether `engine/` should replace QuickJS-NG in
 `fabric-guest.wasm`. Every number is in `docs/vs-quickjs.md` ("Current measurements") with the commands
-that produced it. Measured on 25 December 2026.
+that produced it. Measured on 25 December 2026, with PR #42 (rooting and limits) merged.
 
 ## The answer today
 
 **Not yet, but the reasons have changed.** The engine now runs almost as much of test262 as QuickJS
 (98.14% against 98.88%) and its speed is within the bar on the machine measured. What still stands in the
-way: it has no ES modules, its wasm module is larger than the size bar allows, it needs 2.5 to 2.9 times
+way: it has no ES modules, its wasm module is larger than the size bar allows, it needs 2.4 to 2.8 times
 QuickJS's memory, snapshots are not built, and the speed bar has not been measured on a quiet machine.
 
 ## The plan's own criteria, against measurement
@@ -16,13 +16,13 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 | Criterion (`docs/engine-plan.md`) | Bar | Measured | Verdict |
 |---|---|---|---|
 | Conformance | at least QuickJS's test262 pass rate, same revision | 98.14% against 98.88% (40,514 tests neither side skipped) | 0.74 points short |
-| Speed | within 2x of QuickJS on a fixed set | wall time 1.54x ± 0.02 on 20 programs, including `JSON`, `RegExp`, class and `Promise` ones, worst 2.33x; 1.27x in instructions retired | met on this machine, which is too noisy to settle it |
-| Size | within 1.5x of QuickJS's wasm | 1.92x raw, 1.67x gzip | **not met** |
-| Determinism | same result, fuel and heap on any platform | 5,825 of 5,825 corpus programs identical native vs wasm32 (result, fuel, peak memory, collections); arm64 and wasm64 jobs green in CI | met |
-| Exact resource control | fuel per instruction and allocation, depth as a counter | limits stop runaway programs repeatably in the tests; no completed independent review of limit enforcement | met for the cases tested |
-| Safety | core is `forbid(unsafe_code)` | the engine crate forbids it, in 51,735 lines; the wasm boundary (`probe/`) has 3 `unsafe` blocks. QuickJS's core is 72,613 lines of C | met |
+| Speed | within 2x of QuickJS on a fixed set | wall time 1.49x ± 0.06 on 20 programs, including `JSON`, `RegExp`, class and `Promise` ones, worst 2.52x; 1.24x in instructions retired | met on this machine, which is too noisy to settle it |
+| Size | within 1.5x of QuickJS's wasm | 2.04x raw, 1.79x gzip | **not met** |
+| Determinism | same result, fuel and heap on any platform | 6,069 of 6,069 corpus programs identical native vs wasm32 (result, fuel, peak memory, collections); arm64 and wasm64 jobs green in CI | met |
+| Exact resource control | fuel per instruction and allocation, depth as a counter | reviewed and fixed (PR #42, an internal review, not an outside audit). Known limit: just above the lowest memory limit that works, a program can still fail at a higher one (`docs/engine-plan.md`, "A limit that works stays enough") | met, with that limit |
+| Safety | core is `forbid(unsafe_code)` | the engine crate forbids it, in 54,481 lines; the wasm boundary (`probe/`) has 3 `unsafe` blocks. QuickJS's core is 72,613 lines of C | met |
 | Snapshots | whole heap, booted realm, serializes and restores | not built (M5) | not met, nothing to measure |
-| Memory (not in the plan) | none set | 2.45x QuickJS's linear memory on 14 programs, 2.85x on 6 library programs; 14.5x on string concatenation | needs a bar |
+| Memory (not in the plan) | none set | 2.40x QuickJS's linear memory on 14 programs, 2.81x on 6 library programs; 14.6x on string concatenation | needs a bar |
 
 ## Why the owner might accept it
 
@@ -30,18 +30,17 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
    collection count on x86-64, arm64 and wasm is checked in CI on every change.
 2. **Metering is built in**, not a host polling hook, so limits are reproducible.
 3. **The engine core has no `unsafe`**, in a module that runs untrusted guest code.
-4. **Coverage and speed have both moved a long way**: from 25% of test262 and 2.10x to 98% and 1.6x.
-   (The two speed figures come from different shared machines, so only their direction is comparable.)
+4. **Coverage and speed have both moved a long way**: from 25% of test262 and 2.10x to 98% and 1.5x.
+   (The speed figures, then and now, come from different shared machines, so only their direction is comparable.)
 
 ## What blocks the switch
 
 | Blocker | Evidence | What it takes |
 |---|---|---|
 | **ES modules** | `import()` is most of the 631 tests the engine reports as `unsupported`. Static module tests are skipped on both sides, so this comparison does not measure them at all | Build modules (in progress), then stop skipping module tests for both engines |
-| **Size** | 2.55 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
-| **Memory** | 2.45x total linear memory on 14 programs and 2.85x on the 6 library programs; `string-scan` 14.5x, `binary-trees` 4.1x, `text-processing` 3.5x | Ropes for string concatenation, then measure the host footprint again |
-| **Review of limits and rooting** | A review is in progress | Finish it and merge its fixes before any production use |
-| **Speed evidence** | QuickJS's own timings vary by about 20% between runs here | Measure on a quiet bare-metal machine |
+| **Size** | 2.70 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
+| **Memory** | 2.40x total linear memory on 14 programs and 2.81x on the 6 library programs; `string-scan` 14.6x, `binary-trees` 4.1x, `text-processing` 3.4x | Ropes for string concatenation, then measure the host footprint again |
+| **Speed evidence** | QuickJS's own timings vary by about 17% between runs here | Measure on a quiet bare-metal machine |
 | **Snapshots** | not built | A thin end-to-end slice (serialize, restore, run), if the owner counts them as a reason to switch |
 
 ## Gates for deciding to switch
@@ -49,11 +48,10 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 1. test262 pass rate at or above QuickJS's on the same revision and rules, with module tests included
    and every gap listed (today 98.14% against 98.88%, module tests excluded).
 2. Geometric mean at or below 2.0x and no program above 3.0x, on a quiet machine, on `bench/workloads`
-   and `bench/library` together (today 1.54x and 2.33x on a shared machine).
-3. Total linear memory at or below 1.5x QuickJS (today 2.45x).
-4. Wasm size at or below 1.5x QuickJS (today 1.92x raw).
-5. Determinism, exact fuel and `forbid(unsafe_code)` checks stay green, and the review of limits and
-   rooting is complete.
+   and `bench/library` together (today 1.49x and 2.52x on a shared machine).
+3. Total linear memory at or below 1.5x QuickJS (today 2.40x).
+4. Wasm size at or below 1.5x QuickJS (today 2.04x raw).
+5. Determinism, exact fuel and `forbid(unsafe_code)` checks stay green.
 6. A snapshot round trip works on a booted realm, if the owner counts snapshots as a reason to switch.
 
 ## Decision for the owner

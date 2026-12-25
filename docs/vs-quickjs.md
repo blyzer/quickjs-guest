@@ -7,47 +7,51 @@ so there is nothing to divide by. They are checked by `tools/check.sh`.
 
 Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree after upstream's `String` work (`308ab97`).
 
-## Current measurements (25 December 2026)
+## Current measurements (25 December 2026, after PR #42)
 
 These replace the figures in the sections below, which record earlier states of the engine. One shared
-2.3 GHz Xeon VM, Node 22.
+2.3 GHz Xeon VM, Node 22. PR #42 (rooting and limits) is included.
 
 **Conformance** (test262 `e4a5a93`, `t262`, `tools/t262-qjs.mjs`, `tools/t262-compare.mjs`), 40,514
-tests neither side skipped: engine 39,761 (98.14%), QuickJS 40,062 (98.88%). Both pass 39,705; 56 only the
-engine; 357 only QuickJS; 396 neither. Module tests are skipped on both sides.
+tests neither side skipped: engine 39,761 (98.14%), QuickJS 40,062 (98.88%). Module tests are skipped on
+both sides.
 
-**Wall time, wasm32** (`node bench/bench.mjs --programs workloads`, six runs of best-of-5): geometric mean
-1.60x, standard deviation 0.05, range 1.54 to 1.66. Over 2x: `text-processing` 2.33x, `objects-oop` 2.01x.
-QuickJS's own timings varied by a median 20% between runs, so single-program ratios are rough. The seven
-micro programs gave 1.17x to 1.35x over six runs. These 14 have no `JSON`, `RegExp`, classes or promises;
-the programs that do are below.
+**Wall time, wasm32** (six runs of best-of-5, engine over QuickJS):
 
-**Instructions retired** (`tools/irbench.mjs`, native): 1.35x over the same 14 workloads.
-
-**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.45x. Worst:
-`string-scan` 14.55x, `binary-trees` 4.09x, `text-processing` 3.45x, `tokenizer` 3.19x.
-
-**Size and startup** (`node bench/startup.mjs`): 2,547,492 B against 1,324,534 B raw (1.92x), 784,743
-against 470,892 gzipped (1.67x). Median startup 0.331 ms against 0.236 ms (1.40x).
-
-**Programs that use the library** (`bench/library/`: JSON round trips, two `RegExp` programs, a class
-hierarchy, promise chains, async functions with `for await`; added the same day, same machine):
-
-| program | wall, wasm32 (mean of 6, sd) | instructions | memory |
+| set | geometric mean | sd | range |
 |---|---|---|---|
-| regexp-replace | 1.87x (0.22) | 1.57x | 2.59x |
-| classes | 1.84x (0.28) | 1.64x | 2.45x |
-| regexp-scan | 1.52x (0.36) | 1.02x | 4.28x |
-| promise-chain | 1.36x (0.26) | 0.99x | 3.58x |
-| json-roundtrip | 1.11x (0.10) | 0.93x | 2.31x |
-| async-await | 1.03x (0.20) | 0.76x | 2.38x |
-| **geometric mean** | **1.40x** (0.05) | **1.11x** | **2.85x** |
+| 14 programs, `bench/workloads` | 1.52x | 0.09 | 1.36 to 1.64 |
+| 6 programs, `bench/library` | 1.42x | 0.16 | 1.22 to 1.61 |
+| all 20 | 1.49x | 0.06 | 1.40 to 1.58 |
+| 7 micro programs, `bench/programs` | 1.20x | 0.07 | 1.12 to 1.29 |
 
-Over all 20 programs: wall time 1.54x (sd 0.02), instructions 1.27x. None of the six is over 2x.
+This machine is noisy: QuickJS's own timings vary by a median 17% between runs. Programs with a mean over
+2x: `regexp-replace` 2.52x (sd 0.46), `text-processing` 2.27x (sd 0.65), `classes` 2.17x (sd 0.44). None
+is over 3x.
 
-A program's value is taken before its queued jobs run, in both engines, so the two promise programs store
-their total and read it in a second step (a line `//@@`), and every runner runs the steps in turn. Without
-that both engines print `{}` and nothing is compared. These six are not part of the CI gates.
+**Instructions retired** (`tools/irbench.mjs`, native): 1.33x on the 14 workloads, 1.06x on the 6 library
+programs, 1.24x on all 20.
+
+| library program | wall, mean of 6 | instructions | memory |
+|---|---|---|---|
+| regexp-replace | 2.52x | 1.55x | 2.63x |
+| classes | 2.17x | 1.64x | 2.41x |
+| regexp-scan | 1.29x | 1.03x | 4.12x |
+| promise-chain | 1.19x | 0.99x | 3.55x |
+| async-await | 1.12x | 0.77x | 2.38x |
+| json-roundtrip | 0.98x | 0.69x | 2.23x |
+
+**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.40x on the 14
+workloads (worst: `string-scan` 14.59x, `binary-trees` 4.09x, `text-processing` 3.44x) and 2.81x on the
+library programs.
+
+**Size and startup** (`node bench/startup.mjs`): 2,696,068 B against 1,324,534 B raw (2.04x), 841,546
+against 470,892 gzipped (1.79x). Median startup 0.472 ms against 0.334 ms (1.41x).
+
+**How the library programs are run.** A program's value is taken before its queued jobs run, in both
+engines, so the two promise programs store their total and read it in a second step (a line `//@@`), and
+every runner runs the steps in turn. Without that both engines print `{}` and nothing is compared. The six
+are not part of the CI gates.
 
 ## Conformance: the same test262 revision, the same rules
 
