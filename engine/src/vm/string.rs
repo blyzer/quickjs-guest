@@ -7,7 +7,7 @@
 //! without a regular-expression engine the string-pattern fallbacks of `match`, `matchAll`
 //! and `search` (which build a `RegExp`) are `Unsupported`, never guessed.
 
-use super::array::{to_integer, to_length};
+use super::array::{list_push, new_list, to_integer, to_length};
 use super::regexp::Match;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
@@ -104,10 +104,11 @@ impl Vm {
         Ok(())
     }
 
-    /// A new string value from `c`, charging for the copy.
+    /// A new string value from `c`, charging for the copy. A collection can run here, so whatever the caller
+    /// goes on with has to be rooted.
     fn chars_value(&mut self, c: Chars) -> R<Value> {
         self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
-        Ok(Value::String(self.heap.new_str(c)?))
+        Ok(Value::String(self.new_str_in_room(c)?))
     }
 
     fn units_value(&mut self, units: Vec<u16>) -> R<Value> {
@@ -150,15 +151,11 @@ pub(super) struct Text {
 }
 
 impl Text {
-    /// The string that `f` builds, running no script. The buffer is given back however `f` ends.
-    pub(super) fn build(vm: &mut Vm, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
-        Text::build_near(vm, 0, false, f)
-    }
-
-    /// `build` for a text of about `len` units: it is not held twice when it does become as long. `script`
-    /// says that `f` can run script. That needs memory too, and the text can stay short, so then the room is
-    /// not taken before the text gets long (see `grow`), and whatever `f` still uses when it adds a piece has
-    /// to be rooted: a collection can run there.
+    /// The string that `f` builds. The buffer is given back however `f` ends. The text has about `len` units
+    /// (0 when nobody knows): it is not held twice when it does become as long. `script` says that `f` can run
+    /// script. That needs memory too, and the text can stay short, so then the room is not taken before the
+    /// text gets long (see `grow`). Whatever `f` still uses when it adds a piece has to be rooted: a collection
+    /// can run there.
     pub(super) fn build_near(
         vm: &mut Vm,
         len: usize,
@@ -172,8 +169,11 @@ impl Text {
             near: if script { near } else { 0 },
             script,
         };
-        if !script && len > MIN_UNITS && vm.guard_units(near).is_ok() {
-            out.grow(vm, near)?;
+        if !script && len > MIN_UNITS {
+            vm.make_room(UNIT_BYTES * near as u64);
+            if vm.guard_units(near).is_ok() {
+                out.grow(vm, near)?;
+            }
         }
         let r = f(vm, &mut out);
         vm.heap.budget.release_external(UNIT_BYTES * out.room as u64);
@@ -198,11 +198,7 @@ impl Text {
 
     /// Append the whole string `h`, which stays alive until that is done.
     pub(super) fn push_str(&mut self, vm: &mut Vm, h: Handle<Str>) -> R<()> {
-        let c = if self.script {
-            vm.flat_in_room(h)?
-        } else {
-            vm.heap.flat(h)?
-        };
+        let c = vm.flat_in_room(h)?;
         vm.with_root(Value::String(h), |vm| self.push(vm, &c, 0, c.len()))
     }
 
@@ -239,6 +235,7 @@ impl Text {
         } else {
             // Nothing else needs memory meanwhile: twice the room there was, but no more than half of what is
             // left when the limit is near.
+            vm.make_room(UNIT_BYTES * (2 * self.room).max(need) as u64);
             let b = &vm.heap.budget;
             let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
             let spare = left.saturating_sub(need as u64) / 2;
@@ -299,7 +296,7 @@ fn with_text(vm: &mut Vm, this: Value, f: impl FnOnce(&mut Vm, Cs) -> R<Value>) 
     let keep = vm.temp_roots.len();
     let r = match this_str(vm, this) {
         Ok((h, c)) => {
-            if matches!(this, Value::Object(_)) {
+            if !matches!(this, Value::String(_)) {
                 vm.temp_roots.push(Value::String(h));
             }
             f(vm, c)
@@ -315,7 +312,7 @@ fn with_text(vm: &mut Vm, this: Value, f: impl FnOnce(&mut Vm, Cs) -> R<Value>) 
 fn arg_chars(vm: &mut Vm, args: Argv, i: usize) -> R<Cs> {
     let v = vm.arg(args, i);
     let h = vm.to_string(v)?;
-    if matches!(v, Value::Object(_)) {
+    if !matches!(v, Value::String(_)) {
         vm.temp_roots.push(Value::String(h));
     }
     Ok(vm.flat_in_room(h)?)
@@ -392,7 +389,7 @@ fn require_global_flag(vm: &mut Vm, v: Value) -> R<()> {
         return Err(vm.type_error("flags is null or undefined"));
     }
     let h = vm.to_string(flags)?;
-    let c = vm.heap.flat(h)?;
+    let c = vm.flat_in_room(h)?;
     vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
     if !c.units().any(|u| u == b'g' as u16) {
         return Err(vm.type_error("String.prototype method called with a non-global RegExp argument"));
@@ -522,9 +519,13 @@ fn char_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn char_code_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
-    // A string and a number: nothing to convert, so nothing can run while the text is borrowed.
+    // A string and a number: nothing to convert, so no script can run.
     if let (Value::String(h), Value::Number(n)) = (this, vm.arg(args, 0)) {
-        let c = vm.heap.flat_ref(h)?;
+        // Both are arguments of this call, and so on the stack.
+        if vm.heap.flat_chars(h).is_none() || cfg!(debug_assertions) {
+            vm.flatten_in_room(h)?;
+        }
+        let c = vm.heap.flat_chars(h).expect("just made flat");
         let i = n as u32;
         if i as f64 == n && (i as usize) < c.len() {
             return Ok(Value::Number(c.unit(i as usize) as f64));
@@ -852,13 +853,15 @@ fn case(vm: &mut Vm, this: Value, upper: bool) -> R<Value> {
     if c.is_ascii() {
         // One unit maps to one unit, with no special cases; nothing to change keeps the string.
         return Ok(Value::String(match c.ascii_case(upper) {
-            Some(mapped) => vm.heap.new_str(mapped)?,
+            Some(mapped) => vm.new_str_in_room(mapped)?,
             None => h,
         }));
     }
     // Looking a character up is more work than copying it.
     vm.heap.budget.charge(CASE_FUEL * Budget::read_fuel(c.len() as u64))?;
-    Text::build_near(vm, c.len(), false, |vm, out| case_map(vm, &c, upper, out))
+    vm.with_root(Value::String(h), |vm| {
+        Text::build_near(vm, c.len(), false, |vm, out| case_map(vm, &c, upper, out))
+    })
 }
 
 fn to_lower(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -972,24 +975,28 @@ fn split_text(vm: &mut Vm, s: Cs, args: Argv) -> R<Value> {
         return Ok(Value::Object(vm.new_array(Vec::new())?));
     }
     vm.heap.budget.charge(Budget::copy_fuel(s.len() as u64))?;
-    let mut parts: Vec<Value> = Vec::new();
+    // The result itself: a collection can run while it is filled.
+    let parts = new_list(vm)?;
+    let piece = |vm: &mut Vm, from: usize, to: usize| -> R<()> {
+        let v = substring_value(vm, &s, from, to)?;
+        list_push(vm, parts, v)
+    };
     if r.is_empty() {
-        let n = s.len().min(lim as usize);
-        for i in 0..n {
-            parts.push(substring_value(vm, &s, i, i + 1)?);
+        for i in 0..s.len().min(lim as usize) {
+            piece(vm, i, i + 1)?;
         }
-        return Ok(Value::Object(vm.new_array(parts)?));
+        return Ok(Value::Object(parts));
     }
     let mut p = 0;
     while let Some(q) = s.find(&r, p) {
-        parts.push(substring_value(vm, &s, p, q)?);
-        if parts.len() as u32 == lim {
-            return Ok(Value::Object(vm.new_array(parts)?));
+        piece(vm, p, q)?;
+        if vm.heap.array_len(parts) as u32 == lim {
+            return Ok(Value::Object(parts));
         }
         p = q + r.len();
     }
-    parts.push(substring_value(vm, &s, p, s.len())?);
-    Ok(Value::Object(vm.new_array(parts)?))
+    piece(vm, p, s.len())?;
+    Ok(Value::Object(parts))
 }
 
 fn replace(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

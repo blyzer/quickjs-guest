@@ -2,9 +2,9 @@
 //! specification's `Encode` and `Decode` algorithms over UTF-16 code units.
 //!
 //! The work is charged like any other copy: `copy_fuel` of the input length up front, and the
-//! output string is charged by the heap when it is built. Nothing here calls into script after
-//! the argument has been converted, so no value needs rooting.
+//! output as it is written (`string::Text`).
 
+use super::string::{code_point_at_index, Text};
 use super::{Argv, Vm, R};
 use crate::budget::Budget;
 use crate::chars::Chars;
@@ -57,49 +57,57 @@ fn unescaped(u: u16, whole_uri: bool) -> bool {
     b.is_ascii_alphanumeric() || UNRESERVED_MARKS.contains(&b) || (whole_uri && (RESERVED.contains(&b) || b == b'#'))
 }
 
-fn encode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {
+/// The text of the argument, and `f` with it and the text to fill. Reading a unit is paid for here, each one
+/// written by the text. The argument's string is a root meanwhile: a collection can run when the text grows.
+fn coded(vm: &mut Vm, args: Argv, f: impl FnOnce(&mut Vm, &Chars, &mut Text) -> R<()>) -> R<Value> {
     let h = vm.to_string(vm.arg(args, 0))?;
-    let c = vm.heap.flat(h)?;
-    vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
-    let s = c.to_units();
-    let mut out: Vec<u16> = Vec::with_capacity(s.len());
-    let mut k = 0;
-    while k < s.len() {
-        let u = s[k];
-        if unescaped(u, whole_uri) {
-            out.push(u);
-            k += 1;
-            continue;
-        }
-        // A code point; a lone surrogate is malformed.
-        let cp: u32 = if (0xDC00..=0xDFFF).contains(&u) {
-            return Err(vm.uri_error("URI malformed"));
-        } else if (0xD800..=0xDBFF).contains(&u) {
-            k += 1;
-            match s.get(k) {
-                Some(&lo) if (0xDC00..=0xDFFF).contains(&lo) => {
-                    0x10000 + (((u as u32) - 0xD800) << 10) + (lo as u32 - 0xDC00)
-                }
-                _ => return Err(vm.uri_error("URI malformed")),
+    vm.with_root(Value::String(h), |vm| {
+        let c = vm.flat_in_room(h)?;
+        vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+        Text::build_near(vm, 0, false, |vm, out| f(vm, &c, out))
+    })
+}
+
+/// Where the units from `k` on that stay as they are end.
+fn run_end(c: &Chars, k: usize, stays: impl Fn(u16) -> bool) -> usize {
+    c.units_in(k, c.len())
+        .position(|u| !stays(u))
+        .map_or(c.len(), |n| k + n)
+}
+
+fn encode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {
+    coded(vm, args, |vm, s, out| {
+        let mut k = 0;
+        while k < s.len() {
+            let run = run_end(s, k, |u| unescaped(u, whole_uri));
+            out.push(vm, s, k, run)?;
+            k = run;
+            if k == s.len() {
+                break;
             }
-        } else {
-            u as u32
-        };
-        k += 1;
-        let ch = char::from_u32(cp).ok_or_else(|| vm.uri_error("URI malformed"))?;
-        let mut buf = [0u8; 4];
-        for b in ch.encode_utf8(&mut buf).bytes() {
-            out.push(b'%' as u16);
-            out.push(b"0123456789ABCDEF"[(b >> 4) as usize] as u16);
-            out.push(b"0123456789ABCDEF"[(b & 15) as usize] as u16);
+            // A code point; a lone surrogate is malformed.
+            let (cp, width) = code_point_at_index(s, k);
+            k += width;
+            let ch = char::from_u32(cp).ok_or_else(|| vm.uri_error("URI malformed"))?;
+            let mut escaped = [0u16; 12];
+            let mut n = 0;
+            for b in ch.encode_utf8(&mut [0u8; 4]).bytes() {
+                for u in [
+                    b'%',
+                    b"0123456789ABCDEF"[(b >> 4) as usize],
+                    b"0123456789ABCDEF"[(b & 15) as usize],
+                ] {
+                    escaped[n] = u16::from(u);
+                    n += 1;
+                }
+            }
+            if out.len() + n > MAX_STRING_LEN {
+                return Err(vm.range_error("Invalid string length"));
+            }
+            out.push_units(vm, &escaped[..n])?;
         }
-        if out.len() > MAX_STRING_LEN {
-            return Err(vm.range_error("Invalid string length"));
-        }
-        vm.heap.budget.check_fits(2 * out.len() as u64)?;
-    }
-    let r = vm.heap.new_str(Chars::from_vec(out))?;
-    Ok(Value::String(r))
+        Ok(())
+    })
 }
 
 fn hex(u: u16) -> Option<u8> {
@@ -112,64 +120,59 @@ fn hex(u: u16) -> Option<u8> {
 }
 
 fn decode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {
-    let h = vm.to_string(vm.arg(args, 0))?;
-    let c = vm.heap.flat(h)?;
-    vm.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
-    let s = c.to_units();
-    let mut out: Vec<u16> = Vec::with_capacity(s.len());
-    let mut k = 0;
-    // `%XX` at `i`, as a byte.
-    let byte_at = |i: usize| -> Option<u8> {
-        if s.get(i) != Some(&(b'%' as u16)) {
-            return None;
-        }
-        Some(hex(*s.get(i + 1)?)? << 4 | hex(*s.get(i + 2)?)?)
-    };
-    while k < s.len() {
-        let u = s[k];
-        if u != b'%' as u16 {
-            out.push(u);
-            k += 1;
-            continue;
-        }
-        let start = k;
-        let b = match byte_at(k) {
-            Some(b) => b,
-            None => return Err(vm.uri_error("URI malformed")),
-        };
-        k += 3;
-        if b < 0x80 {
-            // An ASCII character: `decodeURI` leaves the reserved set (and `#`) encoded.
-            if whole_uri && (RESERVED.contains(&b) || b == b'#') {
-                out.extend_from_slice(&s[start..k]);
-            } else {
-                out.push(b as u16);
+    coded(vm, args, |vm, s, out| {
+        // `%XX` at `i`, as a byte.
+        let byte_at = |i: usize| -> Option<u8> {
+            if i + 2 >= s.len() || s.unit(i) != u16::from(b'%') {
+                return None;
             }
-            continue;
-        }
-        // A multi-byte sequence: the lead byte says how many continuation bytes follow.
-        let n = match b {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => return Err(vm.uri_error("URI malformed")),
+            Some(hex(s.unit(i + 1))? << 4 | hex(s.unit(i + 2))?)
         };
-        let mut bytes = [b, 0, 0, 0];
-        for slot in bytes.iter_mut().take(n).skip(1) {
-            match byte_at(k) {
-                Some(cb) if cb & 0xC0 == 0x80 => *slot = cb,
-                _ => return Err(vm.uri_error("URI malformed")),
+        let mut k = 0;
+        while k < s.len() {
+            let run = run_end(s, k, |u| u != u16::from(b'%'));
+            out.push(vm, s, k, run)?;
+            k = run;
+            if k == s.len() {
+                break;
             }
+            let start = k;
+            let b = match byte_at(k) {
+                Some(b) => b,
+                None => return Err(vm.uri_error("URI malformed")),
+            };
             k += 3;
+            if b < 0x80 {
+                // An ASCII character: `decodeURI` leaves the reserved set (and `#`) encoded.
+                if whole_uri && (RESERVED.contains(&b) || b == b'#') {
+                    out.push(vm, s, start, k)?;
+                } else {
+                    out.push_units(vm, &[u16::from(b)])?;
+                }
+                continue;
+            }
+            // A multi-byte sequence: the lead byte says how many continuation bytes follow.
+            let n = match b {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF7 => 4,
+                _ => return Err(vm.uri_error("URI malformed")),
+            };
+            let mut bytes = [b, 0, 0, 0];
+            for slot in bytes.iter_mut().take(n).skip(1) {
+                match byte_at(k) {
+                    Some(cb) if cb & 0xC0 == 0x80 => *slot = cb,
+                    _ => return Err(vm.uri_error("URI malformed")),
+                }
+                k += 3;
+            }
+            // Rejects overlong forms, surrogates and values above U+10FFFF.
+            let ch = match std::str::from_utf8(&bytes[..n]).ok().and_then(|t| t.chars().next()) {
+                Some(ch) => ch,
+                None => return Err(vm.uri_error("URI malformed")),
+            };
+            out.push_units(vm, ch.encode_utf16(&mut [0u16; 2]))?;
         }
-        // Rejects overlong forms, surrogates and values above U+10FFFF.
-        let ch = match std::str::from_utf8(&bytes[..n]).ok().and_then(|t| t.chars().next()) {
-            Some(ch) => ch,
-            None => return Err(vm.uri_error("URI malformed")),
-        };
-        let mut buf = [0u16; 2];
-        out.extend_from_slice(ch.encode_utf16(&mut buf));
-    }
-    let r = vm.heap.new_str(Chars::from_vec(out))?;
-    Ok(Value::String(r))
+        Ok(())
+    })
 }

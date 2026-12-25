@@ -268,3 +268,43 @@ fn a_name_that_looks_like_a_number_pays_for_the_reading() {
         r.outcome
     );
 }
+
+/// A number written with more digits than a double holds is read again with exact arithmetic when the short way
+/// cannot decide, and the further it is from 1, the longer the numbers of that arithmetic. It pays for that
+/// wherever it is read.
+#[test]
+fn a_long_number_pays_for_exact_arithmetic() {
+    let cost = |op: &str, text: &str| {
+        let before = format!("var s = {text}; s.length; var j = '[' + s + ']'; j.length; ");
+        fuel(&format!("{before}{op}; 1")) - fuel(&format!("{before}1"))
+    };
+    let ops = [
+        "Number(s)",
+        "+s",
+        "parseFloat(s)",
+        "JSON.parse(j)",
+        "(0, eval)(s)",
+        "Function(s)",
+    ];
+    for op in ops {
+        // What a double holds is read the short way.
+        let short = cost(op, "'1234567.1234567'");
+        assert!(cost(op, "'1234567890.123456789'") <= short + 4, "{op}");
+        for (text, least) in [
+            ("'1'.repeat(30) + 'e-354'", 200),
+            (
+                "'2470328229206232720882843964341106861825299013071623822127928412503' + 'e-389'",
+                220,
+            ),
+            ("'4.' + '9'.repeat(300) + 'e-324'", 350),
+            ("'1'.repeat(760)", 600),
+            ("'0.' + '0'.repeat(300) + '7'.repeat(400)", 550),
+        ] {
+            let more = cost(op, text) - short;
+            assert!(more >= least, "{op} of {text}: {more}");
+        }
+    }
+    // A literal of the program itself.
+    let literal = |digits: usize| fuel(&format!("1; {}e-324; 1", "1".repeat(digits)));
+    assert!(literal(30) - literal(15) >= 200);
+}

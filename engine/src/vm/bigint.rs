@@ -144,8 +144,10 @@ impl Vm {
 
     /// `StringToBigInt`: `None` when the text is not an integer literal.
     pub fn string_to_bigint(&mut self, s: Handle<Str>) -> R<Option<Big>> {
-        let c = self.heap.flat(s)?;
+        let c = self.flat_in_room(s)?;
         self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+        // The text in UTF-16 while it is read.
+        self.room_beside(Value::String(s), 2 * c.len() as u64);
         self.heap.budget.check_fits(2 * c.len() as u64)?;
         let units = c.to_units();
         let mut lo = 0;
@@ -418,7 +420,9 @@ impl Vm {
                 Ok(self.heap.big(p).cmp_f64(n) == Some(Ordering::Equal))
             }
             (Value::BigInt(p), Value::String(s)) | (Value::String(s), Value::BigInt(p)) => {
-                Ok(match self.string_to_bigint(s)? {
+                // An object can have become the BigInt just now, and the text can be a rope.
+                let read = self.with_root(Value::BigInt(p), |vm| vm.string_to_bigint(s))?;
+                Ok(match read {
                     Some(n) => &n == self.heap.big(p),
                     None => false,
                 })

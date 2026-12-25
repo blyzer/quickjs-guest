@@ -72,7 +72,7 @@ impl Vm {
             }
             Value::Object(h) => (u64::from(h.index()) << 8) | 6,
             Value::String(s) => {
-                let c = self.heap.flat(s)?;
+                let c = self.flat_in_room(s)?;
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 let mut h: u64 = 0xcbf2_9ce4_8422_2325;
                 for i in 0..c.len() {
@@ -126,7 +126,7 @@ impl Vm {
             Value::Symbol(a) => CollKey::Word(5, u64::from(a.id())),
             // The handles of two live objects differ in the index, and a dead key has no entry.
             Value::Object(h) => CollKey::Word(6, u64::from(h.index())),
-            Value::String(s) => CollKey::Text(self.heap.flat(s)?),
+            Value::String(s) => CollKey::Text(self.flat_in_room(s)?),
             Value::BigInt(b) => {
                 let limbs = self.heap.big(b).limbs();
                 self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;

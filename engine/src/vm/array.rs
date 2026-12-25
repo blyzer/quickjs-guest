@@ -188,6 +188,7 @@ pub(super) fn new_list(vm: &mut Vm) -> R<Handle<Obj>> {
 }
 
 /// Append to a list. A list filled this way costs what `new_array` charges for as many elements.
+#[inline]
 pub(super) fn list_push(vm: &mut Vm, list: Handle<Obj>, v: Value) -> R<()> {
     let bytes = SLOT_BYTES * vm.heap.array_len(list) as u64;
     let fuel = Budget::alloc_fuel(bytes + SLOT_BYTES) - Budget::alloc_fuel(bytes);
@@ -1087,6 +1088,7 @@ fn sort_by_text(vm: &mut Vm, keys: Handle<Obj>) -> R<Vec<(u64, u32)>> {
     let mut narrow = true;
     for i in 0..n as u32 {
         let k = key(vm, i);
+        vm.flatten_in_room(k)?;
         narrow &= !vm.heap.flat_ref(k)?.is_wide();
     }
     let mut order: Vec<(u64, u32)> = Vec::with_capacity(n);
@@ -1176,6 +1178,7 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
         return Ok((list, undefined));
     }
     if !cmp.is_undefined() {
+        vm.make_room(2 * SORT_ITEM_BYTES * n as u64);
         // Copies to sort and to merge into: the comparator is called from a tight loop over plain values.
         with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
             let mut items: Vec<Value> = (0..n).map(|i| vm.heap.array_get(list, i)).collect();
@@ -1193,6 +1196,7 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
             list_push(vm, keys, Value::String(s))?;
         }
     }
+    vm.make_room(2 * SORT_ITEM_BYTES * n as u64);
     with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
         let order = sort_by_text(vm, keys)?;
         let sorted: Vec<Value> = order.iter().map(|o| vm.heap.array_get(list, o.1 as usize)).collect();

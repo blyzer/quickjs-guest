@@ -287,7 +287,7 @@ fn string_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let Value::String(s) = target else {
         return vm.iter_result(Value::Undefined, true);
     };
-    let c = vm.heap.flat(s)?;
+    let c = vm.flat_in_room(s)?;
     let at = pos as usize;
     if at >= c.len() {
         set_iter(vm, h, Value::Undefined, pos);

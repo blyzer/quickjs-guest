@@ -103,13 +103,9 @@ impl Vm {
     pub(super) fn symbol_descriptive_string(&mut self, a: Atom) -> R<Value> {
         let d = self.heap.atoms.symbol_description(a).cloned();
         let d = d.unwrap_or_else(Chars::empty);
-        let total = "Symbol()".len() + d.len();
-        self.guard_units(total)?;
-        self.heap.budget.charge(1 + Budget::copy_fuel(total as u64))?;
-        let parts = [Chars::from_text("Symbol("), d, Chars::from_text(")")];
-        let mut from_the_end = parts.iter().rev();
-        let text = Chars::join_back(|| from_the_end.next().map(Chars::view), total, parts[1].is_wide());
-        Ok(Value::String(self.heap.new_str(text.expect("the width is right"))?))
+        self.heap.budget.charge(1)?;
+        let parts = [&Chars::from_text("Symbol("), &d, &Chars::from_text(")")];
+        Ok(Value::String(self.join_in_room(&parts)?))
     }
 }
 
@@ -123,7 +119,8 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
         None
     } else {
         let s = vm.to_string(d)?;
-        let text = vm.heap.flat(s)?;
+        let text = vm.flat_in_room(s)?;
+        vm.room_beside(Value::String(s), text.byte_size());
         // The symbol counts the text as its own, so it costs what a new string of that size does.
         vm.heap.budget.charge(Budget::alloc_fuel(text.byte_size()) - 1)?;
         Some(text)
@@ -134,7 +131,7 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
 
 fn symbol_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let k = vm.to_string(vm.arg(args, 0))?;
-    let key: Chars = vm.heap.flat(k)?;
+    let key: Chars = vm.flat_in_room(k)?;
     // The table compares the key with one other at each step down, and may read all of it each time.
     let steps = 1 + (vm.symbol_registry.by_key.len() + 1).ilog2() as u64;
     vm.heap
@@ -145,6 +142,7 @@ fn symbol_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     }
     // Registered symbols are permanent: the registry must never lose one. The atom table counts the
     // description.
+    vm.room_beside(Value::String(k), key.byte_size());
     vm.heap.reserve_external(REGISTERED_BYTES)?;
     let a = vm.heap.new_symbol(Some(&key), true)?;
     vm.symbol_registry.by_key.insert(key, a);
@@ -167,7 +165,7 @@ fn symbol_key_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         .symbol_description(a)
         .cloned()
         .unwrap_or_else(Chars::empty);
-    Ok(Value::String(vm.heap.new_str(d)?))
+    Ok(Value::String(vm.new_str_in_room(d)?))
 }
 
 fn symbol_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -183,7 +181,7 @@ fn symbol_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 fn symbol_description(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let a = vm.this_symbol(this)?;
     match vm.heap.atoms.symbol_description(a).cloned() {
-        Some(d) => Ok(Value::String(vm.heap.new_str(d)?)),
+        Some(d) => Ok(Value::String(vm.new_str_in_room(d)?)),
         None => Ok(Value::Undefined),
     }
 }

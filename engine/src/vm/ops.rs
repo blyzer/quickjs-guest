@@ -148,12 +148,15 @@ impl Vm {
             Value::Bool(b) => b as u8 as f64,
             Value::Number(n) => n,
             Value::String(s) => {
-                let c = self.heap.flat(s)?;
+                let c = self.flat_in_room(s)?;
                 self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+                // Two copies of the text while it is read, one of them in UTF-16.
+                self.room_beside(v, 3 * c.len() as u64);
                 self.heap.budget.check_fits(3 * c.len() as u64)?;
                 let units = c.to_units();
-                self.heap.budget.charge(digits_fuel(&units))?;
-                string_to_number(&units)
+                let n = string_to_number(&units);
+                self.heap.budget.charge(digits_fuel(units.iter().copied(), n))?;
+                n
             }
             Value::BigInt(_) => return Err(self.type_error("Cannot convert a BigInt value to a number")),
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a number")),
@@ -217,12 +220,13 @@ impl Vm {
 
     /// `ToPropertyKey` for a key that goes straight to one operation on an object, which keeps it alive if
     /// it runs script. For the interpreter's own operators, which no native return cleans up after, and for
-    /// native loops, which would keep every name they met.
+    /// native loops, which would keep every name they met. Script can run here for an object, and a collection
+    /// for a string and a BigInt as well: a name that is a rope is made flat.
     pub fn to_key_once(&mut self, v: Value) -> R<Key> {
         match v {
             Value::Number(n) if number_index(n).is_some() => Ok(Key::Index(n as u32)),
             Value::String(s) => {
-                let a = self.heap.atom_of_str(s)?;
+                let a = self.atom_in_room(s)?;
                 Ok(self.key_of_atom(a))
             }
             Value::Symbol(a) => Ok(Key::Atom(a)),
@@ -230,6 +234,12 @@ impl Vm {
                 let p = self.to_primitive(v, Hint::String)?;
                 self.to_key_once(p)
             }
+            Value::BigInt(_) => {
+                let s = self.to_string(v)?;
+                let a = self.atom_in_room(s)?;
+                Ok(self.key_of_atom(a))
+            }
+            // The rest are short, and nothing is collected for them.
             other => {
                 let s = self.to_string(other)?;
                 let a = self.heap.atom_of_str(s)?;
@@ -250,12 +260,13 @@ impl Vm {
         }
     }
 
+    /// `a === b`. A collection can run where a rope is made flat; `a` and `b` themselves are kept then.
     pub fn strict_equals(&mut self, a: Value, b: Value) -> R<bool> {
         Ok(match (a, b) {
             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
-            (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
+            (Value::String(x), Value::String(y)) => self.str_eq_in_room(x, y)?,
             (Value::BigInt(x), Value::BigInt(y)) => x == y || self.big_eq(x, y)?,
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
@@ -362,7 +373,7 @@ impl Vm {
             (pa, pb)
         };
         if let (Value::String(x), Value::String(y)) = (pa, pb) {
-            return Ok(Some(self.heap.str_cmp(x, y)? == Ordering::Less));
+            return Ok(Some(self.str_cmp_in_room(x, y)? == Ordering::Less));
         }
         if matches!(
             (pa, pb),

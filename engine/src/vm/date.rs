@@ -519,8 +519,10 @@ fn date_of_text(vm: &mut Vm, s: Handle<Str>) -> R<f64> {
     let len = u64::from(vm.heap.str_len(s));
     vm.heap.budget.charge(2 * Budget::read_fuel(len))?;
     // In UTF-8, and a word of it in lower case.
+    let text = vm.flat_in_room(s)?;
+    vm.room_beside(Value::String(s), 4 * len);
     vm.heap.budget.check_fits(4 * len)?;
-    let s = vm.heap.to_rust_string(s)?;
+    let s = text.to_rust_string();
     Ok(parse_date(&s))
 }
 
@@ -901,7 +903,7 @@ fn date_to_primitive(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> 
     };
     let hint = vm.arg(args, 0);
     let string_first = match hint {
-        Value::String(s) => match vm.heap.to_rust_string(s)?.as_str() {
+        Value::String(s) => match vm.short_text(s)?.as_str() {
             "string" | "default" => true,
             "number" => false,
             _ => return Err(vm.type_error("Invalid hint")),
