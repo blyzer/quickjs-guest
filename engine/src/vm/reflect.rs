@@ -60,6 +60,7 @@ impl Vm {
             if let Class::Typed { .. } = self.heap.class(cur) {
                 match self.ta_key(cur, key) {
                     TaKey::Ordinary => {}
+                    _ if self.ta_immutable(cur) => return Ok(false),
                     _ if matches!(receiver, Value::Object(r) if r == cur) => {
                         self.ta_set_element(cur, key, v)?;
                         return Ok(true);

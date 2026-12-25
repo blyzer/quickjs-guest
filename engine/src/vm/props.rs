@@ -165,7 +165,12 @@ impl Vm {
             Class::Typed { .. } => match self.ta_key(h, key) {
                 TaKey::Index(i) => {
                     let v = self.ta_element(h, i)?;
-                    return Ok(Some(OwnProp::data(v, PropFlags::DEFAULT)));
+                    let flags = if self.ta_immutable(h) {
+                        PropFlags(PropFlags::ENUMERABLE)
+                    } else {
+                        PropFlags::DEFAULT
+                    };
+                    return Ok(Some(OwnProp::data(v, flags)));
                 }
                 TaKey::Invalid => return Ok(None),
                 TaKey::Ordinary => {}
@@ -458,6 +463,10 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
+                // A numeric key of an immutable array takes no value, whoever receives it.
+                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key), TaKey::Ordinary) {
+                    return Ok(false);
+                }
                 if cur == h && matches!(key, Key::Index(_)) {
                     self.ta_set_element(h, key, v)?;
                     return Ok(true);
@@ -679,6 +688,8 @@ impl Vm {
             _ if !strings => (0, false),
             Class::Array { elems, .. } => (elems.len(), true),
             Class::Primitive(Value::String(_)) if matches!(kind, KeyKind::Changeable) => (0, true),
+            // Asked only when `has_plain_element` found none: these are over an immutable buffer.
+            Class::Typed { .. } if matches!(kind, KeyKind::Changeable) => (0, false),
             Class::Primitive(Value::String(s)) => (self.heap.str_len(*s) as usize, true),
             Class::Typed { .. } => (self.ta_of(h).map_or(0, |t| t.len), false),
             _ => (0, false),
@@ -729,7 +740,7 @@ impl Vm {
     }
 
     /// Whether an array or a typed array has an element that is configurable: as every one is that is not a
-    /// property. The price is that of a look at all the elements, as there can be any number of holes in
+    /// property, but not over an immutable buffer. The price is that of a look at all the elements, as there can be any number of holes in
     /// front, and of a String object's characters, none of which is configurable.
     pub(super) fn has_plain_element(&mut self, h: Handle<Obj>) -> R<bool> {
         let n = match self.heap.class(h) {
@@ -741,7 +752,7 @@ impl Vm {
         self.heap.budget.charge(n as u64 / ELEMENTS_PER_FUEL)?;
         Ok(match self.heap.class(h) {
             Class::Array { elems, .. } => elems.iter().any(|v| !v.is_empty()),
-            Class::Typed { .. } => n > 0,
+            Class::Typed { .. } => n > 0 && !self.ta_immutable(h),
             _ => false,
         })
     }
