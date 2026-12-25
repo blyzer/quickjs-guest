@@ -12,7 +12,7 @@ const JUNK: &str = "function junk(k) { let a = []; for (let i = 0; i < k; i++) a
 /// A text of 600,000 units in 150 pieces, with garbage between them.
 const ROPE: &str = "let s = ''; for (let i = 0; i < 150; i++) { junk(400); s += 'p'.repeat(4000) } ";
 
-/// What is counted is the same in a debug build, which is slow: it tries some of the limits, a release build all.
+/// What is counted is the same in a debug build, which is slow: it tries some of the programs and limits, a release build all.
 const DEBUG: bool = cfg!(debug_assertions);
 
 /// Find the lowest limit (in steps of 3%) that `src` works under, and see that it works up to 1.6 times
@@ -20,7 +20,7 @@ const DEBUG: bool = cfg!(debug_assertions);
 fn works_from_there_on(before: &str, programs: &[&str]) {
     let mut wrong = Vec::new();
     let step = if DEBUG { 5 } else { 1 };
-    for src in programs {
+    for src in programs.iter().step_by(if DEBUG { 3 } else { 1 }) {
         let whole = format!("{JUNK}{before}{src}");
         let works = |memory: u64| {
             let r = on_test_stack(|| Vm::run(&whole, Limits { fuel: 1 << 40, memory }));
