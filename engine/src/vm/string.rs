@@ -141,6 +141,8 @@ pub(super) struct Text {
     units: Vec<u16>,
     /// The units there is room for: what is counted. Not `Vec::capacity`, which the target could decide.
     room: usize,
+    /// About how long the text is expected to become, and a few units more; 0 when nobody knows.
+    near: usize,
 }
 
 impl Text {
@@ -149,17 +151,13 @@ impl Text {
         Text::build_near(vm, 0, f)
     }
 
-    /// `build` for a text of about `len` units: with room for them and a few more from the start, when that
-    /// fits, it is not held twice while it grows.
+    /// `build` for a text of about `len` units: it is not held twice when it does become as long.
     pub(super) fn build_near(vm: &mut Vm, len: usize, f: impl FnOnce(&mut Vm, &mut Text) -> R<()>) -> R<Value> {
         let mut out = Text {
             units: Vec::new(),
             room: 0,
+            near: len + len / 16,
         };
-        let room = len + len / 16;
-        if len > MIN_UNITS && vm.guard_units(room).is_ok() {
-            out.grow(vm, room)?;
-        }
         let r = f(vm, &mut out);
         vm.heap.budget.release_external(UNIT_BYTES * out.room as u64);
         r?;
@@ -202,7 +200,8 @@ impl Text {
     }
 
     /// Make room for `need` units: twice the room there was, but no more than half of what is left when the
-    /// limit is near. The old and the new buffer both count while the text moves.
+    /// limit is near. Once an eighth of the expected length is there, all of it, when that fits: not sooner,
+    /// because script that runs between the pieces needs memory too, and the text can stay short. The old and the new buffer both count while the text moves.
     #[inline(never)]
     fn grow(&mut self, vm: &mut Vm, need: usize) -> R<()> {
         if need > MAX_STRING_LEN {
@@ -212,7 +211,10 @@ impl Text {
         let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
         let spare = left.saturating_sub(need as u64) / 2;
         let room = (2 * self.room).max(MIN_UNITS).max(need);
-        let room = room.min(need + spare.min(MAX_STRING_LEN as u64) as usize);
+        let mut room = room.min(need + spare.min(MAX_STRING_LEN as u64) as usize);
+        if need > self.near / 8 && self.near > room && vm.guard_units(self.near).is_ok() {
+            room = self.near;
+        }
         vm.heap.reserve_external(UNIT_BYTES * room as u64)?;
         self.units.reserve_exact(room - self.units.len());
         vm.heap.budget.release_external(UNIT_BYTES * self.room as u64);

@@ -376,3 +376,15 @@ fn a_leaf_of_a_rope_costs_part_of_a_unit() {
     // 80,000 leaves: 5,000 units for the copy, which pay for as many leaves, and a quarter for the others.
     assert!((23_000..25_000).contains(&one), "{one}");
 }
+
+/// Room for a text that stays short is not taken from the script that runs while it is built. So a limit
+/// that is large enough stays so when it is raised.
+#[test]
+fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
+    for (pattern, first) in [("/a+/g", 26), ("s", 24)] {
+        let src = format!("var s = 'a'.repeat(1e6); s.replace({pattern}, () => {{ var t = []; for (var i = 0; i < 4000; i++) t.push({{i}}); return '' }}).length");
+        for limit in first..=60 {
+            assert_eq!(value(&src, limit * 100_000).0, "0", "{limit}");
+        }
+    }
+}
