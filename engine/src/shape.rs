@@ -215,6 +215,10 @@ impl Shape {
             self.keys[i - 1].0 != Atom::NONE
         });
         self.keys.retain(|(a, _)| *a != Atom::NONE);
+        // The deleted keys are no longer counted, so their storage goes too.
+        let room = self.keys.len() + self.keys.len() / 2;
+        self.keys.shrink_to(room);
+        slots.shrink_to(room);
         self.dead = 0;
         self.index = None;
         if self.keys.len() > INDEX_THRESHOLD {

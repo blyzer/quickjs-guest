@@ -3,8 +3,9 @@
 use super::bigint::NumOp;
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
+use crate::bigint::Big;
 use crate::budget::Budget;
-use crate::num::{number_to_chars, string_to_number};
+use crate::num::{digits_fuel, number_to_chars, string_to_number, text_fuel};
 use crate::value::{Class, Obj, Str, Value};
 use std::cmp::Ordering;
 
@@ -147,10 +148,15 @@ impl Vm {
             Value::Bool(b) => b as u8 as f64,
             Value::Number(n) => n,
             Value::String(s) => {
-                let c = self.heap.flat(s)?;
+                let c = self.flat_in_room(s)?;
                 self.heap.budget.charge(Budget::read_fuel(c.len() as u64))?;
+                // Two copies of the text while it is read, one of them in UTF-16.
+                self.room_beside(v, 3 * c.len() as u64);
                 self.heap.budget.check_fits(3 * c.len() as u64)?;
-                string_to_number(&c.to_units())
+                let units = c.to_units();
+                let n = string_to_number(&units);
+                self.heap.budget.charge(digits_fuel(units.iter().copied(), n))?;
+                n
             }
             Value::BigInt(_) => return Err(self.type_error("Cannot convert a BigInt value to a number")),
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a number")),
@@ -167,7 +173,10 @@ impl Vm {
             Value::Undefined | Value::Empty => self.heap.new_str_from("undefined")?,
             Value::Null => self.heap.new_str_from("null")?,
             Value::Bool(b) => self.heap.new_str_from(if b { "true" } else { "false" })?,
-            Value::Number(n) => self.heap.new_str(number_to_chars(n))?,
+            Value::Number(n) => {
+                self.heap.budget.charge(text_fuel(n))?;
+                self.heap.new_str(number_to_chars(n))?
+            }
             Value::BigInt(b) => self.big_to_str(b, 10)?,
             Value::Symbol(_) => return Err(self.type_error("Cannot convert a Symbol value to a string")),
             Value::Object(_) => {
@@ -211,12 +220,13 @@ impl Vm {
 
     /// `ToPropertyKey` for a key that goes straight to one operation on an object, which keeps it alive if
     /// it runs script. For the interpreter's own operators, which no native return cleans up after, and for
-    /// native loops, which would keep every name they met.
+    /// native loops, which would keep every name they met. Script can run here for an object, and a collection
+    /// for a string and a BigInt as well: a name that is a rope is made flat.
     pub fn to_key_once(&mut self, v: Value) -> R<Key> {
         match v {
             Value::Number(n) if number_index(n).is_some() => Ok(Key::Index(n as u32)),
             Value::String(s) => {
-                let a = self.heap.atom_of_str(s)?;
+                let a = self.atom_in_room(s)?;
                 Ok(self.key_of_atom(a))
             }
             Value::Symbol(a) => Ok(Key::Atom(a)),
@@ -224,6 +234,12 @@ impl Vm {
                 let p = self.to_primitive(v, Hint::String)?;
                 self.to_key_once(p)
             }
+            Value::BigInt(_) => {
+                let s = self.to_string(v)?;
+                let a = self.atom_in_room(s)?;
+                Ok(self.key_of_atom(a))
+            }
+            // The rest are short, and nothing is collected for them.
             other => {
                 let s = self.to_string(other)?;
                 let a = self.heap.atom_of_str(s)?;
@@ -244,13 +260,14 @@ impl Vm {
         }
     }
 
+    /// `a === b`. A collection can run where a rope is made flat; `a` and `b` themselves are kept then.
     pub fn strict_equals(&mut self, a: Value, b: Value) -> R<bool> {
         Ok(match (a, b) {
             (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
             (Value::Bool(x), Value::Bool(y)) => x == y,
             (Value::Number(x), Value::Number(y)) => x == y,
-            (Value::String(x), Value::String(y)) => self.heap.str_eq(x, y)?,
-            (Value::BigInt(x), Value::BigInt(y)) => x == y || self.heap.big(x) == self.heap.big(y),
+            (Value::String(x), Value::String(y)) => self.str_eq_in_room(x, y)?,
+            (Value::BigInt(x), Value::BigInt(y)) => x == y || self.big_eq(x, y)?,
             (Value::Symbol(x), Value::Symbol(y)) => x == y,
             (Value::Object(x), Value::Object(y)) => x == y,
             _ => false,
@@ -356,7 +373,7 @@ impl Vm {
             (pa, pb)
         };
         if let (Value::String(x), Value::String(y)) = (pa, pb) {
-            return Ok(Some(self.heap.str_cmp(x, y)? == Ordering::Less));
+            return Ok(Some(self.str_cmp_in_room(x, y)? == Ordering::Less));
         }
         if matches!(
             (pa, pb),
@@ -370,26 +387,41 @@ impl Vm {
         Ok(self.numeric_cmp(x, y)?.map(|o| o == Ordering::Less))
     }
 
-    pub fn instance_of(&mut self, v: Value, ctor: Value) -> R<bool> {
-        let Value::Object(c) = ctor else {
-            return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
-        };
-        // `ctor[@@hasInstance]` decides, and the default one is the ordinary algorithm.
-        let method = self.get_obj(c, Key::Atom(self.realm.sym.has_instance), ctor)?;
-        if !matches!(method, Value::Undefined | Value::Null) {
-            if !self.is_callable(method) {
-                return Err(self.type_error("Symbol.hasInstance is not a function"));
+    #[inline(never)]
+    fn big_eq(&mut self, x: Handle<Big>, y: Handle<Big>) -> R<bool> {
+        let limbs = self.heap.big(x).limbs();
+        self.heap.budget.charge(Budget::copy_fuel(limbs as u64))?;
+        Ok(self.heap.big(x) == self.heap.big(y))
+    }
+
+    pub fn instance_of(&mut self, v: Value, mut ctor: Value) -> R<bool> {
+        loop {
+            let Value::Object(c) = ctor else {
+                return Err(self.type_error("Right-hand side of 'instanceof' is not an object"));
+            };
+            // `ctor[@@hasInstance]` decides, and the default one is the ordinary algorithm.
+            let method = self.get_obj(c, Key::Atom(self.realm.sym.has_instance), ctor)?;
+            if !matches!(method, Value::Undefined | Value::Null) {
+                if !self.is_callable(method) {
+                    return Err(self.type_error("Symbol.hasInstance is not a function"));
+                }
+                let default = self.realm.default_has_instance;
+                if !self.strict_equals(method, default)? {
+                    let r = self.call_value(method, ctor, &[v])?;
+                    return Ok(self.to_boolean(r));
+                }
             }
-            let default = self.realm.default_has_instance;
-            if !self.strict_equals(method, default)? {
-                let r = self.call_value(method, ctor, &[v])?;
-                return Ok(self.to_boolean(r));
+            if !self.is_callable(ctor) {
+                return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
             }
+            // A bound function asks `instanceof` of its target. A chain of them is a loop here, not a
+            // recursion.
+            let Class::Bound { target, .. } = self.heap.class(c) else {
+                return self.ordinary_has_instance(ctor, v);
+            };
+            ctor = Value::Object(*target);
+            self.heap.budget.charge(1)?;
         }
-        if !self.is_callable(ctor) {
-            return Err(self.type_error("Right-hand side of 'instanceof' is not callable"));
-        }
-        self.ordinary_has_instance(ctor, v)
     }
 
     /// `OrdinaryHasInstance(ctor, v)`.
@@ -398,11 +430,8 @@ impl Vm {
         if !self.is_callable(ctor) {
             return Ok(false);
         }
-        // A bound function answers for its target.
-        let (mut c, mut ctor) = (c, ctor);
-        while let Class::Bound { target, .. } = self.heap.class(c) {
-            c = *target;
-            ctor = Value::Object(c);
+        if let Class::Bound { target, .. } = self.heap.class(c) {
+            return self.instance_of(v, Value::Object(*target));
         }
         let Value::Object(mut o) = v else { return Ok(false) };
         let proto = self.get_obj(c, Key::Atom(self.atoms.prototype), ctor)?;
@@ -411,7 +440,12 @@ impl Vm {
         };
         loop {
             self.heap.budget.charge(1)?;
-            match self.get_prototype_of(o)? {
+            let next = if self.is_proxy(o) {
+                self.with_root(Value::Object(proto), |vm| vm.get_prototype_of(o))?
+            } else {
+                self.heap.proto_of(o)
+            };
+            match next {
                 Some(p) if p == proto => return Ok(true),
                 Some(p) => o = p,
                 None => return Ok(false),

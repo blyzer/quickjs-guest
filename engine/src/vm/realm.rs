@@ -5,6 +5,7 @@
 use super::{Argv, Atoms, Key, NativeEntry, NativeFn, Realm, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
+use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
@@ -144,6 +145,8 @@ impl Vm {
                 iterator_ctor: Value::Undefined,
                 iterator_helper_proto: Value::Undefined,
                 wrap_iter_proto: Value::Undefined,
+                weak_ref_proto: Value::Undefined,
+                fin_reg_proto: Value::Undefined,
                 object_proto,
                 function_proto,
                 array_proto,
@@ -193,8 +196,12 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
+            listed_indices: 0,
+            kept_bytes: 0,
+            kept_counted: 0,
+            numeric_name: None,
             template_cache: Default::default(),
-            symbol_registry: Vec::new(),
+            symbol_registry: Default::default(),
             rng: Vm::default_rng(),
             now_ms: 0.0,
             native_depth: 0,
@@ -204,6 +211,7 @@ impl Vm {
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
+            stack_counted: super::interp::STACK_UNCOUNTED,
             gen_stack: Vec::new(),
             switch: super::Switch::None,
             jobs: std::collections::VecDeque::new(),
@@ -332,6 +340,7 @@ impl Vm {
         let fp = self.realm.function_proto;
         let fa = self.heap.intern_permanent("Function")?;
         let function = self.native("Function", 1, super::function::function_ctor, true)?;
+        self.mark_lazy(function);
         self.heap.define(
             function,
             self.atoms.prototype,
@@ -366,6 +375,7 @@ impl Vm {
             ),
         ] {
             let c = self.native(name, 1, f, true)?;
+            self.mark_lazy(c);
             self.heap.set_proto(c, Some(function));
             self.heap
                 .define(c, self.atoms.prototype, Value::Object(proto), PropFlags::FROZEN_HIDDEN)?;
@@ -420,7 +430,7 @@ fn object_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     let v = vm.arg(args, 0);
     if construct {
         // From a subclass the argument is ignored.
-        let nt = vm.take_new_target();
+        let nt = vm.take_new_target(construct);
         let own = matches!((nt, vm.realm.object_ctor), (Value::Object(a), Value::Object(b)) if a == b);
         if !own && !nt.is_undefined() {
             let proto = vm.proto_from_nt(nt, vm.realm.object_proto)?;
@@ -463,8 +473,6 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
             Class::RegExp(_) => "RegExp",
-            Class::ArrayBuffer(_) => "ArrayBuffer",
-            Class::DataView { .. } => "DataView",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",
@@ -472,10 +480,11 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<
         };
         let tag = vm.get_obj(o, Key::Atom(vm.realm.sym.to_string_tag), Value::Object(o))?;
         let tag = match tag {
-            Value::String(t) => vm.heap.to_rust_string(t)?,
-            _ => builtin.to_string(),
+            Value::String(t) => vm.flat_in_room(t)?,
+            _ => Chars::from_text(builtin),
         };
-        vm.new_str(&format!("[object {tag}]"))
+        let parts = [&Chars::from_text("[object "), &tag, &Chars::from_text("]")];
+        Ok(Value::String(vm.join_in_room(&parts)?))
     })
 }
 
@@ -488,7 +497,9 @@ fn object_is_prototype_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Va
         return Ok(Value::Bool(false));
     };
     let o = vm.to_object(this)?;
+    // Through a proxy the chain can even be a cycle, which the specification walks for ever.
     while let Some(p) = vm.get_prototype_of(v)? {
+        vm.heap.budget.charge(1)?;
         if p == o {
             return Ok(Value::Bool(true));
         }
@@ -511,37 +522,23 @@ impl Vm {
 // ---- Function.prototype -----------------------------------------------------------
 
 fn function_call(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    vm.room_for_args(args.len)?;
     let all = vm.args_vec(args);
     let this_arg = all.first().copied().unwrap_or(Value::Undefined);
-    vm.call_value(this, this_arg, all.get(1..).unwrap_or(&[]))
+    // They are on the stack, as the arguments of this call.
+    vm.call_held(this, this_arg, all.get(1..).unwrap_or(&[]))
 }
 
 fn function_apply(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
+    if !vm.is_callable(this) {
+        let what = vm.describe(this);
+        return Err(vm.type_error(&format!("{what} is not a function")));
+    }
     let this_arg = vm.arg(args, 0);
-    let list = vm.arg(args, 1);
-    let items = match list {
-        Value::Undefined | Value::Null => Vec::new(),
-        Value::Object(h) => {
-            let len = vm.get_obj(h, Key::Atom(vm.atoms.length), list)?;
-            let n = vm.to_number(len)?;
-            let n = if n.is_nan() || n < 0.0 {
-                0
-            } else {
-                n.min(65536.0) as u32
-            };
-            let mut v = Vec::with_capacity(n as usize);
-            for i in 0..n {
-                v.push(vm.get_obj(h, Key::Index(i), list)?);
-            }
-            v
-        }
-        _ => return Err(vm.type_error("CreateListFromArrayLike called on non-object")),
-    };
-    let keep = vm.temp_roots.len();
-    vm.temp_roots.extend_from_slice(&items);
-    let r = vm.call_value(this, this_arg, &items);
-    vm.temp_roots.truncate(keep);
-    r
+    match vm.arg(args, 1) {
+        Value::Undefined | Value::Null => vm.call_value(this, this_arg, &[]),
+        list => vm.call_list(this, this_arg, list),
+    }
 }
 
 // ---- Errors -----------------------------------------------------------------------

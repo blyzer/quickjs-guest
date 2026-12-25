@@ -1,9 +1,12 @@
 //! `Function.prototype`: `bind` and `toString`.
 
+use super::array::{list_push, new_list};
 use super::compile::{compile_program_metered, CompileError};
+use super::string::Text;
 use super::text::Piece;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
+use crate::budget::Budget;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::syntax::ast::{Expr, Stmt};
@@ -63,7 +66,8 @@ fn bind(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         Class::Bound {
             target,
             this: bound_this,
-            args: bound_args,
+            args: bound_args.into(),
+            ctor: vm.is_constructor(target),
         },
     )?;
     vm.with_root(Value::Object(f), |vm| {
@@ -83,10 +87,10 @@ fn bind(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let c = PropFlags(PropFlags::CONFIGURABLE);
         vm.heap.define(f, vm.atoms.length, Value::Number(len), c)?;
         let name = match vm.get_obj(target, Key::Atom(vm.atoms.name), this)? {
-            Value::String(s) => vm.heap.to_rust_string(s)?,
-            _ => String::new(),
+            Value::String(s) => vm.flat_in_room(s)?,
+            _ => Chars::empty(),
         };
-        let n = vm.heap.new_str_from(&format!("bound {name}"))?;
+        let n = vm.join_in_room(&[&Chars::from_text("bound "), &name])?;
         vm.heap.define(f, vm.atoms.name, Value::String(n), c)?;
         Ok(Value::Object(f))
     })
@@ -102,59 +106,86 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             let c = &vm.codes[*code as usize];
             let (start, end) = (c.src.0 as usize, c.src.1 as usize);
             match vm.sources.get(c.source as usize) {
-                Some(src) if start < end && end <= src.len() => Some(src[start..end].iter().collect::<String>()),
+                Some(src) if start < end && end <= src.len() => Some((src.clone(), start..end)),
                 _ => None,
             }
         }
         Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => None,
         _ => return Err(vm.type_error("Function.prototype.toString requires that 'this' be a Function")),
     };
-    let text = match text {
-        Some(t) => t,
-        None => {
-            // A proxy has no name of its own, and asking would run its traps.
-            let name = if vm.is_proxy(h) {
-                String::new()
-            } else {
-                match vm.get_obj(h, Key::Atom(vm.atoms.name), this)? {
-                    Value::String(s) if !matches!(vm.heap.class(h), Class::Bound { .. }) => {
-                        vm.heap.to_rust_string(s)?
-                    }
-                    _ => String::new(),
+    if let Some((source, at)) = text {
+        // Each character is looked at on top of the copy, which the text is paid for.
+        vm.heap.budget.charge(Budget::read_fuel(at.len() as u64))?;
+        return Text::build_near(vm, at.len(), false, |vm, out| {
+            let mut units = [0u16; 128];
+            for part in source[at].chunks(units.len() / 2) {
+                let mut n = 0;
+                for c in part {
+                    n += c.encode_utf16(&mut units[n..]).len();
                 }
-            };
-            format!("function {name}() {{ [native code] }}")
+                out.push_units(vm, &units[..n])?;
+            }
+            Ok(())
+        });
+    }
+    // A proxy has no name of its own, and asking would run its traps.
+    let name = if vm.is_proxy(h) {
+        Chars::empty()
+    } else {
+        match vm.get_obj(h, Key::Atom(vm.atoms.name), this)? {
+            Value::String(s) if !matches!(vm.heap.class(h), Class::Bound { .. }) => vm.flat_in_room(s)?,
+            _ => Chars::empty(),
         }
     };
-    Ok(Value::String(vm.heap.new_str(Chars::from_text(&text))?))
+    let parts = [
+        &Chars::from_text("function "),
+        &name,
+        &Chars::from_text("() { [native code] }"),
+    ];
+    Ok(Value::String(vm.join_in_room(&parts)?))
 }
 
 /// `Function`, `AsyncFunction` and `GeneratorFunction`: build the source text the way the
 /// spec does and run it as a script in the global scope. The text must parse as exactly one
 /// function expression, so parameters or a body cannot close the function early and add
 /// code of their own. Source and compiled code are charged like any script.
-pub(super) fn dynamic_function(vm: &mut Vm, args: Argv, prefix: &str) -> R<Value> {
+///
+/// `new.target.prototype` is read last, when the text has turned out to be a function; `default` is
+/// what the function has for a prototype already.
+pub(super) fn dynamic_function(
+    vm: &mut Vm,
+    args: Argv,
+    construct: bool,
+    prefix: &str,
+    default: Handle<Obj>,
+) -> R<Value> {
+    let nt = vm.take_new_target(construct);
     let n = args.len;
-    let mut pieces = vec![Piece::Text("("), Piece::Text(prefix), Piece::Text(" anonymous(")];
     let keep = vm.temp_roots.len();
-    let strings: R<()> = (0..n).try_for_each(|i| {
-        let v = vm.arg(args, i);
-        let h = vm.to_string(v)?;
+    let source: R<Vec<char>> = (|| {
         // Converting a later argument may run a script, and so a collection.
-        vm.temp_roots.push(Value::String(h));
-        if i + 1 == n {
-            pieces.push(Piece::Text("\n) {\n"));
-        } else if i > 0 {
-            pieces.push(Piece::Text(","));
+        let strings = new_list(vm)?;
+        for i in 0..n {
+            let h = vm.to_string(vm.arg(args, i))?;
+            list_push(vm, strings, Value::String(h))?;
         }
-        pieces.push(Piece::Str(h));
-        Ok(())
-    });
-    if n == 0 {
-        pieces.push(Piece::Text("\n) {\n"));
-    }
-    pieces.push(Piece::Text("\n})"));
-    let source = strings.and_then(|()| vm.source_text(&pieces));
+        let mut pieces = vec![Piece::Text("("), Piece::Text(prefix), Piece::Text(" anonymous(")];
+        for i in 0..n {
+            if i + 1 == n {
+                pieces.push(Piece::Text("\n) {\n"));
+            } else if i > 0 {
+                pieces.push(Piece::Text(","));
+            }
+            if let Value::String(h) = vm.heap.array_get(strings, i) {
+                pieces.push(Piece::Str(h));
+            }
+        }
+        if n == 0 {
+            pieces.push(Piece::Text("\n) {\n"));
+        }
+        pieces.push(Piece::Text("\n})"));
+        vm.source_text(&pieces)
+    })();
     vm.temp_roots.truncate(keep);
     let what = "a construct in dynamic function source";
     let (compiled, ()) = vm.compile_text(source?, ParseContext::default(), what, |heap, program, meter| {
@@ -163,18 +194,28 @@ pub(super) fn dynamic_function(vm: &mut Vm, args: Argv, prefix: &str) -> R<Value
         }
         Ok((compile_program_metered(heap, program, meter)?, ()))
     })?;
-    vm.exec_module(compiled)
+    let f = vm.exec_module(compiled)?;
+    if let Value::Object(o) = f {
+        vm.with_root(f, |vm| vm.proto_from_nt_for(o, nt, default))?;
+    }
+    Ok(f)
 }
 
-pub(super) fn function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "function")
+pub(super) fn function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "function", vm.realm.function_proto)
 }
-pub(super) fn async_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "async function")
+pub(super) fn async_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "async function", vm.realm.async_function_proto)
 }
-pub(super) fn generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "function*")
+pub(super) fn generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(vm, args, construct, "function*", vm.realm.generator_function_proto)
 }
-pub(super) fn async_generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    dynamic_function(vm, args, "async function*")
+pub(super) fn async_generator_function_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
+    dynamic_function(
+        vm,
+        args,
+        construct,
+        "async function*",
+        vm.realm.async_generator_function_proto,
+    )
 }

@@ -1,14 +1,29 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
+use super::array::MADE_BYTES;
 use super::desc::Desc;
-use super::{Argv, Key, Vm, R};
+use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
+use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Obj, Value};
+use crate::value::{Class, Obj, Value, STR_BASE};
 
 /// Bytes a name on `temp_atoms` takes.
 const ATOM_BYTES: u64 = 4;
+/// Bytes a descriptor that waits to be defined takes: in the list, which can have twice the room, and the
+/// roots of its values.
+const DESC_BYTES: u64 = 160;
+/// Bytes of a key and its string in the array that `Object.keys` and the like make.
+const KEY_ITEM_BYTES: u64 = 64;
+/// What natives keep for keys counts as memory in steps of so many bytes, so a few keys count as nothing.
+const KEPT_STEP: u64 = 4096;
+
+/// Fuel of looking at a property to test or change its attributes. The text of an index has to be
+/// made and hashed to find it.
+pub(super) fn look_fuel(k: Key) -> u64 {
+    1 + 3 * u64::from(matches!(k, Key::Index(_)))
+}
 
 impl Vm {
     /// Run `f` with `v` kept alive across any collection it triggers.
@@ -69,11 +84,38 @@ impl Vm {
     #[inline]
     pub(super) fn keep_atom(&mut self, a: Atom) -> R<()> {
         self.temp_atoms.push(a);
-        // The list is Rust memory: a native that keeps very many names must have room for it.
-        if self.temp_atoms.len().is_multiple_of(1024) {
-            self.heap.budget.check_fits(ATOM_BYTES * self.temp_atoms.len() as u64)?;
+        self.count_kept(ATOM_BYTES)
+    }
+
+    /// Count `bytes` more that a native keeps in Rust memory for the keys it works on, until `unroot_atoms`.
+    #[inline]
+    pub(super) fn count_kept(&mut self, bytes: u64) -> R<()> {
+        self.kept_bytes += bytes;
+        if self.kept_bytes - self.kept_counted >= KEPT_STEP {
+            self.reserve_kept()?;
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_kept(&mut self) -> R<()> {
+        let more = (self.kept_bytes - self.kept_counted) / KEPT_STEP * KEPT_STEP;
+        self.heap.reserve_external(more)?;
+        self.kept_counted += more;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_kept(&mut self) {
+        let count = self.kept_bytes / KEPT_STEP * KEPT_STEP;
+        self.heap.budget.release_external(self.kept_counted - count);
+        self.kept_counted = count;
+        // A long list of names is not kept for the next call.
+        if self.temp_atoms.len() < self.temp_atoms.capacity() / 4 {
+            self.temp_atoms.shrink_to(2 * self.temp_atoms.len());
+        }
     }
 
     #[inline]
@@ -85,8 +127,8 @@ impl Vm {
     }
 
     /// Keep these keys' atoms alive across calls back into script, until `unroot_atoms`.
-    pub(super) fn root_keys(&mut self, keys: &[Key]) -> usize {
-        let mark = self.temp_atoms.len();
+    pub(super) fn root_keys(&mut self, keys: &[Key]) -> KeyMark {
+        let mark = self.key_mark();
         for k in keys {
             if let Key::Atom(a) = k {
                 self.temp_atoms.push(*a);
@@ -95,8 +137,24 @@ impl Vm {
         mark
     }
 
-    pub(super) fn unroot_atoms(&mut self, mark: usize) {
-        self.temp_atoms.truncate(mark);
+    /// The keys kept now, for `unroot_atoms` to go back to.
+    #[inline]
+    pub(super) fn key_mark(&self) -> KeyMark {
+        KeyMark {
+            atoms: self.temp_atoms.len(),
+            indices: self.listed_indices,
+            bytes: self.kept_bytes,
+        }
+    }
+
+    #[inline]
+    pub(super) fn unroot_atoms(&mut self, mark: KeyMark) {
+        self.temp_atoms.truncate(mark.atoms);
+        self.listed_indices = mark.indices;
+        self.kept_bytes = mark.bytes;
+        if self.kept_counted > self.kept_bytes {
+            self.release_kept();
+        }
     }
 
     /// `CopyDataProperties`: the own enumerable properties of `src` (undefined and null have none)
@@ -108,15 +166,18 @@ impl Vm {
         let from = self.to_object(src)?;
         let keep = self.temp_roots.len();
         self.temp_roots.push(Value::Object(from));
-        let atoms = self.temp_atoms.len();
+        let atoms = self.key_mark();
         let r: R<()> = (|| {
             let keys = self.own_key_list(from, false, KeyKind::All)?;
             for k in keys {
+                // The search for `k` in the pattern's names.
+                self.heap.budget.charge(Budget::copy_fuel(excluded.len() as u64))?;
                 if excluded.contains(&k) {
                     continue;
                 }
-                let Some(p) = self.own_prop(from, k)? else { continue };
+                let Some(p) = self.listed_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
+                    self.heap.budget.charge(1)?;
                     continue;
                 }
                 let v = self.get_obj(from, k, Value::Object(from))?;
@@ -134,20 +195,19 @@ impl Vm {
         if only_enumerable && self.is_proxy(h) {
             return self.proxy_enumerable_keys(h, kind);
         }
-        let all = self.own_keys(h)?;
-        Ok(all
+        let all = self.own_keys_of(h, kind)?;
+        // Only a proxy gives keys of another kind.
+        let sift = self.is_proxy(h) && matches!(kind, KeyKind::Strings | KeyKind::Symbols);
+        let symbols = matches!(kind, KeyKind::Symbols);
+        let mut keys: Vec<Key> = all
             .into_iter()
             .filter(|(_, e)| *e || !only_enumerable)
             .map(|(k, _)| k)
-            .filter(|k| {
-                let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(*a));
-                match kind {
-                    KeyKind::All => true,
-                    KeyKind::Strings => !sym,
-                    KeyKind::Symbols => sym,
-                }
-            })
-            .collect())
+            .filter(|k| !sift || symbols == matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(*a)))
+            .collect();
+        // The list still has the storage of the longer one it was made from.
+        keys.shrink_to_fit();
+        Ok(keys)
     }
 
     fn require_object(&mut self, v: Value, what: &str) -> R<Handle<Obj>> {
@@ -159,10 +219,11 @@ impl Vm {
 
     /// Build an array of key strings, keeping the array alive as it grows.
     pub(super) fn keys_array(&mut self, keys: &[Key]) -> R<Value> {
+        self.make_room(KEY_ITEM_BYTES * keys.len() as u64);
         let arr = self.new_array(Vec::new())?;
         self.with_root(Value::Object(arr), |vm| {
             for (i, k) in keys.iter().enumerate() {
-                let s = vm.key_value(*k)?;
+                let s = vm.key_value_beside(*k, Value::Undefined)?;
                 vm.heap.array_set(arr, i, s)?;
             }
             Ok(Value::Object(arr))
@@ -185,12 +246,13 @@ impl Vm {
         let p = self.to_object(props)?;
         self.with_root(Value::Object(p), |vm| {
             let keys = vm.own_key_list(p, false, KeyKind::All)?;
-            let keep = vm.temp_roots.len();
+            let (keep, kept) = (vm.temp_roots.len(), vm.key_mark());
             let mut descs: Vec<(Key, Desc)> = Vec::new();
             let r = (|| {
                 for k in keys {
-                    let Some(own) = vm.own_prop(p, k)? else { continue };
+                    let Some(own) = vm.listed_prop(p, k)? else { continue };
                     if !own.flags.enumerable() {
+                        vm.heap.budget.charge(1)?;
                         continue;
                     }
                     let v = vm.get_obj(p, k, Value::Object(p))?;
@@ -198,14 +260,18 @@ impl Vm {
                     for x in d.values() {
                         vm.temp_roots.push(x);
                     }
+                    vm.expect_room(KEPT_STEP);
+                    vm.count_kept(DESC_BYTES)?;
                     descs.push((k, d));
                 }
                 for (k, d) in &descs {
+                    vm.expect_room(KEPT_STEP);
                     vm.define_or_throw(o, *k, d)?;
                 }
                 Ok(())
             })();
             vm.temp_roots.truncate(keep);
+            vm.unroot_atoms(kept);
             r
         })
     }
@@ -215,9 +281,17 @@ impl Vm {
         if !self.prevent_extensions_obj(o)? {
             return Err(self.type_error("Cannot prevent extensions of this object"));
         }
-        let atoms = self.temp_atoms.len();
+        let atoms = self.key_mark();
         let r = (|| {
-            for k in self.own_key_list(o, false, KeyKind::All)? {
+            // An element of a typed array refuses, so the first one ends this.
+            let refused = matches!(self.heap.class(o), Class::Typed { .. }) && self.has_plain_element(o)?;
+            let keys = if refused {
+                vec![Key::Index(0)]
+            } else {
+                self.own_key_list(o, false, KeyKind::All)?
+            };
+            for k in keys {
+                self.heap.budget.charge(look_fuel(k))?;
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
                     configurable: Some(false),
@@ -239,7 +313,12 @@ impl Vm {
         if self.is_extensible_obj(o)? {
             return Ok(false);
         }
-        for k in self.own_key_list(o, false, KeyKind::All)? {
+        // One such element decides, and no list is made of them all.
+        if self.has_plain_element(o)? {
+            return Ok(false);
+        }
+        for k in self.own_key_list(o, false, KeyKind::Changeable)? {
+            self.heap.budget.charge(look_fuel(k))?;
             let Some(cur) = self.own_prop(o, k)? else { continue };
             if cur.flags.configurable() || (frozen && !cur.accessor && cur.flags.writable()) {
                 return Ok(false);
@@ -263,13 +342,10 @@ impl Vm {
         if !self.heap.is_extensible(o) {
             return Ok(false);
         }
-        let (mut p, mut hops) = (proto, 0);
+        let mut p = proto;
         while let Some(x) = p {
             // The chain can be as long as the script makes it.
-            hops += 1;
-            if hops % 16 == 0 {
-                self.heap.budget.charge(1)?;
-            }
+            self.heap.budget.charge(1)?;
             if x == o {
                 return Ok(false);
             }
@@ -292,6 +368,8 @@ pub(super) enum KeyKind {
     All,
     Strings,
     Symbols,
+    /// All that can be other than frozen: not the characters of a String object, however many.
+    Changeable,
 }
 
 fn get_own_property_names(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -317,15 +395,18 @@ fn get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<
 
 fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
-    vm.with_root(Value::Object(result), |vm| {
-        for k in vm.own_key_list(o, false, KeyKind::All)? {
-            if let Some(p) = vm.own_prop(o, k)? {
-                let d = vm.descriptor_object(&p)?;
-                vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+    // A wrapper of a string has no other root, and reading its text can collect.
+    vm.with_root(Value::Object(o), |vm| {
+        let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
+        vm.with_root(Value::Object(result), |vm| {
+            for k in vm.own_key_list(o, false, KeyKind::All)? {
+                if let Some(p) = vm.listed_prop(o, k)? {
+                    let d = vm.descriptor_object(&p)?;
+                    vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+                }
             }
-        }
-        Ok(Value::Object(result))
+            Ok(Value::Object(result))
+        })
     })
 }
 
@@ -338,22 +419,31 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 /// `values` and `entries`: the enumerable own properties, read at the time.
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
+    // A wrapper of a string has no other root, and reading its text can collect.
+    vm.with_root(Value::Object(o), |vm| enumerate_object(vm, o, entries))
+}
+
+fn enumerate_object(vm: &mut Vm, o: Handle<Obj>, entries: bool) -> R<Value> {
     // The keys first: on a proxy that runs its `ownKeys` trap, and a collection in there would
     // free an array only this function holds.
     let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     let out = vm.new_array(Vec::new())?;
     vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
-        for k in keys {
-            let Some(p) = vm.own_prop(o, k)? else { continue };
+        // An entry has the text of its key as well.
+        let each = MADE_BYTES + u64::from(entries) * (STR_BASE + 32);
+        for (i, k) in keys.into_iter().enumerate() {
+            vm.room_each(i, each);
+            let Some(p) = vm.listed_prop(o, k)? else { continue };
             if !p.flags.enumerable() {
+                vm.heap.budget.charge(1)?;
                 continue;
             }
             let v = vm.get_obj(o, k, Value::Object(o))?;
             let item = if entries {
                 let pair = vm.new_array(Vec::new())?;
                 vm.with_root(Value::Object(pair), |vm| {
-                    let ks = vm.key_value(k)?;
+                    let ks = vm.key_value_beside(k, v)?;
                     vm.heap.array_set(pair, 0, ks)?;
                     vm.heap.array_set(pair, 1, v)?;
                     Ok(())
@@ -508,12 +598,13 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         let keep = vm.temp_roots.len();
         vm.temp_roots.push(t);
         vm.temp_roots.push(Value::Object(from));
-        let atoms = vm.temp_atoms.len();
+        let atoms = vm.key_mark();
         let r: R<()> = (|| {
             let keys = vm.own_key_list(from, false, KeyKind::All)?;
             for k in keys {
-                let Some(p) = vm.own_prop(from, k)? else { continue };
+                let Some(p) = vm.listed_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
+                    vm.heap.budget.charge(1)?;
                     continue;
                 }
                 let v = vm.get_obj(from, k, Value::Object(from))?;
@@ -686,6 +777,7 @@ fn is_sealed(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 mod tests {
     use crate::budget::Budget;
     use crate::lang::Outcome;
+    use crate::value::Value;
     use crate::vm::Vm;
 
     /// Run `src` and return its value with the largest number of names the machine had to keep.
@@ -695,7 +787,8 @@ mod tests {
             Outcome::Ok { value } => value,
             other => format!("{other:?}"),
         };
-        assert_eq!((vm.temp_atoms.len(), vm.temp_roots.len()), (0, 0), "{src}");
+        let left = (vm.temp_atoms.len(), vm.listed_indices, vm.temp_roots.len());
+        assert_eq!(left, (0, 0, 0), "{src}");
         (value, vm.temp_atoms.capacity())
     }
 
@@ -731,6 +824,34 @@ mod tests {
             assert_eq!(value, "1", "{src}");
             assert!(kept < 100, "{src}: {kept}");
         }
+    }
+
+    #[test]
+    fn index_keys_are_counted_and_not_kept() {
+        // Every collection walks what is kept. Script runs, and names are made, while the list is held.
+        for list in [
+            "new String('x'.repeat(100000))",
+            "new Array(100000).fill(1)",
+            "new Uint8Array(100000)",
+        ] {
+            let (value, kept) = run(&format!(
+                "var n = 0, o = new Proxy({list}, {{ getOwnPropertyDescriptor(t, k) {{ n++; throw k }} }});
+                 try {{ Object.keys(o) }} catch (e) {{ e + n }}"
+            ));
+            assert_eq!(value, "\"01\"", "{list}");
+            assert!(kept < 100, "{list}: {kept}");
+        }
+        let mut vm = Vm::new(Budget::new(u64::MAX, 1 << 30)).unwrap();
+        let elems = vec![Value::Null; 3];
+        let a = vm.new_array(elems).unwrap();
+        let mark = vm.key_mark();
+        for n in 1..4 {
+            vm.own_keys(a).unwrap();
+            // `length` has a permanent atom.
+            assert_eq!((vm.temp_atoms.len(), vm.listed_indices), (0, 4 * n));
+        }
+        vm.unroot_atoms(mark);
+        assert_eq!((vm.temp_atoms.len(), vm.listed_indices), (0, 0));
     }
 
     #[test]

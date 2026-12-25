@@ -63,7 +63,19 @@ impl Iterator for UnitsIter<'_> {
     }
 }
 
+/// How many units of a text an error message repeats.
+pub const EXCERPT: usize = 256;
+
 impl Chars {
+    /// The text for an error message: only its start when it is long. A script chooses the names and the values
+    /// that messages mention, so none of them may take much memory or time.
+    pub fn excerpt(&self) -> String {
+        if self.len() <= EXCERPT {
+            return self.to_rust_string();
+        }
+        self.slice(0, EXCERPT).to_rust_string() + "..."
+    }
+
     pub fn empty() -> Chars {
         Chars(Repr::Small {
             len: 0,
@@ -126,25 +138,31 @@ impl Chars {
     /// The text of the parts `next` gives, **last one first**, whose lengths add up to `total`:
     /// one allocation, filled from the end. `wide` says that some part is UTF-16 (which then never
     /// narrows); `None` when it was not said and one is.
-    pub fn join_back<'a>(mut next: impl FnMut() -> Option<&'a Chars>, total: usize, wide: bool) -> Option<Chars> {
+    pub fn join_back<'a>(mut next: impl FnMut() -> Option<Units<'a>>, total: usize, wide: bool) -> Option<Chars> {
         if wide {
             let mut out: Rc<[u16]> = std::iter::repeat_n(0u16, total).collect();
             let to = Rc::get_mut(&mut out).expect("just made");
             let mut end = total;
             while let Some(p) = next() {
-                let start = end - p.len();
-                match p.view() {
-                    Units::Latin1(b) => to[start..end].iter_mut().zip(b).for_each(|(t, &u)| *t = u as u16),
-                    Units::Utf16(u) => to[start..end].copy_from_slice(u),
+                match p {
+                    Units::Latin1(b) => {
+                        let start = end - b.len();
+                        to[start..end].iter_mut().zip(b).for_each(|(t, &u)| *t = u as u16);
+                        end = start;
+                    }
+                    Units::Utf16(u) => {
+                        let start = end - u.len();
+                        to[start..end].copy_from_slice(u);
+                        end = start;
+                    }
                 }
-                end = start;
             }
             return Some(Chars(Repr::Utf16(out)));
         }
         let mut fill = |to: &mut [u8]| {
             let mut end = total;
             while let Some(p) = next() {
-                let Units::Latin1(b) = p.view() else { return false };
+                let Units::Latin1(b) = p else { return false };
                 to[end - b.len()..end].copy_from_slice(b);
                 end -= b.len();
             }
@@ -308,13 +326,15 @@ impl Chars {
         }
     }
 
+    #[inline(always)]
     pub fn concat(a: &Chars, b: &Chars) -> Chars {
         let total = a.len() + b.len();
         match (a.view(), b.view()) {
             (Units::Latin1(x), Units::Latin1(y)) if total <= INLINE => Chars::inline(x, y),
             _ => {
                 let mut parts = [a, b].into_iter();
-                Chars::join_back(|| parts.next_back(), total, a.is_wide() || b.is_wide()).expect("the width is right")
+                Chars::join_back(|| parts.next_back().map(Chars::view), total, a.is_wide() || b.is_wide())
+                    .expect("the width is right")
             }
         }
     }

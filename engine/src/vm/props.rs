@@ -3,11 +3,11 @@
 
 use super::buffer::TaKey;
 use super::desc::Desc;
+use super::object::{look_fuel, KeyKind};
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::Budget;
-use crate::heap::SetResult;
+use crate::heap::{list_fuel, SetResult};
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
 
@@ -38,6 +38,16 @@ pub const MAX_DENSE_LEN: usize = 1 << 24;
 /// `new Array(n)` of at most this many is materialized as holes.
 pub const DENSE_GAP: usize = 1 << 12;
 
+/// Bytes a listed key takes: in the list, and to keep it alive.
+const KEY_BYTES: u64 = 16;
+/// Copying a name of so many units is worth a look at the room for it.
+const LONG_NAME: usize = 256;
+/// A list of keys that takes no more bytes than this is not worth a look at the room for it.
+const ROOMY_KEYS: u64 = 4096;
+/// Array elements, typed array elements and characters of a string that are listed for one fuel.
+/// They are not looked up, unlike the keys of a shape.
+const ELEMENTS_PER_FUEL: u64 = 8;
+
 /// What an array element holds when it is defined with attributes.
 #[derive(Clone, Copy)]
 pub(super) enum ElemSlot {
@@ -52,7 +62,12 @@ impl Vm {
         let class = self.error_class()?;
         let o = self.heap.new_object_of(Some(proto), class)?;
         if !msg.is_empty() {
-            let m = self.heap.new_str_from(msg)?;
+            // The parts a script chose are cut already, but a message of the parser can repeat what it read.
+            const MAX_MESSAGE: usize = 4096;
+            let cut = (0..=MAX_MESSAGE.min(msg.len()))
+                .rev()
+                .find(|&i| msg.is_char_boundary(i));
+            let m = self.heap.new_str_from(&msg[..cut.unwrap_or(0)])?;
             let flags = PropFlags(PropFlags::WRITABLE | PropFlags::CONFIGURABLE);
             self.heap.define(o, self.atoms.message, Value::String(m), flags)?;
         }
@@ -82,13 +97,14 @@ impl Vm {
         self.error(self.realm.syntax_error_proto, msg)
     }
 
+    /// The name `key` for a message.
     pub fn key_text(&self, key: Key) -> String {
         match key {
             Key::Index(i) => i.to_string(),
             Key::Atom(a) if self.heap.atoms.is_symbol(a) => {
                 format!("Symbol({})", self.heap.symbol_description_text(a))
             }
-            Key::Atom(a) => self.heap.atom_chars(a).to_rust_string(),
+            Key::Atom(a) => self.heap.atom_chars(a).excerpt(),
         }
     }
 
@@ -101,8 +117,49 @@ impl Vm {
         }
     }
 
+    /// The atom of `key` if there is one: `None` says that no ordinary object has the property. To make a name
+    /// for the question would fill the memory while a method looks at the places of an array-like that has
+    /// few: names are freed by a collection, and none runs before the method returns.
+    #[inline(always)]
+    fn known_atom(&self, key: Key) -> Option<Atom> {
+        match key {
+            Key::Atom(a) => Some(a),
+            Key::Index(i) => self.known_index(i),
+        }
+    }
+
+    #[inline(never)]
+    fn known_index(&self, i: u32) -> Option<Atom> {
+        if !self.heap.atoms.has_index_atoms() {
+            return None;
+        }
+        self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string()))
+    }
+
+    /// `key` as a value, with room made for the copy of a long name: a collection can run first, and nothing
+    /// but `v` is kept for the caller.
+    pub(super) fn key_value_beside(&mut self, key: Key, v: Value) -> R<Value> {
+        if let Key::Atom(a) = key {
+            let long = !self.heap.atoms.is_symbol(a) && self.heap.atom_chars(a).len() >= LONG_NAME;
+            if long || (cfg!(debug_assertions) && self.heap.is_stressed()) {
+                let bytes = 2 * self.heap.atom_chars(a).len() as u64;
+                self.room_beside(v, bytes);
+            }
+        }
+        self.key_value(key)
+    }
+
+    /// `key` as a value. Nothing is collected for it.
     pub fn key_value(&mut self, key: Key) -> R<Value> {
-        let a = self.key_atom(key)?;
+        let a = match key {
+            Key::Atom(a) => a,
+            // The string alone will do.
+            Key::Index(i) => {
+                self.heap.budget.charge(1)?;
+                let c = crate::chars::Chars::from_text(&i.to_string());
+                return Ok(Value::String(self.heap.new_str(c)?));
+            }
+        };
         if self.heap.atoms.is_symbol(a) {
             return Ok(Value::Symbol(a));
         }
@@ -156,7 +213,7 @@ impl Vm {
                 }
                 _ => {}
             },
-            Class::Typed { .. } => match self.ta_key(h, key) {
+            Class::Typed { .. } => match self.ta_key(h, key)? {
                 TaKey::Index(i) => {
                     let v = self.ta_element(h, i)?;
                     let flags = if self.ta_immutable(h) {
@@ -173,7 +230,7 @@ impl Vm {
                 let s = *s;
                 match key {
                     Key::Index(i) if i < self.heap.str_len(s) => {
-                        let c = self.heap.flat(s)?;
+                        let c = self.flat_in_room(s)?;
                         let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
                         let v = Value::String(self.heap.new_str(ch)?);
                         return Ok(Some(OwnProp::data(v, PropFlags(PropFlags::ENUMERABLE))));
@@ -187,14 +244,8 @@ impl Vm {
             }
             _ => {}
         }
-        let atom = match key {
-            Key::Atom(a) => a,
-            // No atom spells an index, so no ordinary object has this property.
-            Key::Index(_) if !self.heap.atoms.has_index_atoms() => return Ok(None),
-            Key::Index(i) => match self.heap.atoms.lookup(&crate::chars::Chars::from_text(&i.to_string())) {
-                Some(a) => a,
-                None => return Ok(None),
-            },
+        let Some(atom) = self.known_atom(key) else {
+            return Ok(None);
         };
         let Some((v, flags)) = self.heap.get_own(h, atom) else {
             return Ok(None);
@@ -225,10 +276,17 @@ impl Vm {
 
     /// True when nothing on `h`'s prototype chain can intercept an index write: every prototype
     /// is a dense array (its elements are plain writable data) or an ordinary object while no
-    /// atom spells an index.
+    /// atom spells an index. A chain longer than a class hierarchy ever is gives false: the general
+    /// path walks it, and is charged for it.
     pub(super) fn protos_inert_for_index(&self, h: Handle<Obj>) -> bool {
+        const LONG: usize = 32;
         let mut cur = h;
+        let mut hops = 0;
         while let Some(p) = self.heap.proto_of(cur) {
+            hops += 1;
+            if hops > LONG {
+                return false;
+            }
             match self.heap.class(p) {
                 Class::Array { sparse: false, .. } => {}
                 Class::Ordinary | Class::Function { .. } | Class::Native(_) if !self.heap.atoms.has_index_atoms() => {}
@@ -248,7 +306,7 @@ impl Vm {
             self.heap.budget.charge(1)?;
             // A typed array answers every numeric key itself, and never asks its prototypes.
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Index(i) => return self.ta_element(cur, i),
                     TaKey::Invalid => return Ok(Value::Undefined),
                     TaKey::Ordinary => {}
@@ -281,7 +339,7 @@ impl Vm {
             Value::String(s) => {
                 match key {
                     Key::Index(i) if i < self.heap.str_len(s) => {
-                        let c = self.heap.flat(s)?;
+                        let c = self.flat_in_room(s)?;
                         let ch = crate::chars::Chars::from_units(&[c.unit(i as usize)]);
                         return Ok(Value::String(self.heap.new_str(ch)?));
                     }
@@ -444,21 +502,22 @@ impl Vm {
         self.array_define_length(h, &d)
     }
 
-    /// `[[Set]]` with the object itself as receiver. False when it did not take.
+    /// `[[Set]]` with the object itself as receiver. False when it did not take. The caller may go on with `v`
+    /// even then, so `v` is kept wherever a collection can run.
     pub fn set_obj(&mut self, h: Handle<Obj>, key: Key, v: Value) -> R<bool> {
         let mut cur = h;
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
                 // A numeric key of an immutable array takes no value, whoever receives it.
-                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key), TaKey::Ordinary) {
+                if self.ta_immutable(cur) && !matches!(self.ta_key(cur, key)?, TaKey::Ordinary) {
                     return Ok(false);
                 }
                 if cur == h && matches!(key, Key::Index(_)) {
                     self.ta_set_element(h, key, v)?;
                     return Ok(true);
                 }
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Ordinary => {}
                     // The value is converted before the index is checked, so that is done there.
                     _ if cur == h => {
@@ -470,7 +529,12 @@ impl Vm {
                     TaKey::Invalid => return Ok(true),
                 }
             }
-            match self.own_prop_ordinary(cur, key)? {
+            let found = match self.heap.class(cur) {
+                // Its text is made flat for a look at one of the characters.
+                Class::Primitive(Value::String(_)) => self.with_root(v, |vm| vm.own_prop_ordinary(cur, key))?,
+                _ => self.own_prop_ordinary(cur, key)?,
+            };
+            match found {
                 Some(p) if p.accessor => {
                     return match p.setter {
                         Some(s) => {
@@ -513,11 +577,11 @@ impl Vm {
         Ok(true)
     }
 
-    /// Call a setter. The value stays rooted: it is what an assignment evaluates to, the interpreter has
-    /// taken it off its stack, and the setter may give its parameter another value.
+    /// Call a setter. The value stays rooted (`call_value`): it is what an assignment evaluates to, the
+    /// interpreter has taken it off its stack, and the setter may give its parameter another value.
     #[inline(never)]
     pub(super) fn call_setter(&mut self, setter: Handle<Obj>, receiver: Value, v: Value) -> R<()> {
-        self.with_root(v, |vm| vm.call_value(Value::Object(setter), receiver, &[v]))?;
+        self.call_value(Value::Object(setter), receiver, &[v])?;
         Ok(())
     }
 
@@ -621,7 +685,7 @@ impl Vm {
         loop {
             self.heap.budget.charge(1)?;
             if let Class::Typed { .. } = self.heap.class(cur) {
-                match self.ta_key(cur, key) {
+                match self.ta_key(cur, key)? {
                     TaKey::Index(_) => return Ok(true),
                     TaKey::Invalid => return Ok(false),
                     TaKey::Ordinary => {}
@@ -645,7 +709,7 @@ impl Vm {
             return self.proxy_delete(h, key);
         }
         if let Class::Typed { .. } = self.heap.class(h) {
-            match self.ta_key(h, key) {
+            match self.ta_key(h, key)? {
                 TaKey::Index(_) => return Ok(false),
                 TaKey::Invalid => return Ok(true),
                 TaKey::Ordinary => {}
@@ -671,7 +735,14 @@ impl Vm {
             }
             _ => {}
         }
-        let a = self.key_atom(key)?;
+        let Some(a) = self.known_atom(key) else {
+            self.heap.budget.charge(2)?;
+            return Ok(true);
+        };
+        if let Key::Index(_) = key {
+            // The text of the index was made and hashed.
+            self.heap.budget.charge(1)?;
+        }
         let done = self.heap.delete(h, a)?;
         if done && matches!(self.heap.class(h), Class::Arguments { .. }) {
             self.arg_unmap(h, key);
@@ -683,66 +754,110 @@ impl Vm {
     /// each with whether it is enumerable. The names stay alive as those of `to_key` do; an operator, or a
     /// loop over many objects, drops them with `unroot_atoms`.
     pub fn own_keys(&mut self, h: Handle<Obj>) -> R<Vec<(Key, bool)>> {
+        self.own_keys_of(h, KeyKind::All)
+    }
+
+    /// `own_keys`, of one kind. A proxy gives every key, whatever the kind.
+    pub(super) fn own_keys_of(&mut self, h: Handle<Obj>, kind: KeyKind) -> R<Vec<(Key, bool)>> {
         // A proxy answers in its trap's order, and enumerability is asked of the property.
         if self.is_proxy(h) {
             let keys = self.proxy_own_keys(h)?;
-            for k in &keys {
-                self.keep_key(*k)?;
-            }
-            return Ok(keys.into_iter().map(|k| (k, true)).collect());
+            self.heap.budget.charge(list_fuel(keys.len()))?;
+            // Nothing keeps the names before `keep_listed`, so nothing may collect here.
+            self.heap.budget.check_fits(KEY_BYTES * keys.len() as u64)?;
+            let keys: Vec<(Key, bool)> = keys.into_iter().map(|k| (k, true)).collect();
+            self.keep_listed(0, &keys)?;
+            return Ok(keys);
         }
-        // The named keys are charged for in `Heap::own_keys`; the elements are listed here.
-        let elements = match self.heap.class(h) {
-            Class::Array { elems, .. } => elems.len(),
-            Class::Primitive(Value::String(s)) => self.heap.str_len(*s) as usize,
-            Class::Typed { .. } => self.ta_of(h).map_or(0, |t| t.len),
-            _ => 0,
+        let strings = !matches!(kind, KeyKind::Symbols);
+        let symbols = !matches!(kind, KeyKind::Strings);
+        let (elements, has_length) = match self.heap.class(h) {
+            _ if !strings => (0, false),
+            Class::Array { elems, .. } => (elems.len(), true),
+            Class::Primitive(Value::String(_)) if matches!(kind, KeyKind::Changeable) => (0, true),
+            // Asked only when `has_plain_element` found none: these are over an immutable buffer.
+            Class::Typed { .. } if matches!(kind, KeyKind::Changeable) => (0, false),
+            Class::Primitive(Value::String(s)) => (self.heap.str_len(*s) as usize, true),
+            Class::Typed { .. } => (self.ta_of(h).map_or(0, |t| t.len), false),
+            _ => (0, false),
         };
-        self.heap.budget.charge(Budget::copy_fuel(elements as u64))?;
-        let mut out: Vec<(Key, bool)> = Vec::new();
+        // The keys of the shape are charged for in `list_keys`.
+        self.heap.budget.charge(elements as u64 / ELEMENTS_PER_FUEL)?;
+        let named = self.heap.shape(self.heap.shape_of(h)).len();
+        let bytes = KEY_BYTES * (elements + named) as u64;
+        if bytes > ROOMY_KEYS || self.heap.is_stressed() {
+            self.room_beside(Value::Object(h), 2 * bytes);
+        }
+        self.heap.budget.check_fits(bytes)?;
+        let keys = self.heap.list_keys(h, strings, symbols)?;
+        let mut out: Vec<(Key, bool)> = Vec::with_capacity(elements + keys.indices.len() + keys.named.len() + 1);
         match self.heap.class(h) {
-            Class::Array { elems, .. } => {
-                for (i, v) in elems.iter().enumerate() {
-                    if !v.is_empty() {
-                        out.push((Key::Index(i as u32), true));
-                    }
-                }
+            Class::Array { elems, .. } if strings => {
+                let present = elems.iter().enumerate().filter(|(_, v)| !v.is_empty());
+                out.extend(present.map(|(i, _)| (Key::Index(i as u32), true)));
             }
-            Class::Primitive(Value::String(s)) => {
-                for i in 0..self.heap.str_len(*s) {
-                    out.push((Key::Index(i), true));
-                }
-            }
-            Class::Typed { .. } => {
-                for i in 0..self.ta_of(h).map_or(0, |t| t.len) {
-                    out.push((Key::Index(i as u32), true));
-                }
-            }
-            _ => {}
+            _ => out.extend((0..elements as u32).map(|i| (Key::Index(i), true))),
         }
-        let is_array = matches!(self.heap.class(h), Class::Array { .. });
-        let is_string = matches!(self.heap.class(h), Class::Primitive(Value::String(_)));
-        let atoms = self.heap.own_keys(h)?;
-        let mut indexed: Vec<(u32, Atom)> = Vec::new();
-        let mut named: Vec<Atom> = Vec::new();
-        for a in atoms {
-            match self.key_of_atom(a) {
-                Key::Index(i) => indexed.push((i, a)),
-                Key::Atom(_) => named.push(a),
-            }
-        }
-        indexed.sort_by_key(|(i, _)| *i);
-        for (i, a) in indexed {
-            out.push((Key::Index(i), self.heap.is_enumerable(h, a)));
-        }
-        if is_array || is_string {
+        out.extend(keys.indices.iter().map(|&(i, _, e)| (Key::Index(i), e)));
+        if has_length {
             out.push((Key::Atom(self.atoms.length), false));
         }
-        for a in named {
-            self.keep_atom(a)?;
-            out.push((Key::Atom(a), self.heap.is_enumerable(h, a)));
-        }
+        out.extend(keys.named.iter().map(|&(a, e)| (Key::Atom(a), e)));
+        self.keep_listed(out.len() - keys.named.len(), &out)?;
         Ok(out)
+    }
+
+    /// `own_prop` of a key that `own_keys` listed. An index that is not an element is found by its text,
+    /// which has to be made and hashed, and that costs more than the read that follows is charged.
+    pub(super) fn listed_prop(&mut self, h: Handle<Obj>, key: Key) -> R<Option<OwnProp>> {
+        if let Key::Index(i) = key {
+            self.pay_index_text(h, i)?;
+        }
+        self.own_prop(h, key)
+    }
+
+    /// Pay for the text of index `i` of `h` when a lookup needs it: when no element can answer.
+    pub(super) fn pay_index_text(&mut self, h: Handle<Obj>, i: u32) -> R<()> {
+        let element = match self.heap.class(h) {
+            Class::Array { elems, sparse, .. } => !*sparse || (i as usize) < elems.len(),
+            Class::Primitive(Value::String(s)) => i < self.heap.str_len(*s),
+            Class::Typed { .. } | Class::Proxy { .. } => true,
+            _ => false,
+        };
+        if !element {
+            self.heap.budget.charge(look_fuel(Key::Index(i)) - 1)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an array or a typed array has an element that is configurable: as every one is that is not a
+    /// property, but not over an immutable buffer. The price is that of a look at all the elements, as there can be any number of holes in
+    /// front, and of a String object's characters, none of which is configurable.
+    pub(super) fn has_plain_element(&mut self, h: Handle<Obj>) -> R<bool> {
+        let n = match self.heap.class(h) {
+            Class::Array { elems, .. } => elems.len(),
+            Class::Typed { .. } => self.ta_of(h).map_or(0, |t| t.len),
+            Class::Primitive(Value::String(s)) => self.heap.str_len(*s) as usize,
+            _ => 0,
+        };
+        self.heap.budget.charge(n as u64 / ELEMENTS_PER_FUEL)?;
+        Ok(match self.heap.class(h) {
+            Class::Array { elems, .. } => elems.iter().any(|v| !v.is_empty()),
+            Class::Typed { .. } => n > 0 && !self.ta_immutable(h),
+            _ => false,
+        })
+    }
+
+    /// Keep the atoms of `keys` alive, and count the indices. The first `skip` keys are indices, or `length`,
+    /// whose atom is permanent.
+    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
+        let before = self.temp_atoms.len();
+        self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
+            Key::Atom(a) => Some(*a),
+            Key::Index(_) => None,
+        }));
+        self.listed_indices += keys.len() - (self.temp_atoms.len() - before);
+        self.count_kept(KEY_BYTES * keys.len() as u64)
     }
 
     // ---- constructing -------------------------------------------------------------

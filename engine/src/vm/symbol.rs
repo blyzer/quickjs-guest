@@ -3,18 +3,37 @@
 
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::atom::Atom;
 use crate::budget::Budget;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Configurable only: how the spec marks accessors and `@@` properties on built-ins.
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
+
+/// Bytes of a symbol in the registry, for its places in both tables.
+const REGISTERED_BYTES: u64 = 80;
+
+/// The symbols `Symbol.for` made, by their keys. They are permanent atoms, so the registry never dangles.
+#[derive(Default)]
+pub(crate) struct Registry {
+    by_key: BTreeMap<Chars, Atom>,
+    symbols: BTreeSet<Atom>,
+}
+
+impl Registry {
+    pub(crate) fn contains(&self, a: Atom) -> bool {
+        self.symbols.contains(&a)
+    }
+}
 
 impl Vm {
     pub(super) fn install_symbol(&mut self) -> R<()> {
         let sp = self.realm.symbol_proto;
         let symbol = self.constructor("Symbol", 0, symbol_ctor, sp)?;
+        self.mark_lazy(symbol);
         self.method(symbol, "for", 1, symbol_for)?;
         self.method(symbol, "keyFor", 1, symbol_key_for)?;
 
@@ -57,7 +76,7 @@ impl Vm {
         Ok(())
     }
 
-    fn atoms_description(&mut self) -> R<crate::atom::Atom> {
+    fn atoms_description(&mut self) -> R<Atom> {
         Ok(self.heap.intern_permanent("description")?)
     }
 
@@ -69,7 +88,7 @@ impl Vm {
     }
 
     /// `thisSymbolValue`: a symbol, or a wrapper object around one.
-    fn this_symbol(&mut self, this: Value) -> R<crate::atom::Atom> {
+    fn this_symbol(&mut self, this: Value) -> R<Atom> {
         match this {
             Value::Symbol(a) => Ok(a),
             Value::Object(h) => match self.heap.class(h) {
@@ -81,18 +100,17 @@ impl Vm {
     }
 
     /// `Symbol(desc)` text: `Symbol(desc)`.
-    pub(super) fn symbol_descriptive_string(&mut self, a: crate::atom::Atom) -> R<Value> {
-        let mut units: Vec<u16> = "Symbol(".encode_utf16().collect();
-        if let Some(d) = self.heap.atoms.symbol_description(a) {
-            units.extend(d.units());
-        }
-        units.push(b')' as u16);
-        self.heap.budget.charge(1 + Budget::copy_fuel(units.len() as u64))?;
-        Ok(Value::String(self.heap.new_str(Chars::from_vec(units))?))
+    pub(super) fn symbol_descriptive_string(&mut self, a: Atom) -> R<Value> {
+        let d = self.heap.atoms.symbol_description(a).cloned();
+        let d = d.unwrap_or_else(Chars::empty);
+        self.heap.budget.charge(1)?;
+        let parts = [&Chars::from_text("Symbol("), &d, &Chars::from_text(")")];
+        Ok(Value::String(self.join_in_room(&parts)?))
     }
 }
 
 fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Value> {
+    vm.take_new_target(construct);
     if construct {
         return Err(vm.type_error("Symbol is not a constructor"));
     }
@@ -101,7 +119,11 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
         None
     } else {
         let s = vm.to_string(d)?;
-        Some(vm.heap.flat(s)?)
+        let text = vm.flat_in_room(s)?;
+        vm.room_beside(Value::String(s), text.byte_size());
+        // The symbol counts the text as its own, so it costs what a new string of that size does.
+        vm.heap.budget.charge(Budget::alloc_fuel(text.byte_size()) - 1)?;
+        Some(text)
     };
     let a = vm.heap.new_symbol(desc.as_ref(), false)?;
     Ok(Value::Symbol(a))
@@ -109,17 +131,22 @@ fn symbol_ctor(vm: &mut Vm, _this: Value, args: Argv, construct: bool) -> R<Valu
 
 fn symbol_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let k = vm.to_string(vm.arg(args, 0))?;
-    let key: Chars = vm.heap.flat(k)?;
-    vm.heap.budget.charge(1 + vm.symbol_registry.len() as u64)?;
-    for &a in &vm.symbol_registry {
-        if vm.heap.atoms.symbol_description(a) == Some(&key) {
-            return Ok(Value::Symbol(a));
-        }
+    let key: Chars = vm.flat_in_room(k)?;
+    // The table compares the key with one other at each step down, and may read all of it each time.
+    let steps = 1 + (vm.symbol_registry.by_key.len() + 1).ilog2() as u64;
+    vm.heap
+        .budget
+        .charge(1 + steps * (1 + Budget::copy_fuel(key.len() as u64)))?;
+    if let Some(&a) = vm.symbol_registry.by_key.get(&key) {
+        return Ok(Value::Symbol(a));
     }
-    // Registered symbols are permanent: the registry must never lose one. The cost is the
-    // description (counted by the atom table) and is bounded by the memory budget.
+    // Registered symbols are permanent: the registry must never lose one. The atom table counts the
+    // description.
+    vm.room_beside(Value::String(k), key.byte_size());
+    vm.heap.reserve_external(REGISTERED_BYTES)?;
     let a = vm.heap.new_symbol(Some(&key), true)?;
-    vm.symbol_registry.push(a);
+    vm.symbol_registry.by_key.insert(key, a);
+    vm.symbol_registry.symbols.insert(a);
     Ok(Value::Symbol(a))
 }
 
@@ -128,8 +155,8 @@ fn symbol_key_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         let what = vm.describe(vm.arg(args, 0));
         return Err(vm.type_error(&format!("{what} is not a symbol")));
     };
-    vm.heap.budget.charge(1 + vm.symbol_registry.len() as u64)?;
-    if !vm.symbol_registry.contains(&a) {
+    vm.heap.budget.charge(1)?;
+    if !vm.symbol_registry.contains(a) {
         return Ok(Value::Undefined);
     }
     let d = vm
@@ -138,7 +165,7 @@ fn symbol_key_for(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         .symbol_description(a)
         .cloned()
         .unwrap_or_else(Chars::empty);
-    Ok(Value::String(vm.heap.new_str(d)?))
+    Ok(Value::String(vm.new_str_in_room(d)?))
 }
 
 fn symbol_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
@@ -154,7 +181,7 @@ fn symbol_value_of(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 fn symbol_description(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let a = vm.this_symbol(this)?;
     match vm.heap.atoms.symbol_description(a).cloned() {
-        Some(d) => Ok(Value::String(vm.heap.new_str(d)?)),
+        Some(d) => Ok(Value::String(vm.new_str_in_room(d)?)),
         None => Ok(Value::Undefined),
     }
 }
