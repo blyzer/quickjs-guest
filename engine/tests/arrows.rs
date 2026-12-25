@@ -375,6 +375,23 @@ fn words_that_are_sometimes_names_are_names() {
             "1",
         ),
         (
+            "((d = async () => { class A { a = () => {}\nin\n[await /[)]/] = 1 } }) => 1)()",
+            "1",
+        ),
+        (
+            "((d = async () => { class A { a = () => {}\nin() {}\n[await /[)]/]() {} } }) => 1)()",
+            "1",
+        ),
+        (
+            "((d = () => { class A { a = () => {}\nin() { x: {} /[)]/; return 1 } } return new A().in() }) => d())()",
+            "1",
+        ),
+        (
+            "((d = () => { class A { a = async () => {}\ninstanceof() { l: {} /[)]/ } } return 1 }) => d())()",
+            "1",
+        ),
+        ("((d = () => { for (var x\nin { p: 1 }) return x }) => d())()", "\"p\""),
+        (
             "((d = () => { var i = 0; l: for (; i++ < 2;) { continue l\n/[)]/ } return i }) => d())()",
             "3",
         ),

@@ -196,7 +196,9 @@ fn starts_anew(t: &Tok, end: End) -> bool {
         // A variable's value, or the next variable.
         Tok::Punct("=" | ",") => false,
         Tok::Punct(_) => end == End::Complete,
-        Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "instanceof"),
+        Tok::Name { name, escaped } => {
+            end == End::Complete || *escaped || !matches!(name.as_str(), "in" | "instanceof")
+        }
         _ => true,
     }
 }

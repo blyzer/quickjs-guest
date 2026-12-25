@@ -2218,9 +2218,9 @@ on. From `x++` only the `/` does. Nothing goes on from an arrow function with br
 the label of a `break`, so a `/` on the next line starts a regular expression there.
 
 In 1,000,000 random texts with such words, lines, regular expressions and divisions in parameters, and 300,000 more with tokens changed,
-the engine refuses one kind of text for being in parameters that Node accepts: `do ; while (x)`, then `let`, a name and a regular
-expression on a line each. After the head of a statement that `let` can be a name, and the search takes it for one; the same holds after
-a `case 1:`. What else it refuses and Node accepts, such as `f()++`, it refuses with or without the parameters around it. Node refuses
+the engine refuses one kind of text for being in parameters that Node accepts: `let` at the end of a line, right after `do ; while (x)`,
+`case x:` or `default:`, whose declaration ends without a value before a new line that starts with a regular expression. After the head
+of a statement or a label that `let` can be a name, and there the search takes it for one. What else it refuses and Node accepts, such as `f()++`, it refuses with or without the parameters around it. Node refuses
 `await` as a name in the value of a static field, and the engine does not.
 
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
