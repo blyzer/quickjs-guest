@@ -10,12 +10,16 @@
 //! `delete_property` call in here).
 
 use super::desc::Desc;
+use super::interp::MANY_ARGS;
 use super::realm::HIDDEN;
 use super::{Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value, ARG_UNMAPPED};
+
+/// What an argument takes as a property of the object, with the name of its index and while the tables grow.
+const ARG_ROOM: u64 = 192;
 
 impl Vm {
     /// `CreateMappedArgumentsObject` / `CreateUnmappedArgumentsObject` for the running frame.
@@ -40,6 +44,10 @@ impl Vm {
         // An argument without a parameter (or a duplicate parameter) is not mapped.
         map.truncate(items.len());
         self.heap.budget.charge(Budget::copy_fuel(items.len() as u64))?;
+        if items.len() >= MANY_ARGS {
+            // A property and the name of an index, or more than that.
+            self.make_room(ARG_ROOM * items.len() as u64);
+        }
         let class = Class::Arguments {
             env: if mapped { env } else { None },
             map,

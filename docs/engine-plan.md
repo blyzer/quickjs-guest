@@ -2386,9 +2386,13 @@ native code that needs much at once does not refuse before a collection has show
 A pending "collect, then run this instruction again" would need fewer edits and is not sound here: operands are popped before the
 work, natives have called script and written by the time they run out, and the fuel would have to be given back.
 
+- Copies of an array, the list of a call (`apply`, spread, a rest parameter, `arguments`) and the names of a `for-in` ask for the whole
+  of it. Loops whose length is not known ask for 64 turns at once (`room_each`): spread, `Array.from`, `Object.values`, `Object.entries`.
+
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
-`JSON.parse`, the elements of `concat` or `split('')`, numbers made into strings by a long search, and the digits of a BigInt.
-`tests/limits_grow.rs` runs 52 programs from the lowest limit that works and at 35 above it.
+`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, and the entries of
+`Object.fromEntries` or of a `Map` made from another. `tests/limits_grow.rs` runs about 70 programs from the lowest limit that works and at
+35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
 costs 155 ns for each unit of fuel (15 to 35 now). A number of 20 digits or more may need exact arithmetic on up to 1,100 bits; it is charged

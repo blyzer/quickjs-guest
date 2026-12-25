@@ -57,6 +57,10 @@ fn a_rope_is_made_flat_at_every_higher_limit() {
             "let o={};o[s]=1;Object.keys(o)[0].length",
             "s in {}",
             "JSON.stringify(s).length",
+            "JSON.stringify([1],null,s).length",
+            "Object.values(s.slice(0,9000)+'q').length",
+            "Object.entries(s.slice(0,4000)+'q').length",
+            "Object.keys(Object.getOwnPropertyDescriptors(s.slice(0,2000)+'q')).length",
             "try{JSON.parse(s)}catch(e){1}",
         ],
     );
@@ -117,4 +121,35 @@ fn a_large_result_fits_at_every_higher_limit() {
         "let n=0;for(let i=0;i<20;i++){junk(1500);n+=new RegExp('(?:a|b)'.repeat(3000)+i).source.length}n",
         "let a=[];for(let i=0;i<20000;i++)a.push(i%7);let n=0;for(let i=0;i<10;i++){junk(1500);n+=a.toSorted((x,y)=>x-y).length}n",
     ]);
+}
+
+#[test]
+fn a_copy_of_an_array_fits_at_every_higher_limit() {
+    works_from_there_on(
+        "const A=new Array(9000).fill(1);let r=0;const f=function(){return arguments.length},g=(...a)=>a.length;\
+         const each=(h)=>{for(let i=0;i<30;i++){junk(300);r+=h()}return r};",
+        &[
+            "each(()=>A.toReversed().length)",
+            "each(()=>A.with(3,4).length)",
+            "each(()=>A.toSpliced(3,1,4,5).length)",
+            "each(()=>A.slice(1).length)",
+            "each(()=>A.concat(A).length)",
+            "each(()=>[A,A].flat().length)",
+            "each(()=>f.apply(null,A))",
+            "each(()=>Reflect.apply(g,null,A))",
+            "each(()=>new Array(9000).fill(2).length)",
+            "each(()=>new Array(4000).length)",
+            "each(()=>[1,2].concat().unshift(...A))",
+            "let s='q'.repeat(3000);each(()=>[...s].length+Array.from(s).length)",
+            "let s='1'.repeat(3000);each(()=>Uint8Array.from(s).length)",
+        ],
+    );
+}
+
+#[test]
+fn the_names_of_a_for_in_fit_at_every_higher_limit() {
+    works_from_there_on(
+        "const o={};for(let i=0;i<40;i++)o['n'.repeat(3000)+i]=i;",
+        &["let n=0;for(let i=0;i<20;i++){junk(300);for(const k in o)n+=k.length}n"],
+    );
 }

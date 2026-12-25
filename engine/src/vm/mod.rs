@@ -468,6 +468,8 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 /// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
 /// made right after them, before the next instruction may collect.
 const ROOM_SLACK: u64 = 4096;
+/// How many turns of a loop `room_each` asks for at once.
+const ROOM_TURNS: usize = 64;
 
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
@@ -761,6 +763,22 @@ impl Vm {
     pub(crate) fn make_room(&mut self, bytes: u64) {
         if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
             self.collect_now();
+        }
+    }
+
+    /// `make_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
+    #[inline]
+    pub(crate) fn room_each(&mut self, i: usize, each: u64) {
+        if i.is_multiple_of(ROOM_TURNS) {
+            self.make_room(ROOM_TURNS as u64 * each);
+        }
+    }
+
+    /// `room_each` where nothing else keeps `v`.
+    #[inline]
+    pub(crate) fn room_each_beside(&mut self, v: Value, i: usize, each: u64) {
+        if i.is_multiple_of(ROOM_TURNS) {
+            self.room_beside(v, ROOM_TURNS as u64 * each);
         }
     }
 

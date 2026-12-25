@@ -68,3 +68,9 @@ var p=new Proxy({},{get(t,k){for(var i=0;i<9;i++)({i});return [k.length,[t]]},ha
 var o={length:50000,2:'x',49999:'y'};[Array.prototype.shift.call(o),o.length,o[1],o[49998],Array.prototype.splice.call(o,0,2)[1],o[49996],Object.keys(o).join()].join()
 //// a joined iterator of temporaries
 var burn=()=>{for(var i=0;i<9;i++)({i});return 1};[(function*(){yield 'x'+burn();yield {toString(){return 'y'+burn()}};yield null;yield 7})().join({toString(){return '-'+burn()}})].join()
+//// the wrapper of a rope is kept while its properties are listed
+function R() { let s = 'x'.repeat(40); for (let i = 0; i < 30; i++) s += 'b'.repeat(40) + i; return s } [Object.values(R()).length, Object.entries(R()).length, Object.keys(Object.getOwnPropertyDescriptors(R())).length, Object.keys(R()).length, Object.getOwnPropertyNames(R()).length, Object.assign({}, R())[41], Object.getOwnPropertyDescriptor(R(), 5).value, Reflect.ownKeys(Object(R())).length].join()
+//// copies of arrays ask for room with everything they use kept
+var A = Array.from({ length: 300 }, (_, i) => ({ i })); var f = function (a, ...r) { return arguments.length + r.length }; [A.toReversed()[0].i, A.with(1, 7)[299].i, A.toSpliced(1, 2, { i: 9 }, { i: 8 }, { i: 7 })[3].i, A.slice(1)[0].i, A.concat([{ i: 3 }], A)[599].i, [A, [A]].flat(2)[599].i, A.splice(290, 5, ...A.slice(0, 9)).length, A.unshift(...A.slice(0, 40)), f.apply(null, A), Reflect.apply(f, null, A), Reflect.construct(function () { this.n = arguments.length }, A).n, new Array(300).fill({ i: 2 })[299].i, new Array(...A)[3].i].join()
+//// JSON.stringify with a rope for a gap
+var g = ''; for (var i = 0; i < 60; i++) g += '-' + i; JSON.stringify([1, { a: [2] }], null, g)

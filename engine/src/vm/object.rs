@@ -1,12 +1,13 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
+use super::array::CHAR_ITEM_BYTES;
 use super::desc::Desc;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
 
 /// Bytes a name on `temp_atoms` takes.
 const ATOM_BYTES: u64 = 4;
@@ -394,15 +395,18 @@ fn get_own_property_descriptor(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<
 
 fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
-    let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
-    vm.with_root(Value::Object(result), |vm| {
-        for k in vm.own_key_list(o, false, KeyKind::All)? {
-            if let Some(p) = vm.listed_prop(o, k)? {
-                let d = vm.descriptor_object(&p)?;
-                vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+    // A wrapper of a string has no other root, and reading its text can collect.
+    vm.with_root(Value::Object(o), |vm| {
+        let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
+        vm.with_root(Value::Object(result), |vm| {
+            for k in vm.own_key_list(o, false, KeyKind::All)? {
+                if let Some(p) = vm.listed_prop(o, k)? {
+                    let d = vm.descriptor_object(&p)?;
+                    vm.define_data(result, k, d, PropFlags::DEFAULT)?;
+                }
             }
-        }
-        Ok(Value::Object(result))
+            Ok(Value::Object(result))
+        })
     })
 }
 
@@ -415,13 +419,21 @@ fn keys(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 /// `values` and `entries`: the enumerable own properties, read at the time.
 fn enumerate(vm: &mut Vm, args: Argv, entries: bool) -> R<Value> {
     let o = vm.to_object(vm.arg(args, 0))?;
+    // A wrapper of a string has no other root, and reading its text can collect.
+    vm.with_root(Value::Object(o), |vm| enumerate_object(vm, o, entries))
+}
+
+fn enumerate_object(vm: &mut Vm, o: Handle<Obj>, entries: bool) -> R<Value> {
     // The keys first: on a proxy that runs its `ownKeys` trap, and a collection in there would
     // free an array only this function holds.
     let keys = vm.own_key_list(o, false, KeyKind::Strings)?;
     let out = vm.new_array(Vec::new())?;
     vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
-        for k in keys {
+        // An entry is an array of two with the text of its key; a string gives a string for each character.
+        let each = CHAR_ITEM_BYTES + u64::from(entries) * (OBJ_BASE + 2 * SLOT_BYTES + STR_BASE + 32);
+        for (i, k) in keys.into_iter().enumerate() {
+            vm.room_each(i, each);
             let Some(p) = vm.listed_prop(o, k)? else { continue };
             if !p.flags.enumerable() {
                 vm.heap.budget.charge(1)?;
