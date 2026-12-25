@@ -35012,10 +35012,10 @@ pass	language/expressions/object/dstr/meth-obj-ptrn-rest-val-obj.js
 pass	language/expressions/object/dstr/object-rest-proxy-get-not-called-on-dontenum-keys.js
 pass	language/expressions/object/dstr/object-rest-proxy-gopd-not-called-on-excluded-keys.js
 pass	language/expressions/object/dstr/object-rest-proxy-ownkeys-returned-keys-order.js
-fail	language/expressions/object/fn-name-accessor-get.js
-fail	language/expressions/object/fn-name-accessor-set.js
+pass	language/expressions/object/fn-name-accessor-get.js
+pass	language/expressions/object/fn-name-accessor-set.js
 pass	language/expressions/object/fn-name-arrow.js
-fail	language/expressions/object/fn-name-class.js
+pass	language/expressions/object/fn-name-class.js
 pass	language/expressions/object/fn-name-cover.js
 pass	language/expressions/object/fn-name-fn.js
 pass	language/expressions/object/fn-name-gen.js
