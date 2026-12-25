@@ -48,7 +48,7 @@ fn text_nested_too_deeply_can_be_caught() {
 
 #[test]
 fn what_is_not_built_ends_the_run() {
-    let r = report("try { (0, eval)('with ({}) 1') } catch (e) {}", u64::MAX, 1 << 30);
+    let r = report("try { (0, eval)('import(1)') } catch (e) {}", u64::MAX, 1 << 30);
     assert!(matches!(r.outcome, Outcome::Unsupported { .. }), "{:?}", r.outcome);
 }
 

@@ -2101,7 +2101,7 @@ impl Compiler<'_> {
                 Ok(())
             }
             Stmt::Block(b) => self.block(b),
-            Stmt::With(..) => unsupported("with statement"),
+            Stmt::With(object, body) => self.with(object, body),
         }
     }
 
@@ -2828,6 +2828,8 @@ impl Compiler<'_> {
                 }
                 // A parenthesized chain, `(a?.b)()`, still calls with `this`.
                 Expr::OptChain(inner) => self.opt_chain(inner, ChainKind::Callee)?,
+                // A name a `with` object gives is called with that object as `this`.
+                Expr::Ident(n) if self.in_with(n) => self.load_callee(n)?,
                 other => {
                     self.expr(other)?;
                     self.emit(Op::Undef);

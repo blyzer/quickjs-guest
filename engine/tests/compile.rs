@@ -63,9 +63,9 @@ fn redeclarations_are_syntax_errors() {
 
 #[test]
 fn unfinished_features_are_reported() {
-    match compile("with (a) b") {
-        Err(CompileError::Unsupported(w)) if w.contains("with") => {}
-        other => panic!("`with` should be unsupported, got {other:?}"),
+    match parse_script("import('a')", false) {
+        Err(e) if e.msg.contains("import") => {}
+        other => panic!("`import` should be unsupported, got {other:?}"),
     }
 }
 

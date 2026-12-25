@@ -110,7 +110,8 @@ static members, `extends` and `super`, public and private instance and static fi
 `Proxy.revocable`), optional chaining and tagged templates, the `Iterator` global with its helpers, and `WeakRef` and
 `FinalizationRegistry` (deterministic: a target dies in the first collection after it became unreachable, and a callback runs
 as a job after that; `docs/engine-plan.md`).
-Not built yet, and reported as `unsupported` instead of guessed: `with`, direct `eval`, top-level `await`,
+Also built: `eval`, direct and indirect, and `with`.
+Not built yet, and reported as `unsupported` instead of guessed: top-level `await`,
 modules and `import()`, `super` inside an object-literal method or an arrow's `super()`, and
 part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
 `JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,
