@@ -142,17 +142,15 @@ impl Vm {
             env: f.env,
             this: f.this,
             callee: f.callee,
-            handlers: f
-                .handlers
-                .iter()
-                .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
-                .collect(),
+            handlers: self.saved_handlers(f),
             stack: self.stack[ret_sp..].to_vec(),
             ag: None,
         };
+        let handlers = f.handlers;
         let g = self
             .heap
             .new_object_of(Some(proto), Class::Generator(Box::new(state)))?;
+        self.handlers.truncate(handlers);
         self.frames.pop();
         self.stack.truncate(ret_sp);
         Ok((Value::Object(g), ret_sp))
@@ -186,20 +184,25 @@ impl Vm {
             env: f.env,
             this: f.this,
             callee: f.callee,
-            handlers: f
-                .handlers
-                .iter()
-                .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
-                .collect(),
+            handlers: self.saved_handlers(f),
             stack: self.stack[f.ret_sp..].to_vec(),
             ag: None,
         };
-        let ret_sp = f.ret_sp;
+        let (ret_sp, handlers) = (f.ret_sp, f.handlers);
         self.heap.gen_put(g, state)?;
+        self.handlers.truncate(handlers);
         self.frames.pop();
         self.stack.truncate(ret_sp);
         self.gen_yielded = Some(raw);
         Ok(())
+    }
+
+    /// The open handlers of `f`, the frame on top, as a generator keeps them.
+    fn saved_handlers(&self, f: &Frame) -> Vec<(u32, u32, Option<Handle<Obj>>)> {
+        self.handlers[f.handlers..]
+            .iter()
+            .map(|h| (h.pc, h.sp - f.ret_sp as u32, h.env))
+            .collect()
     }
 
     /// Mark a generator finished and drop what it held.
@@ -292,10 +295,12 @@ impl Vm {
     /// stacks, handing it `v` as `mode` says. On failure nothing has changed.
     fn gen_push(&mut self, g: Handle<Obj>, mode: u8, v: Value, kind: u8) -> R<()> {
         let st = self.heap.gen_take(g);
-        // Copying the saved stack back costs what saving it did.
-        let n = st.stack.len();
-        let paid = self.heap.budget.charge(Budget::copy_fuel(n as u64)).map_err(Ex::from);
-        if let Err(e) = paid.and_then(|()| self.stack_room(n + 2)) {
+        // Copying the saved stack back costs what saving it did, and so does copying the handlers.
+        let (n, open) = (st.stack.len(), st.handlers.len());
+        let fuel = Budget::copy_fuel(n as u64) + Budget::copy_fuel(open as u64);
+        let paid = self.heap.budget.charge(fuel).map_err(Ex::from);
+        let room = paid.and_then(|()| self.stack_room(n + 2));
+        if let Err(e) = room.and_then(|()| self.handler_room(open)) {
             let _ = self.heap.gen_put(g, st);
             return Err(e);
         }
@@ -306,6 +311,12 @@ impl Vm {
             self.stack.push(v);
             self.stack.push(Value::Number(mode as f64));
         }
+        let handlers = self.handlers.len();
+        self.handlers.extend(st.handlers.iter().map(|&(pc, sp, env)| Handler {
+            pc,
+            sp: sp + f_idx as u32,
+            env,
+        }));
         self.frames.push(Frame {
             code: self.codes[st.code as usize].clone(),
             pc: st.pc as usize,
@@ -314,15 +325,7 @@ impl Vm {
             env: st.env,
             this: st.this,
             callee: st.callee,
-            handlers: st
-                .handlers
-                .iter()
-                .map(|&(pc, sp, env)| Handler {
-                    pc,
-                    sp: sp as usize + f_idx,
-                    env,
-                })
-                .collect(),
+            handlers,
             kind,
             #[cfg(feature = "spike")]
             reg: None,
@@ -402,6 +405,7 @@ impl Vm {
     /// The body of the running inline generator returned `v`.
     pub(super) fn gen_inline_done(&mut self, v: Value) -> R<()> {
         let f = self.frames.pop().expect("a frame");
+        self.handlers.truncate(f.handlers);
         self.stack.truncate(f.ret_sp);
         let g = self.gen_stack.pop().expect("a generator is running");
         self.gen_finish(g);

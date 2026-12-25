@@ -406,6 +406,7 @@ impl Vm {
                 RI::Return(s) => {
                     let v = reg!(s);
                     let f = self.frames.pop().expect("a frame");
+                    self.handlers.truncate(f.handlers);
                     let v = if super::super::fk_construct(f.kind) && !matches!(v, Value::Object(_)) {
                         f.this
                     } else {
@@ -515,16 +516,18 @@ impl Vm {
                     }
                 }
                 RI::Try(t, hr) => {
+                    if self.handlers.len() == self.handlers_counted {
+                        tri!(self.one_more_handler());
+                    }
                     let env = self.frames.last().expect("a frame").env;
-                    let f = self.frames.last_mut().expect("a frame");
-                    f.handlers.push(Handler {
+                    self.handlers.push(Handler {
                         pc: t,
-                        sp: base + hr as usize,
+                        sp: (base + hr as usize) as u32,
                         env,
                     });
                 }
                 RI::TryLeave => {
-                    self.frames.last_mut().expect("a frame").handlers.pop();
+                    self.handlers.pop();
                 }
                 RI::ForInPrep(d, a) => {
                     let v = reg!(a);

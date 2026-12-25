@@ -1167,8 +1167,12 @@ lookahead) and the strict grammar under `u`; `compile.rs` lowers the tree to ins
 - **Resource accounting is exact.** Every 128 instructions cost 128 fuel, and work that one instruction does over many
   units is charged for it: a backreference costs a step per four units it compares, a capture reset a step per four
   slots, and each start position a step per sixteen capture slots (found in review: before this, a pattern with a
-  backreference ran about 240 times longer per unit of fuel than one without). The backtrack stack is charged to the memory
-  budget in 16 KiB chunks and released when the match ends; a compiled program charges `Program::mem_bytes()` (fixed
+  backreference ran about 240 times longer per unit of fuel than one without). Each run costs a step per sixteen counters of the
+  pattern, which it sets to zero (588 ns for each fuel before), and the end of a lookahead one per sixteen entries it looks through, since
+  lookaheads around each other meet the same ones again. What an instruction took is charged in full at the next one: with
+  100,000 groups a run went on to 1.9 billion fuel under a limit of 20 million. The backtrack stack is charged to the memory
+  budget in 16 KiB chunks and released when the match ends, and so are the capture slots and counters from 16 KiB on, and from 400 groups on
+  what `exec` holds until its array is made (40 bytes a group); a compiled program charges `Program::mem_bytes()` (fixed
   constants, never `size_of`) to the heap and gives it back when the `RegExp` is collected. `(a+)+$` on a failing input
   therefore ends in `OutOfFuel` with the same fuel on every target, where QuickJS runs it to completion.
 - **Lookbehind** is compiled backwards, so captures inside it are filled right to left and a backreference sees them in
@@ -2422,6 +2426,13 @@ use. A list with 1,500 references to one string of a megabyte used to become 1.5
 
 **Places with nothing in them.** `shift`, `splice`, `copyWithin` and `reverse` on `{ length: 1000000 }` delete and look for places
 that are not there. An index is only looked up in the table of names (`known_atom`); it is not added for a question.
+
+**Open `try` handlers.** The handlers of all frames are on one stack of the machine (`Vm::handlers`), and a frame knows where its own
+begin. It is counted as the value stack is: 4,096 are free, then the room counts, in steps that double (40 bytes for each: 20 for the
+handler and the rest for its scope in the collector's list of roots), and a collection gives back what is no longer used. A collection
+pays for the walk of more than 4,096, one fuel for 16, and names a scope once for handlers in a row that share it. A list in each frame
+held 25 MB under a limit of 2 MB, and its walk took up to 181 ns for each fuel; now 14. A generator that is resumed pays for the handlers it
+puts back.
 
 ## A limit that works stays enough
 

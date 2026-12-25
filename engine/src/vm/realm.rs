@@ -212,6 +212,8 @@ impl Vm {
             lazy_nt: Value::Undefined,
             nt_stack: Vec::new(),
             stack_counted: super::interp::STACK_UNCOUNTED,
+            handlers: Vec::new(),
+            handlers_counted: super::interp::HANDLERS_UNCOUNTED,
             gen_stack: Vec::new(),
             switch: super::Switch::None,
             jobs: std::collections::VecDeque::new(),

@@ -190,7 +190,17 @@ fn the_matches_of_a_regexp_fit_at_every_higher_limit() {
             "for(let i=0;i<20;i++)n+=s.split(/b/).length;n",
             "for(let i=0;i<20;i++)n+=[...s.matchAll(/b/g)].length;n",
             "for(let i=0;i<20;i++)n+=s.replace(/b/g,String).length;n",
+            "let r=new RegExp('a'+'()'.repeat(20000));for(let i=0;i<20;i++){junk(3000);n+=r.exec(s).length}n",
+            "let r=new RegExp('^a'+'(?:c?d){0,9}'.repeat(20000));for(let i=0;i<20;i++){junk(3000);n+=r.test(s)}n",
         ],
+    );
+}
+
+#[test]
+fn the_handlers_of_open_try_blocks_fit_at_every_higher_limit() {
+    works_from_there_on(
+        "const f=Function('f','n','if(n>0){'+'try{'.repeat(200)+'return f(f,n-1)'+'}finally{}'.repeat(200)+'}');",
+        &["for(let i=0;i<5;i++){junk(9000);f(f,300)}1"],
     );
 }
 

@@ -40,6 +40,10 @@ pub(super) const STACK_UNCOUNTED: usize = 16_384;
 /// A value on the stack, and again in a list: the collector's list of roots, or the copy a built-in makes
 /// of its arguments.
 const STACK_VALUE_BYTES: u64 = 32;
+/// Open `try` handlers that do not count as memory: a few for each of the calls that may be nested.
+pub(super) const HANDLERS_UNCOUNTED: usize = 4096;
+/// An open handler, 20 bytes, and its scope in the collector's list of roots.
+const OPEN_HANDLER_BYTES: u64 = 40;
 /// Bytes of a name in the set of the names that `for (k in o)` has met.
 const SEEN_BYTES: u64 = 16;
 /// A `for-in` asks for the room of this many names at once, and what one takes at most besides its text: the name, its string,
@@ -53,6 +57,15 @@ fn stack_bytes(n: usize) -> u64 {
         0
     } else {
         n as u64 * STACK_VALUE_BYTES
+    }
+}
+
+/// What room for `n` open handlers counts for.
+fn handler_bytes(n: usize) -> u64 {
+    if n <= HANDLERS_UNCOUNTED {
+        0
+    } else {
+        n as u64 * OPEN_HANDLER_BYTES
     }
 }
 
@@ -96,7 +109,7 @@ impl Vm {
             env,
             this: Value::Object(self.global),
             callee: Value::Undefined,
-            handlers: Vec::new(),
+            handlers: self.handlers.len(),
             kind: 0,
             #[cfg(feature = "spike")]
             reg,
@@ -701,7 +714,7 @@ impl Vm {
             env,
             this,
             callee,
-            handlers: Vec::new(),
+            handlers: self.handlers.len(),
             kind: construct as u8,
             #[cfg(feature = "spike")]
             reg,
@@ -727,17 +740,19 @@ impl Vm {
         self.lazy_nt = Value::Undefined;
         loop {
             let f = self.frames.last_mut().expect("a frame is running");
-            if let Some(h) = f.handlers.pop() {
+            if self.handlers.len() > f.handlers {
+                let h = self.handlers.pop().expect("a handler");
+                let sp = h.sp as usize;
                 f.env = h.env;
                 f.pc = h.pc as usize;
                 #[cfg(feature = "spike")]
                 if let Some(rc) = &f.reg {
-                    // `h.sp` is the register that receives the thrown value.
+                    // `sp` is the register that receives the thrown value.
                     self.stack.resize(f.base + rc.nregs as usize, Value::Undefined);
-                    self.stack[h.sp] = v;
+                    self.stack[sp] = v;
                     return Ok(());
                 }
-                self.stack.truncate(h.sp);
+                self.stack.truncate(sp);
                 self.stack.push(v);
                 return Ok(());
             }
@@ -784,6 +799,7 @@ impl Vm {
     pub(super) fn truncate_frames(&mut self, n: usize) {
         while self.frames.len() > n {
             let f = self.frames.pop().expect("a frame");
+            self.handlers.truncate(f.handlers);
             if fk_construct(f.kind) {
                 self.nt_stack.pop();
             }
@@ -927,6 +943,53 @@ impl Vm {
             self.stack_counted = keep;
         }
         if len > STACK_UNCOUNTED {
+            // Past the limit the next op stops the run.
+            let _ = self.heap.budget.charge(Budget::copy_fuel(len as u64));
+        }
+    }
+
+    /// `n` more `try` handlers are about to be open: the same for them as `stack_room`.
+    #[inline(always)]
+    pub(super) fn handler_room(&mut self, n: usize) -> R<()> {
+        if self.handlers.len() + n > self.handlers_counted {
+            self.grow_handlers(n)?;
+        }
+        Ok(())
+    }
+
+    /// `handler_room` for one more, where a collection can run.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn one_more_handler(&mut self) -> R<()> {
+        self.make_room(handler_bytes((self.handlers.len() + 1).next_power_of_two()));
+        self.handler_room(1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_handlers(&mut self, n: usize) -> R<()> {
+        let len = self.handlers.len();
+        let (old, new) = (self.handlers_counted, (len + n).next_power_of_two());
+        self.heap.budget.charge(Budget::copy_fuel(len as u64))?;
+        self.heap.reserve_external(handler_bytes(new))?;
+        self.handlers.reserve_exact(new - len);
+        self.heap.budget.release_external(handler_bytes(old));
+        self.handlers_counted = new;
+        Ok(())
+    }
+
+    /// `shrink_stack` for the open `try` handlers.
+    pub(super) fn shrink_handlers(&mut self) {
+        let len = self.handlers.len();
+        if self.handlers_counted > HANDLERS_UNCOUNTED && len < self.handlers_counted / 4 {
+            let keep = (2 * len).next_power_of_two().max(HANDLERS_UNCOUNTED);
+            self.handlers.shrink_to(keep);
+            self.heap
+                .budget
+                .release_external(handler_bytes(self.handlers_counted) - handler_bytes(keep));
+            self.handlers_counted = keep;
+        }
+        if len > HANDLERS_UNCOUNTED {
             // Past the limit the next op stops the run.
             let _ = self.heap.budget.charge(Budget::copy_fuel(len as u64));
         }
@@ -1654,6 +1717,7 @@ impl Vm {
                     Op::Return => {
                         let v = pop!();
                         let f = self.frames.pop().expect("a frame");
+                        self.handlers.truncate(f.handlers);
                         let v = construct_ret!(&f, v);
                         self.stack.truncate(f.ret_sp);
                         if self.frames.len() < entry {
@@ -1908,12 +1972,18 @@ impl Vm {
                         // The `for-of` handler wants the stack as it was before the value
                         // `IterNext` just pushed.
                         let sp = self.stack.len() - usize::from(matches!(op, Op::TryEnterBelow(_)));
-                        let f = self.frames.last_mut().expect("a frame");
-                        let env = f.env;
-                        f.handlers.push(Handler { pc: t, sp, env });
+                        if self.handlers.len() == self.handlers_counted {
+                            tri!(self.one_more_handler());
+                        }
+                        let env = self.frames.last().expect("a frame").env;
+                        self.handlers.push(Handler {
+                            pc: t,
+                            sp: sp as u32,
+                            env,
+                        });
                     }
                     Op::TryLeave => {
-                        self.frames.last_mut().expect("a frame").handlers.pop();
+                        self.handlers.pop();
                     }
                     Op::EndFinally(table) => {
                         let kind = match pop!() {
@@ -1926,10 +1996,9 @@ impl Vm {
                             KIND_THROW => tri!(Err::<(), Ex>(Ex::Throw(value))),
                             _ => {
                                 let action = fin_action(&code, table, kind);
+                                let open = self.handlers.len();
+                                self.handlers.truncate(open - action.leave as usize);
                                 let f = self.frames.last_mut().expect("a frame");
-                                for _ in 0..action.leave {
-                                    f.handlers.pop();
-                                }
                                 for _ in 0..action.envs {
                                     let e = f.env.expect("a scope is open");
                                     f.env = self.heap.env_parent(e);
@@ -1943,6 +2012,7 @@ impl Vm {
                                 if action.goto == GOTO_RETURN {
                                     let value = tri!(self.before_return(value));
                                     let f = self.frames.pop().expect("a frame");
+                                    self.handlers.truncate(f.handlers);
                                     let v = construct_ret!(&f, value);
                                     self.stack.truncate(f.ret_sp);
                                     if self.frames.len() < entry {
@@ -2419,8 +2489,8 @@ impl Vm {
             }
             Op::DropOperands(skip, cells) => {
                 let f = self.frames.last().expect("a frame");
-                let floor = match f.handlers.iter().rev().nth(skip as usize) {
-                    Some(h) => h.sp,
+                let floor = match self.handlers[f.handlers..].iter().rev().nth(skip as usize) {
+                    Some(h) => h.sp as usize,
                     None => f.base + f.code.nlocals as usize,
                 };
                 let v = self.stack.pop().expect("a value");

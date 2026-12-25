@@ -329,3 +329,92 @@ fn what_finally_does_for_jumps_is_counted() {
         );
     }
 }
+
+/// `f(n)` calls itself `n` times with 880 `try` handlers open in each call, then runs `then`.
+fn deep_handlers(then: &str) -> String {
+    format!(
+        "{FILL}var f = Function('n', 'if(n>0){{'+'try{{'.repeat(440)+'return this.f(n-1)'+\
+         '}}catch{{}}finally{{}}'.repeat(440)+'}}{then}'); this.f = f; "
+    )
+}
+
+#[test]
+fn open_try_handlers_are_counted() {
+    let calls = format!("{}f(990); 0", deep_handlers(""));
+    // Each generator stops with its handlers open, and then each resumes the next.
+    let generators = "var G = Function('return function*(g){'+'try{'.repeat(440)+'yield 0;g&&g.next()'+\
+                      '}catch{}finally{}'.repeat(440)+'}')(), g;
+                      for (var i = 0; i < 110; i++) { g = G(g); g.next() } g.next(); 0";
+    for (src, limit) in [(calls.as_str(), 2 * MB), (generators, 3 * MB)] {
+        let (r, real) = run(src, FUEL, limit);
+        assert!(is_out_of_memory(&r), "{:?}", r.outcome);
+        assert!(real < limit + 2 * MB, "{real} bytes under a limit of {limit}");
+        let (r, real) = run(src, FUEL, 1000 * MB);
+        assert_eq!(value_of(&r, src), "0");
+        assert!(real < r.mem_peak + 2 * MB, "{real} of {}", r.mem_peak);
+    }
+}
+
+/// The room of many handlers is there again once the calls are over, and garbage does not take it.
+#[test]
+fn the_room_of_try_handlers_is_given_back() {
+    let deep = deep_handlers("");
+    let src = format!("{deep}for (var i = 0; i < 3; i++) {{ f(990); fill(50e6).length }} 0");
+    assert_eq!(value_of(&run(&src, FUEL, 70 * MB).0, &src), "0");
+    let src = format!("{deep}var a = fill(12e6); a = 0; f(400); 0");
+    assert_eq!(value_of(&run(&src, FUEL, 34 * MB).0, &src), "0");
+}
+
+/// A collection walks the open handlers, however many there are.
+#[test]
+fn the_walk_of_open_try_handlers_is_paid_for() {
+    let cost = |depth: u32| {
+        let cost = |then: &str| {
+            let src = format!("{}f({depth}); 0", deep_handlers(then));
+            let (r, _) = run(&src, FUEL, 1000 * MB);
+            assert_eq!(value_of(&r, &src), "0");
+            (r.fuel_used, u64::from(r.collections))
+        };
+        let (a, b) = (
+            cost("for(let i=0;i<10;i++)new ArrayBuffer(300)"),
+            cost("for(let i=0;i<300;i++)new ArrayBuffer(2600000)"),
+        );
+        (b.0 - a.0, b.1 - a.1)
+    };
+    let ((shallow, _), (deep, collections)) = (cost(0), cost(500));
+    assert!(collections > 20, "{collections}");
+    // The innermost call does all of it, with 440,000 handlers open below it.
+    assert!(
+        deep > shallow + collections * 440_000 / 20,
+        "{deep}, {shallow} without handlers, {collections} collections"
+    );
+}
+
+/// The capture slots and counters of a pattern count while it runs, and the groups of a match until they are in an array.
+#[test]
+fn what_a_run_of_a_regexp_holds_is_counted() {
+    let peak = |loops: u32, groups: u32, run_it: &str| {
+        // With enough alive that the peak is not where the pattern was compiled.
+        let src = format!(
+            "{FILL}var r = new RegExp('y|^x' + '(?:ab?){{2,100}}'.repeat({loops}) + '()'.repeat({groups})), a = fill(24e6); {run_it}0"
+        );
+        let (r, real) = run(&src, FUEL, 1000 * MB);
+        assert_eq!(value_of(&r, &src), "0");
+        (r.mem_peak, real)
+    };
+    // Two counters for each loop and two slots for each group, of 4 bytes.
+    for (loops, groups, bytes) in [(20_000, 0, 160_000), (0, 20_000, 160_000), (2000, 2000, 32_000)] {
+        let (before, real_before) = peak(loops, groups, "");
+        let (after, real) = peak(loops, groups, "r.test('z');");
+        assert!(after >= before + bytes, "{before} {after}");
+        assert!(real - real_before <= after - before + 1000, "{real_before} {real}");
+    }
+    let (before, real_before) = peak(0, 20_000, "");
+    let (after, real) = peak(0, 20_000, "r.exec('y');");
+    assert!(
+        real - real_before <= after - before + 10_000,
+        "{}, {} counted",
+        real - real_before,
+        after - before
+    );
+}
