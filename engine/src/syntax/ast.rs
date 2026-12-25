@@ -2,7 +2,7 @@
 //! compared, or thrown away without touching the engine's heap, and the
 //! compiler (M1, next) turns it into bytecode.
 
-use crate::chars::Chars;
+use crate::chars::{Chars, DetSet};
 use std::rc::Rc;
 
 pub type Name = Rc<str>;
@@ -77,57 +77,126 @@ pub struct PatProp {
     pub default: Option<Expr>,
 }
 
-impl Pattern {
-    /// The names this pattern binds (declares), in source order.
-    pub fn names(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => {
-                if !out.contains(n) {
-                    out.push(n.clone());
-                }
-            }
-            Pattern::Target(_) => {}
-            Pattern::Array(elems, rest) => {
-                for e in elems.iter().flatten() {
-                    e.target.names(out);
-                }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
-            }
-            Pattern::Object(props, rest) => {
-                for p in props {
-                    p.target.names(out);
-                }
-                if let Some(r) = rest {
-                    r.names(out);
-                }
+/// Names in the order they were first added, each once. A script chooses how many there are, so
+/// adding one takes the same time however many it holds.
+#[derive(Default)]
+pub struct NameList {
+    list: Vec<Name>,
+    seen: DetSet<Name>,
+    work: u64,
+}
+
+/// Fuel for hashing a name, on top of what is paid for each name: only a long one costs more.
+pub fn long_name(n: &str) -> u64 {
+    n.len() as u64 / 16
+}
+
+impl Stmt {
+    /// The function this statement declares in the list it is in. Labels change nothing (Annex B.3.1).
+    pub fn declared_function(&self) -> Option<&Rc<Function>> {
+        let mut s = self;
+        loop {
+            match s {
+                Stmt::Function(f) => return Some(f),
+                Stmt::Labeled(_, body) => s = body,
+                _ => return None,
             }
         }
     }
+}
 
-    /// Every binding the pattern makes, in source order, a repeated name repeated.
-    pub fn bound(&self, out: &mut Vec<Name>) {
-        match self {
-            Pattern::Name(n) => out.push(n.clone()),
-            Pattern::Target(_) => {}
+impl NameList {
+    pub fn add(&mut self, n: &Name) {
+        self.work += 1 + 2 * long_name(n);
+        if self.seen.insert(n.clone()) {
+            self.work += 2;
+            self.list.push(n.clone());
+        }
+    }
+
+    /// What adding the names so far, repeated ones too, costs in fuel.
+    pub fn fuel(&self) -> u64 {
+        self.work / 2
+    }
+
+    /// The names `p` binds.
+    pub fn add_pattern(&mut self, p: &Pattern) {
+        if let Pattern::Name(n) = p {
+            return self.add(n);
+        }
+        let mut all = Vec::new();
+        self.work += p.bound(&mut all) / 4;
+        all.iter().for_each(|n| self.add(n));
+    }
+
+    pub fn contains(&self, n: &str) -> bool {
+        self.seen.contains(n)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Name> {
+        self.list.iter()
+    }
+
+    pub fn into_vec(self) -> Vec<Name> {
+        self.list
+    }
+}
+
+impl Pattern {
+    /// The names this pattern binds (declares), in source order, each once.
+    pub fn names(&self) -> Vec<Name> {
+        if let Pattern::Name(n) = self {
+            return vec![n.clone()];
+        }
+        let mut out = NameList::default();
+        out.add_pattern(self);
+        out.into_vec()
+    }
+
+    /// Every binding the pattern makes, in source order, a repeated name repeated. Returns how many
+    /// places in the pattern this went over, holes included.
+    pub fn bound(&self, out: &mut Vec<Name>) -> u64 {
+        let (items, rest) = match self {
+            Pattern::Name(n) => {
+                out.push(n.clone());
+                return 1;
+            }
+            Pattern::Target(_) => return 1,
             Pattern::Array(elems, rest) => {
-                for e in elems.iter().flatten() {
-                    e.target.bound(out);
-                }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                let inner: u64 = elems.iter().flatten().map(|e| e.target.bound(out)).sum();
+                (elems.len() as u64 + inner, rest)
             }
             Pattern::Object(props, rest) => {
-                for p in props {
-                    p.target.bound(out);
-                }
-                if let Some(r) = rest {
-                    r.bound(out);
-                }
+                let inner: u64 = props.iter().map(|p| p.target.bound(out)).sum();
+                (props.len() as u64 + inner, rest)
             }
-        }
+        };
+        1 + items + rest.as_ref().map_or(0, |r| r.bound(out))
+    }
+
+    /// Whether binding it evaluates an expression: a default value or a computed key.
+    pub fn has_expression(&self) -> bool {
+        let rest = match self {
+            Pattern::Name(_) => return false,
+            Pattern::Target(_) => return true,
+            Pattern::Array(elems, rest) => {
+                let elem = |e: &PatElem| e.default.is_some() || e.target.has_expression();
+                if elems.iter().flatten().any(elem) {
+                    return true;
+                }
+                rest
+            }
+            Pattern::Object(props, rest) => {
+                let prop = |p: &PatProp| {
+                    matches!(p.key, PropKey::Computed(_)) || p.default.is_some() || p.target.has_expression()
+                };
+                if props.iter().any(prop) {
+                    return true;
+                }
+                rest
+            }
+        };
+        rest.as_ref().is_some_and(|r| r.has_expression())
     }
 
     /// Just a name: no destructuring.
@@ -177,7 +246,8 @@ pub enum Stmt {
     Var(VarKind, Vec<Declarator>),
     Function(Rc<Function>),
     Return(Option<Expr>),
-    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    /// `if (a) b else if (c) d else e`: each test with its statement, then the last `else`.
+    If(Vec<(Expr, Box<Stmt>)>, Option<Box<Stmt>>),
     For {
         init: Option<ForInit>,
         test: Option<Box<Expr>>,
@@ -347,7 +417,7 @@ pub enum Expr {
     /// escape is not valid, which a tagged template allows) and `raw` the text as written;
     /// `exprs.len() + 1` of each.
     Tagged {
-        tag: Box<Expr>,
+        tag: Left,
         cooked: Vec<Option<Chars>>,
         raw: Vec<Chars>,
         exprs: Vec<Expr>,
@@ -357,25 +427,26 @@ pub enum Expr {
     /// a chain of its own, so `(a?.b).c` does not stop at the `?.`.
     OptChain(Box<Expr>),
     /// What comes before a `?.` in an `OptChain`: the base that is tested.
-    OptBase(Box<Expr>),
+    OptBase(Left),
     Unary(UnaryOp, Box<Expr>),
     Update {
         increment: bool,
         prefix: bool,
         target: Box<Expr>,
     },
-    Binary(BinaryOp, Box<Expr>, Box<Expr>),
-    Logical(LogicalOp, Box<Expr>, Box<Expr>),
+    Binary(BinaryOp, Left, Box<Expr>),
+    Logical(LogicalOp, Left, Box<Expr>),
     Assign {
         op: AssignOp,
         target: Box<Expr>,
         value: Box<Expr>,
     },
-    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
-    Call(Box<Expr>, Vec<Expr>),
+    /// `a ? b : c ? d : e`: each test with its value, then the last alternative.
+    Cond(Vec<(Expr, Expr)>, Box<Expr>),
+    Call(Left, Vec<Expr>),
     New(Box<Expr>, Vec<Expr>),
-    Member(Box<Expr>, Name),
-    Index(Box<Expr>, Box<Expr>),
+    Member(Left, Name),
+    Index(Left, Box<Expr>),
     Seq(Vec<Expr>),
     /// `yield`, `yield e`, and (with the flag) `yield* e`, in a generator.
     Yield(Option<Box<Expr>>, bool),
@@ -405,6 +476,64 @@ pub enum Expr {
     /// Define a private member on `this`: the name, then the value (a field's initializer) or the
     /// method, or the getter and setter of an accessor.
     PrivDefine(PrivKind, Name, Option<Box<Expr>>, Option<Box<Expr>>),
+}
+
+/// The operand on the left of a node that is evaluated first. `1+1+1` and `a.b.c()` nest there, once for
+/// each operator, and a script can be one long chain of them: whatever walks a tree goes down
+/// `Expr::left` in a loop, and so does dropping it.
+#[derive(Debug)]
+pub struct Left(Option<Box<Expr>>);
+
+impl Left {
+    pub fn new(e: Expr) -> Left {
+        Left(Some(Box::new(e)))
+    }
+}
+
+impl std::ops::Deref for Left {
+    type Target = Expr;
+
+    fn deref(&self) -> &Expr {
+        self.0.as_deref().expect("only drop takes the operand away")
+    }
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(mut e) = next {
+            next = e.left_mut().and_then(|l| l.0.take());
+        }
+    }
+}
+
+impl Expr {
+    /// The operand a chain of operators, member accesses and calls goes on in.
+    pub fn left(&self) -> Option<&Expr> {
+        match self {
+            Expr::Binary(_, l, _)
+            | Expr::Logical(_, l, _)
+            | Expr::Member(l, _)
+            | Expr::Index(l, _)
+            | Expr::Call(l, _)
+            | Expr::Tagged { tag: l, .. }
+            | Expr::OptBase(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn left_mut(&mut self) -> Option<&mut Left> {
+        match self {
+            Expr::Binary(_, l, _)
+            | Expr::Logical(_, l, _)
+            | Expr::Member(l, _)
+            | Expr::Index(l, _)
+            | Expr::Call(l, _)
+            | Expr::Tagged { tag: l, .. }
+            | Expr::OptBase(l) => Some(l),
+            _ => None,
+        }
+    }
 }
 
 /// A class declaration or expression.

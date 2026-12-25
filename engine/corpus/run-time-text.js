@@ -49,3 +49,9 @@ var pad = '1;'.repeat(3000);
 var t = '['.repeat(400) + ']'.repeat(400), n = 0;
 JSON.parse(t, function (k, v) { n++; return v; });
 [JSON.stringify(JSON.parse(t)) === t, n].join()
+
+//// a slash after a call of a method named like a keyword divides in arrow parameters
+[
+  "((o, d = o.if(8) / 2 / (1)) => d)({if: a => a})", "((o, d = o?.while(8) / 2 / (1)) => d)({while: a => a})",
+  "((d = new class { #if(a) { return a } m() { return this.#if(8) / 2 / (1) } }().m()) => d)()", "((d = (8) / 2 / (1)) => d)()"
+].map(function (t) { try { return Function("return " + t)(); } catch (e) { return e.name; } }).join();

@@ -139,6 +139,7 @@ impl Vm {
                 default_has_instance: Value::Undefined,
                 thrower: Value::Undefined,
                 array_values: Value::Undefined,
+                eval: Value::Undefined,
                 proxy_revoke: Value::Undefined,
                 iterator_ctor: Value::Undefined,
                 iterator_helper_proto: Value::Undefined,
@@ -198,6 +199,7 @@ impl Vm {
             now_ms: 0.0,
             native_depth: 0,
             native_stack: 0,
+            eval_sites: Vec::new(),
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
@@ -342,6 +344,7 @@ impl Vm {
         self.method(fp, "call", 1, function_call)?;
         self.method(fp, "apply", 2, function_apply)?;
         self.install_function(function)?;
+        self.install_eval()?;
         // %AsyncFunction%, %GeneratorFunction% and %AsyncGeneratorFunction% are not globals; they
         // are reached through the prototype of a function of that kind. Each inherits from
         // `Function`.

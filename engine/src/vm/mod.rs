@@ -20,6 +20,7 @@ mod date;
 mod desc;
 mod destruct;
 mod error;
+mod eval;
 mod free;
 mod from_async;
 mod function;
@@ -209,6 +210,8 @@ pub struct Realm {
     /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
     pub thrower: Value,
     pub array_values: Value,
+    /// The intrinsic `eval`: a call of it by that name is a direct one.
+    pub eval: Value,
     pub object_proto: Handle<Obj>,
     pub function_proto: Handle<Obj>,
     pub array_proto: Handle<Obj>,
@@ -401,6 +404,8 @@ pub struct Vm {
     pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
     pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    /// The place of each direct call of `eval` in the loaded code (`vm::eval`).
+    pub(crate) eval_sites: Vec<Rc<compile::eval::EvalSite>>,
     /// Source texts, kept for `Function.prototype.toString`.
     pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
@@ -522,14 +527,16 @@ impl Vm {
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
         let source: Vec<char> = source.chars().collect();
-        let compile = |heap: &mut Heap, p: &_, m: &_| Ok((compile::compile_program_metered(heap, p, m)?, ()));
-        let compiled = match self.compile_source(source, ParseContext::default(), compile) {
-            Ok((c, ())) => c,
+        let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
+            Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
             Err(compile::CompileError::Unsupported(what)) => return Outcome::Unsupported { what },
             Err(compile::CompileError::Trap(t)) => return Outcome::Trap(t),
         };
-        let result = self.exec_module(compiled).and_then(|v| {
+        let result = self
+            .check_global_decls(&decls)
+            .and_then(|()| self.exec_module(compiled));
+        let result = result.and_then(|v| {
             let keep = self.temp_roots.len();
             self.temp_roots.push(v);
             let r = self.render(v);
@@ -560,7 +567,8 @@ impl Vm {
     /// Add a compiled text's code to the table, and return the index of its first code: the text
     /// itself, whose functions follow it. Code and text stay for the life of the machine.
     fn load(&mut self, compiled: text::Compiled) -> R<u32> {
-        let text::Compiled { module, source } = compiled;
+        let text::Compiled { mut module, source } = compiled;
+        self.load_eval_sites(&mut module)?;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
         // Source text and compiled code live as long as the machine; count them.
@@ -609,7 +617,7 @@ impl Vm {
     /// Run a loaded text as a script, in the global scope.
     fn run_loaded(&mut self, first: u32) -> R<Value> {
         let code = self.codes[first as usize].clone();
-        self.run_code(code)
+        self.run_code(code, None)
     }
 
     /// `load` and `run_loaded` together.
@@ -691,6 +699,7 @@ impl Vm {
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         roots.push(self.realm.thrower);
         roots.push(self.realm.array_values);
+        roots.push(self.realm.eval);
         roots.push(self.realm.proxy_revoke);
         roots.push(self.realm.iterator_ctor);
         roots.push(self.realm.iterator_helper_proto);

@@ -31,6 +31,7 @@ pub const JSON_VALUE: u32 = 600;
 // and a primary expression, 2,690 bytes in all; the others stand for what each construct adds.
 pub const ITEM: u32 = 500;
 pub const STATEMENT: u32 = 880;
+pub const IF: u32 = 100;
 pub const FOR: u32 = 570;
 pub const TRY: u32 = 460;
 pub const SWITCH: u32 = 160;
@@ -40,6 +41,7 @@ pub const CLASS: u32 = 1100;
 pub const STATIC_BLOCK: u32 = 900;
 pub const PATTERN: u32 = 840;
 pub const ASSIGN: u32 = 840;
+pub const CONDITIONAL: u32 = 400;
 pub const BINARY: u32 = 390;
 pub const UNARY: u32 = 440;
 pub const OPERAND: u32 = 850;

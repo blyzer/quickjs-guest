@@ -177,12 +177,8 @@ impl Vm {
                     };
                     reg!(d) = Value::Bool(r);
                 }
+                // `check_global_decls` has seen that the names of these can be declared.
                 RI::DeclGlobalVar(a) => {
-                    if self.heap.get_own(self.global_lex, a).is_some() {
-                        let n = self.atom_text(a);
-                        let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                        tri!(Err::<(), Ex>(e));
-                    }
                     let g = self.global;
                     if self.heap.get_own(g, a).is_none() {
                         let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
@@ -191,19 +187,9 @@ impl Vm {
                 }
                 RI::DeclGlobalFn(s, a) => {
                     let f = reg!(s);
-                    if self.heap.get_own(self.global_lex, a).is_some() {
-                        let n = self.atom_text(a);
-                        let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                        tri!(Err::<(), Ex>(e));
-                    }
                     let g = self.global;
                     let flags = PropFlags(PropFlags::WRITABLE | PropFlags::ENUMERABLE);
                     match self.heap.get_own(g, a) {
-                        Some((_, old)) if !old.configurable() && !old.writable() => {
-                            let n = self.atom_text(a);
-                            let e = self.type_error(&format!("Cannot redefine global function '{n}'"));
-                            tri!(Err::<(), Ex>(e));
-                        }
                         Some((_, old)) if !old.configurable() => {
                             tri!(self.heap.set(g, a, f).map(|_| ()).map_err(Ex::from));
                         }
@@ -211,14 +197,6 @@ impl Vm {
                     }
                 }
                 RI::DeclGlobalLex(a, is_const) => {
-                    let g = self.global;
-                    let clash = self.heap.get_own(self.global_lex, a).is_some()
-                        || matches!(self.heap.get_own(g, a), Some((_, f)) if !f.configurable());
-                    if clash {
-                        let n = self.atom_text(a);
-                        let e = self.syntax_error(&format!("Identifier '{n}' has already been declared"));
-                        tri!(Err::<(), Ex>(e));
-                    }
                     let flags = if is_const {
                         PropFlags(0)
                     } else {

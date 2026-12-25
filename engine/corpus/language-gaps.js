@@ -59,3 +59,15 @@ var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.na
 var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } t(function () { return (function* (a = b, b) { yield a; })().next().value; }); t(function () { return (function* (a, b = a) { yield b; })(4).next().value; }); async function af(a = b, b) { return a; } af().catch(function (e) { r.push('async:' + e.name); }); r.join()
 //// params: a call in the default sees the earlier parameter
 var r = []; function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.name); } } function id(x) { return x; } t(function () { return (function (a = 1, b = id(a), c = id(d), d = 4) { return b; })(); }); t(function () { return (function (a, b = id(c), c = 3) { return b; })(); }); r.join()
+//// names: a parenthesized name does not name a function or class assigned to it
+var f, r = []; (f) = function () {}; r.push(f.name); (f) = class {}; r.push(f.name); ((f)) = () => 1; r.push(f.name); (f) &&= function () {}; r.push(f.name); f = null; (f) ??= function () {}; r.push(f.name); f = 0; (f) ||= () => 1; r.push(f.name); (f) = (function () {}); r.push(f.name); (f) = function g() {}; r.push(f.name); (f) = class { static name = 'q' }; r.push(f.name); f = (function () {}); r.push(f.name); r.join()
+//// names: the same where an eval could add the name
+(function () { var r = []; eval(''); (nn) = function () {}; r.push(nn.name); nn = null; (nn) ??= class {}; r.push(nn.name); nn = () => 1; r.push(nn.name); return r.join(); })()
+//// yield before a template or a private name
+class A { #x = 1; *g() { yield `a`; yield`b${1}`; yield #x in this; } } [...new A().g()].join()
+//// functions of one name in a block
+var r = []; for (var t of ['"use strict"; { function a() {} function a() {} } 1', '{ async function a() {} function a() {} } 1', '{ function* a() {} function* a() {} } 1', 'switch (1) { case 1: function a() {} case 2: async function a() {} } 1', '{ function a() { return 1; } function a() { return 2; } a(); }', 'function a() {} async function a() {} 1', '"use strict"; function a() {} function a() { return 3; } a()']) try { r.push((0, eval)(t)); } catch (e) { r.push(e.name); } r.join()
+//// yield before a variable named of
+var of = 3; [(function* () { yield of; })().next().value, (function* () { yield `${yield of}`; })().next().value, (function* () { for (var x of yield of); })().next().value].join()
+//// a name declared twice in the head of a loop
+var r = []; for (var t of ['for (let a = 1, b, a = 2; ;) break', 'for (const a = 1, a = 2; ;) break', 'for (let [a] = [1], { a } = {}; ;) break', 'for (var a = 1, a = 2; ;) break', 'for (let a = 1, b = 2; ;) break', '() => { for (let a, a; ;); }']) try { (0, eval)(t); r.push('ok'); } catch (e) { r.push(e.name); } r.join()

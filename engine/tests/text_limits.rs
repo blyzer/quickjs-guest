@@ -129,7 +129,7 @@ fn text_nested_too_deeply_is_a_range_error_the_script_can_catch() {
         "'a=>'.repeat(20000) + 1",
         "'`${'.repeat(20000) + 1 + '}`'.repeat(20000)",
         "'function f(){'.repeat(5000) + '}'.repeat(5000)",
-        "'1' + '+1'.repeat(100000)",
+        "'1' + '**1'.repeat(100000)",
     ] {
         assert_eq!(
             value(&format!(
