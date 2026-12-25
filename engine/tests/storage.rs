@@ -166,6 +166,10 @@ fn listing_keys_costs_fuel_for_each() {
     let mixed = "var o = {}; for (var i = 0; i < N; i++) o[i * 7919 % 20011] = i";
     let hidden = "var o = {}; for (var i = 0; i < N; i++) Object.defineProperty(o, 'k' + i, { value: i })";
     let frozen = &format!("{names}; Object.freeze(o)");
+    // Indices that are properties: the text of each is made and hashed to find it.
+    let define = "var o = {}; for (var i = 0; i < N; i++) Object.defineProperty(o, 4e9 + i, { value: i";
+    let (hidden_indices, indices) = (&format!("{define} }})"), &format!("{define}, enumerable: true }})"));
+    let trap = "o = new Proxy(o, { ownKeys() { return [] } })";
     // What a call must cost for each key, in hundredths of a fuel.
     for (make, call, each) in [
         (names, "Object.getOwnPropertySymbols(o)", 25),
@@ -177,6 +181,34 @@ fn listing_keys_costs_fuel_for_each() {
         (hidden, "({ ...o })", 125),
         (hidden, "Object.defineProperties({}, o)", 125),
         (hidden, "JSON.stringify(o)", 25),
+        (hidden, "for (var k in o);", 50),
+        (hidden, "Iterator.zipKeyed(o)", 125),
+        (hidden_indices, "Object.values(o)", 425),
+        (hidden_indices, "Object.entries(o)", 425),
+        (hidden_indices, "Object.assign({}, o)", 425),
+        (hidden_indices, "({ ...o })", 425),
+        (hidden_indices, "var { a, ...rest } = o", 425),
+        (hidden_indices, "Object.defineProperties({}, o)", 425),
+        (hidden_indices, "Iterator.zipKeyed(o)", 425),
+        (hidden_indices, "for (var k in o);", 350),
+        (hidden_indices, "Object.isFrozen(Object.freeze(o))", 825),
+        (indices, "Object.values(o)", 425),
+        (indices, "Object.assign({}, o)", 525),
+        (indices, "({ ...o })", 425),
+        (indices, "JSON.stringify(o)", 425),
+        (
+            &format!("{hidden_indices}; {trap}"),
+            "try { Reflect.ownKeys(o) } catch (e) { }",
+            425,
+        ),
+        // Each key is looked for among the names of the pattern.
+        (
+            &format!(
+                "{names}; var f = Function('o', 'var {{' + Array.from({{ length: 1600 }}, (_, i) => 'a' + i).join() + ', ...r }} = o')"
+            ),
+            "f(o)",
+            10000,
+        ),
         (frozen, "Object.isFrozen(o)", 125),
         (frozen, "Object.freeze(o)", 125),
         (mixed, "Object.keys(o)", 300),
@@ -197,6 +229,11 @@ fn listing_keys_costs_fuel_for_each() {
             12,
         ),
         (
+            "var o = Object.preventExtensions(new Array(N).fill(1)); for (var i = 0; i < N; i++) delete o[i]",
+            "Object.isFrozen(o)",
+            12,
+        ),
+        (
             &format!("{names}; for (var i = 0; i < 10; i++) o = new Proxy(o, {{}})"),
             "Reflect.ownKeys(o)",
             400,
@@ -206,6 +243,48 @@ fn listing_keys_costs_fuel_for_each() {
         let got = cost(make, call, n) - cost(make, call, few);
         let want = (n - few) as u64 * each / 100;
         assert!(got >= want, "{make}; {call}: {got} for {n} keys, at least {want}");
+    }
+}
+
+#[test]
+fn one_element_answers_whether_an_object_is_frozen() {
+    // An element of an array or of a typed array is configurable, so no list of them all is needed.
+    for make in [
+        "new Uint8Array(1e5)",
+        "new Array(1e5).fill(1)",
+        "new Array(1e5).fill(1); delete o[0]; delete o[1]",
+    ] {
+        for call in ["Object.isFrozen(o)", "Object.isSealed(o)"] {
+            let src = format!("var o = {make}; Object.preventExtensions(o); {call}");
+            let array = if make.contains("Uint8") { 100_000 } else { 1_600_000 };
+            let (outcome, _) = run(&src, array + 1_400_000);
+            assert!(
+                matches!(&outcome, Outcome::Ok { value } if value == "false"),
+                "{src}: {outcome:?}"
+            );
+        }
+    }
+    // Freezing a typed array fails at its first element, and the script can go on.
+    for (src, want) in [
+        (
+            "try { Object.freeze(new Uint8Array(1e6)) } catch (e) { e.name }",
+            "\"TypeError\"",
+        ),
+        (
+            "try { Object.seal(new Uint8Array(1e6)) } catch (e) { e.name }",
+            "\"TypeError\"",
+        ),
+        // The characters of a String object are frozen already.
+        (
+            "Object.isFrozen(Object.preventExtensions(new String('x'.repeat(1e6))))",
+            "true",
+        ),
+    ] {
+        let (outcome, _) = run(src, 3_000_000);
+        assert!(
+            matches!(&outcome, Outcome::Ok { value } if value == want),
+            "{src}: {outcome:?}"
+        );
     }
 }
 

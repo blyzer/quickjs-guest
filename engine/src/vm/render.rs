@@ -14,7 +14,7 @@ impl Vm {
     pub(super) fn render(&mut self, v: Value) -> R<String> {
         let mut out = String::new();
         let mut stack = Vec::new();
-        let atoms = self.temp_atoms.len();
+        let atoms = self.key_mark();
         let r = self.render_value(v, &mut stack, &mut out, false);
         self.unroot_atoms(atoms);
         r?;
@@ -76,7 +76,7 @@ impl Vm {
                 } else {
                     out.push('{');
                     let mut first = true;
-                    let atoms = self.temp_atoms.len();
+                    let atoms = self.key_mark();
                     let keys: Vec<(Key, bool)> = if self.is_proxy(h) {
                         let ks = self.own_key_list(h, true, super::object::KeyKind::Strings)?;
                         ks.into_iter().map(|k| (k, true)).collect()

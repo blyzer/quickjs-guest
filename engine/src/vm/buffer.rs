@@ -318,7 +318,7 @@ impl Vm {
     /// nothing else (an assignment has already popped its operands).
     #[inline(never)]
     fn coerce_rooted(&mut self, h: Handle<Obj>, key: Key, kind: u8, v: Value) -> R<Raw> {
-        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        let (roots, atoms) = (self.temp_roots.len(), self.key_mark());
         self.temp_roots.push(Value::Object(h));
         self.temp_roots.push(v);
         if let Key::Atom(a) = key {
@@ -326,7 +326,7 @@ impl Vm {
         }
         let r = self.coerce_element(kind, v);
         self.temp_roots.truncate(roots);
-        self.temp_atoms.truncate(atoms);
+        self.unroot_atoms(atoms);
         r
     }
 

@@ -12,9 +12,10 @@
 //! and make the target a proxy too.
 
 use super::desc::Desc;
+use super::object::look_fuel;
 use super::props::OwnProp;
 use super::realm::HIDDEN;
-use super::{Argv, Key, Vm, R};
+use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
@@ -25,6 +26,9 @@ const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
 /// Largest `ownKeys` result the engine reads.
 const MAX_KEYS: f64 = 16_777_216.0;
+/// Bytes of a key of that result while it is read: in the list, on `temp_atoms` and in the set of the keys
+/// seen, all of which double.
+const LISTED_BYTES: u64 = 40;
 
 impl Vm {
     pub(super) fn install_proxy(&mut self) -> R<()> {
@@ -529,8 +533,9 @@ impl Vm {
     // ---- [[OwnPropertyKeys]] --------------------------------------------------------------
 
     /// `CreateListFromArrayLike(v, « String, Symbol »)`, with no duplicates allowed. The atoms
-    /// of the keys stay rooted until `unroot_atoms` with the mark this returns.
-    fn proxy_key_list(&mut self, v: Value) -> R<(Vec<Key>, usize)> {
+    /// of the keys stay rooted until `unroot_atoms` with the mark this returns. The list, and the sets
+    /// that find a duplicate, are counted in `held`, and the caller gives them back.
+    fn proxy_key_list(&mut self, v: Value, held: &mut u64) -> R<(Vec<Key>, KeyMark)> {
         let Value::Object(o) = v else {
             return Err(self.proxy_invariant("ownKeys trap must return an array-like object"));
         };
@@ -540,13 +545,15 @@ impl Vm {
         if n > MAX_KEYS {
             return Err(self.range_error("ownKeys result is too long"));
         }
-        let mark = self.temp_atoms.len();
+        let mark = self.key_mark();
         let mut keys: Vec<Key> = Vec::new();
         let mut seen_atoms: DetSet<crate::atom::Atom> = DetSet::default();
         let mut seen_index: DetSet<u32> = DetSet::default();
         let r: R<()> = (|| {
             for i in 0..n as u32 {
                 self.heap.budget.charge(1)?;
+                self.heap.reserve_external(LISTED_BYTES)?;
+                *held += LISTED_BYTES;
                 let e = self.get_obj(o, Key::Index(i), v)?;
                 let k = match e {
                     Value::String(s) => {
@@ -586,13 +593,15 @@ impl Vm {
             let arr = vm.trap_call(trap, handler, &[Value::Object(target)])?;
             let keep = vm.temp_roots.len();
             vm.temp_roots.push(arr);
+            let mut held = 0;
             let out = (|| {
-                let (result, mark) = vm.proxy_key_list(arr)?;
+                let (result, mark) = vm.proxy_key_list(arr, &mut held)?;
                 let checked = vm.check_own_keys(target, &result);
                 vm.unroot_atoms(mark);
                 checked?;
                 Ok(result)
             })();
+            vm.heap.budget.release_external(held);
             vm.temp_roots.truncate(keep);
             out
         })
@@ -601,22 +610,23 @@ impl Vm {
     /// The invariants of an `ownKeys` result against the target's own keys.
     fn check_own_keys(&mut self, target: Handle<Obj>, result: &[Key]) -> R<()> {
         let ext = self.is_extensible_obj(target)?;
-        let target_keys: Vec<Key> = self.own_keys(target)?.into_iter().map(|(k, _)| k).collect();
-        let mut configurable: Vec<Key> = Vec::new();
-        let mut fixed: Vec<Key> = Vec::new();
-        for &k in &target_keys {
-            self.heap.budget.charge(1)?;
-            match self.own_prop(target, k)? {
-                Some(p) if !p.flags.configurable() => fixed.push(k),
-                _ => configurable.push(k),
+        let mut keys: Vec<Key> = self.own_keys(target)?.into_iter().map(|(k, _)| k).collect();
+        // The keys that cannot be removed go to the front.
+        let mut n = 0;
+        for i in 0..keys.len() {
+            self.heap.budget.charge(look_fuel(keys[i]))?;
+            if self.own_prop(target, keys[i])?.is_some_and(|p| !p.flags.configurable()) {
+                keys.swap(n, i);
+                n += 1;
             }
         }
+        let (fixed, configurable) = keys.split_at(n);
         if ext && fixed.is_empty() {
             return Ok(());
         }
         let mut unchecked: BTreeSet<Key> = result.iter().copied().collect();
         for k in fixed {
-            if !unchecked.remove(&k) {
+            if !unchecked.remove(k) {
                 return Err(self.proxy_invariant("ownKeys trap result must include every non-configurable key"));
             }
         }
@@ -624,7 +634,7 @@ impl Vm {
             return Ok(());
         }
         for k in configurable {
-            if !unchecked.remove(&k) {
+            if !unchecked.remove(k) {
                 return Err(
                     self.proxy_invariant("ownKeys trap result must include every key of a non-extensible target")
                 );
@@ -765,7 +775,7 @@ impl Vm {
         for (k, _) in self.own_keys(h)? {
             let sym = matches!(k, Key::Atom(a) if self.heap.atoms.is_symbol(a));
             let wanted = match kind {
-                KeyKind::All => true,
+                KeyKind::All | KeyKind::Changeable => true,
                 KeyKind::Strings => !sym,
                 KeyKind::Symbols => sym,
             };

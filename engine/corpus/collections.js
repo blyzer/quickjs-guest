@@ -233,6 +233,8 @@ var keep = [], w = new WeakMap(); for (var i = 0; i < 300; i++) { var k = {i: i}
 var w = new WeakMap(); var a = {name: 'a'}; w.set(a, {back: a}); for (var i = 0; i < 400; i++) { var junk = {i: [i, i]}; } w.get(a).back.name
 //// weakmap: a chain of values reachable only through the map
 var w = new WeakMap(), root = {}, k = root; for (var i = 0; i < 50; i++) { var next = {i: i}; w.set(k, next); k = next; } for (var i = 0; i < 600; i++) { var junk = [i, {i: i}]; } var n = 0, cur = root; while (w.has(cur)) { cur = w.get(cur); n++; } [n, cur.i]
+//// weakmap: long chains against the order of insertion, with values of every kind and maps found late
+var w = new WeakMap(), ks = [], n = 40; for (var i = 0; i < n; i++) ks.push({ i }); for (var i = n - 1; i > 0; i--) w.set(ks[i - 1], i % 10 === 5 ? { next: ks[i], w: new WeakMap([[ks[i], 's' + i], [ks[0], 7n ** 90n], [{}, 1]]) } : ks[i]); var w2 = new WeakMap([[ks[n - 1], 'end' + n], [ks[n - 2], Symbol.for('q' + n)], [ks[n - 3], 3n ** 80n]]), k = ks[0]; ks = 0; for (var i = 0; i < 400; i++) { var junk = { i: [i, 't' + i] }; } var r = [], x = k; for (var i = 1; i < n; i++) { var v = w.get(x); if (v.w) { r.push(v.w.get(v.next), v.w.get(k)); v = v.next; } if (w2.has(v)) r.push(String(w2.get(v))); x = v; } r.push(x.i); r.join()
 //// weakmap: symbols as keys
 var s = Symbol('s'), w = new WeakMap(); var r = []; try { w.set(s, 1); r.push(w.get(s)); } catch (e) { r.push(e.name); } try { w.set(Symbol.for('reg'), 1); r.push('ok'); } catch (e) { r.push(e.name); } try { w.set(Symbol.iterator, 2); r.push(w.get(Symbol.iterator)); } catch (e) { r.push(e.name); } r.join()
 //// weakmap: subclass

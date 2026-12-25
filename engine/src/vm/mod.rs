@@ -329,6 +329,13 @@ pub(crate) struct Frame {
     pub reg: Option<Rc<reg::RegCode>>,
 }
 
+/// The keys native code holds, as they were: the length of `temp_atoms`, and `listed_indices`.
+#[derive(Clone, Copy)]
+pub(crate) struct KeyMark {
+    atoms: usize,
+    indices: usize,
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) codes: Vec<Rc<Code>>,
@@ -345,6 +352,9 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
+    /// no atom, but its place in a list takes memory too.
+    pub(crate) listed_indices: usize,
     /// The template object of each tagged-template site that has run, by the module's base and the
     /// site's number: one object per site, whatever is called.
     pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
@@ -502,7 +512,8 @@ impl Vm {
                 vm.heap.verify().expect("a consistent heap");
                 // And nothing may stay a root once the script is done.
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
-                    assert_eq!((vm.temp_roots.len(), vm.temp_atoms.len()), (0, 0), "roots left behind");
+                    let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);
+                    assert_eq!(left, (0, 0, 0), "roots left behind");
                 }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {

@@ -108,7 +108,7 @@ impl Vm {
         self.heap.budget.charge(1 + Budget::copy_fuel(total as u64))?;
         let parts = [Chars::from_text("Symbol("), d, Chars::from_text(")")];
         let mut from_the_end = parts.iter().rev();
-        let text = Chars::join_back(|| from_the_end.next(), total, parts[1].is_wide());
+        let text = Chars::join_back(|| from_the_end.next().map(Chars::view), total, parts[1].is_wide());
         Ok(Value::String(self.heap.new_str(text.expect("the width is right"))?))
     }
 }
