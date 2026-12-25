@@ -586,6 +586,9 @@ impl GlobalSlot {
 /// `exec_module`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
 pub const CODE_BASE_BYTES: u64 = 192;
+/// The jump table of a `finally`, and one entry of it.
+pub const FIN_TABLE_BYTES: u64 = 24;
+pub const FIN_ACTION_BYTES: u64 = 24;
 pub const SOURCE_CHAR_BYTES: u64 = 4;
 
 /// Script call depth, and native (re-entrant) depth.
@@ -745,6 +748,10 @@ impl Vm {
                 c.ops.len() as u64 * CODE_OP_BYTES
                     + c.strs.iter().map(|s| s.byte_size()).sum::<u64>()
                     + c.regexps.iter().map(|p| p.mem_bytes()).sum::<u64>()
+                    + c.fin_tables
+                        .iter()
+                        .map(|t| FIN_TABLE_BYTES + t.len() as u64 * FIN_ACTION_BYTES)
+                        .sum::<u64>()
                     + CODE_BASE_BYTES
             })
             .sum();
@@ -1131,6 +1138,8 @@ mod cost_tests {
     #[test]
     fn the_cost_constants_are_not_under_estimates() {
         assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
+        assert!(std::mem::size_of::<code::FinAction>() as u64 <= FIN_ACTION_BYTES);
+        assert!(std::mem::size_of::<Vec<code::FinAction>>() as u64 <= FIN_TABLE_BYTES);
         let code = std::mem::size_of::<code::Code>() as u64;
         assert!(
             code <= CODE_BASE_BYTES,

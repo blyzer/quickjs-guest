@@ -4,18 +4,19 @@
 
 use super::code::*;
 use super::free::*;
-use super::{CODE_BASE_BYTES, CODE_OP_BYTES};
+use super::{CODE_BASE_BYTES, CODE_OP_BYTES, FIN_ACTION_BYTES, FIN_TABLE_BYTES};
 use crate::atom::Atom;
 use crate::budget::{Meter, Trap};
 use crate::chars::Chars;
-use crate::chars::{DetMap, DetSet};
+use crate::chars::DetMap;
 use crate::heap::Heap;
 use crate::num::number_to_string;
 use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
-use eval::{BlockFnVar, Found, GlobalDecls, ADDED};
+use eval::{BlockFnVar, Found, GlobalDecls, Holder, ADDED, ATOM_ITEM_BYTES, BLOCK_FN_BYTES, WITH};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 #[path = "compile_eval.rs"]
@@ -44,6 +45,22 @@ fn syntax<T>(msg: String) -> CR<T> {
     Err(CompileError::Syntax(msg))
 }
 
+fn names_of(decls: &[(Name, BKind)]) -> impl Iterator<Item = &Name> {
+    decls.iter().map(|(n, _)| n)
+}
+
+fn already_declared<T>(name: &Name) -> CR<T> {
+    syntax(format!("Identifier '{name}' has already been declared"))
+}
+
+/// The binding of a `let`, `const` or class.
+fn lexical_kind(k: VarKind) -> BKind {
+    match k {
+        VarKind::Const => BKind::Const,
+        _ => BKind::Let,
+    }
+}
+
 /// Most captured variables in one scope (an operand is a u16).
 const MAX_ENV: usize = 60_000;
 
@@ -68,6 +85,10 @@ enum Loc {
 struct Binding {
     loc: Loc,
     kind: BKind,
+    /// The scope that declares it, counted from 1 among all the open ones, and its place in that scope's
+    /// list.
+    scope: u32,
+    at: u32,
     /// Equal to the scope's `epoch` when the variable is a `let` or `const` in a frame slot that is
     /// certainly initialized wherever the code compiled from here on runs, so an access needs no
     /// check. Set when the declaration has been compiled: code that follows it in the same scope can
@@ -77,10 +98,18 @@ struct Binding {
     ready: u32,
 }
 
+/// A name declared in an open scope.
+struct Declared {
+    name: Name,
+    loc: Loc,
+    kind: BKind,
+    /// What the name meant around the scope, which it means again afterwards.
+    hidden: Option<Binding>,
+}
+
 struct Scope {
-    names: DetMap<Name, Binding>,
+    names: Vec<Declared>,
     has_env: bool,
-    env_count: u16,
     /// How many of the scopes around this one have a heap scope.
     env_below: u32,
     /// See [`Binding::ready`]; starts at 1.
@@ -139,9 +168,12 @@ const LABEL_BYTES: u64 = 8;
 const STR_BYTES: u64 = 112;
 const ATOM_BYTES: u64 = 112;
 const DECL_BYTES: u64 = 300;
-const FIN_ACTION_BYTES: u64 = 24;
 /// Fuel for each instruction emitted: choosing it, patching its jumps, fusing it.
 const OP_FUEL: u64 = 3;
+/// How many meanings of a name, each in a scope around the last, a search passes for one fuel.
+const PASSED_PER_FUEL: u64 = 8;
+/// Fuel for what one `finally` does for one place that is jumped to.
+const FIN_ACTION_FUEL: u64 = 2;
 /// Fuel for each function: the walk for its free names, and its tables.
 const FUNC_FUEL: u64 = 100;
 
@@ -177,7 +209,8 @@ struct Func {
     regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
     labels: Vec<Option<u32>>,
     fin_tables: Vec<Vec<FinAction>>,
-    scopes: Vec<Scope>,
+    /// The number of scopes open outside the function: its own come after them.
+    first_scope: usize,
     ctl: Vec<Ctl>,
     next_slot: u32,
     max_slot: u32,
@@ -193,7 +226,6 @@ struct Func {
     in_field: bool,
     /// The functions declared in its blocks that also set a variable outside, and which.
     block_fns: DetMap<*const Function, BlockFnVar>,
-    next_kind: u32,
     /// What the function is to a class (see [`FnRole`]).
     role: FnRole,
     /// An arrow function inside reads `this` through the hidden variable `%this`.
@@ -243,13 +275,19 @@ struct Compiler<'h> {
     meter: Meter,
     codes: Vec<Option<Code>>,
     stack: Vec<Func>,
-    /// Where each name is declared, as (function, scope) indices, innermost last. With it a name is
-    /// found in the same time however deep the code is nested.
-    sites: DetMap<Name, Vec<(u32, u32)>>,
-    /// How many of the open scopes, of all functions, have a heap scope.
+    /// The open scopes of all those functions, the outermost first.
+    scopes: Vec<Scope>,
+    /// How many of them have a heap scope.
     env_depth: u32,
+    /// What every name means here. One table for all the open scopes: a name is looked up once, however
+    /// many there are, and what it meant further out is found from there (`bindings`).
+    names: NameMap<Binding>,
+    /// The variables `ADDED` and `WITH` of the open scopes, the innermost last. There are none where no
+    /// direct call of `eval` and no `with` is around, and then no name has to be looked for among them.
+    objects: Vec<Holder>,
     free: FreeCache,
-    atoms: DetMap<String, Atom>,
+    /// The atoms of the names met so far. (A map ordered by name: see `NameMap`.)
+    atoms: NameMap<Atom>,
     depth: u32,
     /// The role of the next function compiled.
     role: FnRole,
@@ -314,7 +352,7 @@ enum Prepared {
 /// A property key of an object pattern.
 #[derive(Clone, Copy)]
 enum KeyRef {
-    /// A plain name: its atom and its string constant (for a rest element to leave out).
+    /// A plain name: its atom and, only if a rest element has to leave it out, its string constant.
     Name(Atom, u32),
     Str(u32),
     Num(f64),
@@ -329,10 +367,12 @@ impl<'h> Compiler<'h> {
             meter: meter.clone(),
             codes: vec![None],
             stack: Vec::new(),
-            sites: DetMap::default(),
+            scopes: Vec::new(),
             env_depth: 0,
+            names: NameMap::new(),
+            objects: Vec::new(),
             free: FreeCache::new(meter),
-            atoms: DetMap::default(),
+            atoms: NameMap::new(),
             depth: 0,
             role: FnRole::default(),
             opt_short: Vec::new(),
@@ -382,13 +422,13 @@ impl Compiler<'_> {
         f.labels[l as usize] = Some(f.ops.len() as u32);
     }
 
-    fn atom(&mut self, s: &str) -> CR<Atom> {
-        if let Some(a) = self.atoms.get(s) {
+    fn atom(&mut self, n: &Name) -> CR<Atom> {
+        if let Some(a) = self.atoms.get(n) {
             return Ok(*a);
         }
-        self.meter.hold(ATOM_BYTES + 2 * s.len() as u64)?;
-        let a = self.heap.intern_permanent(s)?;
-        self.atoms.insert(s.to_string(), a);
+        self.meter.hold(ATOM_BYTES + 2 * n.len() as u64)?;
+        let a = self.heap.intern_permanent(n)?;
+        self.atoms.insert(n.clone(), a);
         Ok(a)
     }
 
@@ -398,7 +438,7 @@ impl Compiler<'_> {
             PropKey::Str(c) => self.heap.intern_chars_permanent(c)?,
             PropKey::Num(n) => {
                 let s = number_to_string(*n);
-                self.atom(&s)?
+                self.atom(&Name::from(s))?
             }
             PropKey::Computed(_) => unreachable!("a computed key has no atom"),
             PropKey::Private(_) => unreachable!("a private key has no atom"),
@@ -411,7 +451,7 @@ impl Compiler<'_> {
         let key = self.heap.atom_chars(a);
         let text = key.to_rust_string();
         if Chars::from_text(&text) == *key {
-            return self.atom(&format!("{prefix}{text}"));
+            return self.atom(&Name::from(format!("{prefix}{text}")));
         }
         // A key with a lone surrogate is no Rust string.
         let units: Vec<u16> = prefix.encode_utf16().chain(key.units()).collect();
@@ -468,81 +508,61 @@ impl Compiler<'_> {
 
     /// Open a scope declaring `decls`. Names in `captured` get a slot in a heap
     /// scope; the rest get a frame slot. Returns nothing: closing is `close_scope`.
-    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &DetSet<Name>) -> CR<()> {
+    fn open_scope(&mut self, decls: &[(Name, BKind)], captured: &Reads) -> CR<()> {
+        self.open_scope_with(decls, captured, 0..0)
+    }
+
+    /// `open_scope` for `decls` of which those in the range `shared` are captured too.
+    fn open_scope_with(&mut self, decls: &[(Name, BKind)], captured: &Reads, shared: Range<usize>) -> CR<()> {
         self.meter.step(decls.len() as u64)?;
-        self.meter.hold(decls.len() as u64 * DECL_BYTES)?;
-        let base_slot = self.f().next_slot;
-        let mut scope = Scope {
-            held: decls.len() as u64 * DECL_BYTES,
-            names: DetMap::default(),
+        let held = decls.len() as u64 * DECL_BYTES;
+        self.meter.hold(held)?;
+        self.scopes.push(Scope {
+            held,
+            names: Vec::new(),
             has_env: false,
-            env_count: 0,
             env_below: self.env_depth,
             epoch: 1,
-            base_slot,
+            base_slot: self.stack.last().map_or(0, |f| f.next_slot),
             catch: false,
             record: None,
-        };
-        let all = captured.contains(EVAL);
+        });
+        let mut env_count = 0u16;
         let mut clears = Vec::new();
         let mut env_vars = Vec::new();
-        for (name, kind) in decls {
-            if let Some(old) = scope.names.get(name) {
+        for (at, (name, kind)) in decls.iter().enumerate() {
+            if let Some(old) = self.declared_here(name) {
                 let both_var = matches!(old.kind, BKind::Var | BKind::Func) && matches!(kind, BKind::Var | BKind::Func);
                 if !both_var {
-                    return syntax(format!("Identifier '{name}' has already been declared"));
-                }
-                if *kind == BKind::Func {
-                    scope.names.insert(
-                        name.clone(),
-                        Binding {
-                            kind: BKind::Func,
-                            ..*old
-                        },
-                    );
+                    return already_declared(name);
                 }
                 continue;
             }
-            let loc = if all || captured.contains(name) {
-                if scope.env_count as usize >= MAX_ENV {
+            let loc = if shared.contains(&at) || captured.contains(name) {
+                if env_count as usize >= MAX_ENV {
                     return unsupported("too many captured variables");
                 }
-                let i = scope.env_count;
-                scope.env_count += 1;
-                scope.has_env = true;
+                let i = env_count;
+                env_count += 1;
                 if matches!(kind, BKind::Var | BKind::Func) {
                     env_vars.push(i);
                 }
                 Loc::Env(i)
             } else {
-                let f = self.f();
-                let s = f.next_slot;
-                f.next_slot += 1;
-                f.max_slot = f.max_slot.max(f.next_slot);
+                let s = self.alloc_slot();
                 if matches!(kind, BKind::Let | BKind::Const) {
                     clears.push(s);
                 }
                 Loc::Local(s)
             };
-            scope.names.insert(
-                name.clone(),
-                Binding {
-                    loc,
-                    kind: *kind,
-                    ready: 0,
-                },
-            );
+            self.declare(name.clone(), loc, *kind);
         }
-        let (has_env, n) = (scope.has_env, scope.env_count);
-        let at = (self.stack.len() as u32 - 1, self.f().scopes.len() as u32);
-        for name in scope.names.keys() {
-            self.sites.entry(name.clone()).or_default().push(at);
-        }
+        let has_env = env_count != 0;
+        self.scopes.last_mut().expect("a scope is open").has_env = has_env;
         self.env_depth += u32::from(has_env);
-        self.f().scopes.push(scope);
         self.f().ctl.push(Ctl::Scope { env: has_env });
         if has_env {
-            self.emit(Op::PushEnv(n));
+            self.emit(Op::PushEnv(env_count));
             for i in env_vars {
                 self.emit(Op::Undef);
                 self.emit(Op::InitEnv(0, i));
@@ -554,58 +574,127 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Give `name` a new meaning until the innermost scope closes. That scope does not declare it yet.
+    fn declare(&mut self, name: Name, loc: Loc, kind: BKind) {
+        let place = self.scopes.len() as u32;
+        let scope = self.scopes.last_mut().expect("a scope is open");
+        let binding = Binding {
+            loc,
+            kind,
+            scope: place,
+            at: scope.names.len() as u32,
+            ready: 0,
+        };
+        let with = &*name == WITH;
+        if with || &*name == ADDED {
+            self.objects.push(Holder { with, at: binding });
+        }
+        let hidden = self.names.insert(name.clone(), binding);
+        scope.names.push(Declared {
+            name,
+            loc,
+            kind,
+            hidden,
+        });
+    }
+
+    /// The binding of `name`, if the innermost scope declares it.
+    fn declared_here(&self, name: &Name) -> Option<&Binding> {
+        self.names.get(name).filter(|b| b.scope as usize == self.scopes.len())
+    }
+
+    /// What `name` means here, then what it meant around the scope that declares it, and so on outwards.
+    fn bindings<'a>(&'a self, name: &Name) -> impl Iterator<Item = &'a Binding> {
+        let outer = |b: &&'a Binding| self.scope_of(b).names[b.at as usize].hidden.as_ref();
+        std::iter::successors(self.names.get(name), outer)
+    }
+
+    fn scope_of(&self, b: &Binding) -> &Scope {
+        &self.scopes[b.scope as usize - 1]
+    }
+
     fn close_scope(&mut self) {
-        let scope = self.f().scopes.pop().expect("a scope is open");
-        self.forget_scope(&scope);
+        let scope = self.drop_scope();
         let f = self.f();
         f.ctl.pop();
         f.next_slot = scope.base_slot;
-        self.meter.free(scope.held);
         if scope.has_env {
             self.emit(Op::PopEnv);
         }
     }
 
-    /// The names of the innermost open scope, just popped, are no longer visible.
-    fn forget_scope(&mut self, scope: &Scope) {
-        for name in scope.names.keys() {
-            self.sites
-                .get_mut(name)
-                .and_then(Vec::pop)
-                .expect("the name has a site");
+    /// Take the innermost scope away: what it declares goes back to what it meant before.
+    fn drop_scope(&mut self) -> Scope {
+        let place = self.scopes.len() as u32;
+        let mut scope = self.scopes.pop().expect("a scope is open");
+        for d in std::mem::take(&mut scope.names) {
+            self.forget(&d);
+        }
+        if self.objects.last().is_some_and(|o| o.at.scope == place) {
+            self.objects.pop();
         }
         self.env_depth -= u32::from(scope.has_env);
+        self.meter.free(scope.held);
+        scope
     }
 
-    fn resolve(&self, name: &str) -> CR<Res> {
-        self.resolve_past(name, false)
+    /// A name declared in the innermost scope means again what it meant outside.
+    fn forget(&mut self, d: &Declared) {
+        match d.hidden {
+            Some(b) => self.names.insert(d.name.clone(), b),
+            None => self.names.remove(&d.name),
+        };
     }
 
-    /// `resolve`, but with `home` a match only counts outside the innermost function that is not an
-    /// arrow. That is where the class whose `super` this code uses keeps `%proto`, `%ctor` and
-    /// `%init`; a class still being defined closer in (this code is in its heritage or in a computed
-    /// key) has its own.
-    fn resolve_past(&self, name: &str, home: bool) -> CR<Res> {
-        let top = self.stack.len() - 1;
-        let limit = if home { self.stack[top].home } else { top + 1 };
-        let sites = self.sites.get(name).map_or(&[][..], |v| v);
-        let Some(&(func, at)) = sites.iter().rev().find(|(f, _)| (*f as usize) < limit) else {
+    /// What the instruction costs covers this: one search, however many scopes are open.
+    fn resolve(&self, name: &Name) -> CR<Res> {
+        self.meter.step(name.long())?;
+        self.place(self.names.get(name))
+    }
+
+    /// `resolve`, but a match only counts outside the innermost function that is not an arrow. That is
+    /// where the class whose `super` this code uses keeps `%proto`, `%ctor` and `%init`; a class still being
+    /// defined closer in (this code is in its heritage or in a computed key) has its own.
+    fn resolve_home(&self, name: &Name) -> CR<Res> {
+        let b = self.outside(name, self.home_func().first_scope as u32)?;
+        self.place(b)
+    }
+
+    /// What `name` means in the scope `place`, counted like [`Binding::scope`]: a search that passes what it
+    /// means in every scope closer in.
+    fn outside(&self, name: &Name, place: u32) -> CR<Option<&Binding>> {
+        let mut passed = 0;
+        let b = self.bindings(name).inspect(|_| passed += 1).find(|b| b.scope <= place);
+        self.meter.step(passed / PASSED_PER_FUEL)?;
+        Ok(b)
+    }
+
+    fn place(&self, b: Option<&Binding>) -> CR<Res> {
+        let Some(b) = b else {
             return Ok(Res::Global);
         };
-        let scope = &self.stack[func as usize].scopes[at as usize];
-        let b = &scope.names[name];
         match b.loc {
-            Loc::Local(s) if func as usize == top => Ok(Res::Local(s, b.kind, b.ready == scope.epoch)),
+            Loc::Local(s) if b.scope as usize > self.stack.last().map_or(0, |f| f.first_scope) => {
+                Ok(Res::Local(s, b.kind, b.ready == self.scope_of(b).epoch))
+            }
             Loc::Local(_) => unsupported("a captured variable was not marked captured"),
-            Loc::Env(i) => Ok(Res::Env(self.hops_to(scope)?, i, b.kind)),
+            Loc::Env(i) => Ok(Res::Env(self.hops_to(b)?, i, b.kind)),
         }
     }
 
-    /// How many heap scopes up `scope`'s is.
-    fn hops_to(&self, scope: &Scope) -> CR<u16> {
-        match u16::try_from(self.env_depth - scope.env_below - 1) {
+    /// How many heap scopes up the variable's is.
+    fn hops_to(&self, b: &Binding) -> CR<u16> {
+        match u16::try_from(self.env_depth - self.scope_of(b).env_below - 1) {
             Ok(hops) => Ok(hops),
             Err(_) => unsupported("scopes nested too deeply"),
+        }
+    }
+
+    /// The heap scope and slot of a variable that lives there.
+    fn env_of(&self, b: &Binding) -> CR<(u16, u16)> {
+        match b.loc {
+            Loc::Env(i) => Ok((self.hops_to(b)?, i)),
+            Loc::Local(_) => unsupported("a captured variable was not marked captured"),
         }
     }
 
@@ -617,7 +706,7 @@ impl Compiler<'_> {
 
     /// Push a hidden variable of the class the running code's `super` belongs to.
     fn load_home(&mut self, name: &str) -> CR<()> {
-        match self.resolve_past(name, true)? {
+        match self.resolve_home(&Name::from(name))? {
             Res::Env(h, i, _) => self.emit(Op::GetEnv(h, i)),
             _ => return unsupported("super outside a class member"),
         }
@@ -723,12 +812,9 @@ impl Compiler<'_> {
 
     /// Whether `name` is bound by the pattern of a `catch`. Only a `var` of eval code can have the name
     /// too, and its value is an ordinary assignment to the pattern's variable.
-    fn is_catch_name(&self, name: &str) -> bool {
-        let at = self.sites.get(name).and_then(|v| v.last());
-        at.is_some_and(|&(f, s)| {
-            let scope = &self.stack[f as usize].scopes[s as usize];
-            scope.catch && scope.names[name].kind == BKind::Let
-        })
+    fn is_catch_name(&self, name: &Name) -> bool {
+        let b = self.names.get(name);
+        b.is_some_and(|b| b.kind == BKind::Let && self.scope_of(b).catch)
     }
 
     fn init_own(&mut self, name: &Name, kind: VarKind) -> CR<()> {
@@ -755,13 +841,8 @@ impl Compiler<'_> {
     /// The declaration of `name`, a variable of this function in a frame slot, has just been
     /// compiled (see [`Binding::ready`]).
     fn mark_ready(&mut self, name: &Name) {
-        let Some(&(func, at)) = self.sites.get(name).and_then(|v| v.last()) else {
-            return;
-        };
-        let scope = &mut self.stack[func as usize].scopes[at as usize];
-        let epoch = scope.epoch;
-        if let Some(b) = scope.names.get_mut(name) {
-            b.ready = epoch;
+        if let Some(b) = self.names.get_mut(name) {
+            b.ready = self.scopes[b.scope as usize - 1].epoch;
         }
     }
 
@@ -784,11 +865,11 @@ impl Compiler<'_> {
 
     /// The hidden variable `%this`, or the script's `this` where no function is around.
     fn load_this_var(&mut self) -> CR<()> {
-        match self.resolve("%this")? {
+        match self.resolve(&Name::from("%this"))? {
             Res::Global => self.emit(Op::GlobalThis),
             Res::Env(h, i, BKind::Let) => {
                 // The error names it `this`.
-                let a = self.atom("this")?;
+                let a = self.atom(&Name::from("this"))?;
                 self.emit(Op::GetEnvChk(h, i, a));
             }
             _ => self.load_name(&Name::from("%this"))?,
@@ -855,7 +936,7 @@ impl Compiler<'_> {
         self.emit(Op::SuperNt(if cell { n | SUPER_CELL } else { n }));
         self.emit(if spread { Op::NewSpread } else { Op::New(n) });
         if cell {
-            let Res::Env(hops, 0, _) = self.resolve("%this")? else {
+            let Res::Env(hops, 0, _) = self.resolve(&Name::from("%this"))? else {
                 return unsupported("super() outside a derived class constructor");
             };
             self.emit(Op::SuperNt(SUPER_CELL_BIND | u32::from(hops)));
@@ -902,28 +983,24 @@ impl Compiler<'_> {
 
     /// Take the private names of the class whose scope was just opened out of sight: its heritage sees
     /// only those of the classes outside.
-    fn hide_privates(&mut self, c: &Class) -> CR<Vec<(Name, Binding)>> {
-        self.meter.step((c.privates.len() + c.priv_fns.len()) as u64)?;
-        let scope = self.stack.last_mut().and_then(|f| f.scopes.last_mut());
-        let names = &mut scope.expect("the scope of the class").names;
-        let mut hidden = Vec::new();
-        for n in c.privates.iter().chain(&c.priv_fns) {
-            if let Some(b) = names.remove(n) {
-                self.sites.get_mut(n).and_then(Vec::pop).expect("the name has a site");
-                hidden.push((n.clone(), b));
-            }
-        }
+    fn hide_privates(&mut self, c: &Class) -> CR<Vec<Declared>> {
+        let Some(first) = c.privates.iter().chain(&c.priv_fns).next() else {
+            return Ok(Vec::new());
+        };
+        let names = &mut self.scopes.last_mut().expect("the scope of the class").names;
+        self.meter.step(2 * names.len() as u64)?;
+        // They were declared last.
+        let at = names.iter().position(|d| d.name == *first);
+        let hidden = names.split_off(at.expect("the class declares its private names"));
+        hidden.iter().for_each(|d| self.forget(d));
         Ok(hidden)
     }
 
-    fn show_privates(&mut self, hidden: Vec<(Name, Binding)>) {
-        let at = (self.stack.len() as u32 - 1, self.f().scopes.len() as u32 - 1);
-        for (n, b) in hidden {
-            self.sites.entry(n.clone()).or_default().push(at);
-            let scope = self.f().scopes.last_mut().expect("the scope of the class");
-            scope.names.insert(n, b);
+    fn show_privates(&mut self, hidden: Vec<Declared>) {
+        for d in hidden {
+            self.declare(d.name, d.loc, d.kind);
             // A record made for an `eval` in the heritage does not have them.
-            scope.record = None;
+            self.scopes.last_mut().expect("the scope of the class").record = None;
         }
     }
 
@@ -946,12 +1023,14 @@ impl Compiler<'_> {
         for k in c.privates.iter().chain(c.priv_fns.iter()) {
             decls.push((k.clone(), BKind::Var));
         }
-        let mut captured = self.free.nested_free_class(c);
+        let mut walk = self.free.used_among(names_of(&decls));
+        walk.class(c);
+        let mut captured = walk.used();
         if has_init {
-            captured.insert(init_n.clone());
+            captured.add(&init_n, &self.meter);
         }
         self.open_scope(&decls, &captured)?;
-        drop(captured);
+        captured.free(&self.meter);
         // A fresh private name for each `#x` the class declares.
         for pn in &c.privates {
             let text = Chars::from_text(pn);
@@ -1002,11 +1081,10 @@ impl Compiler<'_> {
                 }
                 (MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f), PropKey::Private(pn)) => {
                     // The function is made once and installed on each instance (or on the class).
-                    let text = pn.to_string();
                     let name = match &m.kind {
-                        MemberKind::Get(_) => self.atom(&format!("get {text}"))?,
-                        MemberKind::Set(_) => self.atom(&format!("set {text}"))?,
-                        _ => self.atom(&text)?,
+                        MemberKind::Get(_) => self.atom(&Name::from(format!("get {pn}")))?,
+                        MemberKind::Set(_) => self.atom(&Name::from(format!("set {pn}")))?,
+                        _ => self.atom(pn)?,
                     };
                     let idx = self.class_fn(f, m.is_static, Some(name))?;
                     self.emit(Op::Closure(idx));
@@ -1143,7 +1221,11 @@ impl Compiler<'_> {
                 let mut named: Vec<KeyRef> = Vec::new();
                 for pp in props {
                     let key = match &pp.key {
-                        PropKey::Name(n) => KeyRef::Name(self.atom(n)?, self.str_const(&Chars::from_text(n))),
+                        PropKey::Name(n) => {
+                            let a = self.atom(n)?;
+                            let c = rest.as_ref().map(|_| self.str_const(&Chars::from_text(n)));
+                            KeyRef::Name(a, c.unwrap_or(0))
+                        }
                         PropKey::Str(c) => KeyRef::Str(self.str_const(c)),
                         PropKey::Num(f) => KeyRef::Num(*f),
                         PropKey::Computed(e) => {
@@ -1312,22 +1394,26 @@ impl Compiler<'_> {
     /// The right side of a `for-in`/`for-of`. It is outside the scopes of the iterations, in one of its
     /// own where the names the loop declares are in their dead zone: opened when something can tell.
     fn for_right(&mut self, left: &ForTarget, right: &Expr) -> CR<()> {
-        let names = match left {
-            ForTarget::Var(VarKind::Let | VarKind::Const, pat, _) => pat.names(),
-            _ => Vec::new(),
-        };
-        if names.is_empty() {
+        let ForTarget::Var(VarKind::Let | VarKind::Const, pat, _) = left else {
             return self.expr(right);
-        }
+        };
+        let mut names = NameList::default();
+        pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
         let reads = self.free.expr_free(right);
         self.meter.step(names.len() as u64)?;
-        if !reads.contains(EVAL) && !names.iter().any(|n| reads.contains(n)) {
+        let seen = names.iter().any(|n| reads.contains(n));
+        reads.free(&self.meter);
+        if !seen {
+            names.free(&self.meter);
             return self.expr(right);
         }
-        let captured = self.free.nested_free_expr(right);
-        let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, BKind::Let)).collect();
+        let mut walk = self.free.used_among(names.iter());
+        walk.expr(right);
+        let captured = walk.used();
+        let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), BKind::Let)).collect();
+        names.free(&self.meter);
         self.open_scope(&decls, &captured)?;
-        drop((captured, reads));
+        captured.free(&self.meter);
         self.expr(right)?;
         self.close_scope();
         Ok(())
@@ -1337,12 +1423,16 @@ impl Compiler<'_> {
     fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<()> {
         match left {
             ForTarget::Var(k @ (VarKind::Let | VarKind::Const), pat, _) => {
-                let names = pat.names();
+                let mut names = NameList::default();
+                pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
                 self.check_loop_var_conflict(&names, body)?;
-                let captured = self.free.nested_free(std::slice::from_ref(whole));
-                let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
-                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, kind)).collect();
+                let mut walk = self.free.used_among(names.iter());
+                walk.stmt(whole);
+                let captured = walk.used();
+                let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), lexical_kind(*k))).collect();
+                names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
+                captured.free(&self.meter);
                 self.bind_pattern(pat, Bind::Decl(*k))
             }
             ForTarget::Var(_, pat, _) => self.bind_pattern(pat, Bind::Decl(VarKind::Var)),
@@ -1365,7 +1455,7 @@ impl Compiler<'_> {
             regexps: Vec::new(),
             labels: Vec::new(),
             fin_tables: Vec::new(),
-            scopes: Vec::new(),
+            first_scope: self.scopes.len(),
             ctl: Vec::new(),
             next_slot: nparams,
             max_slot: nparams,
@@ -1375,7 +1465,6 @@ impl Compiler<'_> {
             completion: None,
             in_field: false,
             block_fns: DetMap::default(),
-            next_kind: KIND_FIRST_JUMP,
             role: FnRole::default(),
             this_cell: false,
             super_cell: false,
@@ -1386,15 +1475,21 @@ impl Compiler<'_> {
 
     fn finish(&mut self, name: Option<Atom>, nparams: u32, src: (u32, u32)) -> Code {
         let mut f = self.stack.pop().expect("a function was being compiled");
-        while let Some(scope) = f.scopes.pop() {
-            self.forget_scope(&scope);
-            self.meter.free(scope.held);
+        while self.scopes.len() > f.first_scope {
+            self.drop_scope();
         }
         let pc = |l: Label| f.labels[l as usize].expect("every label is bound");
         // The code is copied, and then what it was built in goes away.
-        let _ = self.meter.hold(f.ops.len() as u64 * CODE_OP_BYTES);
+        let fits = self.meter.hold(f.ops.len() as u64 * CODE_OP_BYTES).is_ok();
+        let labels = f.labels.len() as u64 * 2 * LABEL_BYTES;
+        let blocks = f.block_fns.len() as u64 * BLOCK_FN_BYTES;
         self.meter
-            .free(FUNC_BYTES + f.ops.capacity() as u64 * CODE_OP_BYTES + f.labels.len() as u64 * 2 * LABEL_BYTES);
+            .free(FUNC_BYTES + f.ops.capacity() as u64 * CODE_OP_BYTES + labels + blocks);
+        if !fits {
+            // The compile ends in the trap, so nobody runs this: no copy that was not paid for.
+            f.ops = Vec::new();
+            f.fin_tables = Vec::new();
+        }
         let ops = f
             .ops
             .iter()
@@ -1423,18 +1518,13 @@ impl Compiler<'_> {
                 other => other,
             })
             .collect();
-        let fin_tables = f
-            .fin_tables
-            .iter()
-            .map(|t| {
-                t.iter()
-                    .map(|a| FinAction {
-                        goto: if a.goto == GOTO_RETURN { a.goto } else { pc(a.goto) },
-                        ..*a
-                    })
-                    .collect()
-            })
-            .collect();
+        for t in &mut f.fin_tables {
+            for a in t.iter_mut().filter(|a| a.goto != GOTO_RETURN) {
+                a.goto = pc(a.goto);
+            }
+            t.shrink_to_fit();
+        }
+        f.fin_tables.shrink_to_fit();
         Code {
             name,
             nparams,
@@ -1456,7 +1546,7 @@ impl Compiler<'_> {
             ops,
             strs: f.strs,
             regexps: f.regexps,
-            fin_tables,
+            fin_tables: f.fin_tables,
             src,
         }
     }
@@ -1469,44 +1559,49 @@ impl Compiler<'_> {
         self.f().completion = Some(c);
 
         let mut vars = NameList::default();
-        var_names(&prog.body, &mut vars);
+        let blocks = each_var(&prog.body, &self.meter, &mut |n| vars.add(n, &self.meter))?;
         let funcs = function_decls(&prog.body);
-        let lex = lexical_names(&prog.body);
+        let lex = lexical_names(&prog.body, &self.meter)?;
         // Redeclaration within the script.
-        let mut seen: DetMap<&str, bool> = DetMap::default(); // name -> lexical?
+        let mut seen = NameSet::new();
         for (n, _) in &lex {
-            if seen.insert(n, true).is_some() {
-                return syntax(format!("Identifier '{n}' has already been declared"));
+            if !seen.insert(n.clone()) {
+                return already_declared(n);
             }
         }
-        for n in vars.iter().chain(funcs.iter().filter_map(|f| f.name.as_ref())) {
-            if seen.get(&**n) == Some(&true) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
-            }
+        let func_names = || funcs.iter().map(|f| decl_name(f));
+        if let Some(n) = vars.iter().chain(func_names()).find(|n| seen.contains(n)) {
+            return already_declared(n);
         }
+        drop(seen);
         for (n, k) in &lex {
             let a = self.atom(n)?;
-            out.lexical.push(a);
+            self.meter.push(&mut out.lexical, a, ATOM_ITEM_BYTES)?;
             self.emit(Op::DeclGlobalLex(a, *k == VarKind::Const));
         }
-        if !prog.strict {
-            for f in block_functions(&prog.body, &lex) {
-                self.global_block_fn(&f, false)?;
+        if blocks && !prog.strict {
+            let found = block_functions(&prog.body, &lex, &self.meter)?;
+            for f in &found {
+                self.global_block_fn(f, false)?;
             }
+            self.meter.free(found.capacity() as u64 * FOUND_BYTES);
         }
-        let func_names: DetSet<&Name> = funcs.iter().filter_map(|f| f.name.as_ref()).collect();
+        drop(lex);
+        let functions: NameSet = func_names().cloned().collect();
         for n in vars.iter() {
             let a = self.atom(n)?;
-            if !func_names.contains(n) {
-                out.vars.push(a);
+            if !functions.contains(n) {
+                self.meter.push(&mut out.vars, a, ATOM_ITEM_BYTES)?;
             }
             self.emit(Op::DeclGlobalVar(a));
         }
+        drop(functions);
+        vars.free(&self.meter);
         for f in &funcs {
             let idx = self.function(f, false, None)?;
             self.emit(Op::Closure(idx));
-            let a = self.atom(f.name.as_ref().expect("declarations are named"))?;
-            out.functions.push(a);
+            let a = self.atom(decl_name(f))?;
+            self.meter.push(&mut out.functions, a, ATOM_ITEM_BYTES)?;
             self.emit(Op::DeclGlobalFn(a));
         }
         self.stmts(&prog.body)?;
@@ -1531,30 +1626,34 @@ impl Compiler<'_> {
         let nparams = func.params.len() as u32;
         let rest_slot = func.rest.as_ref().map(|_| nparams);
         let mut role = std::mem::take(&mut self.role);
+        let arguments_name = Name::from("arguments");
+        // What the function declares: the names its parameter list binds, and in the body the `var`s (with
+        // those that functions in blocks set), the functions, and the `let`s, `const`s and classes.
+        let mut bound = NameList::default();
+        each_param(func, &self.meter, &mut |n| bound.add(n, &self.meter))?;
+        let mut vars = NameList::default();
+        let blocks = each_var(&func.body, &self.meter, &mut |n| vars.add(n, &self.meter))?;
+        let funcs = function_decls(&func.body);
+        let lex = lexical_names(&func.body, &self.meter)?;
+        let own = self.free.free_of(func, is_expr);
+        let mut block_fns = Vec::new();
+        if blocks && !func.strict {
+            let found = body_block_functions(func, &lex, vars.contains(&arguments_name), &self.meter)?;
+            if found.late_arguments && own.contains(&arguments_name) {
+                return unsupported("a function named arguments in a block of an arrow function");
+            }
+            block_fns = found.list;
+            block_fns.iter().for_each(|g| vars.add(decl_name(g), &self.meter));
+        }
+        let reads = self.free.param_reads(func, &bound);
         // Does the function need an arguments object? Not an arrow (it sees the one around it), and
         // not when a parameter, a function declaration or a `let` of the same name hides it.
         // A default value does not see what the body declares, so it can still need it then.
-        let bound = param_names(func);
-        let reads = self.free.param_reads(func, &bound);
-        let block_fns = body_block_functions(func);
-        self.meter.step(block_fns.len() as u64)?;
-        let outside = |own: &DetSet<Name>| own.contains("arguments") || own.contains(EVAL);
-        if func.arrow && outside(&self.free.free_of(func, is_expr)) && arrow_block_arguments(func) {
-            return unsupported("a function named arguments in a block of an arrow function");
-        }
-        let block_names = || block_fns.iter().filter_map(|g| g.name.as_ref());
-        let uses_args = !func.arrow && {
-            let own = self.free.free_of(func, is_expr);
-            let mut declared: Vec<Name> = bound.iter().cloned().collect();
-            if !reads.all.contains("arguments") && !reads.all.contains(EVAL_THIS) {
-                declared.extend(function_decls(&func.body).iter().filter_map(|g| g.name.clone()));
-                declared.extend(lexical_names(&func.body).into_iter().map(|(n, _)| n));
-            }
-            let mut vn = NameList::default();
-            var_names(&func.body, &mut vn);
-            block_names().for_each(|n| vn.add(n));
-            !declared.iter().any(|n| &**n == "arguments")
-                && (own.contains("arguments") || own.contains(EVAL_THIS) || vn.contains("arguments"))
+        let uses_args = !func.arrow && !bound.contains(&arguments_name) && {
+            let early = reads.all.evals.this || reads.all.names.contains(&arguments_name);
+            let hidden = declares_arguments(&funcs) || lex.iter().any(|(n, _)| *n == arguments_name);
+            let used = own.evals.this || own.names.contains(&arguments_name) || vars.contains(&arguments_name);
+            used && (early || !hidden)
         };
         let simple_params = func.defaults.iter().all(Option::is_none)
             && func.patterns.iter().all(Option::is_none)
@@ -1584,41 +1683,60 @@ impl Compiler<'_> {
         // A default that reads its own parameter or a later one finds it in its dead zone: then the
         // parameters are variables like those of `let`, set from the frame's argument slots in order.
         let dead_zone = reads.early;
-        // The body has a scope of its own, inside the parameters', when a single one would show: a
-        // default reads a name that only the body declares, or a function in it a name that both do.
-        // A direct call of `eval` can show it too.
-        let mut captured = self.free.nested_free(&func.body);
-        let body_adds = !func.strict && captured.contains(EVAL_OWN);
-        let params_add = !func.strict && reads.nested.contains(EVAL_OWN);
-        let split = (reads.any && body_adds)
-            || reads.all.contains(EVAL)
-            || body_names(func).iter().any(|n| {
-                let shared = bound.contains(n);
-                reads.nested.contains(n) || (reads.all.contains(n) && !shared) || (dead_zone && shared)
-            });
-        for e in func.defaults.iter().flatten() {
-            captured.extend(self.free.nested_free_expr(e));
-        }
-        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-            captured.extend(self.free.nested_free_pattern(pat));
-        }
-        if mapped_args {
-            // A mapped arguments object shares the parameters' variables, so they live in the heap.
-            captured.extend(func.params.iter().cloned());
-        }
-        if captured.contains(EVAL) {
-            captured.extend(bound.iter().cloned());
-        }
-        let eval_this = captured.contains(EVAL_THIS);
-        // Declarations of the function's top scope, in a fixed order.
-        let mut decls: Vec<(Name, BKind)> = Vec::new();
-        let arguments_name: Name = Name::from("arguments");
         // Arrow functions inside this one read its `this`, `new.target` and (for `super(...)`) the
         // function itself through hidden captured variables.
         let (this_name, nt_name, func_name): (Name, Name, Name) = ("%this".into(), "%nt".into(), "%func".into());
-        let capture_this = !func.arrow && (captured.contains(&this_name) || eval_this);
-        let capture_nt = !func.arrow && (captured.contains(&nt_name) || eval_this);
-        let super_cell = derived && (captured.contains(&func_name) || eval_this);
+        let hidden = [&arguments_name, &this_name, &nt_name, &func_name];
+        let body_names = || {
+            let functions = funcs.iter().map(|g| decl_name(g));
+            vars.sorted().chain(functions).chain(lex.iter().map(|(n, _)| n))
+        };
+        // A mapped arguments object shares the parameters' variables, so they live in the heap whether a
+        // function uses them or not.
+        let params_sought = if mapped_args { 0 } else { bound.len() };
+        let mut walk = self.free.used_among(
+            (bound.sorted().take(params_sought))
+                .chain(body_names())
+                .chain(func.name.as_ref().filter(|_| is_expr))
+                .chain(hidden.into_iter().filter(|_| !func.arrow)),
+        );
+        if own.evals.own {
+            walk.until_own_eval();
+        }
+        walk.stmts(&func.body);
+        let body_adds = !func.strict && walk.evals().own;
+        let params_add = !func.strict && reads.all.evals.own;
+        walk.parameters(func);
+        let captured = walk.used();
+        let in_heap = |p: &Name| mapped_args || dead_zone || captured.contains(p);
+        // The body has a scope of its own, inside the parameters', when a single one would show: a
+        // default reads a name that only the body declares, or a function in it a name that both do.
+        // A direct call of `eval` can show it too.
+        let split = reads.any && {
+            self.meter.step(2 * (vars.len() + funcs.len() + lex.len()) as u64)?;
+            let read = |n: &&Name| reads.all.names.contains(n);
+            let shared: Vec<&Name> = body_names().filter(|n| bound.contains(n)).collect();
+            let shows = body_adds
+                || reads.all.evals.any
+                || (dead_zone && !shared.is_empty())
+                || body_names().any(|n| read(&n) && !bound.contains(n));
+            let mut both = shared.into_iter().filter(read).peekable();
+            shows
+                || (both.peek().is_some() && {
+                    let mut walk = self.free.used_among(both);
+                    walk.parameters(func);
+                    let used = walk.used();
+                    let any = !used.names.is_empty();
+                    used.free(&self.meter);
+                    any
+                })
+        };
+        let eval_this = captured.evals.this;
+        // Declarations of the function's top scope, in a fixed order.
+        let mut decls: Vec<(Name, BKind)> = Vec::new();
+        let capture_this = !func.arrow && (captured.names.contains(&this_name) || eval_this);
+        let capture_nt = !func.arrow && (captured.names.contains(&nt_name) || eval_this);
+        let super_cell = derived && (captured.names.contains(&func_name) || eval_this);
         // In a derived constructor `this` does not exist until `super(...)` returns.
         let this_decl = (this_name.clone(), if derived { BKind::Let } else { BKind::Var });
         if super_cell {
@@ -1639,68 +1757,62 @@ impl Compiler<'_> {
         }
         self.f().this_cell = capture_this;
         self.f().super_cell = super_cell;
-        let mut param_slot: DetMap<Name, u32> = DetMap::default();
-        for (i, p) in func.params.iter().enumerate() {
-            param_slot.insert(p.clone(), i as u32);
-        }
-        if let Some(r) = &func.rest {
-            param_slot.insert(r.clone(), nparams);
-        }
-        let mut vars = NameList::default();
-        var_names(&func.body, &mut vars);
-        block_names().for_each(|n| vars.add(n));
-        // Those of the body alone, for its own scope.
-        let hoisted: DetSet<Name> = if split {
-            vars.iter().cloned().collect()
-        } else {
-            DetSet::default()
+        // Every parameter arrives in the slot of its place in the list. `last_at` says which place counts
+        // for each name if that is not plain: names repeat, or patterns have hidden names of their own.
+        let params = || func.params.iter().chain(&func.rest);
+        let param_count = func.params.len() + usize::from(func.rest.is_some());
+        let patterns = func.patterns.iter().any(Option::is_some) || func.rest_pattern.is_some();
+        let last_at: Option<NameMap<u32>> = (patterns || bound.len() != param_count).then(|| {
+            let mut last = NameMap::new();
+            last.extend(params().cloned().zip(0..));
+            last
+        });
+        let is_param = |n: &Name| {
+            last_at
+                .as_ref()
+                .map_or_else(|| bound.contains(n), |l| l.contains_key(n))
         };
-        // The names a parameter pattern binds are variables of the function.
-        for pat in func.patterns.iter().flatten().chain(func.rest_pattern.iter()) {
-            vars.add_pattern(pat);
-        }
+        let counts = |p: &Name, i: usize| last_at.as_ref().is_none_or(|l| l.get(p) == Some(&(i as u32)));
+        // Those of the body's own scope, if it has one.
         let mut body_decls: Vec<(Name, BKind)> = Vec::new();
-        let funcs = function_decls(&func.body);
-        let func_names: DetSet<Name> = funcs.iter().filter_map(|g| g.name.clone()).collect();
-        let lex = lexical_names(&func.body);
         // Parameters that are captured need a heap slot; the others are the
         // frame's own argument slots.
-        let mut names_seen: DetSet<Name> = DetSet::default();
-        let mut scope_names: Vec<(Name, BKind)> = Vec::new();
         let param_kind = if dead_zone { BKind::Let } else { BKind::Var };
-        for p in func.params.iter().chain(func.rest.iter()) {
-            if (captured.contains(p) || (dead_zone && bound.contains(p))) && names_seen.insert(p.clone()) {
-                decls.push((p.clone(), param_kind));
+        let first_param = decls.len();
+        for p in bound.iter().filter(|p| in_heap(p) && (!patterns || is_param(p))) {
+            decls.push((p.clone(), param_kind));
+        }
+        let shared_params = if mapped_args { first_param..decls.len() } else { 0..0 };
+        // The names a parameter pattern binds are variables of the function.
+        if patterns {
+            for n in bound.iter().filter(|n| !is_param(n)) {
+                decls.push((n.clone(), param_kind));
             }
         }
         for v in vars.iter() {
-            let from_pattern = bound.contains(v) && !param_slot.contains_key(v);
-            if split && hoisted.contains(v) {
+            if split {
                 body_decls.push((v.clone(), BKind::Var));
-            }
-            if from_pattern {
-                decls.push((v.clone(), param_kind));
-            } else if !split && !param_slot.contains_key(v) && !(uses_args && *v == arguments_name) {
+            } else if !bound.contains(v) && !(uses_args && *v == arguments_name) {
                 decls.push((v.clone(), BKind::Var));
             }
         }
-        for g in &funcs {
-            let n = g.name.clone().expect("declarations are named");
+        let mut func_names = NameList::default();
+        for n in funcs.iter().map(|g| decl_name(g)) {
+            func_names.add(n, &self.meter);
             if split {
-                body_decls.push((n, BKind::Func));
-            } else if param_slot.contains_key(&n) && !captured.contains(&n) {
+                body_decls.push((n.clone(), BKind::Func));
+            } else if is_param(n) && !(mapped_args || captured.contains(n)) {
                 // A function declaration replaces a parameter of the same name.
             } else {
-                decls.push((n, BKind::Func));
+                decls.push((n.clone(), BKind::Func));
             }
         }
         for (n, k) in &lex {
-            if param_slot.contains_key(n) || vars.contains(n) || func_names.contains(n) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
+            if bound.contains(n) || vars.contains(n) || func_names.contains(n) {
+                return already_declared(n);
             }
-            let kind = if *k == VarKind::Const { BKind::Const } else { BKind::Let };
             let scope = if split { &mut body_decls } else { &mut decls };
-            scope.push((n.clone(), kind));
+            scope.push((n.clone(), lexical_kind(*k)));
         }
         if let (true, Some(n)) = (is_expr, &func.name) {
             let taken = bound.contains(n)
@@ -1710,30 +1822,39 @@ impl Compiler<'_> {
                 decls.push((n.clone(), BKind::FnName));
             }
         }
+        // A `var` of the body with the name of a parameter starts with the parameter's value.
+        let mut copied: Vec<Name> = Vec::new();
+        if split {
+            let shared = |n: &&Name| bound.contains(n) || (uses_args && **n == arguments_name);
+            copied.extend(vars.iter().filter(shared).cloned());
+        }
+        for list in [vars, func_names, bound] {
+            list.free(&self.meter);
+        }
+        drop(lex);
         if params_add || (body_adds && !split) {
             decls.push((ADDED.into(), BKind::Var));
         }
         if split && body_adds {
             body_decls.push((ADDED.into(), BKind::Var));
         }
-        scope_names.extend(decls.iter().cloned());
-        self.open_scope(&decls, &captured)?;
+        // The function's own name, before the parameters if one of them reads it.
+        let self_name = func.name.as_ref().filter(|_| is_expr);
+        let read_early = self_name.is_some_and(|n| reads.all.contains(n));
+        reads.all.free(&self.meter);
+        self.open_scope_with(&decls, &captured, shared_params)?;
+        drop(decls);
+        let self_name = self_name.filter(|n| self.declared_here(n).is_some_and(|b| b.kind == BKind::FnName));
         // Uncaptured parameters are frame slots named in the same scope.
+        let held = last_at.as_ref().map_or(param_count, NameMap::len) as u64 * DECL_BYTES;
+        self.meter.hold(held)?;
+        self.scopes.last_mut().expect("a scope is open").held += held;
+        for ((i, p), pat) in params()
+            .enumerate()
+            .zip(func.patterns.iter().chain([&func.rest_pattern]))
         {
-            let at = self.stack.len() as u32 - 1;
-            let scope = self.stack[at as usize].scopes.last_mut().expect("scope");
-            for (p, i) in &param_slot {
-                if !scope.names.contains_key(p) {
-                    self.sites.entry(p.clone()).or_default().push((at, 0));
-                    scope.names.insert(
-                        p.clone(),
-                        Binding {
-                            loc: Loc::Local(*i),
-                            kind: BKind::Var,
-                            ready: 0,
-                        },
-                    );
-                }
+            if (pat.is_some() || !in_heap(p)) && counts(p, i) {
+                self.declare(p.clone(), Loc::Local(i as u32), BKind::Var);
             }
         }
         if params_add || (body_adds && !split) {
@@ -1771,8 +1892,7 @@ impl Compiler<'_> {
                 // Argument `i` shares the variable of parameter `i`, unless a later parameter has the
                 // same name (the last one wins).
                 for (i, p) in func.params.iter().enumerate() {
-                    let last = param_slot.get(p) == Some(&(i as u32));
-                    args_map.push(match (last, self.resolve(p)?) {
+                    args_map.push(match (counts(p, i), self.resolve(p)?) {
                         (true, Res::Env(0, slot, _)) => u32::from(slot),
                         _ => ARG_UNMAPPED,
                     });
@@ -1782,12 +1902,6 @@ impl Compiler<'_> {
             self.emit(Op::MakeArguments(mapped_args));
             self.init_name(&arguments_name, VarKind::Var)?;
         }
-        // The function's own name, before the parameters if one of them reads it.
-        let self_name = func.name.as_ref().filter(|n| {
-            let scope = self.stack.last().and_then(|f| f.scopes.last()).expect("scope");
-            is_expr && matches!(scope.names.get(*n), Some(b) if b.kind == BKind::FnName)
-        });
-        let read_early = self_name.is_some_and(|n| reads.all.contains(n) || reads.all.contains(EVAL));
         if let (Some(n), true) = (self_name, read_early) {
             self.emit(Op::Callee);
             self.init_own(n, VarKind::Var)?;
@@ -1813,8 +1927,7 @@ impl Compiler<'_> {
                 self.emit(Op::GetLocal(i as u32));
                 self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
             }
-            let set = captured.contains(p) || (dead_zone && func.patterns[i].is_none());
-            if set && param_slot[p] == i as u32 {
+            if func.patterns[i].is_none() && in_heap(p) && counts(p, i) {
                 self.emit(Op::GetLocal(i as u32));
                 self.init_name(p, VarKind::Var)?;
             }
@@ -1823,7 +1936,7 @@ impl Compiler<'_> {
             self.emit(Op::GetLocal(nparams));
             self.bind_pattern(pat, Bind::Decl(VarKind::Var))?;
         } else if let Some(r) = &func.rest {
-            if captured.contains(r) || dead_zone {
+            if in_heap(r) {
                 self.emit(Op::GetLocal(nparams));
                 self.init_name(r, VarKind::Var)?;
             }
@@ -1833,10 +1946,6 @@ impl Compiler<'_> {
             self.init_own(n, VarKind::Var)?;
         }
         if split {
-            // A `var` of the body with the name of a parameter starts with the parameter's value.
-            let shared = |n: &Name| bound.contains(n) || (uses_args && *n == arguments_name);
-            let copied = body_decls.iter().filter(|(n, k)| *k == BKind::Var && shared(n));
-            let copied: Vec<Name> = copied.map(|(n, _)| n.clone()).collect();
             for n in &copied {
                 self.load_name(n)?;
             }
@@ -1845,7 +1954,7 @@ impl Compiler<'_> {
                 self.init_name(n, VarKind::Var)?;
             }
             // The other `var`s start undefined, but their frame slots hold what the parameters left there.
-            let copied: DetSet<Name> = copied.into_iter().collect();
+            let copied: NameSet = copied.into_iter().collect();
             for (n, _) in body_decls.iter().filter(|(n, _)| !copied.contains(n)) {
                 if let Res::Local(s, BKind::Var, _) = self.resolve(n)? {
                     self.emit(Op::Undef);
@@ -1856,18 +1965,23 @@ impl Compiler<'_> {
                 self.make_added()?;
             }
         }
-        drop((captured, hoisted, vars, func_names, reads));
+        drop((body_decls, last_at));
+        captured.free(&self.meter);
         for g in &funcs {
-            let n = g.name.clone().expect("declarations are named");
             let gi = self.function(g, false, None)?;
             self.emit(Op::Closure(gi));
-            self.init_name(&n, VarKind::Var)?;
+            self.init_name(decl_name(g), VarKind::Var)?;
         }
-        if !block_fns.is_empty() {
-            let at = (self.stack.len() as u32 - 1, self.f().scopes.len() as u32 - 1);
-            let set = block_fns.iter().map(|g| (Rc::as_ptr(g), BlockFnVar::Scope(at)));
-            self.f().block_fns = set.collect();
+        self.meter.hold(block_fns.len() as u64 * BLOCK_FN_BYTES)?;
+        for g in &block_fns {
+            let var = self
+                .declared_here(decl_name(g))
+                .expect("the function declares the variable");
+            let var = BlockFnVar::Scope(*var);
+            self.f().block_fns.insert(Rc::as_ptr(g), var);
         }
+        self.meter.free(block_fns.capacity() as u64 * FOUND_BYTES);
+        drop(block_fns);
         if func.generator {
             self.emit(Op::GenStart);
         }
@@ -1906,7 +2020,6 @@ impl Compiler<'_> {
             code.is_async = true;
         }
         self.codes[idx as usize] = Some(code);
-        let _ = scope_names;
         Ok(idx)
     }
 
@@ -1919,53 +2032,51 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// A statement list in its own block scope.
     /// Two functions of a block may have one name only in sloppy code, and only plain ones.
     fn check_block_functions(&mut self, funcs: &[Rc<Function>]) -> CR<()> {
         let strict = self.strict();
-        let mut plain: DetMap<&Name, bool> = DetMap::default();
+        self.meter.step(funcs.len() as u64)?;
+        let mut plain: NameMap<bool> = NameMap::new();
         for g in funcs {
-            let n = g.name.as_ref().expect("declarations are named");
+            let n = decl_name(g);
             let is_plain = !strict && !g.is_async && !g.generator;
-            if plain.insert(n, is_plain).is_some_and(|before| !(before && is_plain)) {
-                return syntax(format!("Identifier '{n}' has already been declared"));
+            if plain
+                .insert(n.clone(), is_plain)
+                .is_some_and(|before| !(before && is_plain))
+            {
+                return already_declared(n);
             }
         }
         Ok(())
     }
 
+    /// A statement list in its own block scope.
     fn block(&mut self, stmts: &[Stmt]) -> CR<()> {
-        let lex = lexical_names(stmts);
+        let lex = lexical_names(stmts, &self.meter)?;
         let funcs = function_decls(stmts);
         if lex.is_empty() && funcs.is_empty() {
             return self.stmts(stmts);
         }
-        let captured = self.free.nested_free(stmts);
-        let mut hoisted = NameList::default();
-        var_names(stmts, &mut hoisted);
-        self.meter.step(hoisted.fuel())?;
-        let own = lex.iter().map(|(n, _)| n);
-        let own: DetSet<&Name> = own.chain(funcs.iter().filter_map(|g| g.name.as_ref())).collect();
-        if let Some(n) = hoisted.iter().find(|n| own.contains(n)) {
-            return syntax(format!("Identifier '{n}' has already been declared"));
-        }
-        drop((hoisted, own));
-        let mut decls: Vec<(Name, BKind)> = Vec::new();
-        for (n, k) in &lex {
-            decls.push((n.clone(), if *k == VarKind::Const { BKind::Const } else { BKind::Let }));
-        }
-        for g in &funcs {
-            decls.push((g.name.clone().expect("declarations are named"), BKind::Func));
+        let mut decls: Vec<(Name, BKind)> = lex.into_iter().map(|(n, k)| (n, lexical_kind(k))).collect();
+        decls.extend(funcs.iter().map(|g| (decl_name(g).clone(), BKind::Func)));
+        let mut own = NameList::default();
+        names_of(&decls).for_each(|n| own.add(n, &self.meter));
+        if let Some(n) = self.vars_among(&own, [stmts])?.iter().next() {
+            return already_declared(n);
         }
         self.check_block_functions(&funcs)?;
+        let mut walk = self.free.used_among(own.iter());
+        walk.stmts(stmts);
+        let captured = walk.used();
+        own.free(&self.meter);
         self.open_scope(&decls, &captured)?;
-        // Blocks nest, and a set can have as many names as the text: none may wait for the end.
-        drop(captured);
+        // Blocks nest: nothing that has names waits for the end.
+        captured.free(&self.meter);
+        drop(decls);
         for g in &funcs {
-            let n = g.name.clone().expect("declarations are named");
             let gi = self.function(g, false, None)?;
             self.emit(Op::Closure(gi));
-            self.init_name(&n, VarKind::Var)?;
+            self.init_name(decl_name(g), VarKind::Var)?;
         }
         self.stmts(stmts)?;
         self.close_scope();
@@ -2180,14 +2291,22 @@ impl Compiler<'_> {
             iter: bool,
         }
         let lo = target.map_or(0, |i| i + 1);
-        self.meter
-            .step(self.stack.last().map_or(0, |f| f.ctl.len() - lo) as u64 >> 2)?;
+        // All jumps to one place have one kind. What a `finally` does for it depends on where its `try` is, so
+        // one that knows this kind has all that is outside it done as well.
+        let kind = if is_return {
+            KIND_RETURN
+        } else {
+            KIND_FIRST_JUMP + label
+        };
+        let mut known = false;
         let mut segs = vec![Seg::default()];
         let mut fins: Vec<(u32, Label)> = Vec::new();
         // A constructor that keeps its `this` in its scope is read from there as it returns, so that
         // scope (the function's own, the first entry) stays.
         let keep = is_return && self.f().super_cell;
-        for (at, c) in self.f().ctl[lo..].iter().enumerate().rev() {
+        let f = self.stack.last().expect("a function is being compiled");
+        for (at, c) in f.ctl[lo..].iter().enumerate().rev() {
+            self.meter.step(u64::from(at % 4 == 3))?;
             if keep && at == 0 {
                 break;
             }
@@ -2225,6 +2344,13 @@ impl Compiler<'_> {
                 }
                 Ctl::FinTry { table, entry } => {
                     fins.push((*table, *entry));
+                    if f.fin_tables[*table as usize]
+                        .binary_search_by_key(&kind, |a| a.kind)
+                        .is_ok()
+                    {
+                        known = true;
+                        break;
+                    }
                     segs.push(Seg::default());
                 }
                 _ => {}
@@ -2291,17 +2417,13 @@ impl Compiler<'_> {
             }
             return Ok(());
         }
-        let kind = if is_return {
-            KIND_RETURN
-        } else {
+        if !is_return {
             self.emit(Op::Undef);
-            let f = self.f();
-            f.next_kind += 1;
-            f.next_kind - 1
-        };
+        }
         self.emit(Op::Num(kind as f64));
         self.emit(Op::Jump(fins[0].1));
-        for (i, (table, _)) in fins.iter().enumerate() {
+        for (i, (table, _)) in fins[..fins.len() - usize::from(known)].iter().enumerate() {
+            self.meter.step(FIN_ACTION_FUEL)?;
             let next = &segs[i + 1];
             let last = i + 1 == fins.len();
             let action = if next.iter {
@@ -2345,13 +2467,12 @@ impl Compiler<'_> {
                     keep: !last,
                 }
             };
-            self.meter.hold(2 * FIN_ACTION_BYTES)?;
             let f = self.stack.last_mut().expect("a function is being compiled");
             let t = &mut f.fin_tables[*table as usize];
-            self.meter.step(is_return as u64 * (t.len() as u64 >> 3))?;
-            if !(is_return && t.iter().any(|a| a.kind == KIND_RETURN)) {
-                t.push(action);
-            }
+            // In order of the kinds. There are no more than places around the `try` to jump to.
+            let place = t.partition_point(|a| a.kind < kind);
+            self.meter.push(t, action, FIN_ACTION_BYTES)?;
+            t[place..].rotate_right(1);
         }
         Ok(())
     }
@@ -2407,17 +2528,20 @@ impl Compiler<'_> {
             _ => None,
         };
         if let Some((k, ds)) = lexical {
-            let captured = self.free.nested_free(std::slice::from_ref(whole));
+            let mut names = NameList::default();
             // A repeated name stays repeated: `open_scope` refuses it.
-            let mut names = Vec::new();
-            for d in ds {
-                d.target.bound(&mut names);
-            }
-            let bk = if k == VarKind::Const { BKind::Const } else { BKind::Let };
-            let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
+            let mut decls: Vec<(Name, BKind)> = Vec::new();
+            each_declared(ds, &self.meter, &mut |n| {
+                names.add(n, &self.meter);
+                decls.push((n.clone(), lexical_kind(k)));
+            })?;
             self.check_loop_var_conflict(&names, body)?;
+            let mut walk = self.free.used_among(names.iter());
+            walk.stmt(whole);
+            let captured = walk.used();
+            names.free(&self.meter);
             self.open_scope(&decls, &captured)?;
-            drop(captured);
+            captured.free(&self.meter);
         }
         match init {
             Some(ForInit::Var(k, ds)) => self.declarators(*k, ds)?,
@@ -2427,7 +2551,7 @@ impl Compiler<'_> {
             }
             None => {}
         }
-        let per_iteration = lexical.is_some() && self.f().scopes.last().is_some_and(|s| s.has_env);
+        let per_iteration = lexical.is_some() && self.scopes.last().is_some_and(|s| s.has_env);
         let (head, cont, end) = (self.label(), self.label(), self.label());
         self.bind(head);
         if let Some(t) = test {
@@ -2485,13 +2609,24 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// The names in `own` that a `var` anywhere in `lists` declares as well, in the order of those.
+    fn vars_among<'a>(&self, own: &NameList, lists: impl IntoIterator<Item = &'a [Stmt]>) -> CR<NameList> {
+        let mut both = NameList::default();
+        for stmts in lists {
+            each_var(stmts, &self.meter, &mut |n| {
+                if own.contains(n) {
+                    both.add(n, &self.meter);
+                }
+            })?;
+        }
+        Ok(both)
+    }
+
     /// A `var` in a loop body may not redeclare the loop's own `let`/`const` binding.
-    fn check_loop_var_conflict(&self, names: &[Name], body: &Stmt) -> CR<()> {
-        let mut hoisted = NameList::default();
-        var_names(std::slice::from_ref(body), &mut hoisted);
-        self.meter.step(hoisted.fuel())?;
-        match names.iter().find(|n| hoisted.contains(n)) {
-            Some(n) => syntax(format!("Identifier '{n}' has already been declared")),
+    fn check_loop_var_conflict(&self, names: &NameList, body: &Stmt) -> CR<()> {
+        let both = self.vars_among(names, [std::slice::from_ref(body)])?;
+        match names.iter().find(|n| both.contains(n)) {
+            Some(n) => already_declared(n),
             None => Ok(()),
         }
     }
@@ -2640,35 +2775,34 @@ impl Compiler<'_> {
         let mut decls: Vec<(Name, BKind)> = Vec::new();
         let mut funcs = Vec::new();
         for c in cases {
-            for (n, k) in lexical_names(&c.body) {
-                decls.push((n, if k == VarKind::Const { BKind::Const } else { BKind::Let }));
+            for (n, k) in lexical_names(&c.body, &self.meter)? {
+                decls.push((n, lexical_kind(k)));
             }
             for g in function_decls(&c.body) {
-                decls.push((g.name.clone().expect("declarations are named"), BKind::Func));
+                decls.push((decl_name(&g).clone(), BKind::Func));
                 funcs.push(g);
             }
         }
         self.check_block_functions(&funcs)?;
         // The discriminant stays on the stack while the tests run, then is dropped.
         let scoped = !decls.is_empty();
-        let mut hoisted = NameList::default();
-        for c in cases {
-            var_names(&c.body, &mut hoisted);
-        }
-        self.meter.step(hoisted.fuel())?;
-        if let Some((n, _)) = decls.iter().find(|(n, _)| hoisted.contains(n)) {
-            return syntax(format!("Identifier '{n}' has already been declared"));
-        }
-        drop(hoisted);
         if scoped {
-            let captured = self.free.nested_free(std::slice::from_ref(whole));
+            let mut own = NameList::default();
+            names_of(&decls).for_each(|n| own.add(n, &self.meter));
+            let both = self.vars_among(&own, cases.iter().map(|c| &c.body[..]))?;
+            if let Some(n) = own.iter().find(|n| both.contains(n)) {
+                return already_declared(n);
+            }
+            let mut walk = self.free.used_among(own.iter());
+            walk.stmt(whole);
+            let captured = walk.used();
+            own.free(&self.meter);
             self.open_scope(&decls, &captured)?;
-            drop(captured);
+            captured.free(&self.meter);
             for g in &funcs {
-                let n = g.name.clone().expect("declarations are named");
                 let gi = self.function(g, false, None)?;
                 self.emit(Op::Closure(gi));
-                self.init_name(&n, VarKind::Var)?;
+                self.init_name(decl_name(g), VarKind::Var)?;
             }
         }
         let end = self.label();
@@ -2710,7 +2844,7 @@ impl Compiler<'_> {
             self.bind(bodies[i]);
             if scoped {
                 // A jump to this case passes the declarations of the ones before it.
-                self.f().scopes.last_mut().expect("the switch's scope").epoch += 1;
+                self.scopes.last_mut().expect("the switch's scope").epoch += 1;
             }
             self.stmts(&c.body)?;
         }
@@ -2729,8 +2863,9 @@ impl Compiler<'_> {
         let Some(fin) = finally else {
             return self.try_catch(block, catch.expect("a try has a catch or a finally"));
         };
-        let table = self.f().fin_tables.len() as u32;
-        self.f().fin_tables.push(Vec::new());
+        let f = self.stack.last_mut().expect("a function is being compiled");
+        let table = f.fin_tables.len() as u32;
+        self.meter.push(&mut f.fin_tables, Vec::new(), FIN_TABLE_BYTES)?;
         let (entry, handler) = (self.label(), self.label());
         self.f().ctl.push(Ctl::FinTry { table, entry });
         self.emit(Op::TryEnter(handler));
@@ -2781,31 +2916,36 @@ impl Compiler<'_> {
         self.set_completion_undefined();
         match &catch.param {
             Some(pat) => {
-                let names = pat.names();
-                let mut body_vars = NameList::default();
-                var_names(&catch.body, &mut body_vars);
-                self.meter.step(body_vars.fuel())?;
-                let own = lexical_names(&catch.body).into_iter().map(|(n, _)| n);
-                let own: DetSet<Name> = own
-                    .chain(function_decls(&catch.body).iter().filter_map(|g| g.name.clone()))
-                    .collect();
-                for p in &names {
-                    if own.contains(p) || (!matches!(pat, Pattern::Name(_)) && body_vars.contains(p)) {
-                        return syntax(format!("Identifier '{p}' has already been declared"));
-                    }
+                let mut names = NameList::default();
+                pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
+                let mut both = NameList::default();
+                if !pat.is_simple() {
+                    both = self.vars_among(&names, [&catch.body[..]])?;
                 }
-                drop((own, body_vars));
-                let mut captured = self.free.nested_free(&catch.body);
-                captured.extend(self.free.nested_free_pattern(pat));
+                let lex = lexical_names(&catch.body, &self.meter)?;
+                let funcs = function_decls(&catch.body);
+                (lex.iter().map(|(n, _)| n))
+                    .chain(funcs.iter().map(|g| decl_name(g)))
+                    .filter(|n| names.contains(n))
+                    .for_each(|n| both.add(n, &self.meter));
+                if let Some(n) = names.iter().find(|n| both.contains(n)) {
+                    return already_declared(n);
+                }
+                drop((lex, funcs));
+                let mut walk = self.free.used_among(names.iter());
+                walk.stmts(&catch.body);
+                walk.pattern(pat);
+                let captured = walk.used();
                 // A default in a pattern can read a name the pattern has not bound yet.
                 let (bkind, kind) = match pat {
                     Pattern::Name(_) => (BKind::Var, VarKind::Var),
                     _ => (BKind::Let, VarKind::Let),
                 };
-                let decls: Vec<(Name, BKind)> = names.into_iter().map(|n| (n, bkind)).collect();
+                let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bkind)).collect();
+                names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
-                drop(captured);
-                self.f().scopes.last_mut().expect("the catch's scope").catch = true;
+                captured.free(&self.meter);
+                self.scopes.last_mut().expect("the catch's scope").catch = true;
                 self.bind_pattern(pat, Bind::Decl(kind))?;
                 self.block(&catch.body)?;
                 self.close_scope();
@@ -3135,7 +3275,7 @@ impl Compiler<'_> {
                             Expr::Str(c) => Some(self.heap.intern_chars_permanent(c)?),
                             Expr::Num(n) => {
                                 let s = number_to_string(*n);
-                                Some(self.atom(&s)?)
+                                Some(self.atom(&Name::from(s))?)
                             }
                             _ => None,
                         };
@@ -3208,15 +3348,17 @@ impl Compiler<'_> {
                 let has_methods = props
                     .iter()
                     .any(|p| matches!(p, Prop::Method(..) | Prop::Get(..) | Prop::Set(..)));
-                let home = has_methods && {
-                    let read = self.free.nested_free_expr(e);
-                    read.contains(&home_n) || read.contains(EVAL)
-                };
-                if home {
-                    let mut cap: DetSet<Name> = DetSet::default();
-                    cap.insert(home_n.clone());
-                    self.open_scope(&[(home_n.clone(), BKind::Var)], &cap)?;
+                let mut used = Reads::default();
+                if has_methods {
+                    let mut walk = self.free.used_among([&home_n]);
+                    walk.expr(e);
+                    used = walk.used();
                 }
+                let home = used.contains(&home_n);
+                if home {
+                    self.open_scope(&[(home_n.clone(), BKind::Var)], &used)?;
+                }
+                used.free(&self.meter);
                 self.emit(Op::NewObject);
                 if home {
                     self.emit(Op::Dup);

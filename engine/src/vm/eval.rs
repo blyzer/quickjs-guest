@@ -89,7 +89,8 @@ impl Vm {
         let what = "a construct in eval source";
         let ctx = match site {
             Some(s) => {
-                // Looking for private names passes every name in sight.
+                // Every text pays for the names in sight. The compiler charges more when it opens their scopes
+                // again, but it never sees a text with a SyntaxError.
                 self.heap.budget.charge(s.names() + s.long_names())?;
                 s.context()
             }

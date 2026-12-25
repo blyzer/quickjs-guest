@@ -50,6 +50,29 @@ fn pattern_parameters_bind_before_the_body_runs() {
 }
 
 #[test]
+fn a_function_in_a_pattern_may_have_statements_after_a_shorthand_default() {
+    for (src, value) in [
+        ("let a, b; ({a = 1, b = () => { a++ }} = {}); b(); a", "2"),
+        ("let a, b; [{a = 1}, b = () => { a++ }] = [{}]; b(); a", "2"),
+        ("let a, b; for ({a = 1, b = function () { a++ }} of [{}]) b(); a", "2"),
+        (
+            "let a, b; for ({a = 1, b = function () { for (0; a < 3;) a++ }} of [{}]) b(); a",
+            "3",
+        ),
+        (
+            "let d, O; ({d = 1, x: O = class { m() { 5 } }} = {}); d + typeof O",
+            "\"1function\"",
+        ),
+    ] {
+        assert_eq!(ok(src), value, "{src}");
+    }
+    assert_eq!(
+        err("let a, b; ({a = 1, b = () => { ({c = 1}); }} = {});"),
+        "SyntaxError"
+    );
+}
+
+#[test]
 fn a_default_may_not_read_a_name_a_later_pattern_binds() {
     // A ReferenceError, as the specification says (this was "Unsupported" until parameters could
     // start uninitialized; corpus/language-gaps.js compares it with QuickJS).

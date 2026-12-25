@@ -258,3 +258,5 @@ Object.defineProperty(from, 'a', {enumerable: true, get: function () {
 var k = 0; while (k < 3) { from[names[k]] = k; k = k + 1; }
 var out = ''; var es = Object.entries(from); var q = 0;
 while (q < es.length) { out = out + es[q][0] + ';'; q = q + 1; } out
+//// delete of what a primitive string owns
+var s = 'abc', r = [delete s[0], delete s[3], delete s.length, delete s.x, delete (5).x, delete s['1']]; for (var f of [() => { 'use strict'; return delete s[1] }, () => { 'use strict'; return delete s.length }, () => { 'use strict'; return delete s[9] }, function () { 'use strict'; delete ('ab' + s)[4] }]) try { r.push(f()) } catch (e) { r.push(e.name) } r.join()

@@ -4,8 +4,8 @@
 use super::charset::{self, Set, MAX_CP, MAX_UNIT};
 use super::{Error, Flags, NODE_BYTES, RANGE_BYTES};
 use crate::budget::Meter;
-use crate::chars::DetMap;
 use crate::stack;
+use std::collections::BTreeMap;
 
 /// `max` of a quantifier with no upper bound.
 pub const INF: u32 = u32::MAX;
@@ -181,8 +181,8 @@ struct P {
     /// each it is in: two groups can share a name only if some disjunction puts them in
     /// different alternatives.
     name_paths: Vec<Vec<(u32, u32)>>,
-    /// The places in `names` of each name.
-    by_name: DetMap<String, Vec<usize>>,
+    /// The places in `names` of each name. An ordered map: a script cannot make it slow by choosing names.
+    by_name: BTreeMap<String, Vec<usize>>,
     /// The disjunctions open at the cursor: its number and the alternative being read.
     open: Vec<(u32, u32)>,
     disjunctions: u32,
@@ -226,7 +226,7 @@ pub fn parse(src: &[u16], flags: Flags, meter: &Meter) -> R<Parsed> {
         ncap: 0,
         names: Vec::new(),
         name_paths: Vec::new(),
-        by_name: DetMap::default(),
+        by_name: BTreeMap::new(),
         open: Vec::new(),
         disjunctions: 0,
         depth: 0,

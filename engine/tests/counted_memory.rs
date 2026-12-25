@@ -293,3 +293,39 @@ fn a_place_with_nothing_in_it_makes_no_name() {
         assert!(r.mem_peak < MB, "{call}: {}", r.mem_peak);
     }
 }
+
+/// The compiler copies a function's instructions when it is done with it: not when the copy did not fit.
+#[test]
+fn code_that_does_not_fit_is_not_copied() {
+    let src =
+        "Function('with({}){'.repeat(100)+Array.from({length:1000},(_,i)=>'n'+i+'+=1').join(';')+'}'.repeat(100));0";
+    let (whole, _) = run(src, FUEL, 1000 * MB);
+    assert_eq!(value_of(&whole, src), "0");
+    for tenths in [6, 7, 8, 9] {
+        let limit = whole.mem_peak / 10 * tenths;
+        let (r, real) = run(src, FUEL, limit);
+        assert!(is_out_of_memory(&r), "{tenths}");
+        assert!(real <= limit, "{real} bytes under a limit of {limit}");
+    }
+}
+
+/// What each `finally` does for each place that is jumped to stays with the code, and there is one entry for it however
+/// many jumps go there.
+#[test]
+fn what_finally_does_for_jumps_is_counted() {
+    let base = 2 * MB;
+    let jumps =
+        |n: u32| format!("'for(;;){{'+'try{{'.repeat(300)+'break;'.repeat({n})+'}}finally{{}}'.repeat(300)+'}}'");
+    let labels = "Array.from({length:100},(_,i)=>'L'+i+':{').join('')+'try{'.repeat(200)+\
+         Array.from({length:100},(_,i)=>'if(x)break L'+i+';').join('')+'}finally{}'.repeat(200)+'}'.repeat(100)";
+    for text in [jumps(1), jumps(1000), labels.into()] {
+        let src = format!("const t={text};for(let i=0;i<40;i++)Function(t);0");
+        let (r, real) = run(&src, FUEL, 1000 * MB);
+        assert_eq!(value_of(&r, &src), "0");
+        assert!(
+            real <= r.mem_peak + r.mem_peak / 4 + base,
+            "{real} bytes, {} counted: {src}",
+            r.mem_peak
+        );
+    }
+}

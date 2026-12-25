@@ -3,92 +3,209 @@
 //! outside themselves. A variable that no nested function references stays in a
 //! frame slot; one that does is captured and lives in a heap scope.
 
-use crate::budget::Meter;
-use crate::chars::{DetMap, DetSet};
+use crate::budget::{Meter, Trap};
+use crate::chars::DetMap;
 use crate::syntax::ast::*;
 use std::rc::Rc;
 
-/// Hidden names a direct call of `eval` reports as read, since its text can read anything. `EVAL` is
-/// bound nowhere: a scope that sees it in what it captures keeps every variable in the heap.
-pub const EVAL: &str = "%eval";
-/// The call reads `this`, `new.target` and `arguments`: bound by a function that is not an arrow.
-pub const EVAL_THIS: &str = "%evalthis";
-/// The function itself has the call, not one inside it: bound by every function.
-pub const EVAL_OWN: &str = "%evalown";
+/// The direct calls of `eval` in a part of the program. Their text can read anything.
+#[derive(Clone, Copy, Default)]
+pub struct Evals {
+    /// There is one, maybe in a function inside: every variable in sight stays in the heap.
+    pub any: bool,
+    /// One reads the `this`, `new.target` and `arguments` of the place. A function that is not an arrow
+    /// has its own.
+    pub this: bool,
+    /// One is in the code itself, not in a function inside.
+    pub own: bool,
+}
+
+impl Evals {
+    const CALL: Evals = Evals {
+        any: true,
+        this: true,
+        own: true,
+    };
+
+    fn add(&mut self, e: Evals) {
+        self.any |= e.any;
+        self.this |= e.this;
+        self.own |= e.own;
+    }
+}
 
 /// Whether a call of `callee` is a direct `eval` (if the value called is the intrinsic one).
 pub fn is_direct_eval(callee: &Expr) -> bool {
     matches!(callee, Expr::Ident(n) if &**n == "eval")
 }
 
-/// Memo of the free names of each function, keyed by the function node.
+/// What a part of the program reads. The meter counts the names until `free`.
+#[derive(Default)]
+pub struct Reads {
+    pub names: NameSet,
+    pub evals: Evals,
+}
+
+impl Reads {
+    /// Whether the variable `n` may be read.
+    pub fn contains(&self, n: &Name) -> bool {
+        self.evals.any || self.names.contains(n)
+    }
+
+    pub fn add(&mut self, n: &Name, meter: &Meter) {
+        if !self.names.contains(n) && meter.hold(cost::HIDDEN).is_ok() {
+            self.names.insert(n.clone());
+        }
+    }
+
+    /// Take over what `other` has.
+    fn merge(&mut self, mut other: Reads, meter: &Meter) {
+        self.evals.add(other.evals);
+        let both = self.names.len() + other.names.len();
+        if meter.step(other.names.len() as u64).is_err() {
+            return;
+        }
+        // The names come in order: many are put in at once, which takes much less than one by one.
+        if other.names.len() > self.names.len() / 4 {
+            self.names.append(&mut other.names);
+        } else {
+            self.names.add_all(other.names);
+        }
+        meter.free((both - self.names.len()) as u64 * cost::HIDDEN);
+    }
+
+    pub fn free(self, meter: &Meter) {
+        meter.free(self.names.len() as u64 * cost::HIDDEN);
+    }
+}
+
+/// Memo of what each function reads, keyed by the function node.
 pub struct FreeCache {
-    memo: DetMap<*const Function, Rc<DetSet<Name>>>,
+    memo: DetMap<*const Function, Rc<Reads>>,
     /// The walks below go over a nested block once per level around it, and copy sets of names: all of
     /// it is charged here. Once the meter has stopped they do nothing, and the compiler ends.
     meter: Meter,
 }
 
-/// `var` names declared in a statement list, not looking into nested functions.
-pub fn var_names(stmts: &[Stmt], out: &mut NameList) {
+/// Names in the order they were first added.
+#[derive(Default)]
+pub struct NameList {
+    list: Vec<Name>,
+    seen: NameSet,
+}
+
+impl NameList {
+    /// Add `n` unless it is there. The meter counts what a name takes here until `free`.
+    pub fn add(&mut self, n: &Name, meter: &Meter) {
+        if meter.check().is_ok() && self.seen.insert(n.clone()) && meter.hold(cost::HIDDEN).is_ok() {
+            self.list.push(n.clone());
+        }
+    }
+
+    pub fn contains(&self, n: &Name) -> bool {
+        self.seen.contains(n)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Name> {
+        self.list.iter()
+    }
+
+    /// The names in the order of a `NameSet`, which takes the least time to put in another set.
+    pub fn sorted(&self) -> impl Iterator<Item = &Name> + '_ {
+        self.seen.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    /// Drop the list, and give back what the meter counts for it.
+    pub fn free(self, meter: &Meter) {
+        meter.free(self.list.len() as u64 * cost::HIDDEN);
+    }
+}
+
+/// Call `f` with each name a `var` in a statement list declares, in source order, not looking into
+/// nested functions. Returns whether a block in the list declares a function. The list is walked again for
+/// each block around it, so every statement and name is paid for on every walk.
+pub fn each_var(stmts: &[Stmt], meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<bool, Trap> {
+    use std::slice::from_ref;
+    fn block(stmts: &[Stmt], meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<bool, Trap> {
+        Ok(each_var(stmts, meter, f)? | stmts.iter().any(|s| s.declared_function().is_some()))
+    }
+    meter.step(stmts.len() as u64)?;
+    let mut found = false;
     for s in stmts {
-        var_names_stmt(s, out);
+        match s {
+            Stmt::Var(VarKind::Var, ds) => each_declared(ds, meter, f)?,
+            Stmt::If(arms, other) => {
+                for (_, s) in arms {
+                    found |= each_var(from_ref(s), meter, f)?;
+                }
+                if let Some(s) = other {
+                    found |= each_var(from_ref(s), meter, f)?;
+                }
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(ForInit::Var(VarKind::Var, ds)) = init {
+                    each_declared(ds, meter, f)?;
+                }
+                found |= each_var(from_ref(body), meter, f)?;
+            }
+            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
+                if let ForTarget::Var(VarKind::Var, p, _) = left {
+                    p.each_name(meter, f)?;
+                }
+                found |= each_var(from_ref(body), meter, f)?;
+            }
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => {
+                found |= each_var(from_ref(b), meter, f)?;
+            }
+            Stmt::Try {
+                block: b,
+                catch,
+                finally,
+            } => {
+                found |= block(b, meter, f)?;
+                if let Some(c) = catch {
+                    found |= block(&c.body, meter, f)?;
+                }
+                if let Some(b) = finally {
+                    found |= block(b, meter, f)?;
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                meter.step(cases.len() as u64)?;
+                for c in cases {
+                    found |= block(&c.body, meter, f)?;
+                }
+            }
+            Stmt::Block(b) => found |= block(b, meter, f)?,
+            _ => {}
+        }
     }
+    Ok(found)
 }
 
-fn var_names_stmt(s: &Stmt, out: &mut NameList) {
-    match s {
-        Stmt::Var(VarKind::Var, ds) => ds.iter().for_each(|d| out.add_pattern(&d.target)),
-        Stmt::If(arms, other) => {
-            arms.iter().for_each(|(_, s)| var_names_stmt(s, out));
-            if let Some(s) = other {
-                var_names_stmt(s, out);
-            }
-        }
-        Stmt::For { init, body, .. } => {
-            if let Some(ForInit::Var(VarKind::Var, ds)) = init {
-                ds.iter().for_each(|d| out.add_pattern(&d.target));
-            }
-            var_names_stmt(body, out);
-        }
-        Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-            if let ForTarget::Var(VarKind::Var, p, _) = left {
-                out.add_pattern(p);
-            }
-            var_names_stmt(body, out);
-        }
-        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => var_names_stmt(b, out),
-        Stmt::Try { block, catch, finally } => {
-            var_names(block, out);
-            if let Some(c) = catch {
-                var_names(&c.body, out);
-            }
-            if let Some(f) = finally {
-                var_names(f, out);
-            }
-        }
-        Stmt::Switch(_, cases) => cases.iter().for_each(|c| var_names(&c.body, out)),
-        Stmt::Block(b) => var_names(b, out),
-        _ => {}
-    }
+/// Call `f` with each name a list of declarators declares.
+pub fn each_declared(ds: &[Declarator], meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+    ds.iter().try_for_each(|d| d.target.each_name(meter, f))
 }
 
-/// `let` and `const` names declared directly in a statement list.
-pub fn lexical_names(stmts: &[Stmt]) -> Vec<(Name, VarKind)> {
+/// `let`, `const` and class names declared directly in a statement list, paid for.
+pub fn lexical_names(stmts: &[Stmt], meter: &Meter) -> Result<Vec<(Name, VarKind)>, Trap> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
             Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) => {
-                for d in ds {
-                    out.extend(d.target.names().into_iter().map(|n| (n, *kind)));
-                }
+                each_declared(ds, meter, &mut |n| out.push((n.clone(), *kind)))?;
             }
             // A class declaration binds its name like `let`.
             Stmt::Class(c) => out.extend(c.name.iter().map(|n| (n.clone(), VarKind::Let))),
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// Function declarations directly in a statement list, in source order.
@@ -96,236 +213,249 @@ pub fn function_decls(stmts: &[Stmt]) -> Vec<Rc<Function>> {
     stmts.iter().filter_map(|s| s.declared_function().cloned()).collect()
 }
 
-/// The names a function's parameter list binds.
-pub fn param_names(func: &Function) -> NameList {
-    let mut out = NameList::default();
+/// The name of a function declaration.
+pub fn decl_name(f: &Function) -> &Name {
+    f.name.as_ref().expect("declarations are named")
+}
+
+/// Call `f` with each name the parameter list of `func` binds.
+pub fn each_param(func: &Function, meter: &Meter, f: &mut dyn FnMut(&Name)) -> Result<(), Trap> {
+    meter.step(func.params.len() as u64)?;
     for (p, pat) in func.params.iter().zip(&func.patterns) {
         match pat {
-            Some(pat) => out.add_pattern(pat),
-            None => out.add(p),
+            Some(pat) => pat.each_name(meter, f)?,
+            None => f(p),
         }
     }
     match &func.rest_pattern {
-        Some(pat) => out.add_pattern(pat),
-        None => func.rest.iter().for_each(|r| out.add(r)),
+        Some(pat) => pat.each_name(meter, f)?,
+        None => func.rest.iter().for_each(f),
     }
-    out
+    Ok(())
 }
 
 /// The functions declared in a block of sloppy code that also set a variable of the function or script
 /// around it (Annex B.3.2), in source order: `{ function f() {} } f()`. One does unless a `var` in its
 /// place would be a SyntaxError. `lexical` is what the outermost list, `stmts`, declares with `let` and
-/// the like.
-pub fn block_functions(stmts: &[Stmt], lexical: &[(Name, VarKind)]) -> Vec<Rc<Function>> {
-    let mut w = BlockFunctions::default();
-    if stmts.iter().any(has_block_function) {
-        w.within(lexical.iter().map(|(n, _)| n.clone()).collect(), |w| {
-            stmts.iter().for_each(|s| w.stmt(s));
-        });
-    }
-    w.found
+/// the like. Only for a list with a function in a block: `each_var` says so.
+pub fn block_functions(stmts: &[Stmt], lexical: &[(Name, VarKind)], meter: &Meter) -> Result<Vec<Rc<Function>>, Trap> {
+    let mut w = BlockFunctions {
+        meter,
+        depth: 0,
+        declared: NameMap::new(),
+        found: Vec::new(),
+    };
+    w.within(lexical.iter().map(|(n, _)| n.clone()).collect(), |w| {
+        stmts.iter().try_for_each(|s| w.stmt(s))
+    })?;
+    Ok(w.found)
 }
 
-fn is_arguments(g: &Rc<Function>) -> bool {
-    g.name.as_deref() == Some("arguments")
+/// Whether one of the declarations is a function named `arguments`.
+pub fn declares_arguments(funcs: &[Rc<Function>]) -> bool {
+    funcs.iter().any(|g| &**decl_name(g) == "arguments")
 }
 
-/// Whether the body of `f` has a `var` or, at the top, a function named `arguments`.
-fn declares_arguments(f: &Function) -> bool {
-    let mut vars = NameList::default();
-    var_names(&f.body, &mut vars);
-    vars.contains("arguments") || function_decls(&f.body).iter().any(is_arguments)
+/// `block_functions` for a function's body.
+pub struct BodyBlockFunctions {
+    pub list: Vec<Rc<Function>>,
+    /// The function is an arrow, and one of them would make a variable `arguments` of it that does not
+    /// exist until then. That is not built, and `function_inner` refuses an arrow that could see it.
+    pub late_arguments: bool,
 }
 
-/// Whether a function named `arguments` in a block of the arrow function `f` should make a variable of
-/// `f` that does not exist until then. It does not (`body_block_functions`).
-pub fn arrow_block_arguments(f: &Function) -> bool {
-    f.arrow
-        && !f.strict
-        && block_functions(&f.body, &lexical_names(&f.body))
-            .iter()
-            .any(is_arguments)
-        && !declares_arguments(f)
-        && !param_names(f).contains("arguments")
-}
-
-/// The same for a function's body: a parameter of the name keeps its value.
-pub fn body_block_functions(f: &Function) -> Vec<Rc<Function>> {
-    if f.strict || !f.body.iter().any(has_block_function) {
-        return Vec::new();
-    }
-    let mut found = block_functions(&f.body, &lexical_names(&f.body));
-    let params = param_names(f);
+/// The functions in blocks of `f` that set a variable of it: a parameter of the name keeps its value.
+/// `var_arguments`: the body has a `var` named `arguments`.
+pub fn body_block_functions(
+    f: &Function,
+    lexical: &[(Name, VarKind)],
+    var_arguments: bool,
+    meter: &Meter,
+) -> Result<BodyBlockFunctions, Trap> {
+    let mut list = block_functions(&f.body, lexical, meter)?;
+    let mut params = NameSet::new();
+    each_param(f, meter, &mut |n| {
+        params.insert(n.clone());
+    })?;
     // So does the arguments object. A function of that name at the top takes its place, if no
     // parameter could have seen it first. An arrow function has no such object, so a declaration of its
     // own is an ordinary variable. Without one the variable would exist only once the block's function is
-    // evaluated, and until then the name is the one outside: that is not built, and `function_inner`
-    // refuses an arrow function that could see it.
-    let own = found.iter().any(is_arguments)
-        && if f.arrow {
-            declares_arguments(f)
-        } else {
-            let mut patterns = f.patterns.iter().flatten().chain(f.rest_pattern.iter());
-            f.defaults.iter().all(Option::is_none)
-                && !patterns.any(Pattern::has_expression)
-                && function_decls(&f.body).iter().any(is_arguments)
-        };
-    found.retain(|g| {
-        let n = g.name.as_ref().expect("declarations are named");
+    // evaluated, and until then the name is the one outside.
+    let has = declares_arguments(&list);
+    let declared = has && declares_arguments(&function_decls(&f.body));
+    let own = if f.arrow {
+        declared || var_arguments
+    } else {
+        // `each_param` went over the patterns, so this is paid for.
+        let mut patterns = f.patterns.iter().flatten().chain(f.rest_pattern.iter());
+        declared && f.defaults.iter().all(Option::is_none) && !patterns.any(Pattern::has_expression)
+    };
+    let late_arguments = has && f.arrow && !own && !params.contains(&Name::from("arguments"));
+    list.retain(|g| {
+        let n = decl_name(g);
         !params.contains(n) && (own || &**n != "arguments")
     });
-    found
+    Ok(BodyBlockFunctions { list, late_arguments })
 }
 
-/// Whether a function is declared in a block inside `s`: most code has none, and stops here.
-fn has_block_function(s: &Stmt) -> bool {
-    let list = |b: &[Stmt]| {
-        b.iter()
-            .any(|s| s.declared_function().is_some() || has_block_function(s))
-    };
-    match s {
-        Stmt::Block(b) => list(b),
-        Stmt::If(arms, other) => {
-            arms.iter().any(|(_, s)| has_block_function(s)) || other.as_ref().is_some_and(|s| has_block_function(s))
-        }
-        Stmt::For { body: b, .. } | Stmt::ForIn { body: b, .. } | Stmt::ForOf { body: b, .. } => has_block_function(b),
-        Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => has_block_function(b),
-        Stmt::Try { block, catch, finally } => {
-            list(block) || catch.as_ref().is_some_and(|c| list(&c.body)) || finally.as_ref().is_some_and(|f| list(f))
-        }
-        Stmt::Switch(_, cases) => cases.iter().any(|c| list(&c.body)),
-        _ => false,
-    }
-}
-
-#[derive(Default)]
-struct BlockFunctions {
-    /// How many of the blocks around declare each name.
-    names: DetMap<Name, u32>,
+struct BlockFunctions<'a> {
+    meter: &'a Meter,
+    /// How many scopes the walk is in, and which of them, counted from the outside, is the first that
+    /// declares each name.
+    depth: u32,
+    declared: NameMap<u32>,
     found: Vec<Rc<Function>>,
 }
 
-impl BlockFunctions {
-    /// Run `walk` inside a scope that declares `names`, each once.
-    fn within(&mut self, names: DetSet<Name>, walk: impl FnOnce(&mut Self)) {
+impl BlockFunctions<'_> {
+    /// Run `walk` inside a scope that declares `names`.
+    fn within(&mut self, names: Vec<Name>, walk: impl FnOnce(&mut Self) -> Result<(), Trap>) -> Result<(), Trap> {
+        let held = names.len() as u64 * cost::HIDDEN;
+        self.meter.step(names.iter().map(|n| 2 + n.long()).sum())?;
+        self.meter.hold(held)?;
+        self.depth += 1;
         for n in &names {
-            *self.names.entry(n.clone()).or_default() += 1;
+            self.declared.get_or_insert(n.clone(), self.depth);
         }
-        walk(self);
+        walk(self)?;
         for n in &names {
-            *self.names.get_mut(n).expect("the name was counted") -= 1;
+            if self.declared.get(n) == Some(&self.depth) {
+                self.declared.remove(n);
+            }
         }
+        self.depth -= 1;
+        self.meter.free(held);
+        Ok(())
     }
 
     /// A block: several lists for a `switch`, whose cases share a scope.
-    fn block<'a>(&mut self, lists: impl Iterator<Item = &'a [Stmt]> + Clone) {
-        let mut own: DetSet<Name> = DetSet::default();
+    fn block<'a>(&mut self, lists: impl Iterator<Item = &'a [Stmt]> + Clone) -> Result<(), Trap> {
+        let mut own = Vec::new();
         for l in lists.clone() {
-            own.extend(lexical_names(l).into_iter().map(|(n, _)| n));
-            own.extend(function_decls(l).iter().filter_map(|g| g.name.clone()));
+            self.meter.step(1)?;
+            own.extend(lexical_names(l, self.meter)?.into_iter().map(|(n, _)| n));
+            own.extend(function_decls(l).iter().map(|g| decl_name(g).clone()));
         }
         self.within(own, |w| {
             for s in lists.flatten() {
                 match s.declared_function() {
                     Some(f) if !f.generator && !f.is_async => {
-                        // Declared once here: anywhere further out it is in the way.
-                        let n = f.name.as_ref().expect("declarations are named");
-                        if w.names[n] == 1 {
-                            w.found.push(f.clone());
+                        // If a scope further out declares the name too, that is in the way.
+                        if w.declared.get(decl_name(f)) == Some(&w.depth) {
+                            w.meter.push(&mut w.found, f.clone(), FOUND_BYTES)?;
                         }
                     }
-                    _ => w.stmt(s),
+                    _ => w.stmt(s)?,
                 }
             }
-        });
+            Ok(())
+        })
     }
 
-    fn loop_body(&mut self, head: Option<(VarKind, Vec<Name>)>, body: &Stmt) {
-        let names = match head {
-            Some((VarKind::Let | VarKind::Const, names)) => names.into_iter().collect(),
-            _ => DetSet::default(),
-        };
-        self.within(names, |w| w.stmt(body));
+    /// Run `walk` inside a scope that declares what `p` binds.
+    fn pattern_scope(
+        &mut self,
+        p: Option<&Pattern>,
+        walk: impl FnOnce(&mut Self) -> Result<(), Trap>,
+    ) -> Result<(), Trap> {
+        let mut names = Vec::new();
+        if let Some(p) = p {
+            p.each_name(self.meter, &mut |n| names.push(n.clone()))?;
+        }
+        self.within(names, walk)
     }
 
-    fn stmt(&mut self, s: &Stmt) {
+    fn stmt(&mut self, s: &Stmt) -> Result<(), Trap> {
+        use std::iter::once;
+        self.meter.step(1)?;
         match s {
-            Stmt::Block(b) => self.block(std::iter::once(&b[..])),
+            Stmt::Block(b) => self.block(once(&b[..])),
             Stmt::If(arms, other) => {
-                arms.iter().for_each(|(_, s)| self.stmt(s));
-                if let Some(s) = other {
-                    self.stmt(s);
-                }
+                arms.iter().try_for_each(|(_, s)| self.stmt(s))?;
+                other.iter().try_for_each(|s| self.stmt(s))
             }
             Stmt::For { init, body, .. } => {
-                let head = match init {
-                    Some(ForInit::Var(k, ds)) => Some((*k, ds.iter().flat_map(|d| d.target.names()).collect())),
-                    _ => None,
-                };
-                self.loop_body(head, body);
+                let mut names = Vec::new();
+                if let Some(ForInit::Var(VarKind::Let | VarKind::Const, ds)) = init {
+                    each_declared(ds, self.meter, &mut |n| names.push(n.clone()))?;
+                }
+                self.within(names, |w| w.stmt(body))
             }
-            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => {
-                let head = match left {
-                    ForTarget::Var(k, p, _) => Some((*k, p.names())),
-                    _ => None,
-                };
-                self.loop_body(head, body);
-            }
+            Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => match left {
+                ForTarget::Var(VarKind::Let | VarKind::Const, p, _) => self.pattern_scope(Some(p), |w| w.stmt(body)),
+                _ => self.stmt(body),
+            },
             Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => self.stmt(b),
             Stmt::Try { block, catch, finally } => {
-                self.block(std::iter::once(&block[..]));
+                self.block(once(&block[..]))?;
                 if let Some(c) = catch {
                     // A `var` may have the name of a parameter that is not a pattern (B.3.4).
-                    let names = match &c.param {
-                        None | Some(Pattern::Name(_)) => DetSet::default(),
-                        Some(p) => p.names().into_iter().collect(),
-                    };
-                    self.within(names, |w| w.block(std::iter::once(&c.body[..])));
+                    let param = c.param.as_ref().filter(|p| !p.is_simple());
+                    self.pattern_scope(param, |w| w.block(once(&c.body[..])))?;
                 }
-                if let Some(f) = finally {
-                    self.block(std::iter::once(&f[..]));
-                }
+                finally.iter().try_for_each(|f| self.block(once(&f[..])))
             }
             Stmt::Switch(_, cases) => self.block(cases.iter().map(|c| &c.body[..])),
-            _ => {}
+            _ => Ok(()),
         }
     }
-}
-
-/// The names the body of `f` declares.
-pub fn body_names(f: &Function) -> DetSet<Name> {
-    let mut vars = NameList::default();
-    var_names(&f.body, &mut vars);
-    for g in body_block_functions(f) {
-        vars.add(g.name.as_ref().expect("declarations are named"));
-    }
-    let mut out: DetSet<Name> = vars.into_vec().into_iter().collect();
-    out.extend(function_decls(&f.body).iter().filter_map(|g| g.name.clone()));
-    out.extend(lexical_names(&f.body).into_iter().map(|(n, _)| n));
-    out
 }
 
 /// What the default values and computed keys of a parameter list read.
 #[derive(Default)]
 pub struct ParamReads {
-    /// Their free names.
-    pub all: DetSet<Name>,
-    /// The free names of the functions in them.
-    pub nested: DetSet<Name>,
+    pub all: Reads,
     /// There is at least one.
     pub any: bool,
     /// One of them, or a function in it, reads its own parameter or a later one.
     pub early: bool,
 }
 
-struct Walker<'a> {
+/// What the meter counts for a function in a list.
+pub const FOUND_BYTES: u64 = 8;
+
+/// A walk over a part of the tree, for one of two questions: which names it reads and does not bind, or
+/// (`among`) which names of one scope the functions inside it use.
+pub struct Walker<'a> {
     cache: &'a mut FreeCache,
-    /// With `track`, names bound by the scopes being walked; without it, empty.
-    scopes: Vec<DetSet<Name>>,
-    /// How many of `scopes` bind each name.
-    names: DetMap<Name, u32>,
-    track: bool,
-    out: DetSet<Name>,
+    /// The names bound by the scopes being walked, each with how many of them bind it. One table for all
+    /// of them: a name is looked up once, however deep it is used. Empty in a walk with `among`.
+    bound: NameMap<u32>,
+    /// The names of the scope no function was seen to use yet. A block is walked again for every scope
+    /// around it, so such a walk must not collect what the scope does not declare.
+    among: Option<Among<'a>>,
+    /// A walk with `among` goes on until it has seen a direct call of `eval` in the code itself.
+    until_own_eval: bool,
+    out: Reads,
+}
+
+/// The names of a scope, a set only once there is something to look for: most scopes have no function in
+/// them.
+enum Among<'a> {
+    List(Vec<&'a Name>),
+    Set(NameSet),
+}
+
+impl Among<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Among::List(names) => names.len(),
+            Among::Set(names) => names.len(),
+        }
+    }
+
+    /// The names as a set. The list may repeat some, which `meter` counted.
+    fn set(&mut self, meter: &Meter) -> &mut NameSet {
+        if let Among::List(names) = self {
+            let set: NameSet = names.iter().copied().cloned().collect();
+            meter.free((names.len() - set.len()) as u64 * cost::HIDDEN);
+            *self = Among::Set(set);
+        }
+        match self {
+            Among::Set(names) => names,
+            Among::List(_) => unreachable!("made a set above"),
+        }
+    }
 }
 
 impl FreeCache {
@@ -336,81 +466,49 @@ impl FreeCache {
         }
     }
 
-    /// Names `f` references that it does not declare itself.
-    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<DetSet<Name>> {
+    /// What `f` reads of the names it does not declare itself.
+    pub fn free_of(&mut self, f: &Rc<Function>, is_expr: bool) -> Rc<Reads> {
         let key = Rc::as_ptr(f);
         if let Some(r) = self.memo.get(&key) {
             return r.clone();
         }
-        let mut w = Walker {
-            cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: true,
-            out: DetSet::default(),
-        };
-        let mut top: DetSet<Name> = DetSet::default();
-        top.extend(f.params.iter().cloned());
-        top.extend(f.rest.iter().cloned());
+        let mut w = self.walk(None);
+        let mut top: Vec<Name> = f.params.iter().chain(f.rest.iter()).cloned().collect();
         for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
-            top.extend(p.names());
+            w.bound_by(p, &mut top);
         }
         // A function expression's own name is visible inside it (a declaration's
         // name belongs to the enclosing scope), unless it is `arguments`: that is the object.
         if let (true, Some(n)) = (is_expr, &f.name) {
             if &**n != "arguments" {
-                top.insert(n.clone());
+                top.push(n.clone());
             }
         }
         // A function that is not an arrow takes `this` from its caller; an arrow reads the ones
         // around it. (`arguments` is a free name too: `function_inner` decides who declares it.)
         if !f.arrow {
-            for h in ["%this", "%nt", "%func"] {
-                top.insert(h.into());
-            }
+            top.extend(["%this", "%nt", "%func"].map(Name::from));
         }
-        w.open(top);
+        // The function's walk ends with its scopes, so nothing takes the names out again.
+        let held = w.open(&top);
         // A default initializer runs in the function's own scope, so what it reads counts too.
-        for e in f.defaults.iter().flatten() {
-            w.expr(e);
-        }
-        for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
-            w.pattern(p);
-        }
+        w.parameters(f);
         // It does not see what the body declares.
-        w.open(body_names(f));
+        let mut body = Vec::new();
+        if w.body_names(f, &mut body).is_err() {
+            return Rc::default();
+        }
+        let held = held + w.open(&body);
         w.stmts(&f.body);
-        w.close();
-        w.close();
+        w.cache.meter.free(held);
         let r = Rc::new(w.out);
         self.memo.insert(key, r.clone());
         r
     }
 
-    /// The union of the free names of every function inside `stmts` (not
-    /// looking inside those functions: their free sets already include theirs).
-    /// The free names of one expression (every name it reads that it does not bind itself).
-    pub fn expr_free(&mut self, e: &Expr) -> DetSet<Name> {
-        let mut w = Walker {
-            cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: true,
-            out: DetSet::default(),
-        };
-        w.expr(e);
-        w.out
-    }
-
-    /// Like `nested_free`, for one expression: the free names of the functions inside it.
-    pub fn nested_free_expr(&mut self, e: &Expr) -> DetSet<Name> {
-        let mut w = Walker {
-            cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: false,
-            out: DetSet::default(),
-        };
+    /// What one expression reads of the names it does not bind itself.
+    pub fn expr_free(&mut self, e: &Expr) -> Reads {
+        let mut w = self.walk(None);
         w.expr(e);
         w.out
     }
@@ -424,7 +522,12 @@ impl FreeCache {
             return out;
         }
         // The parameters not initialized yet.
-        let mut waiting: DetSet<Name> = bound.iter().cloned().collect();
+        let mut waiting = NameSet::new();
+        let held = bound.len() as u64 * cost::HIDDEN;
+        if self.meter.step(2 * bound.len() as u64).is_err() || self.meter.hold(held).is_err() {
+            return out;
+        }
+        waiting.extend(bound.iter().cloned());
         for (i, p) in f.params.iter().enumerate() {
             if let Some(e) = &f.defaults[i] {
                 self.param_expr(e, &waiting, &mut out);
@@ -439,20 +542,23 @@ impl FreeCache {
         if let Some(pat) = &f.rest_pattern {
             self.param_pattern(pat, &mut waiting, &mut out);
         }
+        self.meter.free(held);
         out
     }
 
-    fn param_expr(&mut self, e: &Expr, waiting: &DetSet<Name>, out: &mut ParamReads) {
-        let all = self.expr_free(e);
+    fn param_expr(&mut self, e: &Expr, waiting: &NameSet, out: &mut ParamReads) {
+        let reads = self.expr_free(e);
         out.any = true;
         // The text of an `eval` can read any parameter.
-        out.early |= all.contains(EVAL);
-        out.early |= all.iter().any(|n| waiting.contains(n));
-        out.all.extend(all);
-        out.nested.extend(self.nested_free_expr(e));
+        out.early |= reads.evals.any;
+        if !out.early {
+            let searches = reads.names.len().min(waiting.len()) as u64;
+            out.early = self.meter.step(searches).is_ok() && reads.names.common(waiting).next().is_some();
+        }
+        out.all.merge(reads, &self.meter);
     }
 
-    fn param_pattern(&mut self, p: &Pattern, waiting: &mut DetSet<Name>, out: &mut ParamReads) {
+    fn param_pattern(&mut self, p: &Pattern, waiting: &mut NameSet, out: &mut ParamReads) {
         let rest = match p {
             Pattern::Name(n) => {
                 waiting.remove(n);
@@ -486,100 +592,201 @@ impl FreeCache {
         }
     }
 
-    /// Like `nested_free_expr`, for a pattern's defaults, computed keys and targets.
-    pub fn nested_free_pattern(&mut self, p: &Pattern) -> DetSet<Name> {
-        let mut w = Walker {
-            cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: false,
-            out: DetSet::default(),
-        };
-        w.pattern(p);
-        w.out
+    /// A walk that finds which of `names`, those a scope declares, the functions inside it use: what the
+    /// scope must keep in the heap. The caller goes over all parts of the scope and calls `used`.
+    pub fn used_among<'c, 'n: 'c>(&'c mut self, names: impl IntoIterator<Item = &'n Name>) -> Walker<'c> {
+        let names: Vec<&Name> = names.into_iter().collect();
+        let _ = self.meter.hold(names.len() as u64 * cost::HIDDEN);
+        self.walk(Some(Among::List(names)))
     }
 
-    /// The free names of the functions inside a class: what its scope must keep in the heap.
-    pub fn nested_free_class(&mut self, c: &Rc<Class>) -> DetSet<Name> {
-        let mut w = Walker {
+    fn walk<'n>(&'n mut self, among: Option<Among<'n>>) -> Walker<'n> {
+        Walker {
             cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: false,
-            out: DetSet::default(),
-        };
-        w.class(c);
-        w.out
-    }
-
-    pub fn nested_free(&mut self, stmts: &[Stmt]) -> DetSet<Name> {
-        let mut w = Walker {
-            cache: self,
-            scopes: Vec::new(),
-            names: DetMap::default(),
-            track: false,
-            out: DetSet::default(),
-        };
-        w.stmts(stmts);
-        w.out
+            bound: NameMap::new(),
+            among,
+            until_own_eval: false,
+            out: Reads::default(),
+        }
     }
 }
 
 impl Walker<'_> {
+    /// Go on after all names are found, until a direct call of `eval` in the code itself is too: there is
+    /// one in a part the caller goes over.
+    pub fn until_own_eval(&mut self) {
+        self.until_own_eval = true;
+    }
+
+    /// The default values and patterns of a parameter list.
+    pub fn parameters(&mut self, f: &Function) {
+        for e in f.defaults.iter().flatten() {
+            self.expr(e);
+        }
+        for p in f.patterns.iter().flatten().chain(f.rest_pattern.iter()) {
+            self.pattern(p);
+        }
+    }
+
+    /// The direct calls of `eval` seen so far.
+    pub fn evals(&self) -> Evals {
+        self.out.evals
+    }
+
+    /// What was found. A direct call of `eval` stands for all the names looked for.
+    pub fn used(self) -> Reads {
+        let left = self.among.map_or(0, |n| n.len());
+        self.cache.meter.free(left as u64 * cost::HIDDEN);
+        self.out
+    }
+
+    /// The walk keeps track of the names bound.
+    fn tracks(&self) -> bool {
+        self.among.is_none()
+    }
+
+    /// All the names looked for are found.
+    fn done(&self) -> bool {
+        self.among.as_ref().is_some_and(|n| n.len() == 0) && (!self.until_own_eval || self.out.evals.own)
+    }
+
+    /// Direct calls of `eval`: a walk with `among` need not look for what they can read any more.
+    fn has_evals(&mut self, e: Evals) {
+        let before = self.out.evals;
+        self.out.evals.add(e);
+        let news = (e.any && !before.any) || (e.this && !before.this);
+        if let (true, Some(among)) = (news, &mut self.among) {
+            let among = among.set(&self.cache.meter);
+            let all = among.len();
+            // Those that a function which is not an arrow has for itself.
+            let own = ["%this", "%nt", "%func"].map(Name::from);
+            *among = own.into_iter().filter(|n| !e.this && among.contains(n)).collect();
+            self.cache.meter.free((all - among.len()) as u64 * cost::HIDDEN);
+        }
+    }
+
     /// Pay `n` fuel for the walk; true when it has to end.
     fn stops(&self, n: u64) -> bool {
         self.cache.meter.step(n).is_err()
     }
 
-    /// Go into a scope that binds these names, which are paid for until `close`.
-    fn open(&mut self, scope: DetSet<Name>) {
-        let n = scope.len() as u64;
-        let work = scope.iter().map(|n| 1 + 2 * long_name(n)).sum();
-        let stops = self.stops(work) || self.cache.meter.hold(n * cost::HIDDEN).is_err();
-        self.scopes.push(if stops { DetSet::default() } else { scope });
-        for n in self.scopes.last().expect("just pushed") {
-            *self.names.entry(n.clone()).or_default() += 1;
+    /// Add the names `p` binds to `scope`.
+    fn bound_by(&self, p: &Pattern, scope: &mut Vec<Name>) {
+        let _ = p.each_name(&self.cache.meter, &mut |n| scope.push(n.clone()));
+    }
+
+    /// Add the names of the declarations directly in `stmts` to `scope`: `let`, `const`, classes and
+    /// functions.
+    fn declared_in(&self, stmts: &[Stmt], scope: &mut Vec<Name>) {
+        if let Ok(names) = lexical_names(stmts, &self.cache.meter) {
+            scope.extend(names.into_iter().map(|(n, _)| n));
+            scope.extend(function_decls(stmts).iter().map(|g| decl_name(g).clone()));
         }
     }
 
-    fn close(&mut self) {
-        let scope = self.scopes.pop().expect("a scope is open");
-        self.cache.meter.free(scope.len() as u64 * cost::HIDDEN);
-        for n in scope {
-            *self.names.get_mut(&n).expect("the name was counted") -= 1;
+    /// Add the names the body of `f` declares to `scope`.
+    fn body_names(&self, f: &Function, scope: &mut Vec<Name>) -> Result<(), Trap> {
+        let meter = &self.cache.meter;
+        let mut var_arguments = false;
+        let blocks = each_var(&f.body, meter, &mut |n| {
+            var_arguments |= &**n == "arguments";
+            scope.push(n.clone());
+        })?;
+        let lexical = lexical_names(&f.body, meter)?;
+        if blocks && !f.strict {
+            let functions = body_block_functions(f, &lexical, var_arguments, meter)?.list;
+            scope.extend(functions.iter().map(|g| decl_name(g).clone()));
+            meter.free(functions.capacity() as u64 * FOUND_BYTES);
         }
+        scope.extend(lexical.into_iter().map(|(n, _)| n));
+        scope.extend(function_decls(&f.body).iter().map(|g| decl_name(g).clone()));
+        Ok(())
     }
 
-    /// A name found, with its place in the set paid for.
-    fn found(&mut self, n: &Name) {
-        if !self.out.contains(n) && self.cache.meter.hold(cost::HIDDEN).is_ok() {
-            self.out.insert(n.clone());
+    /// Go into a scope that binds `names`, a repeated one repeated. Returns the bytes the meter counts
+    /// until `close`.
+    fn open(&mut self, names: &[Name]) -> u64 {
+        let held = names.len() as u64 * cost::HIDDEN;
+        if self.stops(names.iter().map(|n| 1 + n.long()).sum()) || self.cache.meter.hold(held).is_err() {
+            return 0;
         }
+        for n in names {
+            *self.bound.get_or_insert(n.clone(), 0) += 1;
+        }
+        held
     }
 
-    fn bound(&self, n: &Name) -> bool {
-        self.names.get(n).is_some_and(|&k| k > 0)
+    /// Come back out of it.
+    fn close(&mut self, names: &[Name]) {
+        self.cache.meter.free(names.len() as u64 * cost::HIDDEN);
+        for n in names {
+            match self.bound.get_mut(n) {
+                Some(scopes) if *scopes > 1 => *scopes -= 1,
+                _ => {
+                    self.bound.remove(n);
+                }
+            }
+        }
     }
 
     fn reference(&mut self, n: &Name) {
-        if self.track && !self.stops(1 + 2 * long_name(n)) && !self.bound(n) {
-            self.found(n);
+        if self.tracks() && !self.stops(1 + n.long()) && !self.bound.contains_key(n) {
+            self.out.add(n, &self.cache.meter);
         }
     }
 
-    fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
-        let free = self.cache.free_of(f, is_expr);
-        if self.stops(free.iter().map(|n| 1 + 4 * long_name(n)).sum()) {
+    pub fn function(&mut self, f: &Rc<Function>, is_expr: bool) {
+        self.function_in(f, is_expr, false);
+    }
+
+    /// A function, or (`method`) a method of an object literal. That reads the literal itself as its home
+    /// object, through a hidden variable the literal declares; everything else in the literal sees the
+    /// one outside.
+    fn function_in(&mut self, f: &Rc<Function>, is_expr: bool, method: bool) {
+        if self.done() || self.stops(2) {
             return;
         }
-        for n in free.iter() {
-            // A function that is not an arrow has its own `arguments`, and what goes with them.
-            if (!f.arrow && matches!(&**n, "arguments" | EVAL_THIS)) || &**n == EVAL_OWN {
-                continue;
+        let free = self.cache.free_of(f, is_expr);
+        self.has_evals(Evals {
+            any: free.evals.any,
+            this: free.evals.this && f.arrow,
+            own: false,
+        });
+        let free = &free.names;
+        // A function that is not an arrow has its own `arguments`.
+        let passes = |n: &&Name| f.arrow || &***n != "arguments";
+        if let Some(among) = &mut self.among {
+            let among = among.set(&self.cache.meter);
+            let searches = among.len().min(free.len()) as u64;
+            if self.cache.meter.step(2 * searches).is_err() {
+                return;
             }
-            if !self.track || !self.bound(n) {
-                self.found(n);
+            let found: Vec<Name> = free.common(among).filter(passes).cloned().collect();
+            // A name is found once in a walk, so this is paid for with its declaration.
+            for n in found {
+                among.remove(&n);
+                self.out.names.insert(n);
             }
+            return;
+        }
+        // Two searches for each name.
+        if self.stops(free.iter().map(|n| 2 + n.long()).sum()) {
+            return;
+        }
+        let new: Vec<Name> = free
+            .not_in(&self.out.names)
+            .filter(passes)
+            .filter(|n| !self.bound.contains_key(n) && !(method && &***n == "%home"))
+            .cloned()
+            .collect();
+        if self.cache.meter.hold(new.len() as u64 * cost::HIDDEN).is_err() {
+            return;
+        }
+        // The names come in order: many are put in at once, which takes much less than one by one.
+        if new.len() > self.out.names.len() / 4 {
+            self.out.names.append(&mut new.into_iter().collect());
+        } else {
+            self.out.names.extend(new);
         }
     }
 
@@ -587,28 +794,27 @@ impl Walker<'_> {
     /// variables the compiler declares for it. A `super` in the heritage or in a computed key is
     /// the one of the code around the class, so there `%proto`, `%ctor` and `%init` are not this
     /// class's: only its functions see those.
-    fn class(&mut self, c: &Rc<Class>) {
-        if self.track {
-            let mut s: DetSet<Name> = DetSet::default();
-            s.extend(c.name.iter().cloned());
-            s.extend(c.field_keys.iter().cloned());
-            self.open(s);
-        }
+    pub fn class(&mut self, c: &Rc<Class>) {
+        let mut own: Vec<Name> = Vec::new();
+        let mut also = |w: &mut Self, names: &mut dyn Iterator<Item = Name>| {
+            if w.tracks() {
+                let from = own.len();
+                own.extend(names);
+                w.open(&own[from..]);
+            }
+        };
+        also(self, &mut c.name.iter().chain(&c.field_keys).cloned());
         // The heritage sees the private names of the classes outside only.
         if let Some(h) = &c.heritage {
             self.expr(h);
         }
-        if self.track {
-            self.open(c.privates.iter().chain(&c.priv_fns).cloned().collect());
-        }
+        also(self, &mut c.privates.iter().chain(&c.priv_fns).cloned());
         for m in &c.members {
             if let PropKey::Computed(e) = &m.key {
                 self.expr(e);
             }
         }
-        if self.track {
-            self.open(["%proto", "%ctor", "%init"].into_iter().map(Name::from).collect());
-        }
+        also(self, &mut ["%proto", "%ctor", "%init"].into_iter().map(Name::from));
         self.function(&c.ctor, false);
         for m in &c.members {
             if let MemberKind::Method(f) | MemberKind::Get(f) | MemberKind::Set(f) = &m.kind {
@@ -618,11 +824,7 @@ impl Walker<'_> {
         for f in c.init.iter().chain(c.static_init.iter()) {
             self.function(f, false);
         }
-        if self.track {
-            self.close();
-            self.close();
-            self.close();
-        }
+        self.close(&own);
     }
 
     /// `this`, and the two hidden variables a `super.x` reads its home object from.
@@ -633,26 +835,28 @@ impl Walker<'_> {
     }
 
     fn block(&mut self, stmts: &[Stmt]) {
-        if self.track {
-            let mut s: DetSet<Name> = DetSet::default();
-            s.extend(lexical_names(stmts).into_iter().map(|(n, _)| n));
-            s.extend(function_decls(stmts).iter().filter_map(|g| g.name.clone()));
-            self.open(s);
+        if self.tracks() {
+            let mut own = Vec::new();
+            self.declared_in(stmts, &mut own);
+            self.open(&own);
             self.stmts(stmts);
-            self.close();
+            self.close(&own);
         } else {
             self.stmts(stmts);
         }
     }
 
-    fn stmts(&mut self, stmts: &[Stmt]) {
+    pub fn stmts(&mut self, stmts: &[Stmt]) {
         for s in stmts {
+            if self.done() {
+                return;
+            }
             self.stmt(s);
         }
     }
 
     /// What a pattern reads: defaults, computed keys, member targets, and the names it assigns.
-    fn pattern(&mut self, p: &Pattern) {
+    pub fn pattern(&mut self, p: &Pattern) {
         match p {
             Pattern::Name(n) => self.reference(n),
             Pattern::Target(e) => self.expr(e),
@@ -703,8 +907,8 @@ impl Walker<'_> {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) {
-        if self.stops(1) {
+    pub fn stmt(&mut self, s: &Stmt) {
+        if self.done() || self.stops(1) {
             return;
         }
         match s {
@@ -737,14 +941,14 @@ impl Walker<'_> {
                 body,
             } => {
                 let lexical = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
-                if self.track && lexical {
-                    let mut s = DetSet::default();
+                let mut own = Vec::new();
+                if self.tracks() && lexical {
                     if let Some(ForInit::Var(_, ds)) = init {
                         for d in ds {
-                            s.extend(d.target.names());
+                            self.bound_by(&d.target, &mut own);
                         }
                     }
-                    self.open(s);
+                    self.open(&own);
                 }
                 match init {
                     Some(ForInit::Var(_, ds)) => self.decls(ds),
@@ -758,15 +962,15 @@ impl Walker<'_> {
                     self.expr(u);
                 }
                 self.stmt(body);
-                if self.track && lexical {
-                    self.close();
-                }
+                self.close(&own);
             }
             Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body, .. } => {
                 let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
-                if self.track && lexical {
+                let mut own = Vec::new();
+                if self.tracks() && lexical {
                     if let ForTarget::Var(_, p, _) = left {
-                        self.open(DetSet::from_iter(p.names()));
+                        self.bound_by(p, &mut own);
+                        self.open(&own);
                     }
                 }
                 // The names are bound in the right side too: it finds them in their dead zone.
@@ -782,9 +986,7 @@ impl Walker<'_> {
                     ForTarget::Pattern(p) => self.pattern(p),
                 }
                 self.stmt(body);
-                if self.track && lexical {
-                    self.close();
-                }
+                self.close(&own);
             }
             Stmt::While(c, b) => {
                 self.expr(c);
@@ -797,20 +999,18 @@ impl Walker<'_> {
             Stmt::Try { block, catch, finally } => {
                 self.block(block);
                 if let Some(c) = catch {
-                    if self.track {
-                        let mut s: DetSet<Name> = DetSet::default();
+                    let mut own = Vec::new();
+                    if self.tracks() {
                         if let Some(p) = &c.param {
-                            s.extend(p.names());
+                            self.bound_by(p, &mut own);
                         }
-                        self.open(s);
+                        self.open(&own);
                     }
                     if let Some(p) = &c.param {
                         self.pattern(p);
                     }
                     self.block(&c.body);
-                    if self.track {
-                        self.close();
-                    }
+                    self.close(&own);
                 }
                 if let Some(f) = finally {
                     self.block(f);
@@ -818,13 +1018,12 @@ impl Walker<'_> {
             }
             Stmt::Switch(d, cases) => {
                 self.expr(d);
-                if self.track {
-                    let mut s: DetSet<Name> = DetSet::default();
+                let mut own = Vec::new();
+                if self.tracks() {
                     for c in cases {
-                        s.extend(lexical_names(&c.body).into_iter().map(|(n, _)| n));
-                        s.extend(function_decls(&c.body).iter().filter_map(|g| g.name.clone()));
+                        self.declared_in(&c.body, &mut own);
                     }
-                    self.open(s);
+                    self.open(&own);
                 }
                 for c in cases {
                     if let Some(t) = &c.test {
@@ -832,9 +1031,7 @@ impl Walker<'_> {
                     }
                     self.stmts(&c.body);
                 }
-                if self.track {
-                    self.close();
-                }
+                self.close(&own);
             }
             Stmt::Labeled(_, b) => self.stmt(b),
             Stmt::Block(b) => self.block(b),
@@ -846,7 +1043,7 @@ impl Walker<'_> {
         }
     }
 
-    fn expr(&mut self, e: &Expr) {
+    pub fn expr(&mut self, e: &Expr) {
         // Down the chain of left operands to the first, then back up through what is right of them.
         const NODE: u64 = 8;
         let (mut at, mut chain) = (e, Vec::new());
@@ -862,7 +1059,7 @@ impl Walker<'_> {
                 Expr::Binary(_, _, b) | Expr::Logical(_, _, b) | Expr::Index(_, b) => self.expr(b),
                 Expr::Call(callee, args) => {
                     if is_direct_eval(callee) {
-                        self.out.extend([EVAL, EVAL_THIS, EVAL_OWN].map(Name::from));
+                        self.has_evals(Evals::CALL);
                     }
                     args.iter().for_each(|a| self.expr(a));
                 }
@@ -875,7 +1072,7 @@ impl Walker<'_> {
 
     /// An expression that does not go on in a left operand.
     fn operand(&mut self, e: &Expr) {
-        if self.stops(1) {
+        if self.done() || self.stops(1) {
             return;
         }
         match e {
@@ -913,17 +1110,7 @@ impl Walker<'_> {
                     }
                     match p {
                         Prop::Init(_, e) | Prop::Spread(e) | Prop::ShorthandInit(_, e) => self.expr(e),
-                        // A method reads the literal itself as its home object, through a hidden variable
-                        // the literal declares. Everything else in the literal sees the one outside.
-                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => {
-                            if self.track {
-                                self.open(std::iter::once(Name::from("%home")).collect());
-                            }
-                            self.function(f, true);
-                            if self.track {
-                                self.close();
-                            }
-                        }
+                        Prop::Method(_, f) | Prop::Get(_, f) | Prop::Set(_, f) => self.function_in(f, true, true),
                     }
                 }
             }
@@ -971,6 +1158,7 @@ impl Walker<'_> {
                 self.super_refs();
                 self.expr(e);
             }
+            // An arrow reads the `new.target` of the function around it, through a hidden variable.
             Expr::NewTarget => self.reference(&Name::from("%nt")),
             Expr::DefineField(k, v) => {
                 self.expr(k);
