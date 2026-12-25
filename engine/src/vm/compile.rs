@@ -2384,11 +2384,11 @@ impl Compiler<'_> {
         };
         if let Some((k, ds)) = lexical {
             let captured = self.free.nested_free(std::slice::from_ref(whole));
-            let mut names = NameList::default();
+            // A repeated name stays repeated: `open_scope` refuses it.
+            let mut names = Vec::new();
             for d in ds {
-                names.add_pattern(&d.target);
+                d.target.bound(&mut names);
             }
-            let names = names.into_vec();
             let bk = if k == VarKind::Const { BKind::Const } else { BKind::Let };
             let decls: Vec<(Name, BKind)> = names.iter().map(|n| (n.clone(), bk)).collect();
             self.check_loop_var_conflict(&names, body)?;

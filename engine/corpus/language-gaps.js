@@ -69,3 +69,5 @@ class A { #x = 1; *g() { yield `a`; yield`b${1}`; yield #x in this; } } [...new 
 var r = []; for (var t of ['"use strict"; { function a() {} function a() {} } 1', '{ async function a() {} function a() {} } 1', '{ function* a() {} function* a() {} } 1', 'switch (1) { case 1: function a() {} case 2: async function a() {} } 1', '{ function a() { return 1; } function a() { return 2; } a(); }', 'function a() {} async function a() {} 1', '"use strict"; function a() {} function a() { return 3; } a()']) try { r.push((0, eval)(t)); } catch (e) { r.push(e.name); } r.join()
 //// yield before a variable named of
 var of = 3; [(function* () { yield of; })().next().value, (function* () { yield `${yield of}`; })().next().value, (function* () { for (var x of yield of); })().next().value].join()
+//// a name declared twice in the head of a loop
+var r = []; for (var t of ['for (let a = 1, b, a = 2; ;) break', 'for (const a = 1, a = 2; ;) break', 'for (let [a] = [1], { a } = {}; ;) break', 'for (var a = 1, a = 2; ;) break', 'for (let a = 1, b = 2; ;) break', '() => { for (let a, a; ;); }']) try { (0, eval)(t); r.push('ok'); } catch (e) { r.push(e.name); } r.join()

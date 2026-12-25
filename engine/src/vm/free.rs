@@ -146,6 +146,7 @@ pub fn arrow_block_arguments(f: &Function) -> bool {
             .iter()
             .any(is_arguments)
         && !declares_arguments(f)
+        && !param_names(f).contains("arguments")
 }
 
 /// The same for a function's body: a parameter of the name keeps its value.

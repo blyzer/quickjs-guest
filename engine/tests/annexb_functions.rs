@@ -206,6 +206,22 @@ fn a_function_named_arguments_sets_the_variable_of_an_arrow_function() {
 }
 
 #[test]
+fn a_parameter_named_arguments_of_an_arrow_function_keeps_its_value() {
+    for params in [
+        "arguments",
+        "[arguments]",
+        "{ 0: arguments }",
+        "...[[arguments]]",
+        "arguments = 1",
+    ] {
+        for read in ["arguments", "eval('arguments')", "(() => eval('arguments'))()"] {
+            let src = format!("(({params}) => {{ {{ function arguments() {{}} }} return '' + {read}; }})('3')");
+            assert_eq!(ok(&src), "3", "{src}");
+        }
+    }
+}
+
+#[test]
 fn a_function_named_arguments_and_the_parameters() {
     let body = "function arguments() { return 1; } { function arguments() { return 2; } } return arguments();";
     // Without an expression in the parameters there is no arguments object.
