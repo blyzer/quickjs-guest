@@ -4,7 +4,9 @@
 //! After most tokens the token itself tells. After a `}` it depends on what the `{` began: a `/` divides an
 //! object or a function expression, and starts a regular expression after a block or a declaration; and a `{`
 //! begins a block only where a statement can start. So this follows where statements start: after `;`, a
-//! block, the head of an `if`, a label, and at a new line after a complete expression.
+//! block, the head of an `if`, a label, and at a new line after something complete that cannot go on. What
+//! can go on from the last token is its `End`: most from a value, less from `x++`, and nothing from an arrow
+//! function with braces, a variable without a value or the label of a `break`.
 //!
 //! `await` and `yield` are operators in some functions and names in others, so this also follows which
 //! function a token is in.
@@ -33,7 +35,7 @@ enum After {
     Operand,
     /// A statement or a member that is over, or the head of a statement: another starts.
     Statement,
-    /// An arrow function with a body in braces. It is a complete expression that nothing can divide.
+    /// An arrow function with a body in braces. It is complete.
     Arrow,
     /// The parameters of a function: its body follows, and then a new statement or member, or an operand.
     DeclarationParams,
@@ -70,12 +72,39 @@ enum Kind {
     Tail,
 }
 
+/// What ends with the last token, which says what can follow it.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// Nothing: an operand follows, or a statement.
+    Nothing,
+    /// An operand, which can be divided, called and so on.
+    Operand,
+    /// `x++` or `x--`, which can be divided but not called or indexed.
+    Update,
+    /// Something complete that is no operand: an arrow function with a body in braces, a variable that is
+    /// declared without a value so far, or the label of a `break` or `continue`.
+    Complete,
+}
+
+/// Whether a statement has to follow the last token, or can.
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    No,
+    /// One statement, which cannot be a declaration with `let`: after `else`, a label or the head of an
+    /// `if`. After a `case` and after `do ; while (x)` it could be one, which is not told apart.
+    One,
+    /// Any number of statements or members.
+    List,
+}
+
 struct Open {
     kind: Kind,
     /// The words that are operators here.
     words: u8,
     /// In an object or a class: the operators of the method whose name is being read.
     method: u8,
+    /// Directly in statements: a declaration is not over, so a `,` comes before another variable.
+    declares: bool,
 }
 
 /// The last token, where the next one needs to know.
@@ -88,20 +117,26 @@ enum Last {
     /// `for`, and its `(`: whether `await` is between them.
     For(bool),
     ForParen(bool),
-    /// `return`, `break`, `continue` or `debugger`, which end at a line break.
-    Jump,
-    /// `async`: whether a statement started there, and whether an `of` after it is a name, as in
-    /// `for (async of => {};;)`.
+    /// `return`, `break`, `continue`, `debugger` or `yield`, which end at a line break, and whether a name
+    /// after it is a label.
+    Jump {
+        label: bool,
+    },
+    /// `var`, `let` or `const`, or a `,` between variables: a name after it is a variable, or a pattern
+    /// follows. `next_line`: on the next line too, where `let` itself could be the name.
+    Declare {
+        next_line: bool,
+    },
+    /// `async`: whether a statement started there, and whether it is what a `for await` assigns to. If not,
+    /// an `of` after it is the parameter of an arrow function.
     Async {
         statement: bool,
-        of: bool,
+        target: bool,
     },
     /// The name after `async`: the parameter of an arrow function.
     AsyncName,
     Class,
     Static,
-    /// `let` at the start of the head of a `for`: an `of` after it is a name.
-    ForLet,
     /// A `)`, and whether its `(` came right after `async`.
     Paren(bool),
     Other,
@@ -121,12 +156,8 @@ pub struct Ahead {
     /// end together.
     stack: Vec<Open>,
     last: Last,
-    /// A complete expression ends with the last token.
-    operand: bool,
-    /// A `/` after the last token divides.
-    divides: bool,
-    /// The last token ended a statement or a member, or a statement has to follow it.
-    start: bool,
+    end: End,
+    start: Start,
     /// After `function` and until its `(`: what its parameters are, and its operators.
     function: Option<(After, u8)>,
     /// The next token begins the body of a function; what comes after a body in braces, and its operators.
@@ -135,26 +166,37 @@ pub struct Ahead {
     words: u8,
 }
 
-/// Whether an expression can end with `t`, a bracket aside. `property`: a name here is a property's.
-fn ends_operand(t: &Tok, property: bool) -> bool {
-    match t {
+/// Whether `t` can name a variable or a label.
+fn is_name(t: &Tok) -> bool {
+    matches!(t, Tok::Name { name, escaped } if *escaped || !KEYWORDS.contains(&name.as_str()))
+}
+
+/// What ends with `t`, a bracket aside. `property`: a name here is a property's.
+fn end_of(t: &Tok, property: bool) -> End {
+    let operand = match t {
         Tok::Punct(_) => false,
-        Tok::Name { name, escaped } => {
-            *escaped
-                || property
-                || !KEYWORDS.contains(&name.as_str())
-                || matches!(name.as_str(), "this" | "super" | "null" | "true" | "false")
+        Tok::Name { name, .. } => {
+            property || is_name(t) || matches!(name.as_str(), "this" | "super" | "null" | "true" | "false")
         }
         _ => true,
+    };
+    if operand {
+        End::Operand
+    } else {
+        End::Nothing
     }
 }
 
-/// Whether `t`, on a new line, starts a statement or a member when what stands before it is complete.
-fn starts_anew(t: &Tok) -> bool {
+/// Whether `t`, on a new line, cannot go on from `end`, and so starts a statement or a member.
+fn starts_anew(t: &Tok, end: End) -> bool {
     match t {
-        Tok::Punct(p) => matches!(*p, "{" | "++" | "--" | "!" | "~" | "#"),
+        _ if end == End::Nothing => false,
+        Tok::Punct("{" | "++" | "--" | "!" | "~" | "#") => true,
+        Tok::Punct("(" | "[") | Tok::Template => end != End::Operand,
+        // A variable's value, or the next variable.
+        Tok::Punct("=" | ",") => false,
+        Tok::Punct(_) => end == End::Complete,
         Tok::Name { name, escaped } => *escaped || !matches!(name.as_str(), "in" | "instanceof"),
-        Tok::Template => false,
         _ => true,
     }
 }
@@ -165,9 +207,8 @@ impl Ahead {
         Ahead {
             stack: Vec::new(),
             last: Last::Other,
-            operand: false,
-            divides: false,
-            start: false,
+            end: End::Nothing,
+            start: Start::No,
             function: None,
             body: None,
             words,
@@ -175,7 +216,7 @@ impl Ahead {
     }
 
     pub fn divides(&self) -> bool {
-        self.divides
+        matches!(self.end, End::Operand | End::Update)
     }
 
     /// Every bracket is closed.
@@ -198,8 +239,7 @@ impl Ahead {
     /// The piece of a template just read: its end, or the start of a substitution.
     pub fn template(&mut self, tail: bool, meter: &Meter) -> Result<(), ParseError> {
         self.last = Last::Other;
-        self.operand = tail;
-        self.divides = tail;
+        self.end = if tail { End::Operand } else { End::Nothing };
         if !tail {
             self.open(Kind::Substitution, self.words(), meter)?;
         }
@@ -217,7 +257,12 @@ impl Ahead {
     }
 
     fn open(&mut self, kind: Kind, words: u8, meter: &Meter) -> Result<(), ParseError> {
-        let open = Open { kind, words, method: 0 };
+        let open = Open {
+            kind,
+            words,
+            method: 0,
+            declares: false,
+        };
         Ok(meter.push(&mut self.stack, open, OPEN_BYTES)?)
     }
 
@@ -245,26 +290,46 @@ impl Ahead {
     /// Go over the token `t`. A template has to be read by the caller, who then calls `template`.
     pub fn next(&mut self, t: &Token, meter: &Meter) -> Result<Closed, ParseError> {
         let last = std::mem::replace(&mut self.last, Last::Other);
-        let operand = std::mem::replace(&mut self.operand, ends_operand(&t.tok, last == Last::Dot));
-        // An arrow function with a body in braces ends with the last token. Nothing can go on from it.
-        let arrow = operand && !self.divides;
-        let start = std::mem::replace(&mut self.start, false);
+        let mut end = std::mem::replace(&mut self.end, end_of(&t.tok, last == Last::Dot));
+        let operand = end != End::Nothing;
+        let start = std::mem::replace(&mut self.start, Start::No);
         let (function, body) = (self.function.take(), self.body.take());
-        self.divides = self.operand;
         if let (Some((_, words)), false) = (body, matches!(t.tok, Tok::Punct("{"))) {
             self.open_tail(words, meter)?;
         }
-        // Whether `t` begins a statement, if it is a token that can.
+        // The name or the pattern of a variable, or a label.
+        let named = match last {
+            Last::Declare { next_line } if next_line || !t.nl_before => {
+                let variable = is_name(&t.tok) || matches!(t.tok, Tok::Punct("{" | "["));
+                if let (true, Some(o)) = (variable, self.stack.last_mut()) {
+                    o.declares = matches!(o.kind, Kind::Statements(_));
+                }
+                variable
+            }
+            Last::Jump { label: true } => !t.nl_before && is_name(&t.tok),
+            _ => false,
+        };
+        if matches!(last, Last::Jump { .. }) {
+            end = End::Complete;
+        }
+        // Whether `t` begins a statement.
         let mut statement = false;
-        if start || (t.nl_before && (operand || last == Last::Jump)) {
+        if start != Start::No || (t.nl_before && !named && starts_anew(&t.tok, end)) {
             let around = match &*self.stack {
                 [.., o, Open { kind: Kind::Tail, .. }] | [.., o] => Some(o.kind),
                 [] => None,
             };
             statement = matches!(around, Some(Kind::Statements(_)));
-            if (statement || matches!(around, Some(Kind::Class { .. }))) && (arrow || starts_anew(&t.tok)) {
+            if statement || matches!(around, Some(Kind::Class { .. })) {
                 self.end_tail();
             }
+            if let Some(o) = self.stack.last_mut() {
+                o.declares = false;
+            }
+        }
+        if named && matches!(t.tok, Tok::Name { .. }) {
+            self.end = End::Complete;
+            return Ok(Closed::Nothing);
         }
         let after_async = matches!(last, Last::Async { .. }) && !t.nl_before;
         if let Some(kind @ (Kind::Object | Kind::Class { .. })) = self.kind() {
@@ -278,25 +343,30 @@ impl Ahead {
                     "for" => self.last = Last::For(false),
                     "catch" => {
                         self.last = Last::Head;
-                        self.start = true;
+                        self.start = Start::One;
                     }
                     "await" if last == Last::For(false) => self.last = Last::For(true),
-                    "else" | "do" | "try" | "finally" => self.start = true,
-                    "return" | "break" | "continue" | "debugger" => self.last = Last::Jump,
-                    "await" if words & AWAIT != 0 => (self.operand, self.divides) = (false, false),
+                    "else" | "do" | "try" | "finally" => self.start = Start::One,
+                    "return" | "debugger" => self.last = Last::Jump { label: false },
+                    "break" | "continue" => self.last = Last::Jump { label: true },
+                    "var" | "const" => self.last = Last::Declare { next_line: true },
+                    "let" if statement || matches!(last, Last::ForParen(_)) => {
+                        self.last = Last::Declare {
+                            next_line: start != Start::One,
+                        };
+                    }
+                    "await" if words & AWAIT != 0 => self.end = End::Nothing,
                     // Its operand has to start on the same line.
                     "yield" if words & YIELD != 0 => {
-                        self.last = Last::Jump;
-                        (self.operand, self.divides) = (false, false);
+                        self.last = Last::Jump { label: false };
+                        self.end = End::Nothing;
                     }
-                    "let" if matches!(last, Last::ForParen(_)) => self.last = Last::ForLet,
                     "async" if !after_async => {
-                        let of = last == Last::ForParen(false);
-                        self.last = Last::Async { statement, of };
+                        let target = last == Last::ForParen(true);
+                        self.last = Last::Async { statement, target };
                     }
-                    // `for (a of b)`, but not `for (let of = 1;;)`
                     "of" if operand
-                        && !matches!(last, Last::ForLet | Last::Async { of: true, .. })
+                        && !matches!(last, Last::Async { target: false, .. })
                         && matches!(
                             self.kind(),
                             Some(Kind::Paren {
@@ -305,7 +375,7 @@ impl Ahead {
                             })
                         ) =>
                     {
-                        (self.operand, self.divides) = (false, false);
+                        self.end = End::Nothing;
                     }
                     "function" => {
                         let declared = match last {
@@ -336,8 +406,9 @@ impl Ahead {
             Tok::Punct("*") => self.function = function.map(|(params, words)| (params, words | YIELD)),
             // After an operand on the same line it belongs to that; otherwise to the one that follows.
             Tok::Punct("++" | "--") => {
-                self.operand = operand && !t.nl_before;
-                self.divides = self.operand;
+                if operand && !t.nl_before {
+                    self.end = End::Update;
+                }
             }
             Tok::Punct("." | "?." | "#") => self.last = Last::Dot,
             Tok::Punct("=>") => {
@@ -346,16 +417,21 @@ impl Ahead {
             }
             Tok::Punct(";") => {
                 self.end_tail();
-                self.start = true;
+                self.start = Start::List;
             }
-            Tok::Punct(",") => self.end_tail(),
+            Tok::Punct(",") => {
+                self.end_tail();
+                if self.stack.last().is_some_and(|o| o.declares) {
+                    self.last = Last::Declare { next_line: true };
+                }
+            }
             Tok::Punct("?") => self.open(Kind::Condition, self.words(), meter)?,
             Tok::Punct(":") => {
                 self.end_tail();
                 match self.kind() {
                     Some(Kind::Condition) => drop(self.stack.pop()),
                     // A label or a `case`.
-                    _ => self.start = true,
+                    _ => self.start = Start::One,
                 }
             }
             Tok::Punct("(") => {
@@ -386,7 +462,7 @@ impl Ahead {
                     _ => Kind::Object,
                 };
                 self.open(kind, words, meter)?;
-                self.start = true;
+                self.start = Start::List;
             }
             Tok::Punct(p @ (")" | "]" | "}")) => return Ok(self.close(p)),
             _ => {}
@@ -411,12 +487,14 @@ impl Ahead {
         {
             self.method(0);
         }
+        let generator = self.stack.last().is_some_and(|o| o.method & YIELD != 0);
         match &t.tok {
             Tok::Name { name, escaped: false } if last != Last::Dot => match name.as_str() {
-                "async" if !after_async => {
+                // After a `*` it is the name.
+                "async" if !after_async && !generator => {
                     self.last = Last::Async {
                         statement: false,
-                        of: false,
+                        target: false,
                     };
                     self.method(AWAIT);
                 }
@@ -441,7 +519,7 @@ impl Ahead {
                 // The body of a method, or a static block.
                 let (after, words) = body.unwrap_or((After::Statement, 0));
                 self.open(Kind::Statements(after), words, meter)?;
-                self.start = true;
+                self.start = Start::List;
             }
             Tok::Punct(p @ (")" | "]" | "}")) => return Ok(self.close(p)),
             _ => {}
@@ -477,9 +555,16 @@ impl Ahead {
             Kind::Class { declared: true } => After::Statement,
             _ => After::Operand,
         };
-        self.operand = matches!(after, After::Operand | After::Arrow);
-        self.divides = after == After::Operand;
-        self.start = after == After::Statement;
+        self.end = match after {
+            After::Operand => End::Operand,
+            After::Arrow => End::Complete,
+            _ => End::Nothing,
+        };
+        self.start = match open.kind {
+            _ if after != After::Statement => Start::No,
+            Kind::Paren { .. } => Start::One,
+            _ => Start::List,
+        };
         self.body = match after {
             After::DeclarationParams => Some((After::Statement, open.words)),
             After::ExpressionParams => Some((After::Operand, open.words)),

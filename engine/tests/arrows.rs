@@ -122,6 +122,18 @@ fn a_regular_expression_may_follow_a_block_in_parameters() {
         "for (var let of /[)]/g.source) ;",
         "async () => { for await (async of /[)]/) ; for await (let of of /[)]/) ; }",
         "x = class { get\n*m() { yield /[)]/ } }",
+        // `of` is the parameter of an asynchronous arrow function in the head of any statement.
+        "if (async of => await /[)]/) ;",
+        "while (async of => await /[)]/) break",
+        "switch (async of => await /[)]/) {}",
+        "for (var f = async of => await /[)]/; x;) ;",
+        "for (; async of => await /[)]/;) break",
+        "for (x of async of => await /[)]/) ;",
+        "async () => { for await (x of async of => await /[)]/) ; }",
+        // A generator method may be named `async`.
+        "x = { *async() { yield /[)]/ } }",
+        "x = { async *async() { await /[)]/; yield /[(]/ } }",
+        "x = class { static *async() { yield /[)]/ } }",
     ] {
         let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
         assert!(
@@ -132,6 +144,39 @@ fn a_regular_expression_may_follow_a_block_in_parameters() {
     // A property may have any name, and a `/` after it divides.
     let o = run("((d = { if: 6 }.if / 2, e = ')') => d)()");
     assert!(matches!(&o, Outcome::Ok { value } if value == "3"), "{o:?}");
+}
+
+#[test]
+fn a_regular_expression_may_follow_a_name_without_a_value_in_parameters() {
+    // Nothing divides a label, or a variable that is declared without a value: the statement ends with the line.
+    for body in [
+        "var y\n/[)]/.test(x)",
+        "let y\n/\"/.test(x)",
+        "let\ny\n/[)]/.test(x)",
+        "var y = 1, z\n/[)]/.test(x)",
+        "var y = 1\n, z\n/[)]/.test(x)",
+        "var y = a => 1, z\n/[)]/.test(x)",
+        "var y = x ? 1 : 2, z\n/[)]/.test(x)",
+        "let {} = 1, y\n/[)]/.test(x)",
+        "let\n{} = 1, y\n/[)]/.test(x)",
+        "const [] = [], y = 1; let z\n/[)]/.test(x)",
+        "if (x) var y, z\n/[)]/.test(x)",
+        "switch (x) { case 1: let y\n/[)]/.test(x) }",
+        "do ; while (x) let y\n/[)]/.test(x)",
+        "do ; while (x)\nlet y\n/[)]/.test(x)",
+        "var async\n/[)]/.test(x)",
+        "var of, let\n/[)]/.test(x)",
+        "function* q() { var y = yield\n, z\n/[)]/.test(x) }",
+        "l: for (;;) { break l\n/[)]/.test(x) }",
+        "l: for (;;) { continue l\n/[)]/.test(x) }",
+        "async: for (;;) { break async\n/[)]/.test(x) }",
+    ] {
+        let o = run(&format!("var x = 0; ((d = () => {{ {body} }}) => typeof d)()"));
+        assert!(
+            matches!(&o, Outcome::Ok { value } if value == "\"function\""),
+            "{body}: {o:?}"
+        );
+    }
 }
 
 #[test]
@@ -161,6 +206,30 @@ fn a_division_may_follow_any_operand_in_parameters() {
         "x = async () => { x = class { a = async b => 1; c = await / (1) } }",
         "x = async () => { x = { async m(a = b => await / (1)) {} } }",
         "x = function* () { x = { *m(a = b => yield / (1)) {} } }",
+        // After an update, on a new line too.
+        "x = a++\n/ (1)",
+        "x = b => a--\n/ (1)",
+        // A variable that has a value, and a name after a comma that declares nothing.
+        "var y = a\n/ (1)",
+        "a = 1, x\n/ (1)",
+        "var y = 1; a, x\n/ (1)",
+        "var y = 1\na, x\n/ (1)",
+        "var y\na, x\n/ (1)",
+        "var y\n+a, x\n/ (1)",
+        "var y = (1, x\n/ (1))",
+        "var y = a++\n(a), x\n/ (1)",
+        "function* q() { var y = yield\n(a), x\n/ (1) }",
+        "for (var y in a, x / (1)) ;",
+        "for (let y in a, x\n/ (1)) ;",
+        "for (let y = 1; a, x\n/ (1) > 9;) ;",
+        // `let` is a name where no declaration can stand, and nothing goes on from a `break` without a label.
+        "var let; a = let\nx / (1)",
+        "var let; if (0) let\nx\n/ (1)",
+        "var let; if (1) ; else let\nx\n/ (1)",
+        "var let; l: let\nx\n/ (1)",
+        "var let; let = 1, x\n/ (1)",
+        "var let; let / (1)",
+        "for (;;) { break\nx\n/ (1) }",
     ] {
         for (text, what) in [
             (
@@ -228,6 +297,13 @@ fn an_arrow_function_without_braces_ends_where_the_grammar_says() {
         "x = class { a = ARROW b\nc\n[W] = 1 }",
         "x = class { a = ARROW {}\n[W] = 1 }",
         "x = class extends f(ARROW b, W) {}",
+        // Nothing calls or indexes what `++` and `--` give.
+        "x = ARROW b++\n[W]",
+        "x = ARROW b--\n(W)",
+        "x = ARROW ARROW b++\n`${W}`",
+        "x = class { a = b++\n[W] = 1 }",
+        "x = class { a = b--\n[W]() {} }",
+        "x = class { a = ARROW b++\n[W] = 1 }",
     ] {
         for (outer, inner, word) in [
             ("async () =>", "a =>", "await /[)]/"),
@@ -252,6 +328,10 @@ fn an_arrow_function_without_braces_ends_where_the_grammar_says() {
         "x = class { a = ARROW b\n* W }",
         "x = ARROW (b => 1, W)",
         "x = b => ARROW W",
+        "x = ARROW b++\n/ W",
+        "x = ARROW b\n(W)",
+        "x = ARROW b\n[W]",
+        "x = ARROW ++b\n[W]",
     ] {
         for (outer, inner, word) in [
             ("() =>", "async a =>", "await /[)]/"),
@@ -285,6 +365,19 @@ fn words_that_are_sometimes_names_are_names() {
         ("var n = 0; for (let of = 4; of / 2 > 1; of--) n++; n", "2"),
         ("var n = 0; for (let of of [1, 2]) n += of; n", "3"),
         ("var let = 1; let\nclass A {} typeof A", "\"function\""),
+        ("((d = () => { if (async of => await /[)]/) return 1 }) => d())()", "1"),
+        (
+            "((d = () => { var x = { *async() { yield /[)]/ } }; return x.async().next().value.source }) => d())()",
+            "\"[)]\"",
+        ),
+        (
+            "((d = () => { var x\n/[)]/.test(')') && (x = 1); return x }) => d())()",
+            "1",
+        ),
+        (
+            "((d = () => { var i = 0; l: for (; i++ < 2;) { continue l\n/[)]/ } return i }) => d())()",
+            "3",
+        ),
     ] {
         let o = run(src);
         assert!(matches!(&o, Outcome::Ok { value: v } if v == value), "{src}: {o:?}");

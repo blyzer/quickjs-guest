@@ -2211,9 +2211,17 @@ and on wasm32; a plain loop takes 7.
 expression, so `(a = () => { if (x) {} /[)]/.test(x) }) => a` is read as the specification says; QuickJS refuses it. It also follows
 which functions `await` and `yield` are operators in, and tells `++` before an operand from `++` after one. What has no bracket at its
 end (a condition, the head of a class, the body of an arrow function without braces, the value of a member) is on the same stack as the
-brackets, so which function a token is in follows from the grammar. In 600,000 random texts with such words, regular expressions and
-divisions in parameters the engine refuses no text that Node accepts, except for the early error of `f()++`, which it reports with or
-without the parameters around it. Node refuses `await` as a name in the value of a static field, and the engine does not.
+brackets, so which function a token is in follows from the grammar.
+
+Whether a new line ends a statement or a member depends on what ends before it. From an operand a `/`, a `(`, a `[` or a template goes
+on. From `x++` only the `/` does. Nothing goes on from an arrow function with braces, from a variable without a value (`var x`) or from
+the label of a `break`, so a `/` on the next line starts a regular expression there.
+
+In 1,000,000 random texts with such words, lines, regular expressions and divisions in parameters, and 300,000 more with tokens changed,
+the engine refuses one kind of text for being in parameters that Node accepts: `do ; while (x)`, then `let`, a name and a regular
+expression on a line each. After the head of a statement that `let` can be a name, and the search takes it for one; the same holds after
+a `case 1:`. What else it refuses and Node accepts, such as `f()++`, it refuses with or without the parameters around it. Node refuses
+`await` as a name in the value of a static field, and the engine does not.
 
 **Counted against real memory.** `tests/text_memory.rs` compiles 58 kinds of text under a counting allocator, accepted and refused,
 and checks that what is counted for reading and compiling covers what that takes, apart from tables of fixed size. The strings the
