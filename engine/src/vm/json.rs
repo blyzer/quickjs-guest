@@ -10,18 +10,25 @@
 //!   directions throw a `RangeError`, the same error a runaway recursion in script gets.
 //!
 //! Values and atoms that only a Rust local holds are rooted (`temp_roots`, `temp_atoms`) across
-//! any call into script (`toJSON`, a replacer, a reviver), because such a call can collect.
+//! any call into script (`toJSON`, a replacer, a reviver, a getter, a proxy's trap, the conversion of a
+//! wrapper object), because such a call can collect.
+//!
+//! Script can also start another `parse` or `stringify` while one is under way, so every buffer and list
+//! is counted for as long as it is held, and given back however the call ends.
 
 use super::array::len_of;
 use super::desc::Desc;
+use super::object::look_fuel;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
-use crate::chars::Chars;
+use crate::chars::{Chars, Units};
+use crate::heap::Heap;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
 use crate::stack::JSON_VALUE;
 use crate::value::{Class, Obj, Str, Value, MAX_STRING_LEN};
+use std::collections::BTreeSet;
 
 /// Levels of nesting `parse` and `stringify` accept.
 const MAX_DEPTH: usize = 512;
@@ -49,12 +56,218 @@ impl Vm {
 
 /// Run `f` and drop whatever it rooted, on success and on error alike.
 fn scope<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
-    let (roots, atoms) = (vm.temp_roots.len(), vm.temp_atoms.len());
+    let (roots, atoms) = (vm.temp_roots.len(), vm.key_mark());
     let r = f(vm);
     vm.temp_roots.truncate(roots);
-    vm.temp_atoms.truncate(atoms);
+    vm.unroot_atoms(atoms);
     r
 }
+
+// ---- what is counted ---------------------------------------------------------------------------
+
+/// The first capacity of a `Text`, in units.
+const MIN_CHUNK: usize = 32;
+/// The largest capacity of a chunk, in units: what the last one leaves unused is little next to a text of
+/// many.
+const MAX_CHUNK: usize = 1 << 16;
+/// Bytes of a chunk itself, in the list of them.
+const CHUNK_BYTES: u64 = 32;
+/// Strings shorter than this many units are made before the heap counts them.
+const SHORT: usize = 1024;
+
+/// Escapes and runs of plain text up to `SHORT_RUN` between them are appended together, up to `GATHER` units.
+const GATHER: usize = 64;
+const SHORT_RUN: usize = 16;
+
+/// Text in the making, in chunks that are never copied before the text is whole: Latin-1 until the first
+/// unit that is not, UTF-16 from there on. A text whose own size fits twice next to what is alive can be
+/// made. What the chunks take is counted, and whoever made the text ends it with `finish` or `release`.
+#[derive(Default)]
+struct Text {
+    /// The chunk that is being filled: `wide` says which of the two.
+    narrow: Vec<u8>,
+    units: Vec<u16>,
+    wide: bool,
+    /// Units that it has room for.
+    room: usize,
+    /// The chunks before it, all the Latin-1 ones first.
+    full: Vec<Vec<u8>>,
+    full_wide: Vec<Vec<u16>>,
+    /// Units written.
+    len: usize,
+    held: u64,
+}
+
+impl Text {
+    /// Begin a chunk for the next `more` units or some of them. Chunks double up to `MAX_CHUNK`.
+    #[inline(never)]
+    fn chunk(&mut self, heap: &mut Heap, more: usize, wide: bool) -> Result<(), Trap> {
+        if more > MAX_STRING_LEN - self.len {
+            return Err(Trap::StringTooLong);
+        }
+        let units = self.len.max(more).clamp(MIN_CHUNK, MAX_CHUNK);
+        let bytes = CHUNK_BYTES + ((units as u64) << wide as u32);
+        heap.reserve_external(bytes)?;
+        self.held += bytes;
+        self.end_chunk();
+        self.wide = wide;
+        self.room = units;
+        if wide {
+            self.units = Vec::with_capacity(units);
+        } else {
+            self.narrow = Vec::with_capacity(units);
+        }
+        Ok(())
+    }
+
+    /// About what the chunks for `more` further units take, and no less if they are written as they are.
+    fn bytes_for(&self, more: usize, wide: bool) -> u64 {
+        if more <= self.room && (self.wide || !wide) {
+            return 0;
+        }
+        let chunk = (self.len + more).clamp(MIN_CHUNK, MAX_CHUNK);
+        CHUNK_BYTES * (1 + more / MAX_CHUNK) as u64 + (((chunk + more) as u64) << (self.wide || wide) as u32)
+    }
+
+    fn end_chunk(&mut self) {
+        if !self.narrow.is_empty() {
+            self.full.push(std::mem::take(&mut self.narrow));
+        }
+        if !self.units.is_empty() {
+            self.full_wide.push(std::mem::take(&mut self.units));
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, heap: &mut Heap, unit: u16) -> Result<(), Trap> {
+        if self.room == 0 || (unit > 0xff && !self.wide) {
+            self.chunk(heap, 1, self.wide || unit > 0xff)?;
+        }
+        self.room -= 1;
+        self.len += 1;
+        if self.wide {
+            self.units.push(unit);
+        } else {
+            self.narrow.push(unit as u8);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn push_latin1(&mut self, heap: &mut Heap, mut text: &[u8]) -> Result<(), Trap> {
+        while text.len() > self.room {
+            let (now, rest) = text.split_at(self.room);
+            self.put_latin1(now);
+            self.chunk(heap, rest.len(), self.wide)?;
+            text = rest;
+        }
+        self.put_latin1(text);
+        Ok(())
+    }
+
+    /// Append what there is room for.
+    #[inline]
+    fn put_latin1(&mut self, text: &[u8]) {
+        self.room -= text.len();
+        self.len += text.len();
+        if self.wide {
+            self.units.extend(text.iter().map(|&b| b as u16));
+        } else {
+            self.narrow.extend_from_slice(text);
+        }
+    }
+
+    #[inline]
+    fn push_units(&mut self, heap: &mut Heap, mut text: &[u16]) -> Result<(), Trap> {
+        if !self.wide {
+            let at = text.iter().position(|&u| u > 0xff).unwrap_or(text.len());
+            let (narrow, rest) = text.split_at(at);
+            self.push_narrow(heap, narrow)?;
+            if rest.is_empty() {
+                return Ok(());
+            }
+            text = rest;
+            self.chunk(heap, text.len(), true)?;
+        }
+        while text.len() > self.room {
+            let (now, rest) = text.split_at(self.room);
+            self.put_units(now);
+            self.chunk(heap, rest.len(), true)?;
+            text = rest;
+        }
+        self.put_units(text);
+        Ok(())
+    }
+
+    fn put_units(&mut self, text: &[u16]) {
+        self.room -= text.len();
+        self.len += text.len();
+        self.units.extend_from_slice(text);
+    }
+
+    /// Append units below 256 to a text that is still Latin-1.
+    fn push_narrow(&mut self, heap: &mut Heap, mut text: &[u16]) -> Result<(), Trap> {
+        loop {
+            let (now, rest) = text.split_at(text.len().min(self.room));
+            self.room -= now.len();
+            self.len += now.len();
+            self.narrow.extend(now.iter().map(|&u| u as u8));
+            if rest.is_empty() {
+                return Ok(());
+            }
+            self.chunk(heap, rest.len(), false)?;
+            text = rest;
+        }
+    }
+
+    /// The text as string contents. Both exist for a moment, and both count.
+    fn finish(&mut self, heap: &mut Heap) -> Result<Chars, Trap> {
+        let bytes = (self.len as u64) << self.wide as u32;
+        heap.reserve_external(bytes)?;
+        let chars = if self.full.is_empty() && !self.wide {
+            Chars::from_latin1(&self.narrow)
+        } else {
+            self.end_chunk();
+            let narrow = self.full.iter().map(|c| Units::Latin1(c));
+            let mut chunks = narrow.chain(self.full_wide.iter().map(|c| Units::Utf16(c)));
+            Chars::join_back(|| chunks.next_back(), self.len, self.wide).expect("the width is right")
+        };
+        heap.budget.release_external(bytes);
+        self.release(heap);
+        Ok(chars)
+    }
+
+    fn release(&mut self, heap: &mut Heap) {
+        heap.budget.release_external(self.held);
+        *self = Text::default();
+    }
+}
+
+/// `Chars::byte_size` of the string with these units.
+fn text_bytes(units: &[u16]) -> u64 {
+    let wide = units.iter().fold(0, |a, &u| a | u) > 0xff;
+    (units.len() as u64) << wide as u32
+}
+
+/// Append to a list whose items count `bytes` each: it doubles, and both copies count while it does.
+/// What the list holds is part of `held`.
+fn push_counted<T>(heap: &mut Heap, held: &mut u64, list: &mut Vec<T>, item: T, bytes: u64) -> Result<(), Trap> {
+    if list.len() == list.capacity() {
+        let old = list.capacity();
+        let new = (2 * old).max(4);
+        heap.reserve_external(new as u64 * bytes)?;
+        list.reserve_exact(new - old);
+        heap.budget.release_external(old as u64 * bytes);
+        *held += (new - old) as u64 * bytes;
+    }
+    list.push(item);
+    Ok(())
+}
+
+/// Bytes of a name in a list of keys.
+const KEY_BYTES: u64 = 8;
+/// Bytes of a name's atom on `temp_atoms`, a list that doubles.
+const PIN_BYTES: u64 = 8;
 
 // ---- parse -----------------------------------------------------------------------------------
 
@@ -63,7 +276,7 @@ struct P<'a> {
     i: usize,
     /// For a reviver: the records of the values parsed and not yet put into their container's.
     recs: Option<Vec<Rec>>,
-    /// Bytes counted for the text, the lists of elements that are being built (see `Vm::json_elem`)
+    /// Bytes counted for the text, the lists of elements that are being built (see `push_counted`)
     /// and the records. Whoever made this gives them back.
     held: u64,
 }
@@ -119,6 +332,15 @@ impl P<'_> {
         self.u.get(self.i).copied()
     }
 
+    /// Go to the next unit that a string literal cannot have as it is, or that ends it.
+    fn skip_plain(&mut self) {
+        let rest = &self.u[self.i..];
+        self.i += rest
+            .iter()
+            .position(|&c| c == 0x22 || c == 0x5c || c < 0x20)
+            .unwrap_or(rest.len());
+    }
+
     fn skip_ws(&mut self) {
         while let Some(c) = self.peek() {
             if c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d {
@@ -143,6 +365,8 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let text_bytes = 2 * chars.len() as u64;
     vm.heap.reserve_external(text_bytes)?;
     let units = chars.to_units();
+    // Nothing keeps the string itself while a reviver runs, so its text must not live on uncounted.
+    drop(chars);
     let mut p = P {
         u: &units,
         i: 0,
@@ -150,7 +374,7 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         held: text_bytes,
     };
     let r = if vm.is_callable(reviver) {
-        json_revive(vm, &mut p, reviver)
+        scope(vm, |vm| json_revive(vm, &mut p, reviver))
     } else {
         vm.json_text(&mut p)
     };
@@ -158,18 +382,31 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     r
 }
 
-/// `JSON.parse` with a reviver.
+/// What every step of the reviver's walk needs.
+struct Revival<'a> {
+    reviver: Value,
+    text: &'a [u16],
+    /// Bytes counted for the lists of names in use.
+    held: u64,
+}
+
+/// `JSON.parse` with a reviver. The caller drops the roots.
 fn json_revive(vm: &mut Vm, p: &mut P, reviver: Value) -> R<Value> {
-    scope(vm, |vm| {
-        p.recs = Some(Vec::new());
-        let v = vm.json_text(p)?;
-        let rec = p.recs.take().and_then(|mut r| r.pop());
-        let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
-        vm.temp_roots.push(Value::Object(root));
-        let empty = vm.json_empty_key()?;
-        vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
-        vm.json_internalize(root, empty, reviver, rec.as_ref().map(|r| (r, p.u)), 0)
-    })
+    p.recs = Some(Vec::new());
+    let v = vm.json_text(p)?;
+    let rec = p.recs.take().and_then(|mut r| r.pop());
+    let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
+    vm.temp_roots.push(Value::Object(root));
+    let empty = vm.json_empty_key()?;
+    vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
+    let mut w = Revival {
+        reviver,
+        text: p.u,
+        held: 0,
+    };
+    let r = vm.json_internalize(&mut w, root, empty, rec.as_ref(), 0);
+    p.held += w.held;
+    r
 }
 
 /// `JSON.rawJSON(text)`: an object that `JSON.stringify` writes out as `text`, a JSON primitive.
@@ -177,8 +414,8 @@ fn json_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let s = vm.to_string(vm.arg(args, 0))?;
     let chars = vm.heap.flat(s)?;
     vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
-    // The text in UTF-16, and a string in it as it is collected in a list that doubles.
-    let text_bytes = 8 * chars.len() as u64;
+    // The text in UTF-16.
+    let text_bytes = 2 * chars.len() as u64;
     vm.heap.reserve_external(text_bytes)?;
     let r = json_check_raw(vm, &chars.to_units());
     vm.heap.budget.release_external(text_bytes);
@@ -272,8 +509,8 @@ impl Vm {
             Some(0x7b) => self.deeper(JSON_VALUE, |vm| vm.json_object(p, depth)),
             Some(0x5b) => self.deeper(JSON_VALUE, |vm| vm.json_array(p, depth)),
             Some(0x22) => {
-                let units = self.json_string(p)?;
-                Ok(Value::String(self.heap.new_str(Chars::from_vec(units))?))
+                let chars = self.json_string(p)?;
+                Ok(Value::String(self.heap.new_str(chars)?))
             }
             Some(0x74) => self.json_literal(p, "true", Value::Bool(true)),
             Some(0x66) => self.json_literal(p, "false", Value::Bool(false)),
@@ -327,64 +564,105 @@ impl Vm {
                 return Err(self.json_unexpected(p));
             }
         }
-        Ok(Value::Number(string_to_number(&p.u[start..p.i])))
+        // The digits are copied to be read.
+        let copy = (p.i - start) as u64;
+        self.heap.reserve_external(copy)?;
+        self.heap.budget.charge(crate::num::digits_fuel(&p.u[start..p.i]))?;
+        let n = string_to_number(&p.u[start..p.i]);
+        self.heap.budget.release_external(copy);
+        Ok(Value::Number(n))
     }
 
     /// A string literal, its units unescaped. `p` is at the opening quote.
-    fn json_string(&mut self, p: &mut P) -> R<Vec<u16>> {
+    fn json_string(&mut self, p: &mut P) -> R<Chars> {
         p.i += 1;
-        let mut out: Vec<u16> = Vec::new();
+        let start = p.i;
+        p.skip_plain();
+        if p.peek() == Some(0x22) {
+            p.i += 1;
+            return self.json_slice(&p.u[start..p.i - 1]);
+        }
+        let mut out = Text::default();
+        let r = self
+            .json_escaped(p, &mut out, start)
+            .and_then(|()| Ok(out.finish(&mut self.heap)?));
+        out.release(&mut self.heap);
+        r
+    }
+
+    /// A part of the text as string contents, which the caller puts into the heap at once.
+    fn json_slice(&mut self, units: &[u16]) -> R<Chars> {
+        if units.len() >= SHORT {
+            self.heap.budget.check_fits(text_bytes(units))?;
+        }
+        Ok(Chars::from_units(units))
+    }
+
+    /// The rest of a string literal with an escape in it, or with an error. What is between `from` and
+    /// where `p` is stands for itself.
+    #[inline(never)]
+    fn json_escaped(&mut self, p: &mut P, out: &mut Text, mut from: usize) -> R<()> {
+        let mut near = [0u16; GATHER + 1];
+        let mut n = 0;
         loop {
-            let Some(c) = p.peek() else {
+            let plain = &p.u[from..p.i];
+            if n + plain.len() > GATHER {
+                out.push_units(&mut self.heap, &near[..n])?;
+                n = 0;
+            }
+            if plain.len() <= SHORT_RUN {
+                near[n..n + plain.len()].copy_from_slice(plain);
+                n += plain.len();
+            } else {
+                out.push_units(&mut self.heap, &near[..n])?;
+                n = 0;
+                out.push_units(&mut self.heap, plain)?;
+            }
+            match p.peek() {
+                None => return Err(self.syntax_error("Unterminated string in JSON")),
+                Some(0x22) => {
+                    p.i += 1;
+                    return Ok(out.push_units(&mut self.heap, &near[..n])?);
+                }
+                Some(0x5c) => p.i += 1,
+                Some(_) => return Err(self.json_unexpected(p)),
+            }
+            let Some(e) = p.peek() else {
                 return Err(self.syntax_error("Unterminated string in JSON"));
             };
             p.i += 1;
-            if out.len() == out.capacity() && out.len() >= 1024 {
-                // It is about to double, and nothing is allocated while a string is read.
-                self.heap.budget.check_fits(6 * out.len() as u64)?;
-            }
-            match c {
-                0x22 => return Ok(out),
-                0x5c => {
-                    let Some(e) = p.peek() else {
-                        return Err(self.syntax_error("Unterminated string in JSON"));
-                    };
-                    p.i += 1;
-                    out.push(match e {
-                        0x22 => 0x22,
-                        0x5c => 0x5c,
-                        0x2f => 0x2f,
-                        0x62 => 0x08,
-                        0x66 => 0x0c,
-                        0x6e => 0x0a,
-                        0x72 => 0x0d,
-                        0x74 => 0x09,
-                        0x75 => {
-                            let mut v: u16 = 0;
-                            for _ in 0..4 {
-                                let d = match p.peek() {
-                                    Some(h @ 0x30..=0x39) => h - 0x30,
-                                    Some(h @ 0x61..=0x66) => h - 0x61 + 10,
-                                    Some(h @ 0x41..=0x46) => h - 0x41 + 10,
-                                    _ => return Err(self.json_unexpected(p)),
-                                };
-                                v = v * 16 + d;
-                                p.i += 1;
-                            }
-                            v
-                        }
-                        _ => {
-                            p.i -= 1;
-                            return Err(self.json_unexpected(p));
-                        }
-                    });
+            let unit = match e {
+                0x22 => 0x22,
+                0x5c => 0x5c,
+                0x2f => 0x2f,
+                0x62 => 0x08,
+                0x66 => 0x0c,
+                0x6e => 0x0a,
+                0x72 => 0x0d,
+                0x74 => 0x09,
+                0x75 => {
+                    let mut v: u16 = 0;
+                    for _ in 0..4 {
+                        let d = match p.peek() {
+                            Some(h @ 0x30..=0x39) => h - 0x30,
+                            Some(h @ 0x61..=0x66) => h - 0x61 + 10,
+                            Some(h @ 0x41..=0x46) => h - 0x41 + 10,
+                            _ => return Err(self.json_unexpected(p)),
+                        };
+                        v = v * 16 + d;
+                        p.i += 1;
+                    }
+                    v
                 }
-                0..=0x1f => {
+                _ => {
                     p.i -= 1;
                     return Err(self.json_unexpected(p));
                 }
-                c => out.push(c),
-            }
+            };
+            near[n] = unit;
+            n += 1;
+            from = p.i;
+            p.skip_plain();
         }
     }
 
@@ -398,7 +676,7 @@ impl Vm {
         } else {
             loop {
                 let v = self.json_value(p, depth + 1)?;
-                self.json_elem(p, &mut elems, v)?;
+                push_counted(&mut self.heap, &mut p.held, &mut elems, v, ELEM_BYTES)?;
                 p.skip_ws();
                 match p.peek() {
                     Some(0x2c) => p.i += 1,
@@ -432,20 +710,6 @@ impl Vm {
         Ok(v)
     }
 
-    /// Collect an element of an array: the list doubles, and both copies count while it does.
-    fn json_elem(&mut self, p: &mut P, elems: &mut Vec<Value>, v: Value) -> R<()> {
-        if elems.len() == elems.capacity() {
-            let old = elems.capacity();
-            let new = (2 * old).max(4);
-            self.heap.reserve_external(new as u64 * ELEM_BYTES)?;
-            elems.reserve_exact(new - old);
-            self.heap.budget.release_external(old as u64 * ELEM_BYTES);
-            p.held += (new - old) as u64 * ELEM_BYTES;
-        }
-        elems.push(v);
-        Ok(())
-    }
-
     fn json_object(&mut self, p: &mut P, depth: usize) -> R<Value> {
         p.i += 1;
         let obj = self.heap.new_object(Some(self.realm.object_proto))?;
@@ -463,13 +727,14 @@ impl Vm {
             }
             self.heap.budget.charge(VALUE_FUEL)?;
             let name = self.json_string(p)?;
+            // Nothing collects while a text is parsed.
+            let atom = self.heap.intern_chars(&name)?;
             p.skip_ws();
             if p.peek() != Some(0x3a) {
                 return Err(self.json_unexpected(p));
             }
             p.i += 1;
             let v = self.json_value(p, depth + 1)?;
-            let atom = self.heap.intern_chars(&Chars::from_vec(name))?;
             let key = self.key_of_atom(atom);
             // CreateDataProperty: `__proto__` is an ordinary key here, and a repeated key keeps
             // its first position with the last value.
@@ -491,22 +756,39 @@ impl Vm {
     }
 
     /// The own enumerable string-keyed properties of `h`, in order. Their atoms are pinned for as
-    /// long as the caller's scope lasts.
-    fn json_keys(&mut self, h: Handle<Obj>) -> R<Vec<Key>> {
-        self.own_key_list(h, true, super::object::KeyKind::Strings)
+    /// long as the caller's scope lasts. The list and the pins are counted in `held`, and the caller gives
+    /// them back.
+    fn json_keys(&mut self, h: Handle<Obj>, held: &mut u64) -> R<Vec<Key>> {
+        let mark = self.temp_atoms.len();
+        let mut keys = self.own_key_list(h, true, super::object::KeyKind::Strings)?;
+        // The list was made by filtering a longer one, whose storage it can still have.
+        if keys.capacity() > 2 * keys.len() {
+            keys.shrink_to_fit();
+        }
+        let pins = (self.temp_atoms.len() - mark) as u64;
+        let bytes = 2 * KEY_BYTES * keys.len() as u64 + PIN_BYTES * pins;
+        self.heap.reserve_external(bytes)?;
+        *held += bytes;
+        Ok(keys)
+    }
+
+    /// Give back what was counted in `held` since it was `before`.
+    fn json_release(&mut self, held: &mut u64, before: u64) {
+        self.heap.budget.release_external(*held - before);
+        *held = before;
     }
 
     /// `InternalizeJSONProperty(holder, name, reviver, record)`. `rec` is what the text said about this
-    /// place, with the text; it no longer counts once script has put another value there.
+    /// place; it no longer counts once script has put another value there.
     ///
     /// This calls itself once for each level of nesting, so what does not need to stay on the stack
     /// meanwhile is in functions of its own, never inlined (`tools/stack.mjs`).
     fn json_internalize(
         &mut self,
+        w: &mut Revival,
         holder: Handle<Obj>,
         name: Key,
-        reviver: Value,
-        rec: Option<(&Rec, &[u16])>,
+        rec: Option<&Rec>,
         depth: usize,
     ) -> R<Value> {
         if depth > MAX_DEPTH {
@@ -517,19 +799,22 @@ impl Vm {
         scope(self, |vm| {
             vm.temp_roots.push(val);
             let rec = match rec {
-                Some((r, text)) if vm.same_value(r.value, val)? => Some((r, text)),
+                Some(r) if vm.same_value(r.value, val)? => Some(r),
                 _ => None,
             };
             if let Value::Object(o) = val {
-                let (len, keys) = vm.json_members(o)?;
+                let before = w.held;
+                let (len, keys) = vm.json_members(w, o)?;
                 for i in 0..len {
                     let k = keys.as_ref().map_or(Key::Index(i as u32), |ks| ks[i as usize]);
-                    let inner = rec.and_then(|(r, text)| r.member(k).map(|r| (r, text)));
-                    let el = vm.deeper(JSON_VALUE, |vm| vm.json_internalize(o, k, reviver, inner, depth + 1))?;
+                    let inner = rec.and_then(|r| r.member(k));
+                    let el = vm.deeper(JSON_VALUE, |vm| vm.json_internalize(w, o, k, inner, depth + 1))?;
                     vm.json_put(o, k, el)?;
                 }
+                drop(keys);
+                vm.json_release(&mut w.held, before);
             }
-            vm.json_call_reviver(holder, name, reviver, val, rec)
+            vm.json_call_reviver(w, holder, name, val, rec)
         })
     }
 
@@ -537,11 +822,11 @@ impl Vm {
     /// are produced one at a time: the length can be enormous and the fuel charged per element is what
     /// stops a run, not the memory of a key list.
     #[inline(never)]
-    fn json_members(&mut self, o: Handle<Obj>) -> R<(u64, Option<Vec<Key>>)> {
+    fn json_members(&mut self, w: &mut Revival, o: Handle<Obj>) -> R<(u64, Option<Vec<Key>>)> {
         if self.is_array(Value::Object(o))? {
             return Ok((len_of(self, o)? as u64, None));
         }
-        let keys = self.json_keys(o)?;
+        let keys = self.json_keys(o, &mut w.held)?;
         Ok((keys.len() as u64, Some(keys)))
     }
 
@@ -565,30 +850,28 @@ impl Vm {
     #[inline(never)]
     fn json_call_reviver(
         &mut self,
+        w: &Revival,
         holder: Handle<Obj>,
         name: Key,
-        reviver: Value,
         val: Value,
-        rec: Option<(&Rec, &[u16])>,
+        rec: Option<&Rec>,
     ) -> R<Value> {
         let context = self.heap.new_object(Some(self.realm.object_proto))?;
         self.temp_roots.push(Value::Object(context));
-        if let Some((
-            &Rec {
-                src: RecSrc::Text(a, b),
-                ..
-            },
-            text,
-        )) = rec
+        if let Some(&Rec {
+            src: RecSrc::Text(a, b),
+            ..
+        }) = rec
         {
             self.heap.budget.charge(Budget::copy_fuel((b - a) as u64))?;
-            let source = self.heap.new_str(Chars::from_vec(text[a..b].to_vec()))?;
+            let source = self.json_slice(&w.text[a..b])?;
+            let source = self.heap.new_str(source)?;
             let k = self.heap.intern_permanent("source")?;
             self.heap
                 .define(context, k, Value::String(source), PropFlags::DEFAULT)?;
         }
         let name_v = self.key_value(name)?;
-        self.call_value(reviver, Value::Object(holder), &[name_v, val, Value::Object(context)])
+        self.call_value(w.reviver, Value::Object(holder), &[name_v, val, Value::Object(context)])
     }
 }
 
@@ -607,127 +890,238 @@ enum Prep {
 }
 
 struct Ser {
-    out: Vec<u16>,
+    out: Text,
     gap: Vec<u16>,
     indent: Vec<u16>,
     stack: Vec<Handle<Obj>>,
-    /// The replacer array's names, when there is one.
+    /// The replacer array's names, when there is one. Every level of nesting reads this list.
     names: Option<Vec<Key>>,
     replacer: Option<Value>,
     to_json: crate::atom::Atom,
+    /// `Vm::native_calls` at the start: another number means that script can have run since.
+    calls: u32,
+    /// Bytes counted for the lists of names in use. Whoever made this gives them back, and `out`.
+    held: u64,
 }
 
 fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
-    let (value, replacer, space) = (vm.arg(args, 0), vm.arg(args, 1), vm.arg(args, 2));
     scope(vm, |vm| {
         let to_json = vm.heap.intern("toJSON")?;
         vm.keep_atom(to_json)?;
         let mut st = Ser {
-            out: Vec::new(),
+            out: Text::default(),
             gap: Vec::new(),
             indent: Vec::new(),
             stack: Vec::new(),
             names: None,
             replacer: None,
             to_json,
+            calls: vm.native_calls,
+            held: 0,
         };
-        if let Value::Object(r) = replacer {
-            if vm.is_callable(replacer) {
-                st.replacer = Some(replacer);
-            } else if vm.is_array(replacer)? {
-                let len = len_of(vm, r)?;
-                let mut names: Vec<Key> = Vec::new();
-                let mut i = 0u64;
-                while (i as f64) < len {
-                    let v = vm.get_value(replacer, Key::Index(i as u32))?;
-                    i += 1;
-                    let name = match v {
-                        Value::String(_) => Some(v),
-                        Value::Number(_) => Some(Value::String(vm.to_string(v)?)),
-                        Value::Object(o)
-                            if matches!(
-                                vm.heap.class(o),
-                                Class::Primitive(Value::String(_)) | Class::Primitive(Value::Number(_))
-                            ) =>
-                        {
-                            Some(Value::String(vm.to_string(v)?))
-                        }
-                        _ => None,
-                    };
-                    if let Some(n) = name {
-                        vm.temp_roots.push(n);
-                        let k = vm.to_key_once(n)?;
-                        if !names.contains(&k) {
-                            vm.keep_key(k)?;
-                            names.push(k);
-                        }
-                    }
-                }
-                st.names = Some(names);
-            }
-        }
-        let mut space = space;
-        if let Value::Object(o) = space {
-            match vm.heap.class(o) {
-                Class::Primitive(Value::Number(_)) => space = Value::Number(vm.to_number(space)?),
-                Class::Primitive(Value::String(_)) => space = Value::String(vm.to_string(space)?),
-                _ => {}
-            }
-        }
-        match space {
-            Value::Number(n) => {
-                let n = if n.is_nan() { 0.0 } else { n.trunc().clamp(0.0, 10.0) };
-                st.gap = vec![0x20; n as usize];
-            }
-            Value::String(s) => {
-                let c = vm.heap.flat(s)?;
-                st.gap = c.to_units().into_iter().take(10).collect();
-            }
-            _ => {}
-        }
-        let wrapper = vm.heap.new_object(Some(vm.realm.object_proto))?;
-        vm.temp_roots.push(Value::Object(wrapper));
-        let empty = vm.json_empty_key()?;
-        vm.define_data(wrapper, empty, value, PropFlags::DEFAULT)?;
-        let prep = vm.json_prep(&mut st, empty, wrapper)?;
-        if matches!(prep, Prep::Skip) {
-            return Ok(Value::Undefined);
-        }
-        vm.json_emit(&mut st, prep, 0)?;
-        let units = std::mem::take(&mut st.out);
-        Ok(Value::String(vm.heap.new_str(Chars::from_vec(units))?))
+        let r = json_serialize(vm, &mut st, args);
+        st.out.release(&mut vm.heap);
+        vm.heap.budget.release_external(st.held);
+        r
     })
 }
 
-impl Vm {
-    /// The units of a property name, for output.
-    fn json_key_units(&mut self, key: Key) -> Vec<u16> {
-        match key {
-            Key::Index(i) => i.to_string().encode_utf16().collect(),
-            Key::Atom(a) => self.heap.atom_chars(a).to_units(),
+fn json_serialize(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<Value> {
+    let (value, replacer, space) = (vm.arg(args, 0), vm.arg(args, 1), vm.arg(args, 2));
+    if let Value::Object(r) = replacer {
+        if vm.is_callable(replacer) {
+            st.replacer = Some(replacer);
+        } else if vm.is_array(replacer)? {
+            json_names(vm, st, r)?;
         }
     }
+    st.gap = json_gap(vm, space)?;
+    let wrapper = vm.heap.new_object(Some(vm.realm.object_proto))?;
+    vm.temp_roots.push(Value::Object(wrapper));
+    let empty = vm.json_empty_key()?;
+    vm.define_data(wrapper, empty, value, PropFlags::DEFAULT)?;
+    let prep = vm.json_prep(st, empty, wrapper)?;
+    if matches!(prep, Prep::Skip) {
+        return Ok(Value::Undefined);
+    }
+    vm.json_emit(st, prep, 0)?;
+    if vm.native_calls != st.calls {
+        vm.make_room((st.out.len as u64) << st.out.wide as u32);
+    }
+    let text = st.out.finish(&mut vm.heap)?;
+    Ok(Value::String(vm.heap.new_str(text)?))
+}
 
+/// Bytes of a name in the set of the names seen, whose nodes can be half empty.
+const SEEN_BYTES: u64 = 32;
+
+/// The names in the replacer array `list`, each once, in order. Their atoms are pinned.
+#[inline(never)]
+fn json_names(vm: &mut Vm, st: &mut Ser, list: Handle<Obj>) -> R<()> {
+    let len = len_of(vm, list)?;
+    let mut names: Vec<Key> = Vec::new();
+    // A tree, so that no choice of names makes a search long.
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut i = 0u64;
+    while (i as f64) < len {
+        let v = vm.get_value(Value::Object(list), Key::Index(i as u32))?;
+        i += 1;
+        let name = match v {
+            Value::String(_) => v,
+            Value::Number(_) => Value::String(vm.to_string(v)?),
+            Value::Object(o)
+                if matches!(
+                    vm.heap.class(o),
+                    Class::Primitive(Value::String(_)) | Class::Primitive(Value::Number(_))
+                ) =>
+            {
+                Value::String(vm.with_root(v, |vm| vm.to_string(v))?)
+            }
+            _ => continue,
+        };
+        let k = vm.to_key_once(name)?;
+        if seen.contains(&rec_key(k)) {
+            continue;
+        }
+        vm.heap.reserve_external(PIN_BYTES + SEEN_BYTES)?;
+        st.held += PIN_BYTES + SEEN_BYTES;
+        seen.insert(rec_key(k));
+        vm.keep_key(k)?;
+        push_counted(&mut vm.heap, &mut st.held, &mut names, k, KEY_BYTES)?;
+    }
+    let set = SEEN_BYTES * seen.len() as u64;
+    drop(seen);
+    vm.heap.budget.release_external(set);
+    st.held -= set;
+    st.names = Some(names);
+    Ok(())
+}
+
+/// What one level of indentation is: at most ten units.
+#[inline(never)]
+fn json_gap(vm: &mut Vm, mut space: Value) -> R<Vec<u16>> {
+    if let Value::Object(o) = space {
+        match vm.heap.class(o) {
+            Class::Primitive(Value::Number(_)) => space = Value::Number(vm.to_number(space)?),
+            Class::Primitive(Value::String(_)) => space = Value::String(vm.to_string(space)?),
+            _ => {}
+        }
+    }
+    Ok(match space {
+        Value::Number(n) => {
+            let n = if n.is_nan() { 0.0 } else { n.trunc().clamp(0.0, 10.0) };
+            vec![0x20; n as usize]
+        }
+        Value::String(s) => {
+            let c = vm.heap.flat_ref(s)?;
+            c.units_in(0, c.len().min(10)).collect()
+        }
+        _ => Vec::new(),
+    })
+}
+
+/// How many units at the start of `s` stand for themselves in quotes. A surrogate does only in a pair.
+fn plain_run<T: Copy + Into<u16>>(s: &[T]) -> usize {
+    let mut i = 0;
+    while let Some(&c) = s.get(i) {
+        let c: u16 = c.into();
+        if c < 0x20 || c == 0x22 || c == 0x5c {
+            break;
+        }
+        if c & 0xf800 == 0xd800 {
+            let next = s.get(i + 1).map_or(0, |&c| c.into());
+            if c >= 0xdc00 || next & 0xfc00 != 0xdc00 {
+                break;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Append `s` to `out` in quotes. `put` appends a part of `s` as it is. Escapes and the short parts between
+/// them are gathered first, because each time that something is appended has a cost of its own.
+fn quote<T: Copy + Into<u16>>(
+    out: &mut Text,
+    heap: &mut Heap,
+    mut s: &[T],
+    put: impl Fn(&mut Text, &mut Heap, &[T]) -> Result<(), Trap>,
+) -> Result<(), Trap> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const ESCAPE: usize = 6;
+    let mut near = [0u8; GATHER + ESCAPE];
+    near[0] = 0x22;
+    let mut n = 1;
+    loop {
+        let plain;
+        (plain, s) = s.split_at(plain_run(s));
+        if plain.len() <= SHORT_RUN && plain.iter().all(|&c| c.into() <= 0xff) {
+            for &c in plain {
+                near[n] = c.into() as u8;
+                n += 1;
+            }
+        } else {
+            out.push_latin1(heap, &near[..n])?;
+            n = 0;
+            put(out, heap, plain)?;
+        }
+        let Some((&c, rest)) = s.split_first() else { break };
+        s = rest;
+        let c: u16 = c.into();
+        let letter = match c {
+            0x22 | 0x5c => c as u8,
+            0x08 => 0x62,
+            0x0c => 0x66,
+            0x0a => 0x6e,
+            0x0d => 0x72,
+            0x09 => 0x74,
+            _ => 0x75,
+        };
+        near[n] = 0x5c;
+        near[n + 1] = letter;
+        n += 2;
+        if letter == 0x75 {
+            for shift in [12, 8, 4, 0] {
+                near[n] = HEX[((c >> shift) & 0xf) as usize];
+                n += 1;
+            }
+        }
+        if n > GATHER - SHORT_RUN {
+            out.push_latin1(heap, &near[..n])?;
+            n = 0;
+        }
+    }
+    near[n] = 0x22;
+    out.push_latin1(heap, &near[..n + 1])
+}
+
+impl Vm {
     /// The first half of `SerializeJSONProperty`: fetch the value, apply `toJSON` and the replacer,
     /// unwrap the primitive wrapper objects, and decide what is to be written.
     #[inline(never)]
     fn json_prep(&mut self, st: &mut Ser, key: Key, holder: Handle<Obj>) -> R<Prep> {
         self.heap.budget.charge(1)?;
-        let mut value = self.get_value(Value::Object(holder), key)?;
+        let value = self.get_value(Value::Object(holder), key)?;
+        scope(self, |vm| vm.json_prep_value(st, key, holder, value))
+    }
+
+    /// `json_prep` for the `value` it read, which may be fresh, as may what `toJSON` and the replacer
+    /// return: each is a root as long as script can run. The caller drops the roots.
+    fn json_prep_value(&mut self, st: &mut Ser, key: Key, holder: Handle<Obj>, mut value: Value) -> R<Prep> {
+        self.temp_roots.push(value);
         if matches!(value, Value::Object(_) | Value::BigInt(_)) {
             let f = self.get_value(value, Key::Atom(st.to_json))?;
             if self.is_callable(f) {
                 let k = self.key_value(key)?;
                 value = self.call_value(f, value, &[k])?;
+                self.temp_roots.push(value);
             }
         }
         if let Some(r) = st.replacer {
             let k = self.key_value(key)?;
-            let keep = self.temp_roots.len();
+            value = self.call_value(r, Value::Object(holder), &[k, value])?;
             self.temp_roots.push(value);
-            let called = self.call_value(r, Value::Object(holder), &[k, value]);
-            self.temp_roots.truncate(keep);
-            value = called?;
         }
         if let Value::Object(o) = value {
             match self.heap.class(o) {
@@ -757,56 +1151,36 @@ impl Vm {
         })
     }
 
-    fn json_push(&mut self, st: &mut Ser, units: &[u16]) -> R<()> {
-        self.heap.budget.charge(Budget::copy_fuel(units.len() as u64))?;
-        st.out.extend_from_slice(units);
-        if st.out.len() > MAX_STRING_LEN {
-            return Err(Trap::StringTooLong.into());
-        }
-        self.heap.budget.check_fits(2 * st.out.len() as u64)?;
-        Ok(())
+    fn json_push(&mut self, st: &mut Ser, unit: u16) -> R<()> {
+        Ok(st.out.push(&mut self.heap, unit)?)
     }
 
     fn json_push_ascii(&mut self, st: &mut Ser, s: &str) -> R<()> {
-        let units: Vec<u16> = s.bytes().map(|b| b as u16).collect();
-        self.json_push(st, &units)
+        self.heap.budget.charge(Budget::copy_fuel(s.len() as u64))?;
+        Ok(st.out.push_latin1(&mut self.heap, s.as_bytes())?)
     }
 
-    fn json_quote(&mut self, st: &mut Ser, units: &[u16]) -> R<()> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut q: Vec<u16> = Vec::with_capacity(units.len() + 2);
-        q.push(0x22);
-        let mut i = 0;
-        while i < units.len() {
-            let c = units[i];
-            i += 1;
-            match c {
-                0x22 => q.extend([0x5c, 0x22]),
-                0x5c => q.extend([0x5c, 0x5c]),
-                0x08 => q.extend([0x5c, 0x62]),
-                0x0c => q.extend([0x5c, 0x66]),
-                0x0a => q.extend([0x5c, 0x6e]),
-                0x0d => q.extend([0x5c, 0x72]),
-                0x09 => q.extend([0x5c, 0x74]),
-                c if c < 0x20 || (0xd800..=0xdfff).contains(&c) => {
-                    let pair =
-                        (0xd800..=0xdbff).contains(&c) && i < units.len() && (0xdc00..=0xdfff).contains(&units[i]);
-                    if pair {
-                        q.push(c);
-                        q.push(units[i]);
-                        i += 1;
-                    } else {
-                        q.extend([0x5c, 0x75]);
-                        for shift in [12, 8, 4, 0] {
-                            q.push(HEX[((c >> shift) & 0xf) as usize] as u16);
-                        }
-                    }
-                }
-                c => q.push(c),
-            }
+    /// A line break and the indentation of this level.
+    fn json_push_line(&mut self, st: &mut Ser) -> R<()> {
+        let n = 1 + st.indent.len();
+        self.heap.budget.charge(Budget::copy_fuel(n as u64))?;
+        st.out.push(&mut self.heap, 0x0a)?;
+        Ok(st.out.push_units(&mut self.heap, &st.indent)?)
+    }
+
+    fn json_quote(&mut self, st: &mut Ser, s: &Chars) -> R<()> {
+        // Reading the text is paid for first, and what the escapes add when their number is known.
+        let n = s.len() + 2;
+        let read = Budget::copy_fuel(n as u64);
+        self.heap.budget.charge(read)?;
+        let from = st.out.len;
+        match s.view() {
+            Units::Latin1(b) => quote(&mut st.out, &mut self.heap, b, Text::push_latin1)?,
+            Units::Utf16(u) => quote(&mut st.out, &mut self.heap, u, Text::push_units)?,
         }
-        q.push(0x22);
-        self.json_push(st, &q)
+        let written = Budget::copy_fuel((st.out.len - from) as u64);
+        self.heap.budget.charge(written - read)?;
+        Ok(())
     }
 
     /// The second half: write what `json_prep` decided on, objects and arrays recursively. As in
@@ -821,6 +1195,20 @@ impl Vm {
         })
     }
 
+    /// The contents of `s`, which is about to be written. If script has run since the text was begun, there can
+    /// be garbage in the way, and more of it the higher the limit is.
+    fn json_piece(&mut self, st: &Ser, s: Handle<Str>) -> R<Chars> {
+        if self.native_calls == st.calls {
+            return Ok(self.heap.flat(s)?);
+        }
+        let c = self.flat_in_room(s)?;
+        let bytes = st.out.bytes_for(c.len() + 2, matches!(c.view(), Units::Utf16(_)));
+        self.with_root(Value::String(s), |vm| {
+            vm.make_room(bytes);
+            Ok(c)
+        })
+    }
+
     #[inline(never)]
     fn json_emit_primitive(&mut self, st: &mut Ser, prep: Prep) -> R<()> {
         match prep {
@@ -829,18 +1217,24 @@ impl Vm {
             Prep::Bool(b) => self.json_push_ascii(st, if b { "true" } else { "false" }),
             Prep::Num(n) => {
                 if n.is_finite() {
+                    self.heap.budget.charge(crate::num::text_fuel(n))?;
                     self.json_push_ascii(st, &number_to_string(n))
                 } else {
                     self.json_push_ascii(st, "null")
                 }
             }
             Prep::Str(s) => {
-                let c = self.heap.flat(s)?;
-                self.json_quote(st, &c.to_units())
+                let c = self.json_piece(st, s)?;
+                self.json_quote(st, &c)
             }
             Prep::Raw(s) => {
-                let c = self.heap.flat(s)?;
-                self.json_push(st, &c.to_units())
+                let c = self.json_piece(st, s)?;
+                self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
+                match c.view() {
+                    Units::Latin1(b) => st.out.push_latin1(&mut self.heap, b)?,
+                    Units::Utf16(u) => st.out.push_units(&mut self.heap, u)?,
+                }
+                Ok(())
             }
         }
     }
@@ -849,19 +1243,20 @@ impl Vm {
     #[inline(never)]
     fn json_member_head(&mut self, st: &mut Ser, first: bool, k: Option<Key>) -> R<()> {
         if !first {
-            self.json_push(st, &[0x2c])?;
+            self.json_push(st, 0x2c)?;
         }
         if !st.gap.is_empty() {
-            let mut nl = vec![0x0a];
-            nl.extend_from_slice(&st.indent);
-            self.json_push(st, &nl)?;
+            self.json_push_line(st)?;
         }
         if let Some(k) = k {
-            let name = self.json_key_units(k);
+            let name = match k {
+                Key::Index(i) => Chars::from_text(&i.to_string()),
+                Key::Atom(a) => self.heap.atom_chars(a).clone(),
+            };
             self.json_quote(st, &name)?;
-            self.json_push(st, &[0x3a])?;
+            self.json_push(st, 0x3a)?;
             if !st.gap.is_empty() {
-                self.json_push(st, &[0x20])?;
+                self.json_push(st, 0x20)?;
             }
         }
         Ok(())
@@ -871,30 +1266,36 @@ impl Vm {
         if depth > MAX_DEPTH {
             return Err(self.too_deep());
         }
+        // The search for `o` among the objects it is in.
+        self.heap.budget.charge(Budget::copy_fuel(depth as u64))?;
         if st.stack.contains(&o) {
             return Err(self.type_error("Converting circular structure to JSON"));
         }
         st.stack.push(o);
-        let stepback = st.indent.clone();
-        st.indent.extend_from_slice(&st.gap.clone());
+        let before = st.held;
+        st.indent.extend_from_slice(&st.gap);
         let is_array = self.is_array(Value::Object(o))?;
-        let (open, close) = if is_array { (0x5b, 0x5d) } else { (0x7b, 0x7d) };
-        let (len, keys): (u64, Vec<Key>) = if is_array {
-            (len_of(self, o)? as u64, Vec::new())
+        // The object's own names, unless the replacer has a list of them.
+        let mut keys: Vec<Key> = Vec::new();
+        let len = if is_array {
+            len_of(self, o)? as u64
+        } else if let Some(names) = &st.names {
+            names.len() as u64
         } else {
-            let ks = match &st.names {
-                Some(names) => names.clone(),
-                None => self.json_keys(o)?,
-            };
-            (ks.len() as u64, ks)
+            keys = self.json_keys(o, &mut st.held)?;
+            keys.len() as u64
         };
-        self.json_push(st, &[open])?;
+        self.json_push(st, if is_array { 0x5b } else { 0x7b })?;
         let mut any = false;
         for i in 0..len {
             let k = if is_array {
+                self.pay_index_text(o, i as u32)?;
                 Key::Index(i as u32)
             } else {
-                keys[i as usize]
+                let k = st.names.as_ref().unwrap_or(&keys)[i as usize];
+                // `json_prep` pays for one lookup, but the text of an index is made and hashed too.
+                self.heap.budget.charge(look_fuel(k) - 1)?;
+                k
             };
             let prep = self.json_prep(st, k, o)?;
             if matches!(prep, Prep::Skip) && !is_array {
@@ -905,18 +1306,16 @@ impl Vm {
             if matches!(prep, Prep::Skip) {
                 self.json_push_ascii(st, "null")?;
             } else {
-                // The value a replacer or `toJSON` returned may be fresh: keep it alive while its own
-                // properties are read.
                 self.json_emit(st, prep, depth + 1)?;
             }
         }
+        drop(keys);
+        self.json_release(&mut st.held, before);
+        st.indent.truncate(st.indent.len() - st.gap.len());
         if any && !st.gap.is_empty() {
-            let mut nl = vec![0x0a];
-            nl.extend_from_slice(&stepback);
-            self.json_push(st, &nl)?;
+            self.json_push_line(st)?;
         }
-        self.json_push(st, &[close])?;
-        st.indent = stepback;
+        self.json_push(st, if is_array { 0x5d } else { 0x7d })?;
         st.stack.pop();
         Ok(())
     }

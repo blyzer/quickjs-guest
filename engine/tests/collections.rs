@@ -235,3 +235,56 @@ fn a_weak_map_that_loses_its_keys_is_compacted_by_the_collection() {
     );
     assert_eq!(r.outcome, Outcome::Ok { value: "false".into() });
 }
+
+/// What one more run of `body` costs, after `setup`.
+fn cost(setup: &str, body: &str) -> u64 {
+    let fuel = |times: u32| {
+        let r = run_with(
+            &format!("{setup}; for (var i = 0; i < {times}; i++) {{ {body} }} 1"),
+            Limits::default(),
+        );
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{body:?}: {:?}", r.outcome);
+        r.fuel_used
+    };
+    (fuel(30) - fuel(10)) / 20
+}
+
+/// `n` deleted entries before a live one, all behind what `front` puts first.
+fn with_deleted(front: &str, n: u32) -> String {
+    format!(
+        "var m = new Map; {front}; for (var i = 0; i < {n}; i++) m.set(i, i); m.set('last', 1); \
+         for (var i = 0; i < {n}; i++) m.delete(i); function all() {{ m.forEach(function () {{}}); }}"
+    )
+}
+
+#[test]
+fn passing_over_deleted_entries_is_charged() {
+    let front = "m.set('first', 1)";
+    let (few, many) = ("var k = m.keys(); k.next(); k.next()", "all()");
+    for body in [few, many] {
+        let more = cost(&with_deleted(front, 4000), body) - cost(&with_deleted(front, 10), body);
+        assert!((120..=130).contains(&more), "{body:?}: {more}");
+    }
+}
+
+#[test]
+fn deleted_entries_in_front_are_passed_over_once() {
+    for body in ["m.keys().next()", "all()"] {
+        assert_eq!(
+            cost(&with_deleted("", 4000), body),
+            cost(&with_deleted("", 10), body),
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_bigint_key_is_charged_by_its_length() {
+    let setup = |bits: u32| format!("var a = 1n << {bits}n, b = 1n << {bits}n, m = new Map([[a, 1]])");
+    // 100,000 bits are 3,125 limbs: hashed once, and compared when the other cell is equal.
+    let more = |body: &str| cost(&setup(100_000), body) - cost(&setup(10), body);
+    assert_eq!(more("m.get(a)"), 3125 / 16);
+    assert_eq!(more("m.get(b)"), 2 * (3125 / 16));
+    assert_eq!(more("a === b"), 3125 / 16);
+    assert_eq!(more("a === a"), 0);
+}

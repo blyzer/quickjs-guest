@@ -759,10 +759,13 @@ impl Compiler<'_> {
         )
     }
 
-    /// The value of a class field.
+    /// The value of a class field. Without a name for it the key is on top of the stack.
     pub(super) fn field_value(&mut self, v: &Expr, hint: Option<Atom>) -> CR<()> {
         let outer = std::mem::replace(&mut self.f().in_field, true);
-        let r = self.expr_hint(v, hint);
+        let r = match hint {
+            Some(_) => self.expr_hint(v, hint),
+            None => self.expr_named_by_key(v),
+        };
         self.f().in_field = outer;
         r
     }

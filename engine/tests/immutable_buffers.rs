@@ -100,6 +100,11 @@ fn reading_and_copying_still_work() {
             "1,false,true,false",
         ),
         ("Object.freeze(u) === u && Object.isFrozen(u)", "true"),
+        // Not only when `freeze` did it: the elements are frozen as they are.
+        ("Object.isFrozen(u) + '|' + Object.isSealed(u)", "false|false"),
+        ("Object.preventExtensions(u); Object.isFrozen(u) + '|' + Object.isSealed(u)", "true|true"),
+        ("Object.preventExtensions(u).x === undefined && !Object.isFrozen(Object.preventExtensions(new Uint8Array(2)))", "true"),
+        ("var v = new Uint8Array(new ArrayBuffer(8e6).transferToImmutable()); Object.isFrozen(Object.preventExtensions(v))", "true"),
         (
             "Reflect.set(u, 0, 9) + ':' + Reflect.defineProperty(u, 0, { value: 1 })",
             "false:true",

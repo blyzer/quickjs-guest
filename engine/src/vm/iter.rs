@@ -251,6 +251,11 @@ fn array_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let Value::Object(o) = target else {
         return vm.iter_result(Value::Undefined, true);
     };
+    // A getter can run this iterator to its end, and then it lets go of the target.
+    vm.with_root(target, |vm| array_iter_step(vm, h, o, pos, kind))
+}
+
+fn array_iter_step(vm: &mut Vm, h: Handle<Obj>, o: Handle<Obj>, pos: u32, kind: u8) -> R<Value> {
     let len = match vm.ta_of(o) {
         Some(t) => {
             if t.oob {
@@ -264,7 +269,7 @@ fn array_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         set_iter(vm, h, Value::Undefined, pos);
         return vm.iter_result(Value::Undefined, true);
     }
-    set_iter(vm, h, target, pos + 1);
+    set_iter(vm, h, Value::Object(o), pos + 1);
     let index = Value::Number(f64::from(pos));
     let v = match kind {
         KEYS => index,

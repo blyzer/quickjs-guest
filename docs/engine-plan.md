@@ -2306,6 +2306,7 @@ list of iterated values is kept in an array, or built with `iterator_step`.
 
 **Names root themselves.** A freed atom's number is used again, so a name without a root could turn into another name. `to_key` and
 `own_keys` therefore put every name on `temp_atoms`, and `call_at` cuts the list back when the native ends, whichever way it ends.
+An index has no atom: `listed_indices` counts those that lists hold, and is cut back with the names (`key_mark`, `unroot_atoms`).
 Two rules remain:
 - The interpreter's operators have no native return behind them, and a long native loop would collect every name it met. They use
   `to_key_once`, for a key that goes straight to one operation on an object (which keeps it if it runs script), or they cut the
@@ -2332,8 +2333,8 @@ instruction, so the point must lie below the limit. Bytes held outside the heap 
 the point forward.
 
 Collections are free as long as as much is allocated between two of them as was alive. Near the limit they come sooner, and the
-missing part is charged when one starts (`charge_early_collection`): one fuel for each slot of the arenas and for every 8 words of the
-objects. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
+missing part is charged when one starts (`charge_collection`): one fuel for each slot of the arenas and for every 8 words of the
+objects. Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
 125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
 
 Two cases still stop a run while garbage is left: one instruction (a native call included) that allocates more than what is left
@@ -2645,7 +2646,7 @@ its text is compiled with what is left, so recursion and text nested too deeply 
 (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works in the
 methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
-**Results.** `corpus/eval.js` has 191 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
+**Results.** `corpus/eval.js` has 193 cases, all in agreement with QuickJS, and so did 9,600 programs made at random from nested
 evals, closures, blocks, `delete`, `typeof` and conflicting declarations. test262 `eval-code`: 339 of 342 pass and none fails; the
 other three are `Unsupported` (two use `with`, one a construct in the text that is not built). Of 4,910 programs compared with the
 commit before the direct call, only the 73 with a direct `eval` in their text differ in result, fuel, peak memory or number of

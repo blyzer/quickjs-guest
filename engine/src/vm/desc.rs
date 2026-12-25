@@ -57,8 +57,10 @@ impl Vm {
             let what = self.describe(v);
             return Err(self.type_error(&format!("Property description must be an object: {what}")));
         };
-        // Each field may be a getter: a value read early must outlive the later ones.
+        // Each field may be a getter: a value read early must outlive the later ones, and so must `v`, which
+        // can be fresh.
         let keep = self.temp_roots.len();
+        self.temp_roots.push(v);
         let d = self.read_desc(h, v);
         self.temp_roots.truncate(keep);
         d
@@ -163,7 +165,7 @@ impl Vm {
             return self.arguments_define(h, key, d);
         }
         if matches!(self.heap.class(h), Class::Typed { .. }) {
-            match self.ta_key(h, key) {
+            match self.ta_key(h, key)? {
                 TaKey::Ordinary => {}
                 TaKey::Invalid => return Ok(false),
                 TaKey::Index(i) if self.ta_immutable(h) => {
@@ -331,6 +333,16 @@ impl Vm {
 
     /// `ArraySetLength`, which is how an array's `length` is defined and assigned.
     pub(super) fn array_define_length(&mut self, h: Handle<Obj>, d: &Desc) -> R<bool> {
+        // The conversions run script, and in `a.length = v` nobody else holds the array or the value.
+        let keep = self.temp_roots.len();
+        self.temp_roots.push(Value::Object(h));
+        self.temp_roots.extend(d.value);
+        let r = self.array_set_length_held(h, d);
+        self.temp_roots.truncate(keep);
+        r
+    }
+
+    fn array_set_length_held(&mut self, h: Handle<Obj>, d: &Desc) -> R<bool> {
         // The value is converted twice, as the specification says, before anything is checked.
         let new_len = match d.value {
             Some(v) => {

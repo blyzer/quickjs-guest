@@ -554,6 +554,7 @@ impl Vm {
     pub(super) fn install_date(&mut self) -> R<()> {
         let proto = self.realm.date_proto;
         let ctor = self.constructor("Date", 7, date_ctor, proto)?;
+        self.mark_lazy(ctor);
         self.method(ctor, "now", 0, date_now)?;
         self.method(ctor, "parse", 1, date_parse)?;
         self.method(ctor, "UTC", 7, date_utc)?;
@@ -626,6 +627,7 @@ impl Vm {
 
 /// `Date(...)` and `new Date(...)`.
 fn date_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
+    let nt = vm.take_new_target(construct);
     if !construct {
         let t = vm.now_ms;
         let f = fields(t);
@@ -658,6 +660,9 @@ fn date_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> 
             time_clip(n)
         }
     };
+    if let Value::Object(o) = this {
+        vm.proto_from_nt_for(o, nt, vm.realm.date_proto)?;
+    }
     set_this_time(vm, this, tv);
     Ok(this)
 }

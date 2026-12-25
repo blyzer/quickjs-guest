@@ -10,7 +10,7 @@ use crate::atom::Atom;
 use crate::bigint::Big;
 use crate::budget::Budget;
 use crate::float16;
-use crate::num::{number_to_string, string_to_number};
+use crate::num::{number_to_string, string_to_number, text_fuel};
 use crate::shape::PropFlags;
 use crate::value::{Buf, Class, Obj, Value, LEN_AUTO};
 
@@ -52,6 +52,8 @@ const MAX_SAFE: f64 = 9007199254740991.0;
 /// charged against the memory limit like any other allocation.
 pub(super) const MAX_BUFFER: usize = 1 << 30;
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
+/// Fuel for reading a name that starts like a number and writing the number again, beyond `text_fuel`.
+const NUMERIC_NAME_FUEL: u64 = 3;
 
 // ---- the codec -------------------------------------------------------------------
 
@@ -328,7 +330,7 @@ impl Vm {
         };
         let i = match key {
             Key::Index(i) => i as usize,
-            Key::Atom(_) => match self.ta_key(h, key) {
+            Key::Atom(_) => match self.ta_key(h, key)? {
                 TaKey::Index(i) => i,
                 _ => return Ok(()),
             },
@@ -343,7 +345,7 @@ impl Vm {
     /// nothing else (an assignment has already popped its operands).
     #[inline(never)]
     fn coerce_rooted(&mut self, h: Handle<Obj>, key: Key, kind: u8, v: Value) -> R<Raw> {
-        let (roots, atoms) = (self.temp_roots.len(), self.temp_atoms.len());
+        let (roots, atoms) = (self.temp_roots.len(), self.key_mark());
         self.temp_roots.push(Value::Object(h));
         self.temp_roots.push(v);
         if let Key::Atom(a) = key {
@@ -351,55 +353,79 @@ impl Vm {
         }
         let r = self.coerce_element(kind, v);
         self.temp_roots.truncate(roots);
-        self.temp_atoms.truncate(atoms);
+        self.unroot_atoms(atoms);
         r
     }
 
     /// The numeric meaning of `key` for the typed array `h`.
-    pub(super) fn ta_key(&self, h: Handle<Obj>, key: Key) -> TaKey {
+    #[inline]
+    pub(super) fn ta_key(&mut self, h: Handle<Obj>, key: Key) -> R<TaKey> {
         let len = self.ta_of(h).map_or(0, |t| t.len);
-        match key {
-            Key::Index(i) => {
-                if (i as usize) < len {
-                    TaKey::Index(i as usize)
-                } else {
-                    TaKey::Invalid
-                }
-            }
-            Key::Atom(a) => match self.canonical_numeric(a) {
-                None => TaKey::Ordinary,
-                Some(n) => {
-                    if n.fract() == 0.0 && n >= 0.0 && !(n == 0.0 && n.is_sign_negative()) && n < len as f64 {
-                        TaKey::Index(n as usize)
-                    } else {
-                        TaKey::Invalid
-                    }
-                }
+        let n = match key {
+            Key::Index(i) if (i as usize) < len => return Ok(TaKey::Index(i as usize)),
+            Key::Index(_) => return Ok(TaKey::Invalid),
+            Key::Atom(a) => match self.canonical_numeric(a)? {
+                Some(n) => n,
+                None => return Ok(TaKey::Ordinary),
             },
-        }
+        };
+        Ok(
+            if n.fract() == 0.0 && n >= 0.0 && !(n == 0.0 && n.is_sign_negative()) && n < len as f64 {
+                TaKey::Index(n as usize)
+            } else {
+                TaKey::Invalid
+            },
+        )
     }
 
     /// `CanonicalNumericIndexString`: the number a name spells, if it round-trips exactly.
-    fn canonical_numeric(&self, a: Atom) -> Option<f64> {
-        if self.heap.atoms.is_symbol(a) {
-            return None;
-        }
+    fn canonical_numeric(&mut self, a: Atom) -> R<Option<f64>> {
         let c = self.heap.atom_chars(a);
-        let first = c.units().next()?;
-        // Only these can start a canonical number: a digit, `-`, `Infinity`, `NaN`.
-        if !(u16::from(b'0')..=u16::from(b'9')).contains(&first)
-            && first != u16::from(b'-')
-            && first != u16::from(b'I')
-            && first != u16::from(b'N')
-        {
-            return None;
+        // Only these can start a canonical number: a digit, `-`, `Infinity`, `NaN`. No text of a number has
+        // more than 25 units.
+        let starts = |u: u16| matches!(u, 0x30..=0x39 | 0x2d | 0x49 | 0x4e);
+        if c.len() > 25 || !c.units().next().is_some_and(starts) || self.heap.atoms.is_symbol(a) {
+            return Ok(None);
         }
-        let s = c.to_rust_string();
-        if s == "-0" {
-            return Some(-0.0);
+        if let Some((_, n)) = self.numeric_name.filter(|&(last, _)| last == a) {
+            return Ok(n);
         }
-        let n = string_to_number(&c.to_units());
-        (number_to_string(n) == s).then_some(n)
+        let n = self.read_canonical(a)?;
+        self.numeric_name = Some((a, n));
+        Ok(n)
+    }
+
+    /// `canonical_numeric` for a name of at most 25 units that starts like a number, paid for. A lookup asks
+    /// for the same name at each typed array on its way, so the last answer is kept.
+    #[inline(never)]
+    fn read_canonical(&mut self, a: Atom) -> R<Option<f64>> {
+        let units = self.heap.atom_chars(a).to_units();
+        let is = |text: &str| units.iter().copied().eq(text.encode_utf16());
+        if is("-0") {
+            return Ok(Some(-0.0));
+        }
+        if matches!(units[0], 0x49 | 0x4e) {
+            return Ok(match () {
+                _ if is("Infinity") => Some(f64::INFINITY),
+                _ if is("NaN") => Some(f64::NAN),
+                _ => None,
+            });
+        }
+        self.heap.budget.charge(NUMERIC_NAME_FUEL)?;
+        // At most 17 of its digits count. Nothing with more is read, which could take long.
+        let zero = |u: &u16| *u == u16::from(b'0') || *u == u16::from(b'.');
+        let mantissa = units.split(|&u| u == u16::from(b'e')).next().unwrap_or_default();
+        let from = mantissa
+            .iter()
+            .position(|u| !zero(u) && *u != u16::from(b'-'))
+            .unwrap_or(0);
+        let to = mantissa.iter().rposition(|u| !zero(u)).map_or(0, |i| i + 1);
+        if mantissa[from.min(to)..to].len() > 18 {
+            return Ok(None);
+        }
+        let n = string_to_number(&units);
+        self.heap.budget.charge(text_fuel(n))?;
+        Ok(is(&number_to_string(n)).then_some(n))
     }
 
     /// `[[GetOwnProperty]]` of a valid element.
@@ -540,10 +566,15 @@ impl Vm {
         }
     }
 
-    /// The `new.target` a lazy constructor was called with. Take it first thing: running script
-    /// (a `valueOf`) may enter another constructor and replace it.
-    pub(super) fn take_new_target(&mut self) -> Value {
-        std::mem::replace(&mut self.lazy_nt, Value::Undefined)
+    /// The `new.target` a lazy constructor was called with, `undefined` for a plain call. Take it first
+    /// thing: running script (a `valueOf`) may enter another constructor and replace it.
+    pub(super) fn take_new_target(&mut self, construct: bool) -> Value {
+        let nt = std::mem::replace(&mut self.lazy_nt, Value::Undefined);
+        if construct {
+            nt
+        } else {
+            Value::Undefined
+        }
     }
 
     /// `GetPrototypeFromConstructor(nt, default)`.
@@ -699,7 +730,7 @@ fn this_buffer(vm: &mut Vm, this: Value) -> R<Handle<Obj>> {
 }
 
 fn array_buffer_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor ArrayBuffer requires 'new'"));
     }
@@ -926,7 +957,7 @@ fn ab_slice_to_immutable(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Val
 // ---- DataView ----------------------------------------------------------------
 
 fn data_view_ctor(vm: &mut Vm, _: Value, args: Argv, construct: bool) -> R<Value> {
-    let nt = vm.take_new_target();
+    let nt = vm.take_new_target(construct);
     if !construct {
         return Err(vm.type_error("Constructor DataView requires 'new'"));
     }

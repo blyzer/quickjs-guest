@@ -165,6 +165,7 @@ fn iter_from(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 
 /// `Call(f, thisArg, args...)`.
 fn call(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    vm.room_for_args(args.len)?;
     let all = vm.args_vec(args);
     let f = all.first().copied().unwrap_or(Value::Undefined);
     let this = all.get(1).copied().unwrap_or(Value::Undefined);

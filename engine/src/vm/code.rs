@@ -134,7 +134,8 @@ pub enum Op {
     ObjSpread,
     /// `key -> key`: the property key a computed name converts to (`ToPropertyKey`, once).
     ToKey,
-    /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `).
+    /// `key fn -> key fn`: name the function after the key (0 plain, 1 `get `, 2 `set `). With `NAME_CLASS`
+    /// it is `key ctor proto -> key ctor proto`.
     SetFnName(u8),
     NewArray,
     /// `arr value -> arr`
@@ -396,6 +397,8 @@ pub enum Bk {
     StrictNe,
 }
 
+/// The operand of `Op::SetFnName` for a class that has just been made.
+pub const NAME_CLASS: u8 = 3;
 /// The second operand of `Op::RegExp` that makes it a `BigInt` literal: the first operand then
 /// indexes the literal's source text in the code's strings.
 pub const BIGINT_SITE: u32 = u32::MAX;

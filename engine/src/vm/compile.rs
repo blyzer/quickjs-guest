@@ -221,6 +221,14 @@ struct FnRole {
     has_init: bool,
 }
 
+/// What an anonymous class is called: a name known now, or the computed key under it on the stack. The
+/// class has its name before its static fields are evaluated.
+#[derive(Clone, Copy)]
+enum Hinted {
+    Name(Option<Atom>),
+    Key,
+}
+
 /// Where a name lives, from the current position.
 enum Res {
     /// The flag: certainly initialized ([`Binding::ready`]).
@@ -395,6 +403,20 @@ impl Compiler<'_> {
             PropKey::Computed(_) => unreachable!("a computed key has no atom"),
             PropKey::Private(_) => unreachable!("a private key has no atom"),
         })
+    }
+
+    /// The name of the getter or setter for the key `a`.
+    fn accessor_name(&mut self, a: Atom, get: bool) -> CR<Atom> {
+        let prefix = if get { "get " } else { "set " };
+        let key = self.heap.atom_chars(a);
+        let text = key.to_rust_string();
+        if Chars::from_text(&text) == *key {
+            return self.atom(&format!("{prefix}{text}"));
+        }
+        // A key with a lone surrogate is no Rust string.
+        let units: Vec<u16> = prefix.encode_utf16().chain(key.units()).collect();
+        self.meter.hold(ATOM_BYTES + 2 * units.len() as u64)?;
+        Ok(self.heap.intern_chars_permanent(&Chars::from_units(&units))?)
     }
 
     /// The index of the string constant `c`.
@@ -858,7 +880,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn class(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+    fn class(&mut self, c: &Rc<Class>, hint: Hinted) -> CR<()> {
         self.enter()?;
         let r = self.class_inner(c, hint);
         self.depth -= 1;
@@ -906,7 +928,7 @@ impl Compiler<'_> {
     }
 
     /// A class definition leaves the constructor on the stack.
-    fn class_inner(&mut self, c: &Rc<Class>, hint: Option<Atom>) -> CR<()> {
+    fn class_inner(&mut self, c: &Rc<Class>, hint: Hinted) -> CR<()> {
         let has_init = c.init.is_some();
         let (proto_n, ctor_n, init_n): (Name, Name, Name) = ("%proto".into(), "%ctor".into(), "%init".into());
         let mut decls: Vec<(Name, BKind)> = Vec::new();
@@ -947,7 +969,10 @@ impl Compiler<'_> {
         }
         let name_atom = match &c.name {
             Some(n) => Some(self.atom(n)?),
-            None => hint,
+            None => match hint {
+                Hinted::Name(hint) => hint,
+                Hinted::Key => None,
+            },
         };
         self.role = FnRole {
             home: 1,
@@ -956,6 +981,9 @@ impl Compiler<'_> {
         };
         let ci = self.function(&c.ctor, false, name_atom)?;
         self.emit(Op::ClassDef(ci, c.heritage.is_some() as u8));
+        if matches!(hint, Hinted::Key) && c.name.is_none() {
+            self.emit(Op::SetFnName(super::code::NAME_CLASS));
+        }
         // [ctor proto]: remember both for `super.x` and the members.
         self.emit(Op::Dup);
         self.init_name(&proto_n, VarKind::Var)?;
@@ -1007,11 +1035,7 @@ impl Compiler<'_> {
                             let a = self.key_atom(key)?;
                             let name = match kind {
                                 0 => a,
-                                _ => {
-                                    let text = self.heap.atom_chars(a).to_rust_string();
-                                    let p = if kind == 1 { "get" } else { "set" };
-                                    self.atom(&format!("{p} {text}"))?
-                                }
+                                _ => self.accessor_name(a, kind == 1)?,
                             };
                             let idx = self.class_fn(f, m.is_static, Some(name))?;
                             self.emit(Op::Closure(idx));
@@ -1977,7 +2001,7 @@ impl Compiler<'_> {
             Stmt::Var(kind, decls) => self.declarators(*kind, decls),
             Stmt::Function(f) => self.set_block_fn(f),
             Stmt::Class(c) => {
-                self.class(c, None)?;
+                self.class(c, Hinted::Name(None))?;
                 let n = c.name.clone().expect("a class declaration is named");
                 self.init_name(&n, VarKind::Let)
             }
@@ -2983,6 +3007,20 @@ impl Compiler<'_> {
         r
     }
 
+    /// The value of a property whose computed key is on top of the stack: an anonymous function or class
+    /// gets the key for its name.
+    pub(super) fn expr_named_by_key(&mut self, v: &Expr) -> CR<()> {
+        match v {
+            Expr::Function(f) if f.name.is_none() => {
+                self.expr(v)?;
+                self.emit(Op::SetFnName(0));
+                Ok(())
+            }
+            Expr::Class(c) => self.class(c, Hinted::Key),
+            _ => self.expr(v),
+        }
+    }
+
     fn expr_inner(&mut self, e: &Expr, hint: Option<Atom>) -> CR<()> {
         match e {
             Expr::AssignPattern(pat, value) => {
@@ -3044,7 +3082,7 @@ impl Compiler<'_> {
             Expr::Bool(false) => self.emit(Op::False),
             Expr::Null => self.emit(Op::Null),
             Expr::This => self.emit_this()?,
-            Expr::Class(c) => self.class(c, hint)?,
+            Expr::Class(c) => self.class(c, Hinted::Name(hint))?,
             Expr::NewTarget => {
                 if self.f().arrow {
                     self.load_name(&Name::from("%nt"))?;
@@ -3090,7 +3128,7 @@ impl Compiler<'_> {
                     None => self.emit(Op::Undef),
                     Some(v) => {
                         // A constant key names an anonymous function or class through the hint;
-                        // a computed one names a function when the field is defined.
+                        // a computed one names it when it is made.
                         let hint = match &**k {
                             Expr::Str(c) => Some(self.heap.intern_chars_permanent(c)?),
                             Expr::Num(n) => {
@@ -3100,9 +3138,6 @@ impl Compiler<'_> {
                             _ => None,
                         };
                         self.field_value(v, hint)?;
-                        if hint.is_none() && matches!(&**v, Expr::Function(f) if f.name.is_none()) {
-                            self.emit(Op::SetFnName(0));
-                        }
                     }
                 }
                 // The object stays as the expression's value; the statement around it pops it.
@@ -3197,10 +3232,7 @@ impl Compiler<'_> {
                         Prop::Init(PropKey::Computed(ke), v) => {
                             self.expr(ke)?;
                             self.emit(Op::ToKey);
-                            self.expr(v)?;
-                            if matches!(v, Expr::Function(f) if f.name.is_none()) {
-                                self.emit(Op::SetFnName(0));
-                            }
+                            self.expr_named_by_key(v)?;
                             self.emit(Op::InitElem);
                         }
                         Prop::Method(k, f) => {
@@ -3242,6 +3274,7 @@ impl Compiler<'_> {
                             }
                         }
                         Prop::Get(k, f) | Prop::Set(k, f) => {
+                            let get = matches!(p, Prop::Get(..));
                             let a = match k {
                                 PropKey::Computed(ke) => {
                                     self.expr(ke)?;
@@ -3250,16 +3283,19 @@ impl Compiler<'_> {
                                 }
                                 _ => Some(self.key_atom(k)?),
                             };
+                            let name = match a {
+                                Some(a) => Some(self.accessor_name(a, get)?),
+                                None => None,
+                            };
                             self.role = FnRole {
                                 home: 3,
                                 ..FnRole::default()
                             };
-                            let idx = self.function(f, true, None)?;
+                            let idx = self.function(f, true, name)?;
                             if let Some(c) = self.codes[idx as usize].as_mut() {
                                 c.is_method = true;
                             }
                             self.emit(Op::Closure(idx));
-                            let get = matches!(p, Prop::Get(..));
                             match a {
                                 Some(a) => self.emit(if get { Op::InitGetter(a) } else { Op::InitSetter(a) }),
                                 None => {
