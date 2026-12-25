@@ -137,9 +137,19 @@ fn a_copy_of_an_array_fits_at_every_higher_limit() {
             "each(()=>[A,A].flat().length)",
             "each(()=>f.apply(null,A))",
             "each(()=>Reflect.apply(g,null,A))",
-            "each(()=>new Array(9000).fill(2).length)",
             "each(()=>new Array(4000).length)",
             "each(()=>[1,2].concat().unshift(...A))",
+            "each(()=>A.toSpliced(0,2,...A).length)",
+            "each(()=>{const q=A.slice(0,4000);q.splice(0,0,...A);return q.length})",
+            "each(()=>{const q=A.slice(0,4000);q.unshift(...A);return q.length})",
+            "each(()=>Array.from({length:9000}).length)",
+            "each(()=>A.map(Number).length+A.filter(Boolean).length)",
+            "each(()=>Array.of(...A).length)",
+            "each(()=>[].push(...A))",
+            "each(()=>[].concat(...A).length)",
+            "each(()=>new Array(9000).fill(2).length)",
+            "const T=new Uint8Array(9000);each(()=>[].slice.call(T).length)",
+            "const M=new Map(A.slice(0,4000).entries());each(()=>[...M].length+Array.from(M).length)",
             "let s='q'.repeat(3000);each(()=>[...s].length+Array.from(s).length)",
             "let s='1'.repeat(3000);each(()=>Uint8Array.from(s).length)",
         ],
@@ -152,4 +162,43 @@ fn the_names_of_a_for_in_fit_at_every_higher_limit() {
         "const o={};for(let i=0;i<40;i++)o['n'.repeat(3000)+i]=i;",
         &["let n=0;for(let i=0;i<20;i++){junk(300);for(const k in o)n+=k.length}n"],
     );
+}
+
+/// With a heap that leaves little room, calls that need little or nothing do not each collect all of it.
+#[test]
+fn small_calls_near_the_limit_do_not_collect_every_time() {
+    let mut wrong = Vec::new();
+    for call in [
+        "new Array(5000)",
+        "a.fill(1)",
+        "a.slice()",
+        "a.concat(a)",
+        "a.splice(0, 1, 1)",
+        "[...a]",
+        "Object.values(o)",
+        "f(...a)",
+    ] {
+        let src = format!(
+            "const k = []; for (let i = 0; i < 20000; i++) k.push({{ i }}); const a = [1, 2, 3], o = {{ a, b: 1 }}, f = (...r) => r;
+            let r = 0; for (let i = 0; i < 3000; i++) r += {call}.length; r"
+        );
+        let run = |memory| on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+        // The lowest limit that works, to 500 bytes.
+        let (mut low, mut memory) = (500_000, 16 << 20);
+        while memory - low > 500 {
+            let middle = (low + memory) / 2;
+            if matches!(run(middle).outcome, Outcome::Trap(_)) {
+                low = middle;
+            } else {
+                memory = middle;
+            }
+        }
+        for spare in [2000, 5000, 10_000, 40_000] {
+            let n = run(memory + spare).collections;
+            if n > 1500 {
+                wrong.push(format!("{call}: {n} collections with {spare} bytes to spare"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

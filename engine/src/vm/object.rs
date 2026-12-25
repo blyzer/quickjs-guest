@@ -1,13 +1,13 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
-use super::array::CHAR_ITEM_BYTES;
+use super::array::ITEM_BYTES;
 use super::desc::Desc;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
+use crate::value::{Class, Obj, Value, STR_BASE};
 
 /// Bytes a name on `temp_atoms` takes.
 const ATOM_BYTES: u64 = 4;
@@ -430,8 +430,8 @@ fn enumerate_object(vm: &mut Vm, o: Handle<Obj>, entries: bool) -> R<Value> {
     let out = vm.new_array(Vec::new())?;
     vm.with_root(Value::Object(out), |vm| {
         let mut n = 0;
-        // An entry is an array of two with the text of its key; a string gives a string for each character.
-        let each = CHAR_ITEM_BYTES + u64::from(entries) * (OBJ_BASE + 2 * SLOT_BYTES + STR_BASE + 32);
+        // An entry has the text of its key as well.
+        let each = ITEM_BYTES + u64::from(entries) * (STR_BASE + 32);
         for (i, k) in keys.into_iter().enumerate() {
             vm.room_each(i, each);
             let Some(p) = vm.listed_prop(o, k)? else { continue };

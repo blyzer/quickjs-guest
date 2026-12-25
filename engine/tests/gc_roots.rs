@@ -328,3 +328,26 @@ fn the_wrapper_of_a_string_is_kept_while_its_properties_are_listed() {
         }
     }
 }
+
+#[test]
+fn the_value_of_a_refused_element_write_is_kept() {
+    // The write finds a character of the String object, which is read-only; its text is made flat for that look.
+    let base =
+        "let S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o = Object.create(S()), v; ";
+    let with = |src: &str| format!("{base}{src}");
+    let programs = [
+        (with("v = (o[3] = { a: 1 }); v.a"), "1"),
+        (with("v = (o['3'] = { a: 1 }); v.a"), "1"),
+        (with("v = (o[3n] = { a: 1 }); v.a"), "1"),
+        (with("v = (o[{ toString: () => '3' }] = { a: 1 }); v.a"), "1"),
+        (with("v = (S()[3] = { a: 1 }); v.a"), "1"),
+        (
+            with("o[3] = o[4] = 'q'.repeat(40) + 1"),
+            "\"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq1\"",
+        ),
+        (with("(o[3] = 5n ** 90n) === 5n ** 90n"), "true"),
+        (with("(o[3] = Symbol('s' + 1)).description"), "\"s1\""),
+        (with("(x => x.a)(Object.setPrototypeOf([], S())[3] = { a: 1 })"), "1"),
+    ];
+    check(&programs.iter().map(|(p, v)| (p.as_str(), *v)).collect::<Vec<_>>());
+}

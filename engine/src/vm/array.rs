@@ -10,11 +10,12 @@
 
 use super::desc::Desc;
 use super::props::DENSE_GAP;
+use super::ROOM_TURNS;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value, SLOT_BYTES, STR_BASE};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -77,6 +78,7 @@ fn set_key(vm: &mut Vm, o: Handle<Obj>, k: Key, v: Value) -> R<()> {
 }
 
 fn set_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    room_for_element(vm, o, i, v);
     vm.heap.budget.charge(1)?;
     let k = idx_key(vm, i)?;
     set_key(vm, o, k, v)
@@ -104,6 +106,47 @@ pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))
 }
 
+/// What an element takes that a copy makes, with the pair of an entry or a character of a string for its value.
+pub(super) const ITEM_BYTES: u64 = SLOT_BYTES + OBJ_BASE + 3 * SLOT_BYTES;
+
+/// A loop is about to give `o` an element `i` with the value `v`: now and then it asks for the room of the next ones.
+/// All else that the caller goes on with has to be rooted.
+#[inline(always)]
+fn room_for_element(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) {
+    if (i as u32).is_multiple_of(ROOM_TURNS as u32) {
+        room_for_next(vm, o, i as usize, v);
+    }
+}
+
+#[inline(never)]
+fn room_for_next(vm: &mut Vm, o: Handle<Obj>, i: usize, v: Value) {
+    let is_new = match vm.heap.class(o) {
+        Class::Array { elems, .. } => i >= elems.len(),
+        Class::Typed { .. } => false,
+        _ => true,
+    };
+    if is_new {
+        vm.room_each_beside(v, i, ITEM_BYTES);
+    }
+}
+
+/// `create_i` in a loop over all the elements.
+fn add_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    room_for_element(vm, o, i, v);
+    create_i(vm, o, i, v)
+}
+
+/// The elements of `o` from some place on are about to move up by `by`, the last one first.
+fn room_to_move_up(vm: &mut Vm, o: Handle<Obj>, by: usize) -> R<()> {
+    vm.make_room(SLOT_BYTES * by as u64);
+    let len = vm.heap.array_dense_len(o);
+    if by > DENSE_GAP && plain_dense_array(vm, o) && len + by < (1 << 28) {
+        // The first write is far past the end: without the holes in between the elements would become properties.
+        vm.heap.array_resize(o, len + by)?;
+    }
+    Ok(())
+}
+
 /// `IsArray`, which sees through a proxy.
 fn is_array(vm: &mut Vm, v: Value) -> R<bool> {
     vm.is_array(v)
@@ -113,24 +156,15 @@ pub(super) fn is_constructor(vm: &Vm, v: Value) -> bool {
     matches!(v, Value::Object(h) if vm.is_constructor(h))
 }
 
-/// What a character of a string takes as an element.
-pub(super) const CHAR_ITEM_BYTES: u64 = SLOT_BYTES + STR_BASE + 4;
-
 /// `ArrayCreate(len)`.
 pub(super) fn array_create(vm: &mut Vm, len: f64) -> R<Handle<Obj>> {
     if len > 4294967295.0 {
         return Err(vm.range_error("Invalid array length"));
     }
-    vm.make_room(SLOT_BYTES * (len as u64).min(DENSE_GAP as u64));
+    vm.make_room(length_bytes(len as u32));
     let a = vm.new_array(Vec::new())?;
     new_length(vm, a, len as u32)?;
     Ok(a)
-}
-
-/// Room for `len` elements that are about to be copied out of `from`, as far as it really has them.
-fn room_for_copy(vm: &mut Vm, from: Handle<Obj>, len: f64) {
-    let there = vm.heap.array_dense_len(from) as u64;
-    vm.make_room(SLOT_BYTES * (len as u64).min(there));
 }
 
 /// `ArraySpeciesCreate(original, len)`: `original.constructor[@@species]` decides the class
@@ -256,6 +290,15 @@ pub(super) fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
 
 /// Give a fresh, empty array the length `n`: holes are materialized only for a modest `n`,
 /// since a huge length costs nothing until elements exist.
+/// What `new_length` fills with holes.
+fn length_bytes(n: u32) -> u64 {
+    if n as usize <= DENSE_GAP {
+        SLOT_BYTES * u64::from(n)
+    } else {
+        0
+    }
+}
+
 fn new_length(vm: &mut Vm, a: Handle<Obj>, n: u32) -> R<()> {
     if n as usize <= DENSE_GAP {
         vm.heap.array_resize(a, n as usize)?;
@@ -278,7 +321,7 @@ fn array_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value>
         if len as f64 != *n {
             return Err(vm.range_error("Invalid array length"));
         }
-        vm.room_beside(Value::Object(o), SLOT_BYTES * u64::from(len).min(DENSE_GAP as u64));
+        vm.room_beside(Value::Object(o), length_bytes(len));
         new_length(vm, o, len)?;
     } else {
         vm.room_beside(Value::Object(o), SLOT_BYTES * items.len() as u64);
@@ -313,7 +356,7 @@ fn array_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let a = construct_with_len(vm, this, items.len() as f64)?;
         vm.temp_roots.push(Value::Object(a));
         for (i, v) in items.iter().enumerate() {
-            create_i(vm, a, i as f64, *v)?;
+            add_i(vm, a, i as f64, *v)?;
         }
         set_len(vm, a, items.len() as f64)?;
         Ok(Value::Object(a))
@@ -354,11 +397,10 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             let mut k = 0.0;
             vm.iterate_from(it, next, |vm, v| {
                 let mut v = v;
-                vm.room_each_beside(v, k as usize, CHAR_ITEM_BYTES);
                 if mapping {
                     v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
                 }
-                create_i(vm, a, k, v)?;
+                add_i(vm, a, k, v)?;
                 k += 1.0;
                 Ok(())
             })?;
@@ -374,7 +416,7 @@ fn array_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if mapping {
                 v = vm.call_value(mapfn, this_arg, &[v, Value::Number(k)])?;
             }
-            create_i(vm, a, k, v)?;
+            add_i(vm, a, k, v)?;
             k += 1.0;
         }
         set_len(vm, a, len)?;
@@ -555,13 +597,12 @@ fn slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let count = (end - start).max(0.0);
         let a = species_create(vm, o, count)?;
         vm.temp_roots.push(Value::Object(a));
-        room_for_copy(vm, o, count);
         let mut n = 0.0;
         let mut k = start;
         while k < end {
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
-                create_i(vm, a, n, v)?;
+                add_i(vm, a, n, v)?;
             }
             k += 1.0;
             n += 1.0;
@@ -585,12 +626,11 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 if n + len > MAX_SAFE {
                     return Err(vm.type_error("Invalid array length"));
                 }
-                room_for_copy(vm, eo, len);
                 let mut k = 0.0;
                 while k < len {
                     if has_i(vm, eo, k)? {
                         let v = get_i(vm, eo, k)?;
-                        create_i(vm, a, n, v)?;
+                        add_i(vm, a, n, v)?;
                     }
                     n += 1.0;
                     k += 1.0;
@@ -599,7 +639,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 if n >= MAX_SAFE {
                     return Err(vm.type_error("Invalid array length"));
                 }
-                create_i(vm, a, n, e)?;
+                add_i(vm, a, n, e)?;
                 n += 1.0;
             }
         }
@@ -637,7 +677,7 @@ fn map(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if has_i(vm, o, k)? {
                 let v = get_i(vm, o, k)?;
                 let r = call3(vm, f, t, v, k, o)?;
-                create_i(vm, a, k, r)?;
+                add_i(vm, a, k, r)?;
             }
             k += 1.0;
         }
@@ -662,7 +702,7 @@ fn filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 vm.temp_roots[slot] = v;
                 let r = call3(vm, f, t, v, k, o)?;
                 if vm.to_boolean(r) {
-                    create_i(vm, a, to, v)?;
+                    add_i(vm, a, to, v)?;
                     to += 1.0;
                 }
             }
@@ -820,6 +860,7 @@ fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if let Value::Object(o) = this {
         if plain_dense_array(vm, o) && vm.heap.array_len(o) + args.len < (1 << 28) {
             for k in 0..args.len {
+                vm.room_each(k, ITEM_BYTES);
                 let v = vm.stack[args.base + k];
                 vm.heap.budget.charge(1)?;
                 let i = vm.heap.array_len(o);
@@ -905,7 +946,7 @@ fn unshift(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             if len + count > MAX_SAFE {
                 return Err(vm.type_error("Invalid array length"));
             }
-            vm.make_room(SLOT_BYTES * items.len() as u64);
+            room_to_move_up(vm, o, items.len())?;
             let mut k = len;
             while k > 0.0 {
                 let from = k - 1.0;
@@ -978,10 +1019,6 @@ fn fill(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let v = vm.arg(args, 0);
         let start = rel_index(vm, vm.arg(args, 1), len, 0.0)?;
         let end = rel_index(vm, vm.arg(args, 2), len, len)?;
-        if matches!(vm.heap.class(o), Class::Array { .. }) {
-            let there = vm.heap.array_dense_len(o) as u64;
-            vm.make_room(SLOT_BYTES * (end as u64).saturating_sub(there));
-        }
         let mut k = start;
         while k < end {
             set_i(vm, o, k, v)?;
@@ -1036,13 +1073,12 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         let a = species_create(vm, o, delete)?;
         vm.temp_roots.push(Value::Object(a));
-        room_for_copy(vm, o, delete);
         let mut k = 0.0;
         while k < delete {
             let from = start + k;
             if has_i(vm, o, from)? {
                 let v = get_i(vm, o, from)?;
-                create_i(vm, a, k, v)?;
+                add_i(vm, a, k, v)?;
             }
             k += 1.0;
         }
@@ -1065,7 +1101,7 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 k -= 1.0;
             }
         } else if item_count > delete {
-            vm.make_room(SLOT_BYTES * (item_count - delete) as u64);
+            room_to_move_up(vm, o, (item_count - delete) as usize)?;
             let mut k = len - delete;
             while k > start {
                 let (from, to) = (k + delete - 1.0, k + item_count - 1.0);
@@ -1279,7 +1315,7 @@ fn to_sorted(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut j = 0.0;
         while j < len {
             let v = sorted_at(vm, sorted, n, j);
-            create_i(vm, a, j, v)?;
+            add_i(vm, a, j, v)?;
             j += 1.0;
         }
         Ok(Value::Object(a))
@@ -1291,11 +1327,10 @@ fn to_reversed(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         let len = len_of(vm, o)?;
         let a = array_create(vm, len)?;
         vm.temp_roots.push(Value::Object(a));
-        room_for_copy(vm, o, len);
         let mut k = 0.0;
         while k < len {
             let v = get_i(vm, o, len - k - 1.0)?;
-            create_i(vm, a, k, v)?;
+            add_i(vm, a, k, v)?;
             k += 1.0;
         }
         Ok(Value::Object(a))
@@ -1319,22 +1354,20 @@ fn to_spliced(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         let a = array_create(vm, new_len)?;
         vm.temp_roots.push(Value::Object(a));
-        vm.make_room(SLOT_BYTES * insert as u64);
-        room_for_copy(vm, o, new_len);
         let mut i = 0.0;
         while i < start {
             let v = get_i(vm, o, i)?;
-            create_i(vm, a, i, v)?;
+            add_i(vm, a, i, v)?;
             i += 1.0;
         }
         for v in items.iter().skip(2) {
-            create_i(vm, a, i, *v)?;
+            add_i(vm, a, i, *v)?;
             i += 1.0;
         }
         let mut r = start + skip;
         while i < new_len {
             let v = get_i(vm, o, r)?;
-            create_i(vm, a, i, v)?;
+            add_i(vm, a, i, v)?;
             i += 1.0;
             r += 1.0;
         }
@@ -1353,11 +1386,10 @@ fn with(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let v = vm.arg(args, 1);
         let a = array_create(vm, len)?;
         vm.temp_roots.push(Value::Object(a));
-        room_for_copy(vm, o, len);
         let mut k = 0.0;
         while k < len {
             let item = if k == at { v } else { get_i(vm, o, k)? };
-            create_i(vm, a, k, item)?;
+            add_i(vm, a, k, item)?;
             k += 1.0;
         }
         Ok(Value::Object(a))
@@ -1383,9 +1415,6 @@ fn flatten_into(
 ) -> R<f64> {
     if level > MAX_FLATTEN_DEPTH {
         return Err(vm.range_error("Maximum call stack size exceeded"));
-    }
-    if cx.mapper.is_none() {
-        room_for_copy(vm, source, source_len);
     }
     let mut target_index = start;
     let mut si = 0.0;
@@ -1413,7 +1442,7 @@ fn flatten_into(
                 if target_index >= MAX_SAFE {
                     return Err(vm.type_error("Invalid array length"));
                 }
-                create_i(vm, cx.target, target_index, el)?;
+                add_i(vm, cx.target, target_index, el)?;
                 target_index += 1.0;
             }
         }

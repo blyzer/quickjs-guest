@@ -2,7 +2,7 @@
 //! `buffer::KINDS`), their prototype methods, and `from`/`of`. The element codec and the
 //! integer-indexed property behaviour are in `buffer.rs`; the property hooks are in `props.rs`.
 
-use super::array::{get_i, len_of, list_push, new_list, to_integer, with_external, CHAR_ITEM_BYTES};
+use super::array::{get_i, len_of, list_push, new_list, to_integer, with_external, ITEM_BYTES};
 use super::buffer::{is_big_kind, relative, to_index, Raw, Ta, KINDS, MAX_BUFFER, N_KINDS};
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
@@ -300,7 +300,7 @@ fn iterator_list(vm: &mut Vm, it: Value, next: Value) -> R<Handle<Obj>> {
     let values = new_list(vm)?;
     let mut n = 0;
     while let Some(v) = vm.iterator_step(it, next)? {
-        vm.room_each_beside(v, n, CHAR_ITEM_BYTES);
+        vm.room_each_beside(v, n, ITEM_BYTES);
         vm.heap.budget.charge(1)?;
         list_push(vm, values, v)?;
         n += 1;

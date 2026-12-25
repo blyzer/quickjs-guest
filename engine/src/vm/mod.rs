@@ -469,7 +469,7 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 /// made right after them, before the next instruction may collect.
 const ROOM_SLACK: u64 = 4096;
 /// How many turns of a loop `room_each` asks for at once.
-const ROOM_TURNS: usize = 64;
+pub(crate) const ROOM_TURNS: usize = 64;
 
 impl Vm {
     /// Run `f`, a level of a recursion that takes `bytes` of the native stack each (see `stack`). When
@@ -755,21 +755,31 @@ impl Vm {
         }
     }
 
+    /// Whether `bytes` do not fit now with something to spare. That is no more than a few times the request: what asks
+    /// for little asks often, and near the limit it would otherwise collect every time and gain nothing. Little things
+    /// fit without asking, as an ordinary collection is due when half of the room is used up.
+    #[inline]
+    fn lacks_room(&self, bytes: u64) -> bool {
+        let spare = bytes.saturating_mul(4).min(ROOM_SLACK);
+        self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(spare)).is_err()
+    }
+
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
     /// whether it fits depends on what is alive and not on how much garbage waits, which the limit decides:
     /// a limit that works keeps working when it is raised. Only where script could run as well: what the
     /// caller goes on with has to be rooted. A stress run (`Heap::stress_gc`) collects here every time.
     #[inline]
     pub(crate) fn make_room(&mut self, bytes: u64) {
-        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
+        if self.lacks_room(bytes) {
             self.collect_now();
         }
     }
 
-    /// `make_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
+    /// `make_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`. It asks for the
+    /// turns after the first few, so that a short loop costs nothing.
     #[inline]
     pub(crate) fn room_each(&mut self, i: usize, each: u64) {
-        if i.is_multiple_of(ROOM_TURNS) {
+        if i.is_multiple_of(ROOM_TURNS) && (i > 0 || self.heap.is_stressed()) {
             self.make_room(ROOM_TURNS as u64 * each);
         }
     }
@@ -777,7 +787,7 @@ impl Vm {
     /// `room_each` where nothing else keeps `v`.
     #[inline]
     pub(crate) fn room_each_beside(&mut self, v: Value, i: usize, each: u64) {
-        if i.is_multiple_of(ROOM_TURNS) {
+        if i.is_multiple_of(ROOM_TURNS) && (i > 0 || self.heap.is_stressed()) {
             self.room_beside(v, ROOM_TURNS as u64 * each);
         }
     }
@@ -794,7 +804,7 @@ impl Vm {
     /// `make_room` where nothing else keeps `v`.
     #[inline]
     pub(crate) fn room_beside(&mut self, v: Value, bytes: u64) {
-        if self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err() {
+        if self.lacks_room(bytes) {
             self.collect_beside(v);
         }
     }

@@ -74,3 +74,7 @@ function R() { let s = 'x'.repeat(40); for (let i = 0; i < 30; i++) s += 'b'.rep
 var A = Array.from({ length: 300 }, (_, i) => ({ i })); var f = function (a, ...r) { return arguments.length + r.length }; [A.toReversed()[0].i, A.with(1, 7)[299].i, A.toSpliced(1, 2, { i: 9 }, { i: 8 }, { i: 7 })[3].i, A.slice(1)[0].i, A.concat([{ i: 3 }], A)[599].i, [A, [A]].flat(2)[599].i, A.splice(290, 5, ...A.slice(0, 9)).length, A.unshift(...A.slice(0, 40)), f.apply(null, A), Reflect.apply(f, null, A), Reflect.construct(function () { this.n = arguments.length }, A).n, new Array(300).fill({ i: 2 })[299].i, new Array(...A)[3].i].join()
 //// JSON.stringify with a rope for a gap
 var g = ''; for (var i = 0; i < 60; i++) g += '-' + i; JSON.stringify([1, { a: [2] }], null, g)
+//// the value of an element write that a String object on the chain refuses
+var S = () => Object('abcdefghijklmnopqrst' + ('uvwxyzABCDEFGHIJKLMN' + 0)), o = Object.create(S()); [(o[3] = { a: 1 }).a, (o['3'] = { a: 2 }).a, (S()[3] = { a: 3 }).a, o[3] = 'q' + 1, (o[{ toString: () => '4' }] = [5])[0], Object.setPrototypeOf([], S())[2] = 'r' + 2].join()
+//// splice and unshift of more elements than an array may skip
+var A = Array.from({ length: 5000 }, (_, i) => i), q = [7, , 9]; q.unshift(...A); var r = [q.length, q[4999], q[5000], 5001 in q, q[5002]]; q = [7, , 9, 10]; q.splice(1, 1, ...A); r.concat(q.length, q[1], q[5000], q[5001], q[5002], Object.keys(q).length, q.indexOf(9)).join()

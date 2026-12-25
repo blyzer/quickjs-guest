@@ -5,7 +5,7 @@
 //! the iterator marked done and it is not closed, while an error from storing a value or running a
 //! default leaves it open and it is.
 
-use super::array::CHAR_ITEM_BYTES;
+use super::array::ITEM_BYTES;
 use super::{Ex, Key, Vm, R};
 use crate::value::Value;
 
@@ -83,8 +83,8 @@ impl Vm {
     /// Like `d_rest`, it runs again after every value a generator gives.
     pub(super) fn array_spread(&mut self) -> R<()> {
         for i in 0usize.. {
-            // Everything is on the stack. A string gives a string for each character.
-            self.room_each(i, CHAR_ITEM_BYTES);
+            // Everything is on the stack.
+            self.room_each(i, ITEM_BYTES);
             let n = self.stack.len();
             let (it, next) = (self.stack[n - 2], self.stack[n - 1]);
             let v = self.iterator_step_inline(it, next)?;
