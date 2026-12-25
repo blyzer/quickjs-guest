@@ -7,17 +7,17 @@
 //! shape is freed.
 
 use crate::arena::{Arena, Handle};
-use crate::atom::{Atom, AtomTable};
+use crate::atom::{Atom, AtomTable, ATOM_BASE};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, DetMap, Fnv};
 use crate::shape::{
-    index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
+    index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
 };
 use crate::value::{
     big_size, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES,
-    COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE, REACTION_BYTES,
-    ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
+    REACTION_BYTES, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 
@@ -162,10 +162,16 @@ pub struct Heap {
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
+    /// Bytes in use at which `is_due` is to be asked.
     soft_limit: u64,
-    /// Bytes in use when the last collection ended.
+    /// Bytes in use at which the next collection has paid for itself, and with the free slots, at which there
+    /// is too little room to wait for that.
+    due: u64,
+    due_total: u64,
+    /// Bytes in use when the last collection ended, and of the free slots of the arena with most of them.
     live: u64,
-    /// The limit made the next collection due before the bytes in use have doubled.
+    live_holes: u64,
+    /// The next collection comes before it has paid for itself.
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
@@ -183,7 +189,7 @@ impl Heap {
         let mut shapes = Arena::new();
         let base = Shape::empty();
         budget.force_reserve(base.size());
-        let empty_shape = shapes.alloc(base);
+        let empty_shape = shapes.alloc(base, || 0);
         let soft_limit = GC_MIN_SOFT.min(budget.mem_limit() / 2);
         Heap {
             budget,
@@ -199,7 +205,10 @@ impl Heap {
             empty_shape,
             stats: GcStats::default(),
             soft_limit,
+            due: soft_limit,
+            due_total: u64::MAX,
             live: 0,
+            live_holes: 0,
             due_early: false,
             short: false,
             stress: false,
@@ -225,6 +234,13 @@ impl Heap {
     pub(crate) fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
         self.budget.charge(Budget::alloc_fuel(bytes))?;
         self.budget.reserve(bytes)
+    }
+
+    /// `alloc_charge` for a value whose slot is free already if `reused`, and then may count for `base` bytes.
+    #[inline]
+    fn alloc_charge_slot(&mut self, bytes: u64, base: u64, reused: bool) -> Result<(), Trap> {
+        self.budget.charge(Budget::alloc_fuel(bytes))?;
+        self.budget.reserve_slot(bytes, base, reused)
     }
 
     // ---- roots ---------------------------------------------------------
@@ -258,12 +274,13 @@ impl Heap {
         if chars.len() > MAX_STRING_LEN {
             return Err(Trap::StringTooLong);
         }
-        self.alloc_charge(STR_BASE + chars.byte_size())?;
+        self.alloc_charge_slot(STR_BASE + chars.byte_size(), STR_BASE, self.strs.has_free())?;
         let len = chars.len() as u32;
-        Ok(self.strs.alloc(Str {
+        let v = Str {
             len,
             repr: StrRepr::Flat(chars),
-        }))
+        };
+        Ok(self.strs.alloc(v, || self.budget.room() / STR_BASE))
     }
 
     pub fn new_str_from(&mut self, s: &str) -> Result<Handle<Str>, Trap> {
@@ -272,10 +289,10 @@ impl Heap {
 
     /// A new `BigInt` cell. The caller has checked the size against `bigint::MAX_BITS`.
     pub fn new_big(&mut self, mut b: Big) -> Result<Handle<Big>, Trap> {
-        self.alloc_charge(big_size(&b))?;
+        self.alloc_charge_slot(big_size(&b), BIG_BASE, self.bigs.has_free())?;
         // The difference of two long numbers can be a short one in a long buffer.
         b.shrink();
-        Ok(self.bigs.alloc(b))
+        Ok(self.bigs.alloc(b, || self.budget.room() / BIG_BASE))
     }
 
     pub fn big(&self, h: Handle<Big>) -> &Big {
@@ -400,11 +417,12 @@ impl Heap {
             let c = Chars::concat(ca, cb);
             return self.new_str(c);
         }
-        self.alloc_charge(STR_BASE + ROPE_NODE)?;
-        Ok(self.strs.alloc(Str {
+        self.alloc_charge_slot(STR_BASE + ROPE_NODE, STR_BASE, self.strs.has_free())?;
+        let v = Str {
             len: total as u32,
             repr: StrRepr::Rope { left: a, right: b },
-        }))
+        };
+        Ok(self.strs.alloc(v, || self.budget.room() / STR_BASE))
     }
 
     /// `str_eq` of two strings that are both flat.
@@ -557,14 +575,15 @@ impl Heap {
 
     /// A new object with a class payload. The payload's own bytes are charged too.
     pub fn new_object_of(&mut self, proto: Option<Handle<Obj>>, class: Class) -> Result<Handle<Obj>, Trap> {
-        self.alloc_charge(OBJ_BASE + class.extra_size())?;
-        Ok(self.objs.alloc(Obj {
+        self.alloc_charge_slot(OBJ_BASE + class.extra_size(), OBJ_BASE, self.objs.has_free())?;
+        let v = Obj {
             shape: self.empty_shape,
             slots: Vec::new(),
             proto,
             extensible: true,
             class,
-        }))
+        };
+        Ok(self.objs.alloc(v, || self.budget.room() / OBJ_BASE))
     }
 
     fn obj(&self, h: Handle<Obj>) -> &Obj {
@@ -1036,8 +1055,8 @@ impl Heap {
         let fresh = Shape::with_keys(keys, None, false);
         let size = fresh.size();
         self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
-        self.alloc_charge(size)?;
-        let nid = self.shapes.alloc(fresh);
+        self.alloc_charge_slot(size, SHAPE_BASE, self.shapes.has_free())?;
+        let nid = self.shapes.alloc(fresh, || self.budget.room() / SHAPE_BASE);
         self.objs.get_mut(h).expect("live").shape = nid;
         Ok(())
     }
@@ -1088,8 +1107,8 @@ impl Heap {
             let fresh = Shape::with_keys(keys, Some(sid), true);
             let size = fresh.size();
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
-            self.alloc_charge(size + SHAPE_TRANSITION + SLOT_BYTES)?;
-            let cid = self.shapes.alloc(fresh);
+            self.alloc_charge_slot(size + SHAPE_TRANSITION + SLOT_BYTES, SHAPE_BASE, self.shapes.has_free())?;
+            let cid = self.shapes.alloc(fresh, || self.budget.room() / SHAPE_BASE);
             self.shapes.get_mut(sid).expect("live").add_transition(a, flags, cid);
             cid
         };
@@ -1213,7 +1232,7 @@ impl Heap {
     pub(crate) fn is_short(&self) -> bool {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
         let fresh = self.budget.mem_used().saturating_sub(self.live);
-        self.short && fresh < room.saturating_sub(self.live) / 4
+        self.short && fresh < room.saturating_sub(self.live + self.budget.holes()) / 4
     }
 
     /// Whether `stress_gc` was called.
@@ -1227,8 +1246,15 @@ impl Heap {
         self.due_early = true;
     }
 
+    /// Whether `is_due` is to be asked: a test for every instruction.
     pub fn should_collect(&self) -> bool {
         self.budget.mem_used() >= self.soft_limit
+    }
+
+    /// Whether to collect now. What went into free slots since `soft_limit` was set took no room.
+    pub fn is_due(&mut self) -> bool {
+        self.set_soft_limit();
+        self.should_collect()
     }
 
     /// Mark what the edges in `work` lead to, and empty it. With `WAITS` the objects reached are listed.
@@ -1401,6 +1427,7 @@ impl Heap {
             return;
         }
         self.last_key = None;
+        let before = self.budget.mem_used() + self.budget.holes();
         let mut work: Vec<Edge> = Vec::new();
         work.push(Edge::Shape(self.empty_shape));
         for v in roots {
@@ -1483,26 +1510,62 @@ impl Heap {
         self.stats.freed_atoms += fa as u64;
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
-        self.soft_limit = self.live.saturating_mul(2).max(GC_MIN_SOFT);
-        self.due_early = false;
+        let holes = self.hole_bytes();
+        self.live_holes = holes.into_iter().max().unwrap_or(0);
+        let counted = holes.iter().sum::<u64>().saturating_sub(self.live.max(GC_MIN_SOFT));
+        self.budget.set_holes(counted.min(before - self.live));
+        self.due = self.live.saturating_add(self.price_of_collection()).max(GC_MIN_SOFT);
+        self.due_total = u64::MAX;
         self.short = false;
         self.keep_soft_limit_below_room();
-        if self.stress {
-            self.soft_limit = 0;
-        }
+    }
+
+    /// Bytes of the free slots of the arenas, each for as much as the smallest value of its kind.
+    ///
+    /// One value at the end of an arena holds the storage of all slots before it, so free slots count against the
+    /// limit (`Budget::holes`). Only those beyond what is alive do, and beyond `GC_MIN_SOFT`: that much garbage
+    /// may wait for a collection, and how much of it does depends on the limit. If its slots counted too, a program could
+    /// work under one limit and not under a higher one. A collection never raises what is counted.
+    fn hole_bytes(&self) -> [u64; 5] {
+        [
+            STR_BASE * self.strs.free_count(),
+            BIG_BASE * self.bigs.free_count(),
+            OBJ_BASE * self.objs.free_count(),
+            SHAPE_BASE * self.shapes.free_count(),
+            ATOM_BASE * self.atoms.free_count(),
+        ]
+    }
+
+    /// Bytes to allocate between two collections, so that they pay for the second: as many as are alive, whose
+    /// values it visits, or as the free slots of one arena, which it visits as well. Not of all together: work that
+    /// goes from one kind of value to the next would add to one arena what is free in the others, again and again.
+    fn price_of_collection(&self) -> u64 {
+        self.live.max(self.live_holes)
     }
 
     /// An allocation that does not fit stops the run, and a collection cannot run inside one, so the next
-    /// collection is due no later than half way from the bytes in use to the limit. Room for the heap is what
-    /// the limit leaves after the bytes held outside it.
+    /// collection is due no later than half way from what is counted to the limit. Room for
+    /// the heap is what the limit leaves after the bytes held outside it.
     fn keep_soft_limit_below_room(&mut self) {
-        let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
-        let used = self.budget.mem_used();
-        let half_way = used + room.saturating_sub(used).div_ceil(2);
-        if used < room && half_way < self.soft_limit {
-            self.soft_limit = half_way;
-            self.due_early = true;
+        let used = self.budget.mem_used() + self.budget.holes();
+        let room = self.budget.room();
+        if room > 0 {
+            self.due_total = self.due_total.min(used + room.div_ceil(2));
         }
+        self.set_soft_limit();
+    }
+
+    /// The fewest bytes in use at which a collection can be due: none of what comes next may find a free slot.
+    fn set_soft_limit(&mut self) {
+        if self.stress {
+            self.soft_limit = 0;
+            return;
+        }
+        let used = self.budget.mem_used();
+        let paid = self.due.saturating_sub(used);
+        let left = self.due_total.saturating_sub(used + self.budget.holes());
+        self.due_early = left < paid;
+        self.soft_limit = used + paid.min(left);
     }
 
     /// Account for `bytes` kept outside the heap for the life of the machine. They leave less room, so the
@@ -1513,8 +1576,8 @@ impl Heap {
         Ok(())
     }
 
-    /// A collection costs about what is alive. The allocations since the last one paid for it when they
-    /// added as much as was alive then, which is so as long as the limit is far away. Near the limit
+    /// A collection costs about what is alive and the free slots. The allocations since the last one paid for it when they
+    /// added as much as either was then, which is so as long as the limit is far away. Near the limit
     /// collections come sooner, as they do where `Vm::make_room` asks for one, and the part that was not paid
     /// for is charged here. So are the `roots` that are walked, however soon.
     fn charge_collection(&mut self, roots: u64) -> Result<(), Trap> {
@@ -1523,7 +1586,8 @@ impl Heap {
         }
         self.budget
             .charge(roots.saturating_sub(GC_FREE_ROOTS) / GC_ROOTS_PER_FUEL)?;
-        let missing = self.live.saturating_mul(2).saturating_sub(self.budget.mem_used());
+        let price = self.price_of_collection();
+        let missing = (self.live + price).saturating_sub(self.budget.mem_used());
         if missing == 0 || !self.due_early {
             return Ok(());
         }
@@ -1542,7 +1606,7 @@ impl Heap {
         let values: u64 = self.objs.iter().map(|(_, o)| words(o)).sum();
         let work = GC_SLOT_FUEL * slots.iter().sum::<u64>() + values / GC_VALUES_PER_FUEL;
         self.budget
-            .charge((work as u128 * missing as u128 / self.live as u128) as u64)
+            .charge((work as u128 * missing as u128 / price as u128) as u64)
     }
 
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only
@@ -1834,6 +1898,9 @@ impl Heap {
 
     /// Check that no live cell points at a freed one. For tests.
     pub fn verify(&self) -> Result<(), String> {
+        if self.hole_bytes().iter().sum::<u64>() < self.budget.holes() {
+            return Err("the free slots are miscounted".into());
+        }
         for (hd, o) in self.objs.iter() {
             if self.shapes.get(o.shape).is_none() {
                 return Err(format!("object {hd:?} has a dead shape"));

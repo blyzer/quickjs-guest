@@ -48,7 +48,7 @@ impl Vm {
             tri!(self.heap.budget.charge(1).map_err(Ex::from));
             if self.heap.should_collect() {
                 self.frames.last_mut().expect("a frame").pc = pc;
-                self.collect();
+                self.collect_if_due();
             }
             let ins = rc.ops[pc];
             pc += 1;

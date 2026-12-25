@@ -346,7 +346,7 @@ fn the_fingerprint_is_deterministic() {
     assert_eq!(a, GOLDEN, "fingerprint is {a:#018x}");
 }
 
-const GOLDEN: u64 = 0x8127b5507060a549;
+const GOLDEN: u64 = 0xe9041362aabbcbe2;
 
 /// The language-level workload: counters and fingerprint pinned.
 #[test]
@@ -357,7 +357,7 @@ fn the_language_workload_is_pinned() {
     assert_eq!(a, LANG_GOLDEN, "(fuel, peak, fingerprint) = {:#x?}", a);
 }
 
-const LANG_GOLDEN: (u64, u64, u64) = (128999, 262179, 0x9a1a_5e57_1a47_8bc8);
+const LANG_GOLDEN: (u64, u64, u64) = (128999, 262179, 0xd199_fde6_1d0d_1c48);
 
 #[test]
 fn environments_arrays_and_accessors_are_traced_and_accounted() {

@@ -799,6 +799,14 @@ impl Vm {
         self.run_loaded(first)
     }
 
+    /// Run the collector if it is time to. Called where `should_collect` says so.
+    #[inline(never)]
+    pub(crate) fn collect_if_due(&mut self) {
+        if self.heap.is_due() {
+            self.collect();
+        }
+    }
+
     /// Run the collector on everything it must keep.
     #[inline(never)]
     pub(crate) fn collect(&mut self) {

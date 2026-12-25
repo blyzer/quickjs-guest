@@ -43,8 +43,10 @@ pub struct Budget {
     mem_used: u64,
     /// Bytes held outside the heap (source text, compiled code). They count
     /// against the limit and the peak, but not against `mem_used`, which the
-    /// heap's own accounting must equal.
-    ext_used: u64,
+    /// heap's own accounting must equal. `holes` is part of it.
+    outside: u64,
+    /// What free slots of the heap count for (see `Heap::hole_bytes`).
+    holes: u64,
     mem_peak: u64,
 }
 
@@ -55,7 +57,8 @@ impl Budget {
             fuel_used: 0,
             mem_limit,
             mem_used: 0,
-            ext_used: 0,
+            outside: 0,
+            holes: 0,
             mem_peak: 0,
         }
     }
@@ -110,7 +113,7 @@ impl Budget {
 
     /// Give back what `reserve_external` counted.
     pub fn release_external(&mut self, bytes: u64) {
-        self.ext_used -= bytes;
+        self.outside -= bytes;
     }
 
     /// Account `bytes` of new heap. Fails without changing anything when the
@@ -118,7 +121,7 @@ impl Budget {
     #[inline]
     pub fn reserve(&mut self, bytes: u64) -> Result<(), Trap> {
         let next = self.mem_used.saturating_add(bytes);
-        let total = next.saturating_add(self.ext_used);
+        let total = next.saturating_add(self.outside);
         if total > self.mem_limit {
             return Err(Trap::OutOfMemory);
         }
@@ -129,11 +132,29 @@ impl Budget {
         Ok(())
     }
 
+    /// `reserve` for a value of the heap. If it goes in a free slot (`reused`) and free slots count, this one
+    /// did for `base` bytes and no longer does.
+    #[inline]
+    pub(crate) fn reserve_slot(&mut self, bytes: u64, base: u64, reused: bool) -> Result<(), Trap> {
+        if self.holes != 0 && reused {
+            return self.reserve_in_hole(bytes, base.min(self.holes));
+        }
+        self.reserve(bytes)
+    }
+
+    /// Rare: most heaps have few free slots that count.
+    #[cold]
+    #[inline(never)]
+    fn reserve_in_hole(&mut self, bytes: u64, hole: u64) -> Result<(), Trap> {
+        self.set_holes(self.holes - hole);
+        self.reserve(bytes).inspect_err(|_| self.set_holes(self.holes + hole))
+    }
+
     /// Whether `bytes` more would fit, without accounting for them. Used before building a
     /// large temporary in Rust memory, so a too-large request fails before it allocates.
     #[inline]
     pub fn check_fits(&self, bytes: u64) -> Result<(), Trap> {
-        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        let total = self.total_used().saturating_add(bytes);
         if total > self.mem_limit {
             Err(Trap::OutOfMemory)
         } else {
@@ -143,11 +164,11 @@ impl Budget {
 
     /// Account for `bytes` kept outside the heap for the life of the machine.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
-        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        let total = self.total_used().saturating_add(bytes);
         if total > self.mem_limit {
             return Err(Trap::OutOfMemory);
         }
-        self.ext_used += bytes;
+        self.outside += bytes;
         if total > self.mem_peak {
             self.mem_peak = total;
         }
@@ -160,11 +181,7 @@ impl Budget {
         let m = Meter::unlimited();
         m.0.counted.set(true);
         m.0.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
-        m.0.room.set(
-            self.mem_limit
-                .saturating_sub(self.mem_used)
-                .saturating_sub(self.ext_used),
-        );
+        m.0.room.set(self.room());
         m
     }
 
@@ -175,9 +192,9 @@ impl Budget {
         if !s.counted.get() {
             return Ok(());
         }
-        let base = self.mem_used.saturating_add(self.ext_used - s.settled.get());
+        let base = self.mem_used.saturating_add(self.outside - s.settled.get());
         self.mem_peak = self.mem_peak.max(base.saturating_add(s.peak.get()).min(self.mem_limit));
-        self.ext_used = self.ext_used - s.settled.get() + s.held.get();
+        self.outside = self.outside - s.settled.get() + s.held.get();
         s.settled.set(s.held.get());
         s.peak.set(s.held.get());
         s.room.set(self.mem_limit.saturating_sub(base));
@@ -195,14 +212,36 @@ impl Budget {
     /// back, whatever the result says.
     pub fn close_meter(&mut self, m: &Meter) -> Result<(), Trap> {
         let r = self.settle(m);
-        self.ext_used -= m.0.settled.replace(0);
+        self.outside -= m.0.settled.replace(0);
         m.0.held.set(0);
         m.0.peak.set(0);
         r
     }
 
+    /// Bytes held outside the heap.
     pub fn ext_used(&self) -> u64 {
-        self.ext_used
+        self.outside - self.holes
+    }
+
+    /// What free slots of the heap count for.
+    pub fn holes(&self) -> u64 {
+        self.holes
+    }
+
+    /// Set what free slots count for.
+    pub(crate) fn set_holes(&mut self, bytes: u64) {
+        self.outside = self.outside - self.holes + bytes;
+        self.holes = bytes;
+    }
+
+    /// Everything that counts against the limit.
+    pub fn total_used(&self) -> u64 {
+        self.mem_used.saturating_add(self.outside)
+    }
+
+    /// What the limit leaves.
+    pub fn room(&self) -> u64 {
+        self.mem_limit.saturating_sub(self.total_used())
     }
 
     /// Account `bytes` that were allocated before limits applied (the realm's
