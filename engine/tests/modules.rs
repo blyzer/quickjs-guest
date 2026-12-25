@@ -325,7 +325,7 @@ log.join()";
 #[test]
 fn scripts_import_relative_to_the_key_the_host_gives_them() {
     let mut p = Program::parse("var v;\n//@@ module app/x/a\nexport default 'a'\n//@@\nimport('./x/a').then((n) => { v = n.default })\n//@@\nv").unwrap();
-    p.modules.script_key = "app/main".into();
+    p.modules.script_key = Some("app/main".into());
     assert_eq!(text(report(p, LIMITS, false).outcome), "\"a\"");
 }
 
@@ -525,6 +525,7 @@ fn a_limit_that_modules_fit_in_is_enough_when_raised() {
         "import('calls').then((m) => { out = typeof m.f1999 })",
         "import('many').then((m) => { out = m.default })",
         "import('data', { with: { type: 'json' } }).then((m) => { out = m.default.length })",
+        "import('texts', { with: { type: 'json' } }).then((m) => { out = Object.keys(m.default).length })",
         "import('q'.repeat(100000)).catch((e) => { out = e.message.length })",
         "import('text', { with: { ['q'.repeat(50000)]: '' } }).catch((e) => { out = e.message.length })",
     ];
@@ -533,10 +534,16 @@ fn a_limit_that_modules_fit_in_is_enough_when_raised() {
         let run = |memory: u64| {
             let mut p = Program::parse(&format!("{junk} var out; junk(9000); {src}\n//@@\nout")).unwrap();
             let mut entries: Vec<_> = modules.iter().map(|(k, s)| entry(k.to_string(), s.clone())).collect();
-            entries.push(ModuleEntry {
-                kind: ModuleKind::Json,
-                ..entry("data", format!("[{}1]", "1,".repeat(20_000)))
-            });
+            let texts: Vec<String> = (0..1500).map(|i| format!("\"name{i}\":\"{i} {i}\"")).collect();
+            for (key, source) in [
+                ("data", format!("[{}1]", "1,".repeat(20_000))),
+                ("texts", format!("{{{}}}", texts.join(","))),
+            ] {
+                entries.push(ModuleEntry {
+                    kind: ModuleKind::Json,
+                    ..entry(key, source)
+                });
+            }
             p.modules = config(entries);
             report(p, Limits { memory, ..LIMITS }, false).outcome
         };
@@ -558,4 +565,129 @@ fn a_limit_that_modules_fit_in_is_enough_when_raised() {
             .collect();
         assert!(bad.is_empty(), "{src}: works at {first}, not at {bad:?}");
     }
+}
+
+/// A machine for a host that goes on with it after a limit.
+fn machine(memory: u64, entries: &[(String, String)]) -> Vm {
+    let mut vm = Vm::new(Budget::new(500_000_000, memory)).unwrap();
+    let entries = entries.iter().map(|(k, s)| entry(k.as_str(), s.as_str())).collect();
+    vm.set_modules(config(entries)).unwrap();
+    vm
+}
+
+#[test]
+fn a_link_that_a_limit_ended_is_done_again_from_the_start() {
+    let n = 60;
+    let entries: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            let functions: String = (0..40).map(|k| format!("export function f{k}() {{ return {i} }}")).collect();
+            let next = (i + 1) % n;
+            let source = format!(
+                "import {{ v as next, f0 as g }} from 'm{next}'; export const v = {i}; checks.push(() => next + g()); {functions}"
+            );
+            (format!("m{i}"), source)
+        })
+        .collect();
+    let mut again = 0;
+    for memory in (3_000_000..5_000_000).step_by(if cfg!(debug_assertions) { 79_999 } else { 3_999 }) {
+        let mut vm = machine(memory, &entries);
+        let junk = "var checks = [], junk = []; for (let i = 0; i < 20000; i++) junk.push([i]); 1";
+        if text(vm.run_source(junk)) != "1" {
+            continue;
+        }
+        let first = vm.run_source("import('m0'); 0");
+        vm.run_source("junk = null");
+        let Outcome::Ok { .. } = vm.run_module("m0") else {
+            continue;
+        };
+        let check = "let sum = 0; for (const c of checks) sum += c(); checks.length + ' ' + sum";
+        match vm.run_source(check) {
+            Outcome::Trap(_) => continue,
+            other => assert_eq!(text(other), "\"60 3540\"", "{memory}"),
+        }
+        again += u32::from(matches!(first, Outcome::Trap(_)));
+    }
+    assert!(
+        again > if cfg!(debug_assertions) { 0 } else { 20 },
+        "a limit struck too seldom: {again}"
+    );
+}
+
+#[test]
+fn a_module_that_a_limit_ended_fails_for_good() {
+    const HOG: &str = "{ const a = []; for (;;) a.push([a.length]); } export const v = 1";
+    const STOPPED: &str = "RangeError: A module was stopped by a limit before it was done";
+    let entries = [
+        ("hog", format!("globalThis.runs = (globalThis.runs ?? 0) + 1; {HOG}")),
+        ("user", "import { v } from 'hog'; globalThis.used = v".into()),
+        ("later", format!("await 0; {HOG}")),
+        ("later user", "import { v } from 'later'; globalThis.used = v".into()),
+        ("fine", "export const v = 'fine'".into()),
+    ]
+    .map(|(k, s)| (k.to_string(), s));
+    let mut vm = machine(4 << 20, &entries);
+    for key in ["hog", "later"] {
+        let waits =
+            format!("var told; import('{key} user'.replace('hog ', '')).catch((e) => {{ told = String(e) }}); 0");
+        assert!(matches!(vm.run_source(&waits), Outcome::Trap(_)), "{key}");
+        for again in [
+            key.to_string(),
+            format!("{key} user").replace("hog ", ""),
+            key.to_string(),
+        ] {
+            assert_eq!(text(vm.run_module(&again)), STOPPED, "{again}");
+        }
+        if key == "later" {
+            // This `import()` was already waiting for the module; the other one was cut off with it.
+            assert_eq!(text(vm.run_source("told")), format!("\"{STOPPED}\""));
+        }
+        let ask = format!("import('{key}').catch((e) => {{ told = 'again ' + e }}); 0");
+        assert_eq!(text(vm.run_source(&ask)), "0");
+        assert_eq!(text(vm.run_source("told")), format!("\"again {STOPPED}\""), "{key}");
+    }
+    assert_eq!(text(vm.run_source("runs + typeof used")), "\"1undefined\"");
+    assert_eq!(
+        text(vm.run_source("import('fine').then((m) => { told = m.v }); 0")),
+        "0"
+    );
+    assert_eq!(text(vm.run_source("told")), "\"fine\"");
+}
+
+#[test]
+fn a_script_gets_the_memory_that_the_one_before_left() {
+    let mut vm = machine(4 << 20, &[]);
+    let hog = vm.run_source("{ const a = []; for (;;) a.push([a.length]); }");
+    assert!(matches!(hog, Outcome::Trap(_)), "{hog:?}");
+    assert_eq!(text(vm.run_source("1 + 1")), "2");
+}
+
+#[test]
+fn adding_modules_later_loosens_nothing() {
+    let mut vm = Vm::new(Budget::new(500_000_000, 64 << 20)).unwrap();
+    let ask = "var told; import('./x').then((m) => { told = m.default }, (e) => { told = e.message }); 0";
+    let mut first = config(vec![entry("app/x", "export default 'x'")]);
+    first.script_key = Some("app/main".into());
+    vm.set_modules(first).unwrap();
+    vm.set_modules(config(vec![entry("y", "")])).unwrap();
+    vm.run_source(ask);
+    assert_eq!(text(vm.run_source("told")), "\"x\"");
+    let mut closed = config(Vec::new());
+    closed.dynamic_import = false;
+    vm.set_modules(closed).unwrap();
+    vm.set_modules(config(vec![entry("z", "")])).unwrap();
+    vm.run_source(ask);
+    assert_eq!(text(vm.run_source("told")), "\"import() is not allowed here\"");
+}
+
+#[test]
+fn a_specifier_with_half_a_character_names_nothing() {
+    let program = "var log = [];
+//@@ module \u{fffd}.js
+export default 1
+//@@
+for (const s of ['\\ud800.js', '\\udfff.js', '\\ufffd.js'])
+  import(s).then((m) => log.push(m.default), (e) => log.push(e.name));
+//@@
+log.sort().join()";
+    assert_eq!(run(program), "\"1,TypeError,TypeError\"");
 }

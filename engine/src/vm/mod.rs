@@ -741,7 +741,14 @@ impl Vm {
         if let Err(Ex::Throw(v)) = &result {
             self.temp_roots.push(*v);
         }
-        let result = match (self.run_jobs(), result) {
+        if matches!(result, Err(Ex::Trap(_) | Ex::Unsupported(_))) {
+            self.cut_off_modules();
+        }
+        let jobs = self.run_jobs();
+        if jobs.is_err() {
+            self.cut_off_modules();
+        }
+        let result = match (jobs, result) {
             (Err(Ex::Trap(t)), Ok(_)) => Err(Ex::Trap(t)),
             (_, r) => r,
         };

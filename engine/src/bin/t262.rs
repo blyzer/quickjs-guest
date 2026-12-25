@@ -481,7 +481,7 @@ fn modules_for(root: &Path, path: &Path, src: &str) -> ModuleConfig {
     }
     ModuleConfig {
         entries,
-        script_key: key,
+        script_key: Some(key),
         ..ModuleConfig::default()
     }
 }

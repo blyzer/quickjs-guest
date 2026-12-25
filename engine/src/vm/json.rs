@@ -19,6 +19,7 @@
 use super::array::len_of;
 use super::desc::Desc;
 use super::object::look_fuel;
+use super::Ex;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
@@ -400,7 +401,7 @@ fn json_parse_text(vm: &mut Vm, s: Handle<Str>, reviver: Value) -> R<Value> {
     let r = if vm.is_callable(reviver) {
         scope(vm, |vm| json_revive(vm, &mut p, reviver))
     } else {
-        vm.json_text(&mut p)
+        vm.json_text_in_room(&mut p)
     };
     vm.heap.budget.release_external(p.held);
     r
@@ -415,7 +416,7 @@ struct Revival<'a> {
 /// `JSON.parse` with a reviver. The caller drops the roots.
 fn json_revive(vm: &mut Vm, p: &mut P, reviver: Value) -> R<Value> {
     p.recs = Some(Vec::new());
-    let v = vm.json_text(p)?;
+    let v = vm.json_text_in_room(p)?;
     let rec = p.recs.take().and_then(|mut r| r.pop());
     let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.temp_roots.push(Value::Object(root));
@@ -489,6 +490,25 @@ impl Vm {
                 unit_text(c),
                 p.i
             )),
+        }
+    }
+
+    /// `json_text`, not refused for want of memory because garbage was in the way: then the text is read once
+    /// more, and paid for once more, after a collection.
+    fn json_text_in_room(&mut self, p: &mut P) -> R<Value> {
+        let (roots, atoms, held) = (self.temp_roots.len(), self.key_mark(), p.held);
+        let r = self.json_text(p);
+        if !matches!(r, Err(Ex::Trap(Trap::OutOfMemory))) {
+            return r;
+        }
+        self.temp_roots.truncate(roots);
+        self.unroot_atoms(atoms);
+        self.heap.budget.release_external(p.held - held);
+        (p.held, p.i) = (held, 0);
+        p.recs = p.recs.is_some().then(Vec::new);
+        match self.collect_for_retry() {
+            true => self.json_text(p),
+            false => r,
         }
     }
 

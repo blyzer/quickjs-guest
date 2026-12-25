@@ -245,3 +245,16 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn json_is_read_at_every_higher_limit() {
+    works_from_there_on(
+        "let text = JSON.stringify('q'.repeat(200000)), many = {}; for (let i = 0; i < 1500; i++) many['k' + i] = 'v' + i; \
+         many = JSON.stringify(many); junk(6000); ",
+        &[
+            "JSON.parse(text).length",
+            "Object.keys(JSON.parse(many)).length",
+            "Object.keys(JSON.parse(many, (k, v) => v)).length",
+        ],
+    );
+}

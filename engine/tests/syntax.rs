@@ -668,7 +668,6 @@ fn class_syntax() {
         "x = { get g() { return super.x; }, set s(v) { super.x = v; }, *gen() { yield super.x; } }",
         "x = { m() { super.x = 1; super[k] += 2; super.y++; [super.z] = [1]; } }",
     ]);
-    // Import is the one construct the parser still reports as unsupported.
     must_reject(&["x = { f: function () { return super.x; } }", "x = { m: () => super.x }"]);
 }
 

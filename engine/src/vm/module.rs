@@ -10,6 +10,7 @@ use super::compile::module::{compile_module, Export, ModuleCode};
 use super::desc::Desc;
 use super::object::KeyKind;
 use super::props::{OwnProp, KEY_BYTES};
+use super::string::well_formed;
 use super::text::Piece;
 use super::{Ex, Key, Outcome, Vm, R};
 use crate::arena::Handle;
@@ -50,10 +51,12 @@ pub struct ModuleConfig {
     pub entries: Vec<ModuleEntry>,
     /// Other names for keys: `("lodash", "npm/lodash/index.js")`.
     pub aliases: Vec<(String, String)>,
-    /// Whether `import()` works. If not, only what the first module needs can ever run.
+    /// Whether `import()` works. If not, only what the first module needs can ever run. Once a machine was
+    /// given `false`, it stays so.
     pub dynamic_import: bool,
-    /// The key that scripts count as having: a relative `import()` in one starts from there.
-    pub script_key: String,
+    /// The key that scripts count as having: a relative `import()` in one starts from there. `None` leaves
+    /// it as it is, which is the empty text at first.
+    pub script_key: Option<String>,
 }
 
 impl Default for ModuleConfig {
@@ -62,7 +65,7 @@ impl Default for ModuleConfig {
             entries: Vec::new(),
             aliases: Vec::new(),
             dynamic_import: true,
-            script_key: String::new(),
+            script_key: None,
         }
     }
 }
@@ -115,6 +118,8 @@ pub(crate) struct Record {
     names: Option<Rc<Names>>,
     /// What evaluating it threw: every later import throws the same value.
     pub(super) error: Option<Value>,
+    /// A limit ended a run before the module was done: it will never be, and `error` is still to be made.
+    cut_off: bool,
     pub(super) meta: Option<Handle<Obj>>,
     /// Its place in the evaluation under way, and the earliest place it leads back to.
     index: u32,
@@ -251,8 +256,8 @@ pub fn join(from: &str, specifier: &str) -> Option<String> {
 impl Vm {
     // ---- the host's side ------------------------------------------------------------------------
 
-    /// Give the machine modules, on top of those it has. A key may be given again until the module was
-    /// used.
+    /// Give the machine modules and aliases, on top of those it has. A key may be given again until the module
+    /// was used.
     pub fn set_modules(&mut self, config: ModuleConfig) -> Result<(), ModuleConfigError> {
         let mut keys: DetSet<&str> = DetSet::default();
         for e in &config.entries {
@@ -278,14 +283,18 @@ impl Vm {
         for (name, key) in config.aliases {
             self.modules.aliases.insert(name, key.into());
         }
-        self.modules.dynamic = config.dynamic_import;
-        self.modules.script_key = config.script_key.into();
+        self.modules.dynamic &= config.dynamic_import;
+        if let Some(key) = config.script_key {
+            self.modules.script_key = key.into();
+        }
         Ok(())
     }
 
     /// Run the module `key` and the modules it needs, and then the jobs they queued.
     pub fn run_module(&mut self, key: &str) -> Outcome {
         let key: Rc<str> = key.into();
+        // What an earlier run left is out of the way.
+        self.make_room(RECORD_BYTES);
         let ready = self.load_key(&key).and_then(|m| {
             self.load_graph(m)?;
             self.link(m)?;
@@ -324,6 +333,10 @@ impl Vm {
         self.heap.budget.charge(1 + Budget::read_fuel(units))?;
         self.make_room(COPIES_BYTES * units);
         self.heap.budget.check_fits(COPIES_BYTES * units)?;
+        // No key has a lone surrogate in it.
+        if !well_formed(specifier) {
+            return Ok(None);
+        }
         let Some(key) = join(from, &specifier.to_rust_string()) else {
             return Ok(None);
         };
@@ -460,6 +473,7 @@ impl Vm {
             namespace: None,
             names: None,
             error: None,
+            cut_off: false,
             meta: None,
             index: 0,
             low: 0,
@@ -592,6 +606,10 @@ impl Vm {
                     }
                 }
             }
+        }
+        // Only now, as a limit can end the run at any step before: whoever tries again starts over, with new
+        // scopes for all of them.
+        for &m in &order {
             self.modules.records[m as usize].state = State::Linked;
         }
         Ok(())
@@ -848,6 +866,7 @@ impl Vm {
     /// done: `Evaluate`.
     pub(super) fn evaluate(&mut self, root: u32) -> R<Handle<Obj>> {
         let root = self.module_at(root).cycle_root.unwrap_or(root);
+        self.fail_cut_off(root)?;
         if let Some(p) = self.module_at(root).done {
             return Ok(p);
         }
@@ -855,12 +874,8 @@ impl Vm {
         self.modules.records[root as usize].done = Some(promise);
         let mut open: Vec<u32> = Vec::new();
         let r = self.evaluate_graph(root, &mut open);
-        if let Err(e) = &r {
-            // After a trap no script can look.
-            let e = match e {
-                Ex::Throw(e) => *e,
-                _ => Value::Undefined,
-            };
+        // A limit leaves them as they are, for `cut_off_modules`.
+        if let Err(Ex::Throw(e)) = r {
             for m in open {
                 let r = &mut self.modules.records[m as usize];
                 (r.state, r.order, r.error) = (State::Evaluated, None, Some(e));
@@ -873,6 +888,33 @@ impl Vm {
             Err(e) => return Err(e),
         }
         Ok(promise)
+    }
+
+    /// A limit has ended the run, which can be anywhere in the evaluation of a module, or in a job that would have
+    /// gone on with one. So no module that is not done yet will ever be, even if the host goes on with the machine.
+    pub(super) fn cut_off_modules(&mut self) {
+        for r in &mut self.modules.records {
+            if matches!(r.state, State::Evaluating | State::Waiting) {
+                (r.state, r.order, r.cut_off) = (State::Evaluated, None, true);
+            }
+        }
+    }
+
+    /// If `m` was cut off, make the error it gives from now on, and tell those who wait for it.
+    fn fail_cut_off(&mut self, m: u32) -> R<()> {
+        if !self.module_at(m).cut_off {
+            return Ok(());
+        }
+        let e = match self.range_error("A module was stopped by a limit before it was done") {
+            Ex::Throw(e) => e,
+            trap => return Err(trap),
+        };
+        let r = &mut self.modules.records[m as usize];
+        (r.cut_off, r.error) = (false, Some(e));
+        match r.done {
+            Some(p) => self.settle(p, 2, e),
+            None => Ok(()),
+        }
     }
 
     /// `InnerModuleEvaluation`. The members of a cycle stay on `open` until the first of them is done, and
@@ -934,6 +976,8 @@ impl Vm {
 
     /// The module `m`, which `by` asked for, has been gone through, now or before.
     fn after_request(&mut self, by: Option<u32>, m: u32) -> R<()> {
+        self.fail_cut_off(m)?;
+        self.fail_cut_off(self.module_at(m).cycle_root.unwrap_or(m))?;
         let Record { state, low, error, .. } = *self.module_at(m);
         let m = match state {
             State::Evaluating => m,

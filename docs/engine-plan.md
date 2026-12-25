@@ -2801,10 +2801,12 @@ key, and climbing above the root fails. Anything else is looked up in the host's
 percent-decoding, case folding or guessing of extensions. Errors repeat the specifier as the script wrote it and never a key.
 An `import()` belongs to the module whose text it is in, also inside `Function` and `eval` text made there.
 
-**What the host decides.** `dynamic_import: false` makes `import()` reject, so that only what the first module needs can run. An
+**What the host decides.** `dynamic_import: false` makes `import()` reject, so that only what the first module needs can run;
+a later `set_modules` adds modules but cannot turn it on again. An
 entry is JavaScript or JSON; `with { type: 'json' }` must match it both ways, so that who writes a data file cannot have it run.
 Any other attribute or type fails. `import.meta` is an empty object without a prototype, with a `url` only if the host wrote one.
-A module that still waits when no job is left ends as `Outcome::Pending`.
+A module that still waits when no job is left ends as `Outcome::Pending`. When a limit ends a run, every module that was not
+done fails for good: a host that goes on with the machine gets a RangeError from it, as do those who import it.
 
 **How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
 graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
@@ -2818,7 +2820,7 @@ costs what it did.
 **Cost.** Reading an imported name takes about 95 instructions more than reading a captured variable, since its op runs out of
 line: a loop that only calls an imported function with an imported argument executes 21% more instructions.
 
-**Results.** `corpus/modules/` has 78 programs, written as steps (`vm/steps.rs`), that agree with Node 22
+**Results.** `corpus/modules/` has 80 programs, written as steps (`vm/steps.rs`), that agree with Node 22
 (`tools/diff-modules.mjs`; the QuickJS build here has no module loader); `tests/modules.rs` has what Node cannot say. In test262
 every test of `module-code` that is not skipped passes. `import-text` and `import-bytes` are skipped, as only JSON can be imported.
 One `import()` test fails for good: it waits for the clock to move, and the engine's clock does not.

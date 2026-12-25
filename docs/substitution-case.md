@@ -38,7 +38,7 @@ on `JSON` and `RegExp` programs.
 
 | Blocker | Evidence | What it takes |
 |---|---|---|
-| **ES modules** | `import()` is most of the 631 tests the engine reports as `unsupported`. Static module tests are skipped on both sides, so this comparison does not measure them at all | Build modules (in progress), then stop skipping module tests for both engines |
+| **ES modules** | Built since this comparison was made (`docs/engine-plan.md`, "Modules"). The figures here still count `import()` among the 631 tests reported as `unsupported`, and skip static module tests on both sides | Compare again, with module tests for both engines |
 | **Size** | 2.55 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
 | **Memory** | 2.45x total linear memory; `string-scan` 14.5x, `binary-trees` 4.1x, `text-processing` 3.5x | Ropes for string concatenation, then measure the host footprint again |
 | **Speed evidence** | QuickJS's own timings vary by about 20% between runs here; the workload set has no `JSON`, `RegExp`, class or `Promise` programs, although the engine can now run them | Add those workloads, and measure on a quiet bare-metal machine |

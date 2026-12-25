@@ -69,12 +69,30 @@ impl Vm {
         &mut self,
         source: Vec<char>,
         ctx: ParseContext,
-        compile: impl FnOnce(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
+        compile: impl Fn(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
-        self.compile_tree(Rc::new(source), |s, m| parse_text(s, ctx, m), compile)
+        self.compile_in_room(source, |s, m| parse_text(s, ctx.clone(), m), compile)
     }
 
-    /// `compile_source` with any parser.
+    /// `compile_source` with any parser. A text is not refused for want of memory because garbage was in the
+    /// way: then it is compiled once more, and paid for once more, after a collection. All that the first time
+    /// left behind are names, which stay.
+    fn compile_in_room<P, T>(
+        &mut self,
+        source: Vec<char>,
+        parse: impl Fn(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        compile: impl Fn(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
+    ) -> Result<(Compiled, T), CompileError> {
+        let source = Rc::new(source);
+        let r = self.compile_tree(source.clone(), &parse, &compile);
+        // The text is not in the budget between the two. It is no more than it was then, and there.
+        if matches!(r, Err(CompileError::Trap(Trap::OutOfMemory))) && self.collect_for_retry() {
+            return self.compile_tree(source, parse, compile);
+        }
+        r
+    }
+
+    /// One try at `compile_in_room`.
     fn compile_tree<P, T>(
         &mut self,
         source: Rc<Vec<char>>,
@@ -109,8 +127,7 @@ impl Vm {
     /// `compile_source` for text a script hands to a built-in (`what` names it for a construct the
     /// engine does not support): a syntax error is a `SyntaxError` the script can catch, and text
     /// nested too deeply a `RangeError`, like calls nested too deeply. Running out of fuel or memory
-    /// still ends the run, but not because garbage was in the way: then the text is compiled once more, and
-    /// paid for once more, after a collection. All that the first time left behind are names, which stay.
+    /// still ends the run.
     pub(super) fn compile_text<T>(
         &mut self,
         source: Vec<char>,
@@ -129,18 +146,7 @@ impl Vm {
         what: &'static str,
         compile: impl Fn(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
     ) -> R<(Compiled, T)> {
-        let source = Rc::new(source);
-        let mut r = self.compile_tree(source.clone(), &parse, &compile);
-        if matches!(r, Err(CompileError::Trap(Trap::OutOfMemory))) {
-            // The text is not in the budget between the two. It is no more than it was then, and there.
-            drop(r);
-            r = if self.collect_for_retry() {
-                self.compile_tree(source, parse, compile)
-            } else {
-                Err(CompileError::Trap(Trap::OutOfMemory))
-            };
-        }
-        r.map_err(|e| match e {
+        self.compile_in_room(source, parse, compile).map_err(|e| match e {
             CompileError::Syntax(m) => self.syntax_error(&m),
             CompileError::Unsupported(_) => Ex::Unsupported(what),
             CompileError::Trap(Trap::TooDeep) => self.range_error("Maximum call stack size exceeded"),

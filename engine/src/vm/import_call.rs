@@ -12,7 +12,7 @@ use super::{Argv, Ex, Key, Vm, R};
 use crate::arena::Handle;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Str, Value};
+use crate::value::{Class, Obj, Str, Value, OBJ_BASE, STR_BASE};
 
 /// Index into `Realm::promise_fns`.
 const MODULE_STEP: usize = 25;
@@ -195,8 +195,10 @@ impl Vm {
         if let Some(o) = self.module_at(m).meta {
             return Ok(Value::Object(o));
         }
+        let url = self.module_at(m).url.clone();
+        self.make_room(url.as_ref().map_or(0, |u| OBJ_BASE + STR_BASE + 2 * u.len() as u64));
         let o = self.heap.new_object(None)?;
-        if let Some(url) = self.module_at(m).url.clone() {
+        if let Some(url) = url {
             let key = self.heap.intern_permanent("url")?;
             let url = self.new_str(&url)?;
             self.heap.define(o, key, url, PropFlags::DEFAULT)?;
