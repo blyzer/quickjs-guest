@@ -471,8 +471,6 @@ pub(super) fn object_to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<
             Class::Arguments { .. } => "Arguments",
             Class::Date(_) => "Date",
             Class::RegExp(_) => "RegExp",
-            Class::ArrayBuffer(_) => "ArrayBuffer",
-            Class::DataView { .. } => "DataView",
             Class::Primitive(Value::Bool(_)) => "Boolean",
             Class::Primitive(Value::Number(_)) => "Number",
             Class::Primitive(Value::String(_)) => "String",
