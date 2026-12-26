@@ -65,9 +65,9 @@ fn redeclarations_are_syntax_errors() {
 
 #[test]
 fn unfinished_features_are_reported() {
-    match parse_script("import('a')", false) {
-        Err(e) if e.msg.contains("import") => {}
-        other => panic!("`import` should be unsupported, got {other:?}"),
+    match compile("() => { { function arguments() {} } return arguments; }") {
+        Err(CompileError::Unsupported(what)) if what.contains("arguments") => {}
+        other => panic!("it should be unsupported, got {other:?}"),
     }
 }
 

@@ -10,8 +10,8 @@ pass	language/negative-syntax.js
 pass	language/pass-arithmetic.js
 pass	language/pass-function.js
 pass	language/pass-loop.js
+pass	language/pass-module.js
 pass	language/pass-objects.js
-skip	language/skip-module.js
 pass	language/sloppy-mode.js
 pass	language/strict-mode.js
-unsupported	language/unsupported-import.js
+unsupported	language/unsupported-arguments.js

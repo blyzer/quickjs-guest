@@ -905,7 +905,7 @@ fn trim_end(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 /// No surrogate is alone.
-fn well_formed(c: &Chars) -> bool {
+pub(super) fn well_formed(c: &Chars) -> bool {
     !c.is_wide() || char::decode_utf16(c.units()).all(|r| r.is_ok())
 }
 

@@ -3,6 +3,7 @@
 //! little to hand a buffer across the boundary and is not part of the engine.
 
 use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::vm::steps::Program;
 use fabric_engine::vm::Vm;
 use fabric_engine::selftest;
 use std::cell::RefCell;
@@ -39,15 +40,15 @@ pub extern "C" fn probe_run(ptr: *const u8, len: usize, fuel: f64, memory: f64) 
     // SAFETY: the host passes a buffer it got from `probe_alloc` and filled.
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     let src = String::from_utf8_lossy(bytes).into_owned();
-    // A line `//@@` splits the program into steps run one after another on one machine, the
+    // Lines `//@@` split the program into steps run one after another on one machine, the
     // jobs of each finishing before the next starts.
-    let steps: Vec<&str> = src.split("\n//@@\n").collect();
-    let r = Vm::run_steps(
-        &steps,
+    let r = Vm::run_program(
+        Program::parse(&src).unwrap_or_default(),
         Limits {
             fuel: fuel as u64,
             memory: memory as u64,
         },
+        false,
     );
     let (status, text) = match &r.outcome {
         Outcome::Ok { value } => (0, value.clone()),
@@ -55,6 +56,7 @@ pub extern "C" fn probe_run(ptr: *const u8, len: usize, fuel: f64, memory: f64) 
         Outcome::SyntaxError { message } => (1, format!("SyntaxError: {message}")),
         Outcome::Unsupported { what } => (2, what.clone()),
         Outcome::Trap(t) => (3, t.name().to_string()),
+        Outcome::Pending => (4, String::new()),
     };
     LAST.with(|l| {
         *l.borrow_mut() = Last {
@@ -117,7 +119,7 @@ pub extern "C" fn probe_lang_fingerprint_lo() -> u32 {
     selftest::lang_workload().2 as u32
 }
 
-/// Parse only. Returns 0 parsed, 1 syntax error, 2 unsupported, 3 too deep.
+/// Parse only. Returns 0 parsed, 1 syntax error, 3 too deep.
 #[no_mangle]
 pub extern "C" fn probe_parse(ptr: *const u8, len: usize) -> u32 {
     // SAFETY: the host passes a buffer it got from `probe_alloc` and filled.
@@ -127,7 +129,6 @@ pub extern "C" fn probe_parse(ptr: *const u8, len: usize) -> u32 {
         Ok(_) => 0,
         Err(e) => match e.kind {
             fabric_engine::syntax::ErrKind::Syntax => 1,
-            fabric_engine::syntax::ErrKind::Unsupported => 2,
             fabric_engine::syntax::ErrKind::TooDeep | fabric_engine::syntax::ErrKind::Stopped(_) => 3,
         },
     }

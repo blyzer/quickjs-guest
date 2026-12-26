@@ -192,7 +192,7 @@ impl Vm {
 
     /// Own keys as property keys, optionally only the enumerable ones, filtered by kind.
     pub(super) fn own_key_list(&mut self, h: Handle<Obj>, only_enumerable: bool, kind: KeyKind) -> R<Vec<Key>> {
-        if only_enumerable && self.is_proxy(h) {
+        if only_enumerable && self.keys_need_asking(h) {
             return self.proxy_enumerable_keys(h, kind);
         }
         let all = self.own_keys_of(h, kind)?;

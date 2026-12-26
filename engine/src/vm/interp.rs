@@ -1216,7 +1216,7 @@ impl Vm {
                 // One root for the whole walk: a proxy can make the chain endless.
                 self.temp_roots.truncate(mark);
                 self.temp_roots.push(Value::Object(o));
-                let proxy = self.is_proxy(o);
+                let ask = self.keys_need_asking(o);
                 let keys = self.own_keys(o)?;
                 // Each one goes into `seen`, those of a built-in prototype for free.
                 self.heap.budget.charge(list_fuel(keys.len().saturating_sub(64)))?;
@@ -1236,7 +1236,7 @@ impl Vm {
                     }
                     // A proxy's keys come from its trap: whether one is enumerable is its own
                     // descriptor's answer.
-                    let enumerable = if proxy {
+                    let enumerable = if ask {
                         self.own_prop(o, k)?.is_some_and(|p| p.flags.enumerable())
                     } else {
                         enumerable
@@ -1716,6 +1716,9 @@ impl Vm {
                     | Op::InitGlobalLex(..)
                     | Op::MakeArguments(..)
                     | Op::ConstAssign(..)
+                    | Op::GetImport(..)
+                    | Op::ImportCall
+                    | Op::ImportMeta
                     | Op::SuperDelete
                     | Op::SuperGetKeep
                     | Op::SuperSet(..)
@@ -2762,6 +2765,25 @@ impl Vm {
                 self.stack.push(o);
             }
 
+            Op::ImportCall => {
+                let n = self.stack.len();
+                let promise = self.import_call(self.stack[n - 2], self.stack[n - 1])?;
+                self.stack.truncate(n - 2);
+                self.stack.push(promise);
+            }
+            Op::ImportMeta => {
+                let meta = self.import_meta()?;
+                self.stack.push(meta);
+            }
+            Op::GetImport(h, i, a) => {
+                let env = self.env_at(self.frames.last().expect("a frame").env, h);
+                let Some(v) = self.import_value(env, i as usize) else {
+                    self.pay_for_message(self.heap.atom_chars(a).len())?;
+                    let n = self.atom_text(a);
+                    return Err(self.reference_error(&format!("{n} is not initialized")));
+                };
+                self.stack.push(v);
+            }
             Op::ConstAssign(_) => {
                 let e = self.type_error("Assignment to constant variable.");
                 return Err(e);

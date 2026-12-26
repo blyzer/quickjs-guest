@@ -310,6 +310,21 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+#[test]
+fn json_is_read_at_every_higher_limit() {
+    works_from_there_on(
+        "let text = JSON.stringify('q'.repeat(200000)), many = {}; for (let i = 0; i < 1500; i++) many['k' + i] = 'v' + i; \
+         many = JSON.stringify(many); junk(6000); ",
+        &[
+            "JSON.parse(text).length",
+            "Object.keys(JSON.parse(many)).length",
+            "Object.keys(JSON.parse(many, (k, v) => v)).length",
+            "let n = 0; for (let k = 0; k < 5; k++) { junk(500); n += Object.keys(JSON.parse(many, (k, v) => v)).length } n",
+            "Object.keys(JSON.rawJSON(text)).length",
+        ],
+    );
+}
+
 /// A call that makes the stack of values grow takes much at once.
 #[test]
 fn the_stack_grows_at_every_higher_limit() {
@@ -367,6 +382,55 @@ fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {
         counts.iter().zip(&most).all(|(n, most)| n <= most),
         "{counts:?}, and not {most:?}"
     );
+}
+
+/// The result of an operator on large BigInts fits however much garbage waits: the lowest limit that works does not
+/// depend on that.
+#[test]
+fn a_large_bigint_needs_the_same_limit_beside_garbage() {
+    let results = [
+        "b * 3n",
+        "b + 1n",
+        "b - 1n",
+        "b / 3n",
+        "d % (b - 1n)",
+        "(b >> 120000n) ** 2n",
+        "b << 9n",
+        "b >> 9n",
+        "b | 1n",
+        "b ^ 1n",
+        "d & b",
+        "-d",
+        "~d",
+        "(() => { let c = b; c++; return c })()",
+        "(() => { let c = b; return --c })()",
+        "BigInt.asIntN(300000, b)",
+        "BigInt.asUintN(300000, d)",
+    ];
+    for result in results {
+        let lowest = |turns: u32, garbage: u32| {
+            let src = format!(
+                "const b = 1n << 240000n, d = -b; let n = 0;
+                 for (let i = 0; i < {turns}; i++) {{ for (let j = 0; j < {garbage}; j++) n += [j].length; n += ({result}) > 0n ? 1 : 0 }} n"
+            );
+            let works = |memory| {
+                let run = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+                matches!(run.outcome, Outcome::Ok { .. })
+            };
+            let (mut low, mut high) = (100_000, 4 << 20);
+            assert!(works(high), "{result}");
+            while high - low > 200 {
+                let middle = (low + high) / 2;
+                match works(middle) {
+                    true => high = middle,
+                    false => low = middle,
+                }
+            }
+            high
+        };
+        let (none, much) = (lowest(1, 0), lowest(6, 400));
+        assert!(much < none + 1000, "{result}: {none} without garbage, {much} beside it");
+    }
 }
 
 /// Garbage does not take the place of a frame that is given back while the generator runs.

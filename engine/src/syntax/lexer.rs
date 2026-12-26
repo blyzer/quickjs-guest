@@ -127,6 +127,8 @@ pub struct Lexer {
     paid: usize,
     /// Bytes counted for the text of the token read last (only a long one's).
     text_held: u64,
+    /// The text is a module, where `<!--` and `-->` do not start comments.
+    pub module: bool,
 }
 
 /// A look-ahead copy: it holds nothing yet, and gives back what it comes to hold.
@@ -139,6 +141,7 @@ impl Clone for Lexer {
             emitted: self.emitted,
             paid: self.pos,
             text_held: 0,
+            module: self.module,
         }
     }
 }
@@ -183,6 +186,7 @@ impl Lexer {
             emitted: false,
             paid: 0,
             text_held: 0,
+            module: false,
         }
     }
 
@@ -277,8 +281,8 @@ impl Lexer {
                 }
             } else if match c {
                 '/' => self.starts("//"),
-                '<' => self.starts("<!--"),
-                '-' => self.starts("-->") && (nl || !self.emitted),
+                '<' => !self.module && self.starts("<!--"),
+                '-' => !self.module && self.starts("-->") && (nl || !self.emitted),
                 _ => false,
             } {
                 self.skip_line()?;

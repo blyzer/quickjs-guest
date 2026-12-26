@@ -213,6 +213,8 @@ jobs:
           (cd probe && cargo build --release --target wasm32-unknown-unknown)
       - name: Differential corpus and operator matrix against QuickJS
         run: node tools/diff.mjs --matrix
+      - name: Modules against Node
+        run: node --experimental-vm-modules tools/diff-modules.mjs
       - name: Case folding against QuickJS
         run: node tools/casefold.mjs
 
