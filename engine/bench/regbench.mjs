@@ -43,6 +43,7 @@ async function quickjs() {
   });
   const w = instance.exports;
   const id = w.qg_session_new(256 * 1024 * 1024);
+  w.qg_set_step_limit?.(id, 0);
   return (code) => {
     const bytes = new TextEncoder().encode(code + "\0");
     const slot = w.qg_alloc(bytes.length);

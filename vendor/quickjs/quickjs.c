@@ -8860,6 +8860,22 @@ static void JS_ThrowInterrupted(JSContext *ctx)
     JS_SetUncatchableError(ctx, ctx->rt->current_exception);
 }
 
+/* Added by quickjs-guest: ask the interrupt handler at the next step instead
+   of JS_INTERRUPT_COUNTER_INIT steps later. A stop that script code turned
+   into a rejection, or that was cleared, is then raised again at once. */
+void JS_PollNext(JSContext *ctx)
+{
+    ctx->interrupt_counter = 0;
+}
+
+/* Added by quickjs-guest: move the next interrupt check later or earlier. */
+void JS_AddPollSteps(JSContext *ctx, int steps)
+{
+    ctx->interrupt_counter += steps;
+    if (ctx->interrupt_counter < 0)
+        ctx->interrupt_counter = 0;
+}
+
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;

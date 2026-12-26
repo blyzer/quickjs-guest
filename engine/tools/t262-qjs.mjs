@@ -136,6 +136,7 @@ async function worker() {
   function evaluate(source, readOut) {
     deadline = Date.now() + timeoutMs;
     const id = w.qg_session_new(64 << 20);
+    w.qg_set_step_limit?.(id, 0);
     if (!id) return { ok: false, name: "InternalError", message: "no session" };
     const { status, body } = evalIn(id, source);
     const tail = status === 1 && readOut ? evalIn(id, "__out") : null;

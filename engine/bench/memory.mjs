@@ -28,6 +28,7 @@ async function quickjs(src) {
   w = (await WebAssembly.instantiate(qBytes, { env: { memory, qg_host_call() {}, qg_host_sync() { return 0; },
     qg_host_print() {}, qg_should_interrupt() { used = Math.max(used, w.qg_heap_used()); return 0; }, qg_now_us() { return 0; } } })).instance.exports;
   const id = w.qg_session_new(1 << 30);
+  w.qg_set_step_limit?.(id, 0);
   const base = memory.buffer.byteLength;
   const bytes = new TextEncoder().encode(src + "\0");
   const slot = w.qg_alloc(bytes.length);

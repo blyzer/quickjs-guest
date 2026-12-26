@@ -27,7 +27,7 @@ const { instance } = await WebAssembly.instantiate(bytes, {
     },
     qg_should_interrupt() {
       interruptChecks += 1;
-      return interruptChecks > interruptAfter ? 1 : 0;
+      return interruptChecks > interruptAfter || interruptChecks === interruptOnce ? 1 : 0;
     },
     qg_now_us() {
       return Date.now() * 1000;
@@ -40,6 +40,7 @@ let hostCalls = 0;
 let printEffects = 0;
 let interruptChecks = 0;
 let interruptAfter = 1e15;
+let interruptOnce = 0;
 const wasm = instance.exports;
 if (wasm.qg_libc_probe() !== 1) {
   throw new Error("libc probe failed");
@@ -1034,4 +1035,202 @@ const fixed = wasm.qg_session_new(8 * 1024 * 1024);
   wasm.qg_dealloc(slot, code.length);
 }
 wasm.qg_session_free(fixed);
+// QuickJS programs have a step limit of their own, so they end even if the host never says stop.
+const limited = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const call = (src, fn = wasm.qg_eval) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    let status = fn(limited, slot, code.length - 1, 0, 0);
+    for (let i = 0; status === 0 && i < 100; i++) status = wasm.qg_poll(limited);
+    wasm.qg_dealloc(slot, code.length);
+    return `${status} ${new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(limited), wasm.qg_result_ptr(limited) + wasm.qg_result_len(limited)))}`;
+  };
+  const over = "2 instruction budget exceeded";
+  const want = (label, got, expected) => {
+    if (got !== expected) throw new Error(`step limit, ${label}: ${got}, want ${expected}`);
+  };
+  want("default", call("for (;;) {}"), over);
+  if (wasm.qg_set_step_limit(limited, 200000) !== 0) throw new Error("could not set a step limit");
+  want("next program", call("1 + 1"), "1 2");
+  for (const [label, src] of [
+    ["loop", "for (;;) {}"],
+    ["calls", "function f() { return f.length } for (;;) f()"],
+    ["not catchable", "try { for (;;) {} } catch (e) {} 1"],
+    ["after await", "async function f() { await 1; for (;;) {} } f(); 1"],
+    ["promise result", "async function g() { await 1; for (;;) {} } g()"],
+    ["regexp", "/(a+)+b/.test('a'.repeat(40))"],
+  ]) {
+    want(label, call(src), over);
+    want(`after ${label}`, call("1 + 1"), "1 2");
+  }
+  // Jobs left over are stopped too, so the next program starts clean.
+  for (const [label, src] of [
+    ["jobs that queue jobs", "function again() { for (var i = 0; i < 100; i++) {} Promise.resolve().then(again) } again(); 1"],
+    ["jobs that requeue first", "function more() { Promise.resolve().then(more); for (;;) {} } Promise.resolve().then(more); 1"],
+    ["several jobs", "for (var i = 0; i < 3; i++) Promise.resolve().then(function () { for (;;) {} }); 1"],
+  ]) {
+    want(label, call(src), over);
+    want(`after ${label}`, call("1 + 1"), "1 2");
+  }
+}
+wasm.qg_session_free(limited);
+const eased = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const run = (src, fn) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    const status = fn(eased, slot, code.length - 1, 0, 0);
+    wasm.qg_dealloc(slot, code.length);
+    return status;
+  };
+  const loop = "for (var i = 0; i < 1e6; i++) {} i";
+  wasm.qg_set_step_limit(eased, 200000);
+  if (run(loop, wasm.qg_eval_c) !== 2) throw new Error("qg_eval_c ran past the step limit");
+  wasm.qg_set_step_limit(eased, 0);
+  if (run(loop, wasm.qg_eval) !== 1) throw new Error("a removed step limit still stopped a program");
+  // Each answer from the host starts the count again.
+  wasm.qg_set_step_limit(eased, 3000000);
+  const waits = "async function h() { for (var r = 0; r < 4; r++) { for (var i = 0; i < 1e6; i++) {} await hostCall('ping') } return r } h()";
+  let status = run(waits, wasm.qg_eval);
+  for (let promise = 0; status === 0 && promise < 4; promise++) {
+    wasm.qg_settle(eased, promise, 0, 0, 0, 0, 0);
+    status = wasm.qg_poll(eased);
+  }
+  if (status !== 1) throw new Error(`settled host calls shared one step limit: ${status}`);
+}
+wasm.qg_session_free(eased);
+// A stop holds however the script takes it: caught into a rejection, cleared, or hidden in a result.
+function limitedSession(steps, megabytes = 8) {
+  const session = wasm.qg_session_new(megabytes * 1024 * 1024);
+  wasm.qg_set_step_limit(session, steps);
+  const text = () => new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(session), wasm.qg_result_ptr(session) + wasm.qg_result_len(session)));
+  const call = (src, fn = wasm.qg_eval) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    const status = fn(session, slot, code.length - 1, 0, 0);
+    wasm.qg_dealloc(slot, code.length);
+    return status;
+  };
+  return { session, call, result: (status) => `${status} ${text()}`, settled: (status) => {
+    for (let i = 0; status === 0 && i < 20; i++) status = wasm.qg_poll(session);
+    return `${status} ${text()}`;
+  } };
+}
+for (const [label, src] of [
+  ["promise executor", "function f() { return new Promise(function () { for (;;) {} }) } for (;;) f()"],
+  ["async generator", "async function* g() { for (;;) {} } for (;;) g().next()"],
+  ["cleared by print", "var o = { toJSON() { for (;;) {} } }; for (;;) print(o)"],
+  ["then getter", "var p = { get then() { for (;;) {} } }; for (;;) Promise.resolve(p)"],
+  ["iterator", "var it = { [Symbol.iterator]() { return { next() { for (;;) {} } } } }; for (;;) Promise.all(it)"],
+  ["stop in the result of a job", "async function f() { await 1; return { toJSON() { for (;;) {} } } } f()"],
+  ["stop caught in the result of a job", "async function f() { await 1; return { toJSON() { new Promise(function () { for (;;) {} }); return 'ok' } } } f()"],
+]) {
+  for (const fn of [wasm.qg_eval, wasm.qg_eval_c]) {
+    const s = limitedSession(200000);
+    const got = s.settled(s.call(src, fn));
+    // qg_eval_c does not wait for a promise result.
+    if (fn === wasm.qg_eval && got !== "2 instruction budget exceeded") throw new Error(`step limit, ${label}: ${got}`);
+    wasm.qg_session_free(s.session);
+  }
+}
+{
+  const c = limitedSession(200000);
+  const spent = c.result(c.call("for (;;) {}", wasm.qg_eval_c));
+  if (spent !== "2 instruction budget exceeded") throw new Error(`qg_eval_c over the limit: ${spent}`);
+  wasm.qg_session_free(c.session);
+  // The host is still asked once the limit is passed, and after a stop in an answered program.
+  // 20 checks within the limit and one from the job queue make 21; any more are the host being asked
+  // past the limit.
+  const s = limitedSession(200000);
+  const before = interruptChecks;
+  s.call("for (;;) {}");
+  if (interruptChecks - before <= 21) throw new Error(`the host was not asked past the limit: ${interruptChecks - before}`);
+  wasm.qg_session_free(s.session);
+  const w = limitedSession(200000);
+  let status = w.call("var p = hostCall('x'); new Promise(function () { for (;;) {} }); async function f() { await p; return 'ok' } f()");
+  wasm.qg_settle(w.session, 0, 0, 0, 0, 0, 0);
+  const got = w.settled(status);
+  if (got !== "2 instruction budget exceeded") throw new Error(`a stop was forgotten at settle: ${got}`);
+  wasm.qg_session_free(w.session);
+  // A host that stops once, inside something the script does not wait for, is still heard while the
+  // program waits.
+  const u = limitedSession(0);
+  interruptOnce = interruptChecks + 200;
+  const started = u.call("var p = hostCall('x'); async function f() { await p } var r = f(); new Promise(function () { for (;;) {} }); r");
+  if (interruptChecks < interruptOnce) throw new Error("the host was never asked to stop");
+  if (started !== 0) throw new Error(`expected a waiting program: ${u.result(started)}`);
+  const heard = u.result(wasm.qg_poll(u.session));
+  if (heard !== "2 interrupted") throw new Error(`a waiting program kept quiet: ${heard}`);
+  wasm.qg_session_free(u.session);
+  // What the module writes back after a stopped program is not stopped with it.
+  const m = limitedSession(200000);
+  wasm.qg_set_rust_front(m.session, 1);
+  m.call("let x = 1");
+  m.call("x = 2; try { for (;;) { new Date() } } catch (e) {}");
+  const kept = m.result(m.call("x"));
+  if (kept !== "1 2") throw new Error(`a let was lost after a stopped program: ${kept}`);
+  wasm.qg_session_free(m.session);
+  // Script reached from inside one of the module's own snippets is stopped like any other.
+  for (const [label, setup, next] of [
+    ["a getter", "class Q {}; Object.defineProperty(globalThis, '__qg_lex', { configurable: true, get() { for (;;) {} }, set(v) {} }); 1", "class Q {}; x"],
+    ["a setter", "class Q {}; Object.defineProperty(globalThis, '__qg_lex', { configurable: true, get() { return 1 }, set(v) { for (;;) {} } }); 1", "class Q {}; x = 2"],
+    ["eval", "class Q {}; eval = function () { for (;;) {} }; 1", "let fresh = 2"],
+  ]) {
+    const e = limitedSession(200000);
+    wasm.qg_set_rust_front(e.session, 1);
+    e.call("let x = 1");
+    e.call(setup);
+    const checks = interruptChecks;
+    e.call(next);
+    if (interruptChecks === checks) throw new Error(`${label}: the host was never asked`);
+    wasm.qg_session_free(e.session);
+  }
+  // Checks cannot be lined up to fall inside the module's snippets.
+  for (const [lets, pad] of [[3, 2], [18, 3], [19, 2], [19, 3]]) {
+    const b = limitedSession(200000);
+    wasm.qg_set_rust_front(b.session, 1);
+    b.call(Array.from({ length: lets }, (_, i) => `let v${i} = ${i}`).join("; ") + "; function f() { return 1 }");
+    b.call(`class Q {}; function g() {}; for (;;) { f(); ${"g(); ".repeat(pad)}}`);
+    wasm.qg_session_free(b.session);
+  }
+  // The module's snippets add no steps of their own to a program that is still running.
+  const n = limitedSession(200000);
+  wasm.qg_set_rust_front(n.session, 1);
+  n.call(Array.from({ length: 2000 }, (_, i) => `let v${i} = 0`).join("; ") + "; function f() { return 1 }");
+  n.call("class Q {}; var on = false; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on) for (var i = 0; i < 480; i++) {} return 0 }, set(v) {} }); 1");
+  n.call("class A {}; on = true; 1");
+  // The next program's lets are handed over with the getter switched on.
+  const free = n.result(n.call("class B {}; on = false; 1"));
+  if (free !== "2 instruction budget exceeded") throw new Error(`work inside a snippet was not counted: ${free}`);
+  wasm.qg_session_free(n.session);
+  // Every let a stopped program changed is written back.
+  const k = limitedSession(400000);
+  wasm.qg_set_rust_front(k.session, 1);
+  k.call(Array.from({ length: 1500 }, (_, i) => `let v${i} = 0`).join("; "));
+  k.call(`class Q {}; ${Array.from({ length: 1500 }, (_, i) => `v${i} = 1`).join("; ")}; for (;;) {}`);
+  const all = k.result(k.call("[v0, v900, v1499]"));
+  if (all !== "1 [1,1,1]") throw new Error(`writes to lets were lost after a stop: ${all}`);
+  wasm.qg_session_free(k.session);
+  // Nor does one snippet reached from inside another get more.
+  const r = limitedSession(200000, 32);
+  wasm.qg_set_rust_front(r.session, 1);
+  r.call("let v0 = 0; let v1 = 0; function f() { v0 = v0 + 1; v1 = v1 + 1 }");
+  r.call("class Q {}; var on = false; Error.stackTraceLimit = 64; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on && new Error().stack.split('\\n').length < 60) f(); return 0 }, set(v) {} }); 1");
+  const stopped = r.result(r.call("class R {}; on = true; f(); 1"));
+  if (stopped !== "2 instruction budget exceeded") throw new Error(`nested snippets: ${stopped}`);
+  wasm.qg_session_free(r.session);
+  // A stopped qg_eval_c program leaves no jobs for the next one.
+  const c2 = limitedSession(200000);
+  c2.call("Promise.resolve().then(function f() { Promise.resolve().then(f) }); for (;;) {}", wasm.qg_eval_c);
+  const next = c2.result(c2.call("1 + 1"));
+  if (next !== "1 2") throw new Error(`qg_eval_c left jobs behind: ${next}`);
+  wasm.qg_session_free(c2.session);
+}
 console.log("smoke ok");

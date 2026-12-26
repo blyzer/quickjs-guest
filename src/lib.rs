@@ -24,6 +24,11 @@ const KIND_TEXT: i32 = 2;
 const MAX_JOBS: u32 = 200_000;
 /// The fewest newly held values that make a sweep of `js_held` due.
 const HELD_SWEEP_MIN: usize = 64;
+/// QuickJS checks in once for about this many steps (`JS_INTERRUPT_COUNTER_INIT`
+/// in the vendored source).
+const STEPS_PER_POLL: u32 = 10_000;
+/// The steps a program may take unless the host sets another limit.
+const DEFAULT_STEP_LIMIT: u32 = 100_000_000;
 /// The smallest growth of the C heap that does, away from its cap.
 const HEAP_SWEEP_MIN: usize = 64 * 1024;
 const STACK_BYTES: usize = 256 * 1024;
@@ -91,6 +96,8 @@ unsafe extern "C" {
     fn JS_SetMaxStackSize(rt: *mut JsRuntime, stack_size: usize);
     fn JS_SetRuntimeOpaque(rt: *mut JsRuntime, opaque: *mut c_void);
     fn JS_GetRuntimeOpaque(rt: *mut JsRuntime) -> *mut c_void;
+    fn JS_PollNext(ctx: *mut JsContext);
+    fn JS_AddPollSteps(ctx: *mut JsContext, steps: i32);
     fn JS_SetInterruptHandler(rt: *mut JsRuntime, cb: Option<InterruptFn>, opaque: *mut c_void);
     fn JS_FreeValue(ctx: *mut JsContext, value: u64);
     fn JS_DupValue(ctx: *mut JsContext, value: u64) -> u64;
@@ -220,9 +227,17 @@ struct Session {
     /// Off unless the host asks, before its first program.
     rust_front: bool,
     evaluated: bool,
-    /// Whether the host interrupted QuickJS since the program began. An async
-    /// function turns that into a rejection, which no job reports.
+    /// Whether QuickJS was stopped since the program began, by the host or by
+    /// the step limit, and whether it was the limit. Script code can turn a
+    /// stop into a rejection that nothing reports, so it is remembered here.
     interrupted: bool,
+    exhausted: bool,
+    /// Whether one of this module's snippets holds extra steps.
+    graced: bool,
+    /// How often QuickJS has checked in since the host last started it, and
+    /// how often it may (`0` for any number). See `qg_set_step_limit`.
+    polls: u32,
+    poll_limit: u32,
     /// The QuickJS function that runs one operator on BigInt or Symbol
     /// operands. Zero until first needed.
     op_fn: u64,
@@ -2125,6 +2140,17 @@ unsafe fn reset_eval(session: *mut Session) {
     (*session).kind = KIND_UNDEFINED;
     (*session).result.clear();
     (*session).interrupted = false;
+    (*session).exhausted = false;
+    (*session).polls = 0;
+}
+
+/// Why QuickJS was stopped from outside the program.
+unsafe fn stop_reason(session: *mut Session) -> &'static str {
+    if (*session).exhausted {
+        "instruction budget exceeded"
+    } else {
+        "interrupted"
+    }
 }
 
 unsafe fn drain(session: *mut Session) -> bool {
@@ -2149,8 +2175,9 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
     if (*session).state != STATE_PENDING {
         return (*session).state;
     }
-    if !drain(session) && (*session).state == STATE_PENDING {
-        set_error(session, "interrupted");
+    let finished = drain(session);
+    if (*session).state == STATE_PENDING && (!finished || (*session).interrupted) {
+        set_error(session, stop_reason(session));
         return (*session).state;
     }
     if (*session).state != STATE_PENDING {
@@ -2180,6 +2207,10 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
     } else {
         capture_success(session, result);
     }
+    // Turning the result into text runs script too.
+    if (*session).interrupted {
+        set_error(session, stop_reason(session));
+    }
     (*session).state
 }
 
@@ -2200,6 +2231,10 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
 /// interrupted sets the error of a program that had succeeded, and a runaway
 /// chain stops at the cap.
 unsafe fn run_queued_jobs(session: *mut Session) {
+    // The limit's own error is uncatchable and reads "interrupted".
+    if (*session).state == STATE_ERR && (*session).exhausted {
+        set_error(session, stop_reason(session));
+    }
     let failed = if (*session).state == STATE_ERR {
         Some(((*session).kind, (*session).result.clone()))
     } else {
@@ -2212,7 +2247,7 @@ unsafe fn run_queued_jobs(session: *mut Session) {
         (*session).kind = kind;
         (*session).result = result;
     } else if (!finished || (*session).interrupted) && (*session).state == STATE_OK {
-        set_error(session, "interrupted");
+        set_error(session, stop_reason(session));
     }
 }
 
@@ -2312,6 +2347,7 @@ unsafe fn eval_session_inner(session: *mut Session, source: &[u8], filename: &[u
 /// Whether QuickJS declares a global `let` or `const` of this name. A name that
 /// is a property of the global object, including an inherited one, is not.
 unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
+    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     let code = format!(
         "(function(n){{ if (n in globalThis) return false; \
@@ -2337,6 +2373,7 @@ unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
 unsafe fn sync_lexicals_to_rust(session: *mut Session) {
     let ctx = (*session).ctx;
     for index in 0..(*session).tracked.len() {
+        let _grace = Grace::new(session);
         let (name, before) = {
             let tracked = &(*session).tracked;
             tracked[index].clone()
@@ -2375,6 +2412,7 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
     };
     let global = JS_GetGlobalObject(ctx);
     for index in 0..(*session).tracked.len() {
+        let _grace = Grace::new(session);
         let (name, before) = {
             let tracked = &(*session).tracked;
             tracked[index].clone()
@@ -2409,6 +2447,7 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
 
 /// Run a snippet in QuickJS's global scope and drop its result.
 unsafe fn run_global(session: *mut Session, code: &str) -> bool {
+    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     let Ok(text) = CString::new(code) else {
         return false;
@@ -2437,6 +2476,7 @@ unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
     }
     let global = JS_GetGlobalObject(ctx);
     for (name, constant, value) in lexicals {
+        let _grace = Grace::new(session);
         let Some(value) = value else {
             continue;
         };
@@ -2475,6 +2515,7 @@ unsafe fn mirror_lexicals_out(session: *mut Session) {
     let ctx = (*session).ctx;
     let pushed = std::mem::take(&mut (*session).tracked);
     for (name, before) in pushed {
+        let _grace = Grace::new(session);
         let code = CString::new(name.clone()).unwrap_or_default();
         let now = JS_Eval(ctx, code.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
         if fg_is_exception(now) != 0 {
@@ -2548,11 +2589,50 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
     if session.is_null() {
         return 1;
     }
-    let interrupt = qg_should_interrupt((*session).id);
-    if interrupt != 0 {
-        (*session).interrupted = true;
+    (*session).polls = (*session).polls.saturating_add(1);
+    if (*session).poll_limit != 0 && (*session).polls > (*session).poll_limit {
+        (*session).exhausted = true;
     }
-    interrupt
+    // The host is asked even past the limit: it may stop a script its own way.
+    let host = qg_should_interrupt((*session).id);
+    if !(*session).exhausted && host == 0 {
+        return 0;
+    }
+    (*session).interrupted = true;
+    JS_PollNext(ctx);
+    1
+}
+
+/// Enough steps for any snippet of this module's own.
+const SNIPPET_STEPS: i32 = 1_000;
+
+/// Held while this module runs a snippet of its own, so that a stopped program
+/// does not cut it short: it is given a few steps before the next check. Only
+/// the outermost snippet is given them. A program that has not been stopped is
+/// given nothing, so a script that gets itself run from inside a snippet,
+/// through a getter, gains nothing by it.
+struct Grace(*mut Session, bool);
+
+impl Grace {
+    unsafe fn new(session: *mut Session) -> Self {
+        let give = (*session).interrupted && !(*session).graced;
+        if give {
+            (*session).graced = true;
+            JS_AddPollSteps((*session).ctx, SNIPPET_STEPS);
+        }
+        Grace(session, give)
+    }
+}
+
+impl Drop for Grace {
+    fn drop(&mut self) {
+        if self.1 {
+            unsafe {
+                (*self.0).graced = false;
+                JS_AddPollSteps((*self.0).ctx, -SNIPPET_STEPS);
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
@@ -2805,6 +2885,10 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             rust_front: false,
             evaluated: false,
             interrupted: false,
+            exhausted: false,
+            graced: false,
+            polls: 0,
+            poll_limit: DEFAULT_STEP_LIMIT.div_ceil(STEPS_PER_POLL),
             op_fn: 0,
             await_fn,
         });
@@ -2936,6 +3020,10 @@ pub extern "C" fn qg_eval_c(
             let text = take_exception_text(ctx);
             JS_FreeValue(ctx, value);
             set_error(session, &text);
+            // A stopped program's jobs are stopped now, not left for the next.
+            if (*session).interrupted {
+                run_queued_jobs(session);
+            }
             return (*session).state;
         }
         capture_success(session, value);
@@ -2953,6 +3041,23 @@ pub extern "C" fn qg_last_engine(id: u32) -> i32 {
         } else {
             (*session).engine
         }
+    }
+}
+
+/// Set the most steps QuickJS may take for one program, about one for each
+/// time it loops or calls; `0` removes the limit. It is counted 10,000 at a
+/// time, from each `qg_eval`, `qg_eval_c` and `qg_settle`, and a program over it
+/// fails with `instruction budget exceeded`. It bounds how often a script loops
+/// and calls, not how long it runs. The Rust front end keeps its own budget.
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_set_step_limit(id: u32, steps: u32) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            return -1;
+        }
+        (*session).poll_limit = steps.div_ceil(STEPS_PER_POLL);
+        0
     }
 }
 
@@ -3063,6 +3168,8 @@ pub extern "C" fn qg_settle(
         let Some(resolvers) = resolvers else {
             return 0;
         };
+        // The host answered, so what follows gets the steps of a new program.
+        (*session).polls = 0;
         let payload = bytes(ptr, len);
         match kind {
             0 => call_discard(ctx, resolvers.resolve, fg_undefined()),
