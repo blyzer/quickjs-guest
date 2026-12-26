@@ -18,7 +18,7 @@ use crate::chars::DetSet;
 use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, Obj, Value, SLOT_BYTES};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -37,6 +37,8 @@ const FREE_HOPS: u16 = 8;
 /// Values the stack holds without counting as memory: more than calls nested as deep as they may be need
 /// when the functions are small.
 pub(super) const STACK_UNCOUNTED: usize = 16_384;
+/// Variables of a scope from which on it asks for room first.
+const LARGE_SCOPE: u16 = 64;
 /// A value on the stack, and again in a list: the collector's list of roots, or the copy a built-in makes
 /// of its arguments.
 const STACK_VALUE_BYTES: u64 = 32;
@@ -907,6 +909,13 @@ impl Vm {
         self.stack_room(n)
     }
 
+    /// A scope with many variables that closures use takes them all at once.
+    #[cold]
+    #[inline(never)]
+    fn room_for_scope(&mut self, n: u32) {
+        self.make_room(OBJ_BASE + SLOT_BYTES * u64::from(n));
+    }
+
     /// `stack_room_beside` for the `n` places of a frame, with what `enter_rare` made for it.
     #[cold]
     #[inline(never)]
@@ -1562,6 +1571,9 @@ impl Vm {
                         self.heap.env_set(env, i as usize, v);
                     }
                     Op::PushEnv(n) => {
+                        if n > LARGE_SCOPE {
+                            self.room_for_scope(u32::from(n));
+                        }
                         let parent = self.frames.last().expect("a frame").env;
                         let e = tri!(self.heap.new_env(parent, n as usize).map_err(Ex::from));
                         self.frames.last_mut().expect("a frame").env = Some(e);
@@ -1573,6 +1585,10 @@ impl Vm {
                     }
                     Op::CloneEnv => {
                         let e = self.frames.last().expect("a frame").env.expect("a scope is open");
+                        let n = self.heap.env_len(e);
+                        if n > u32::from(LARGE_SCOPE) {
+                            self.room_for_scope(n);
+                        }
                         let c = tri!(self.heap.clone_env(e).map_err(Ex::from));
                         self.frames.last_mut().expect("a frame").env = Some(c);
                     }

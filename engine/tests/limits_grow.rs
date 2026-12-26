@@ -342,6 +342,20 @@ fn the_stack_grows_at_every_higher_limit() {
     );
 }
 
+/// What is asked for is not always taken: garbage in its place must not hide what is needed next.
+#[test]
+fn a_large_scope_fits_after_room_that_was_not_taken() {
+    works_from_there_on(
+        "const V = Array.from({ length: 2000 }, (_, i) => 'v' + i), F = Function('let ' + V.join() + ';return () => [' + V.join() + ']');
+         const L = Function('let n = 0; for (let ' + V.map((v) => v + ' = 0').join() + '; v0 < 3; v0++) n += (() => [' + V.join() + '])().length; return n');
+         const t = '1'.repeat(100000), keep = new ArrayBuffer(4e6);",
+        &[
+            "let s = 0; for (let i = 0; i < 30; i++) { s += parseFloat(t) > 0 ? 1 : 0; for (let j = 0; j < i % 25; j++) s += F() ? 1 : 0 } s",
+            "let s = 0; for (let i = 0; i < 9; i++) { s += Number(t) > 0 ? 1 : 0; for (let j = 0; j < i % 5; j++) s += L() } s",
+        ],
+    );
+}
+
 /// A frame that nearly fills the room is saved again and again. That does not collect all of the heap each time.
 #[test]
 fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {

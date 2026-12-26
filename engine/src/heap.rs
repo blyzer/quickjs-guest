@@ -749,6 +749,14 @@ impl Heap {
         }
     }
 
+    /// How many variables a scope has.
+    pub(crate) fn env_len(&self, h: Handle<Obj>) -> u32 {
+        match &self.obj(h).class {
+            Class::Env { vars, .. } => vars.len() as u32,
+            _ => panic!("not an environment"),
+        }
+    }
+
     pub fn env_get(&self, h: Handle<Obj>, i: usize) -> Value {
         match &self.obj(h).class {
             Class::Env { vars, .. } => vars[i],
@@ -1222,15 +1230,20 @@ impl Heap {
         self.atoms.never_reuse();
     }
 
-    /// After a collection for want of room for `bytes`: say whether there is enough now. They are about to be
-    /// taken, so the next collection is due half way from there to the limit, and not when they are.
-    pub(crate) fn set_short(&mut self, short: bool, bytes: u64) {
+    /// Say after a collection for want of room whether there is enough now.
+    pub(crate) fn set_short(&mut self, short: bool) {
         self.short = short;
+    }
+
+    /// All of the `bytes` that a collection was made for are about to be taken. That is no reason for the next
+    /// one, which is due half way from there to the limit. Only for what is really taken: garbage could fill the
+    /// place of anything else, and leave little for what does not ask.
+    pub(crate) fn will_take(&mut self, bytes: u64) {
         let (used, room) = (self.budget.mem_used(), self.budget.room());
         if bytes <= room && !self.stress {
-            self.soft_limit = self
-                .soft_limit
-                .max(used + bytes + ((room - bytes) / 2).max(GC_LEAST_GAIN).min(room - bytes));
+            let spare = room - bytes;
+            let due = used + bytes + (spare / 2).max(GC_LEAST_GAIN).min(spare);
+            self.soft_limit = self.soft_limit.max(due);
         }
     }
 

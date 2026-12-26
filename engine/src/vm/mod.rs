@@ -900,7 +900,7 @@ impl Vm {
     /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
     /// Otherwise it has to be worth it (`Heap::is_short`).
     #[inline(always)]
-    fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
+    pub(crate) fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
         (self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err())
             && self.is_worth_a_collection(bytes, exact)
     }
@@ -923,7 +923,7 @@ impl Vm {
             .budget
             .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
             .is_err();
-        self.heap.set_short(short, bytes);
+        self.heap.set_short(short);
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
@@ -996,7 +996,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn collect_beside(&mut self, v: Value, bytes: u64) {
+    pub(crate) fn collect_beside(&mut self, v: Value, bytes: u64) {
         self.temp_roots.push(v);
         self.collect_for(bytes);
         self.temp_roots.pop();

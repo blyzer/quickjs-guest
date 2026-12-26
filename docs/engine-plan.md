@@ -2476,7 +2476,8 @@ native code that needs much at once does not refuse before a collection has show
 - New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
   a JSON text and each property of `defineProperties` ask `make_room`.
 - A generator asks before its values and handlers are saved, and before they are put back; so does an async function. A call asks when
-  its frame makes the stack of values grow, and `bind` for the arguments it keeps.
+  its frame makes the stack of values grow, and `bind` for the arguments it keeps. A scope of more than 64 variables that
+  closures use asks as well.
 - Work that only reads (compiling a regexp or a text, matching) is done again, once, if it ran out of memory and a collection freed
   something. It is paid for again.
 
@@ -2486,8 +2487,8 @@ work, natives have called script and written by the time they run out, and the f
 - The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
   other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `join` and the lists of a sort, an `arguments` object every 8.
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
-  left beside what is asked for, and at least 512 bytes, is taken (`Heap::is_short`), unless what is really needed does not fit. What
-  was asked for is about to be taken, so the next collection is not due before that (`Heap::set_short`). Without that, small calls would each collect the whole
+  left beside what is asked for, and at least 512 bytes, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
+  saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`). Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
   arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 

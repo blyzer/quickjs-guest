@@ -163,8 +163,11 @@ impl Vm {
     fn room_to_save(&mut self, v: Value) {
         let f = self.frames.last().expect("a frame is running");
         let (values, open) = (self.stack.len() - f.ret_sp, self.handlers.len() - f.handlers);
-        let bytes = SLOT_BYTES * values as u64 + HANDLER_BYTES * open as u64;
-        self.room_beside(v, OBJ_BASE + GEN_BYTES + bytes);
+        let bytes = OBJ_BASE + GEN_BYTES + SLOT_BYTES * values as u64 + HANDLER_BYTES * open as u64;
+        if self.lacks_room(bytes, true) {
+            self.collect_beside(v, bytes);
+            self.heap.will_take(bytes);
+        }
     }
 
     /// `yield` in an async generator: `gen_suspend`, and tell the driver this suspension is a

@@ -61,9 +61,10 @@ await Promise.all(Array.from({ length: jobs }, async () => {
     const c = mine[next++];
     // Reading a global in a last step waits for the jobs of the case and collects once more after them.
     const code = c.code.includes("\n//@@\n") ? c.code : `${c.code}\n//@@\ntypeof globalThis`;
-    const a = [await run(c.code, []), await run(code, [])];
-    const b = [await run(c.code, ["--fuel", "4000000000", "--stress-gc"])];
-    b.push(b[0].late || code === c.code ? b[0] : await run(code, ["--fuel", "4000000000", "--stress-gc"]));
+    const fuel = ["--fuel", "4000000000"], stress = [...fuel, "--stress-gc"];
+    const a = [await run(c.code, fuel), await run(code, fuel)];
+    const b = [await run(c.code, stress)];
+    b.push(b[0].late || code === c.code ? b[0] : await run(code, stress));
     if ([...a, ...b].some((r) => r.late)) late.push(c.name);
     else if (a[0].key === b[0].key && a[1].key === b[1].key) same++;
     else bad.push(`${c.name}\n  usual : ${a[0].key.slice(0, 300)}\n  stress: ${(a[0].key === b[0].key ? b[1] : b[0]).key.slice(0, 400)}`);
