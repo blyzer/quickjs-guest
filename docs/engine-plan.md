@@ -764,8 +764,8 @@ emptied (value and key both, so no stale handle remains), and compaction release
 A key can be an object or a symbol outside the global registry; a symbol key is held strongly, which nothing in
 the language can observe.
 
-**Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
-purpose), and `Map`/`Set` fast paths for array arguments. (`WeakRef` and `FinalizationRegistry` came later; see
+**Not built.** `Map`/`Set` fast paths for array arguments. (The set methods, `union` and the others, came later; see the
+section of that name.) (`WeakRef` and `FinalizationRegistry` came later; see
 the section of that name.)
 
 **Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
@@ -2975,3 +2975,20 @@ calls `compile`; the text of a built-in function leaves a name out that no funct
 program ends with, gives to `JSON.stringify` or uses as a name asks for all the room it takes, escapes included.
 
 `corpus/annexb-globals.js` compares what QuickJS has with it; `tests/annexb_legacy.rs` has the rest.
+
+## Set methods
+
+`union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf` and `isDisjointFrom` are in
+`vm/set_methods.rs`. test262's 186 tests of them, which were skipped, are run now and pass.
+
+- **The other side** can be any object with a `size`, a `has` and a `keys`. A copy of the receiver is made at once and not
+  value by value. The own iterator of a `Set` or a `Map` is walked without its `next` being called, so without an object for
+  each value, which nothing can observe.
+- **Memory.** The interpreter collects between instructions, and a method can go through many values within one. So it asks for
+  room on the way, for the objects that `next` makes and for the index of the new set before that grows. A set that most
+  values were taken out of is copied once more, without their places.
+- **Where the receiver is changed by `has` or `keys`**, the specification says what happens, and V8 and QuickJS do something else in a
+  few cases: `union` and `symmetricDifference` copy the receiver after `keys` was called, and `difference` asks `has` about every value
+  of its copy. QuickJS also rejects a size between -1 and 0.
+
+`corpus/set-methods.js` and `corpus/set-methods-random.js` have what QuickJS agrees with, and `tests/collections.rs` the rest and the limits.

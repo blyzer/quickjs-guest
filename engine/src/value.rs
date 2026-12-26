@@ -499,6 +499,12 @@ impl Coll {
         Coll::price(self.entries.len(), self.table.len())
             + self.ordered.as_ref().map_or(0, |o| COLL_ORDERED_BASE + o.bytes)
     }
+
+    /// The places of the index that is made when one more entry than these `live` ones has to go in.
+    pub fn grown_table(live: usize) -> usize {
+        (4 * (live + 1)).max(8).next_power_of_two()
+    }
+
     /// Bytes for so many entries and places in the index.
     pub fn price(entries: usize, slots: usize) -> u64 {
         COLL_BASE + list(entries, COLL_ENTRY_BYTES) + exact(slots, COLL_SLOT_BYTES)

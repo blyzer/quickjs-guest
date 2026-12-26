@@ -294,3 +294,159 @@ fn a_long_bigint_key_is_charged_by_its_length() {
     assert_eq!(more("a === b"), 3125 / 16);
     assert_eq!(more("a === a"), 0);
 }
+
+// ---- the set methods: where V8 or QuickJS leave the specification, and limits ----
+
+const SET_METHODS: [&str; 7] = [
+    "union",
+    "intersection",
+    "difference",
+    "symmetricDifference",
+    "isSubsetOf",
+    "isSupersetOf",
+    "isDisjointFrom",
+];
+
+/// A result that is a text, without the quotes that the host puts around it, or a number.
+fn text(src: &str) -> String {
+    ok(src).trim_matches('"').to_string()
+}
+
+#[test]
+fn set_methods_copy_the_receiver_when_the_specification_does() {
+    // `union` and `symmetricDifference` copy it after they have called `keys`, `difference` before.
+    let changed = "{size: 1, has() {}, keys() { a.add(9); a.delete(1); return [5].values() }}";
+    for (method, want) in [
+        ("union", "2,3,9,5"),
+        ("symmetricDifference", "2,3,9,5"),
+        ("difference", "1,2,3"),
+    ] {
+        let src = format!("var a = new Set([1, 2, 3]); [...a.{method}({changed})].join()");
+        assert_eq!(text(&src), want, "{method}");
+    }
+    // `difference` asks for every value of its copy.
+    let src = "var a = new Set([1, 2, 3]), seen = []; \
+               var r = a.difference({size: 9, has(v) { seen.push(v); a.clear(); a.add(v + 10); return v === 2 }, keys() {}}); \
+               [...r].join() + '|' + seen.join()";
+    assert_eq!(text(src), "1,3|1,2,3");
+    // The size is rounded towards zero before its sign is looked at.
+    assert_eq!(
+        text("new Set([1]).union({size: -0.5, has() {}, keys: () => [2].values()}).size"),
+        "2"
+    );
+}
+
+#[test]
+fn set_methods_work_on_keys_that_collide() {
+    // The numbers whose bits hash to a multiple of 2^32, as in `corpus/collections.js`.
+    let src = "var M = (1n << 64n) - 1n; var inv = a => { var x = 1n; for (var i = 0; i < 7; i++) x = x * (2n - a * x) & M; return x & M }; \
+        var i1 = inv(0xff51afd7ed558ccdn), i2 = inv(0xc4ceb9fe1a85ec53n), xs = x => x ^ (x >> 33n); \
+        var un = y => { var x = xs(y); x = x * i2 & M; x = xs(x); x = x * i1 & M; return xs(x) }; \
+        var u = new BigUint64Array(1), f = new Float64Array(u.buffer), keys = []; \
+        for (var k = 1n; keys.length < 300; k++) { u[0] = (un(k << 32n) & M) ^ 0x9e3779b97f4a7c15n; if (Number.isFinite(f[0])) keys.push(f[0]) } \
+        var a = new Set(keys.slice(0, 200)), b = new Set(keys.slice(100)); \
+        var same = (s, l) => s.size === l.length && [...s].every((v, i) => v === l[i]) && l.every(v => s.has(v)) && !s.has(0.1); \
+        [same(a.union(b), keys), same(a.intersection(b), keys.slice(100, 200)), same(a.difference(b), keys.slice(0, 100)), \
+         same(a.symmetricDifference(b), [...keys.slice(0, 100), ...keys.slice(200)]), a.isSubsetOf(a.union(b)), a.isDisjointFrom(b), \
+         same(a.difference(new Set(keys.slice(3))), keys.slice(0, 3))].join()";
+    assert_eq!(text(src), "true,true,true,true,true,false,true");
+}
+
+#[test]
+fn set_methods_stop_at_the_limits() {
+    let own = "var n = 0, a = new Set(); for (var i = 0; i < 9; i++) a.add(i);";
+    // An iterator without an end, and a `has` that adds a value for each that it is asked for.
+    let endless = |value: &str| format!("{{size: 0, has() {{}}, keys: () => ({{next: () => ({{value: {value}}})}})}}");
+    let grown =
+        |says: bool| format!("{{size: 1 / 0, has(v) {{ a.delete(v); a.add(v + 1); return {says} }}, keys() {{}}}}");
+    for (method, other) in [
+        ("union", endless("n++")),
+        ("symmetricDifference", endless("n++")),
+        ("difference", endless("n++")),
+        ("intersection", endless("n++")),
+        ("isSupersetOf", endless("n++ % 9")),
+        ("isDisjointFrom", endless("-1")),
+        ("intersection", grown(true)),
+        ("isSubsetOf", grown(true)),
+        ("isDisjointFrom", grown(false)),
+    ] {
+        let limits = Limits {
+            fuel: 5_000_000,
+            memory: 1 << 20,
+        };
+        let r = run_with(&format!("{own} a.{method}({other})"), limits);
+        let trapped = matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel | Trap::OutOfMemory));
+        assert!(trapped, "{method} {other}: {:?}", r.outcome);
+    }
+}
+
+#[test]
+fn set_methods_that_call_themselves_end_in_a_range_error() {
+    for method in SET_METHODS {
+        for size in ["9", "0"] {
+            let src = format!(
+                "var a = new Set([1]), like = {{size: {size}, has() {{ return a.{method}(like) }}, keys() {{ return a.{method}(like) }}}}; \
+                 try {{ a.{method}(like); 'none' }} catch (e) {{ e.name }}"
+            );
+            let got = text(&src);
+            // `isSubsetOf` of less and `isSupersetOf` of more answer at once.
+            let at_once = matches!((method, size), ("isSubsetOf", "0") | ("isSupersetOf", "9"));
+            assert_eq!(got, if at_once { "none" } else { "RangeError" }, "{method} {size}");
+        }
+    }
+}
+
+#[test]
+fn what_set_methods_leave_behind_is_collected_while_they_run() {
+    // Each value comes in an object of its own; together they take many times the limit.
+    let like = "{size: 0, has() {}, keys: () => many.values().map(x => x)}";
+    for method in SET_METHODS {
+        let src = format!(
+            "var many = [], a = new Set([-1]); for (var i = 0; i < 60000; i++) many.push(i % 50); \
+             var r = a.{method}({like}); r.size ?? r"
+        );
+        let r = run_with(
+            &src,
+            Limits {
+                fuel: u64::MAX,
+                memory: 2_500_000,
+            },
+        );
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{method}: {:?}", r.outcome);
+    }
+    // A set that most values were taken out of does not keep their places.
+    let kept = |n: u32| {
+        let src = format!(
+            "var a = new Set, b = new Set, kept = []; for (var i = 0; i < 4000; i++) {{ a.add(i); if (i) b.add(i) }} \
+             for (var i = 0; i < {n}; i++) kept.push(a.difference(b)); kept.length"
+        );
+        let r = run_with(&src, Limits::default());
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.mem_peak
+    };
+    assert!(kept(60) < kept(5) + 1_000_000, "{} and {}", kept(5), kept(60));
+}
+
+#[test]
+fn a_limit_that_works_for_a_set_method_works_when_raised() {
+    let made = "var a = new Set, b = new Set; for (var i = 0; i < 3000; i++) { a.add(i); b.add('k' + i) }";
+    for end in [
+        "a.union(b).size",
+        "a.symmetricDifference({size: 9, has() {}, keys: () => b.keys().map(x => x)}).size",
+        "a.intersection(new Set(a)).size",
+        "a.difference(b).size",
+    ] {
+        let works = |memory: u64| {
+            let r = run_with(&format!("{made} {end}"), Limits { fuel: u64::MAX, memory });
+            matches!(r.outcome, Outcome::Ok { .. })
+        };
+        let (mut low, mut high) = (0, 8 << 20);
+        while high - low > 64 {
+            let mid = (low + high) / 2;
+            *(if works(mid) { &mut high } else { &mut low }) = mid;
+        }
+        for memory in (high..high + high / 4).step_by(high as usize / 400) {
+            assert!(works(memory), "{end}: {memory}, and {high} is enough");
+        }
+    }
+}

@@ -134,6 +134,7 @@ of these features that it needs:
 | text and bytes imports | 11 | 0 | 11 | 0 |
 | all others | 623 | 247 | 247 | 246 |
 
+fabric-engine has the Set methods since, and passes all 186.
 A test of a missing feature can pass when it expects an error. Among the tests of the second row,
 fabric-engine's runner had no `evalScript` when this was measured (it has one now, and the 10 tests that need it pass) and has a
 clock that stands still, which failed 11 that its engine might pass.

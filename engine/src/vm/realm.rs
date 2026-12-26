@@ -139,6 +139,7 @@ impl Vm {
                 default_has_instance: Value::Undefined,
                 thrower: Value::Undefined,
                 array_values: Value::Undefined,
+                coll_iter_next: [Value::Undefined; 2],
                 eval: Value::Undefined,
                 proxy_revoke: Value::Undefined,
                 iterator_ctor: Value::Undefined,

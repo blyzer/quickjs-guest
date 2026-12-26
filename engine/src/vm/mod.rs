@@ -40,6 +40,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod regexp_statics;
+mod set_methods;
 pub mod steps;
 mod string;
 mod sum_precise;
@@ -218,6 +219,8 @@ pub struct Realm {
     /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
     pub thrower: Value,
     pub array_values: Value,
+    /// The `next` of `Set` and of `Map` iterators, which needs no call where a `Set` method takes a set's keys.
+    pub coll_iter_next: [Value; 2],
     /// The intrinsic `eval`: a call of it by that name is a direct one.
     pub eval: Value,
     pub object_proto: Handle<Obj>,
@@ -298,6 +301,7 @@ impl Realm {
             default_has_instance,
             thrower,
             array_values,
+            coll_iter_next,
             eval,
             object_proto,
             function_proto,
@@ -413,6 +417,7 @@ impl Realm {
             fin_reg_proto,
         ]);
         roots.extend(typed_ctors);
+        roots.extend(coll_iter_next);
         roots.extend(promise_fns);
     }
 }
