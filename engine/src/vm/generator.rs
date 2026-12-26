@@ -21,12 +21,12 @@
 
 use super::code::Op;
 use super::realm::HIDDEN;
-use super::{Argv, Ex, Frame, Handler, Key, NativeFn, Switch, Vm, FK_GEN, FK_GEN_BIT, MAX_FRAMES, R, ROOM_SLACK};
+use super::{Argv, Ex, Frame, Handler, Key, NativeFn, Switch, Vm, FK_GEN, FK_GEN_BIT, MAX_FRAMES, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, GenPhase, GenState, Obj, Value, HANDLER_BYTES, SLOT_BYTES};
+use crate::value::{Class, GenPhase, GenState, Obj, Value, GEN_BYTES, HANDLER_BYTES, OBJ_BASE, SLOT_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 pub(super) const GEN_CONFIG: PropFlags = CONFIG;
@@ -164,8 +164,7 @@ impl Vm {
         let f = self.frames.last().expect("a frame is running");
         let (values, open) = (self.stack.len() - f.ret_sp, self.handlers.len() - f.handlers);
         let bytes = SLOT_BYTES * values as u64 + HANDLER_BYTES * open as u64;
-        // A large frame must not take the last of the room: small things are made before script goes on.
-        self.room_beside(v, bytes + if bytes > ROOM_SLACK { ROOM_SLACK } else { 0 });
+        self.room_beside(v, OBJ_BASE + GEN_BYTES + bytes);
     }
 
     /// `yield` in an async generator: `gen_suspend`, and tell the driver this suspension is a

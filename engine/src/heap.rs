@@ -24,6 +24,8 @@ use std::hash::Hasher;
 /// A shape with this many keys moves to a private "dictionary" shape that is
 /// edited in place, so building a large object is linear, not quadratic.
 pub const DICT_THRESHOLD: usize = 64;
+/// Garbage that a collection for want of room has to be worth, unless there is no other way.
+const GC_LEAST_GAIN: u64 = 512;
 /// The collector does not run below this much live heap.
 pub const GC_MIN_SOFT: u64 = 256 * 1024;
 /// Fuel of an unpaid collection for each slot of the arenas, which it visits, used or not.
@@ -1220,18 +1222,32 @@ impl Heap {
         self.atoms.never_reuse();
     }
 
-    /// Say after a collection for want of room whether there is enough now.
-    pub(crate) fn set_short(&mut self, short: bool) {
+    /// After a collection for want of room for `bytes`: say whether there is enough now. They are about to be
+    /// taken, so the next collection is due half way from there to the limit, and not when they are.
+    pub(crate) fn set_short(&mut self, short: bool, bytes: u64) {
         self.short = short;
+        let (used, room) = (self.budget.mem_used(), self.budget.room());
+        if bytes <= room && !self.stress {
+            self.soft_limit = self
+                .soft_limit
+                .max(used + bytes + ((room - bytes) / 2).max(GC_LEAST_GAIN).min(room - bytes));
+        }
     }
 
     /// Whether another collection for want of room would gain little: the last one was such a one and made barely
-    /// enough or less, and less than a quarter of what it left has been taken since. Without this a program with a nearly full heap
-    /// would collect in every call that asks, though what the call makes fits.
-    pub(crate) fn is_short(&self) -> bool {
+    /// enough or less, and less than a quarter of what it left beside the `bytes` that are asked for has been taken
+    /// since. Without this a program with a nearly full heap would collect in every call that asks, though what the
+    /// call makes fits.
+    pub(crate) fn is_short(&self, bytes: u64) -> bool {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
         let fresh = self.budget.mem_used().saturating_sub(self.live);
-        self.short && fresh < room.saturating_sub(self.live) / 4
+        self.short
+            && fresh
+                < room
+                    .saturating_sub(self.live)
+                    .saturating_sub(bytes)
+                    .max(4 * GC_LEAST_GAIN)
+                    / 4
     }
 
     /// Whether `stress_gc` was called.

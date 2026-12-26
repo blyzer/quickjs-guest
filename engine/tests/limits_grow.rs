@@ -310,6 +310,51 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A call that makes the stack of values grow takes much at once.
+#[test]
+fn the_stack_grows_at_every_higher_limit() {
+    works_from_there_on(
+        "function drop(k) { for (let i = 0; i < k; i++) ({ x: i }); }
+         function f(n, a, b, c, d) { let e = n, g = a, h = b, i = c, j = d, k = 1, l = 2, m = 3, o = 4, p = 5, q = 6, r = 7, s = 8, t = 9, u = 10; \
+             return n > 0 ? f(n - 1, a, b, c, d) + 1 : 0; } \
+         const keep = new ArrayBuffer(4e6);",
+        &[
+            "drop(12000);f(900)",
+            "drop(14000);f(900)",
+            "drop(17000);f(900)",
+            "const g=f.bind(0,900,...new Array(20000).fill(0));drop(12000);g()",
+        ],
+    );
+}
+
+/// A frame that nearly fills the room is saved again and again. That does not collect all of the heap each time.
+#[test]
+fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {
+    let (kept, yields) = if DEBUG { (4000, 200) } else { (20_000, 1500) };
+    let src = format!(
+        "const g = Function('return function*(){{ let ' + new Array(600).fill(0).map((_, i) => 'v' + i).join() + '; for (let i = 0; i < {yields}; i++) yield i }}')();
+        const k = []; for (let i = 0; i < {kept}; i++) k.push({{ i }}); let s = 0; for (const x of g()) s += x; s"
+    );
+    let run = |memory| on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+    let (mut low, mut memory) = (100_000, 16 << 20);
+    while memory - low > 100 {
+        let middle = (low + memory) / 2;
+        match run(middle).outcome {
+            Outcome::Ok { .. } => memory = middle,
+            _ => low = middle,
+        }
+    }
+    let counts: Vec<u32> = [1000, 2000, 4000, 8000, 12_000]
+        .into_iter()
+        .map(|spare| run(memory + spare).collections)
+        .collect();
+    let most = [3, 5, 9, 15, 20].map(|n| 15 + yields / n);
+    assert!(
+        counts.iter().zip(&most).all(|(n, most)| n <= most),
+        "{counts:?}, and not {most:?}"
+    );
+}
+
 /// Dropped values leave free places in the heap, how many depends on the limit, and they take no room from what
 /// comes next.
 #[test]

@@ -11,7 +11,7 @@ use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::syntax::ast::{Expr, Stmt};
 use crate::syntax::ParseContext;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
 impl Vm {
     pub(super) fn install_function(&mut self, _function: Handle<Obj>) -> R<()> {
@@ -56,6 +56,7 @@ fn bind(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     if !vm.is_callable(this) {
         return Err(vm.type_error("Bind must be called on a function"));
     }
+    vm.make_room(OBJ_BASE + SLOT_BYTES * args.len as u64);
     let all = vm.args_vec(args);
     let bound_this = all.first().copied().unwrap_or(Value::Undefined);
     let bound_args: Vec<Value> = all.get(1..).unwrap_or(&[]).to_vec();
