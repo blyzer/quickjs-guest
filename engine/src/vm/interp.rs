@@ -978,7 +978,8 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn collect_to_resume(&mut self, g: Handle<Obj>, v: Value, n: usize, open: usize) {
-        let mut bytes = 0;
+        // Some is left for the small things that are made before script goes on.
+        let mut bytes = super::ROOM_SLACK;
         if n > self.stack_counted {
             bytes += stack_bytes(n.next_power_of_two());
         }
@@ -1775,13 +1776,13 @@ impl Vm {
                             tri!(self.inline_suspend(v));
                             continue 'frames;
                         }
-                        tri!(self.gen_suspend(false));
+                        tri!(self.gen_suspend(v, false));
                         return Ok(v);
                     }
                     Op::YieldAsync => {
                         let v = pop!();
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        tri!(self.gen_suspend_async());
+                        tri!(self.gen_suspend_async(v));
                         return Ok(v);
                     }
                     Op::YieldStar(t) => {

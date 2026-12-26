@@ -220,6 +220,44 @@ fn a_generator_goes_on_at_every_higher_limit() {
     );
 }
 
+/// The other way: what a generator or an async function saves when it is made and when it stops. Its frame is
+/// large, and the limits where garbage would be in the way are few, so they are looked for closely.
+#[test]
+fn a_generator_stops_at_every_higher_limit() {
+    let mut wrong = Vec::new();
+    let (step, every) = if DEBUG { (25_000, 3) } else { (4000, 1) };
+    for (head, does, run) in [
+        ("function*", "yield i", "for (const x of make());"),
+        ("function*", "yield* [i]", "for (const x of make());"),
+        ("async function", "await i", "make();"),
+        (
+            "async function*",
+            "yield i",
+            "(async () => { for await (const x of make()); })();",
+        ),
+    ]
+    .into_iter()
+    .step_by(every)
+    {
+        let src = format!(
+            "{JUNK} let vars = 'let ' + new Array(15000).fill(0).map((_, i) => 'v' + i).join() + ';';
+            const make = Function('junk', 'return {head}(){{' + vars + 'for (let i = 0; i < 60; i++) {{ junk(100 + i * 17); {does} }} }}')(junk);
+            vars = 0; const keep = new ArrayBuffer(12e6); {run} 1"
+        );
+        let bad: Vec<u64> = (13_700_000..14_100_000)
+            .step_by(step)
+            .filter(|&memory| {
+                let r = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+                !matches!(r.outcome, Outcome::Ok { .. })
+            })
+            .collect();
+        if !bad.is_empty() {
+            wrong.push(format!("{head} with {does}: not at {bad:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// With a heap that leaves little room, calls that need little or nothing do not each collect all of it.
 #[test]
 fn small_calls_near_the_limit_do_not_collect_every_time() {

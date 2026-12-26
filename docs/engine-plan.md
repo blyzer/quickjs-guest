@@ -2418,8 +2418,14 @@ A collection never moves a value, so one that is alive at the end of an arena ho
 **Free slots do not count as memory.** How many there are depends on when collections come, and so on the limit. When they counted,
 programs that worked at one limit failed at a higher one, and a program that had dropped a long list was refused a buffer that there was
 ample room for (`tests/limits_grow.rs`). So the limit is one on what a program holds, not on the memory of the process: small values take
-up to 3.3 times what they count for, and an arena can keep the storage of its fullest moment. That came to eight
-times the limit in the worst case measured (`tests/counted_memory.rs`). A host should allow for that, or use a limit of the platform as well, such as the maximum of a wasm memory.
+up to 3.3 times what they count for, and an arena can keep the storage of its fullest moment. That came to eight times the limit in the
+worst case measured on x86-64 (`tests/counted_memory.rs`), and to 11.3 times on wasm32, where a memory never shrinks and storage that
+grows leaves holes. A host should allow for that, or use a limit of the platform as well, such as the maximum of a wasm memory.
+
+What it costs: after a program has dropped a long list, more garbage waits before the next collection. With 80 MB as the limit, one that
+drops a million strings and goes on with lists of objects has 430 MB of wasm memory where it had 200, still within the factor above.
+And natives that do not ask for room (those not covered under "A limit that works stays enough") meet that garbage: a few programs need
+up to 1.44 times the limit they needed before.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
 frees one of theirs, and those of large objects when more keys are deleted than left. The cache of globals has 12 bytes for each place in the table of
@@ -2469,6 +2475,8 @@ native code that needs much at once does not refuse before a collection has show
   `eval` and `Function`, JSON, URI functions, the result of the program. `atom_in_room` does it for a string that becomes a name.
 - New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
   a JSON text and each property of `defineProperties` ask `make_room`.
+- A generator asks before its values and handlers are saved, and before they are put back; so does an async function. A large frame
+  leaves the 4 KiB as well.
 - Work that only reads (compiling a regexp or a text, matching) is done again, once, if it ran out of memory and a collection freed
   something. It is paid for again.
 
