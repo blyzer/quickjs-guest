@@ -14,7 +14,8 @@ These replace the figures in the sections below, which record earlier states of 
 
 **Conformance** (test262 `e4a5a93`, `t262`, `tools/t262-qjs.mjs`, `tools/t262-compare.mjs`), 40,514
 tests neither side skipped: engine 39,763 (98.15%), QuickJS 40,062 (98.88%). Module tests are skipped on
-both sides.
+both sides. This was before the later engine fixes and before `t262-qjs.mjs` counted a `SyntaxError` at run time as
+the error a test expects; the next section has the current figures.
 
 **Wall time, wasm32** (six runs of best-of-5, engine over QuickJS):
 
@@ -60,64 +61,65 @@ run them.
 `bench/engines/compare.mjs` runs the 20 programs of `bench/workloads` and `bench/library` as native x86-64
 programs on:
 
-- **QuickJS**, the original by Fabrice Bellard, release 2026-06-04, built as its Makefile does (`-O2 -fwrapv`);
+- **QuickJS**, the original by Fabrice Bellard, release 2026-06-04, built as its Makefile does (`-O2 -fwrapv`,
+  C assertions on);
 - **QuickJS-NG** 0.18, the copy in `vendor/quickjs`, built as its CMake release does (`-O3 -DNDEBUG`);
-- **rquickjs** 0.15.0 from crates.io: Rust bindings around a bundled QuickJS-NG 0.18, so it measures the
-  packaging, not another engine. Its build keeps the C assertions on by default;
-- **fabric-engine**, with its own release profile.
+- **rquickjs** 0.15.0 from crates.io: Rust bindings around a bundled QuickJS-NG 0.18, so it is not another
+  engine. What it adds to QuickJS-NG comes from how its crate builds the C code (assertions on, `-fPIC`), not
+  from the Rust layer;
+- **fabric-engine**. It and rquickjs use fabric-engine's release profile.
 
+Every engine runs under a memory limit and an interrupt handler or a fuel limit, which no program reaches.
 Every program gives the same result on all four.
 
 | over QuickJS-NG, geometric mean of 20 | QuickJS | QuickJS-NG | rquickjs | fabric-engine |
 |---|---|---|---|---|
-| time, first run (8 rounds, best of 3) | 0.83x | 1 | 1.08x | 1.77x |
-| time, second run | 0.81x | 1 | 1.08x | 1.76x |
+@@TIME@@
 | instructions retired | 0.79x | 1 | 1.11x | 1.32x |
-| most memory of the process | 0.93x | 1 | 1.10x | 1.69x |
-| startup, ms | 0.07 | 0.11 | 0.12 | 0.35 |
-| stripped program, bytes | 973,048 | 1,231,080 | 1,549,032 | 3,016,032 |
-| the same, gzip | 471,516 | 604,753 | 766,048 | 1,440,572 |
+@@MEM@@
 
-The original QuickJS is the fastest and smallest of the four. Against it, fabric-engine takes 2.14x and 2.17x
-the time in the two runs. fabric-engine is behind QuickJS-NG on 19 of the 20 programs: the furthest on
-`text-processing` (2.4x), ahead only on `json-roundtrip` (0.93x and 0.96x). The time ratio is higher here than
-in wasm (1.47x above).
+@@TEXT@@
 
-What the figures do not say:
-
-- fabric-engine counts fuel and memory in every run. The QuickJS engines run without a memory limit or an
-  interrupt handler, so the cost of limiting them is not in the table.
-- The process memory includes the program itself: a process that runs `1` takes 3.1, 3.4, 3.7 and 5.0 MiB.
-- 5 of the 80 medians moved by more than 5% between the two runs. The largest was QuickJS on `string-sort`,
-  9.0 ms and then 6.1 ms.
+- **Limits are not the reason for the gap.** The QuickJS engines count memory and poll for an interrupt whether
+  or not a limit is set: setting both changes their instructions by less than 0.1%. What they do not have is a
+  fuel count that is exact and the same on every run.
+- The instruction ratio is higher than the 1.24x above because `irbench.mjs` builds QuickJS-NG with `-O2` and
+  assertions. The wasm module does too, so the wasm time ratio above is not only another target but another build.
+- The process memory includes the program itself: the line "a process that runs `1`".
+- The startup line is one more runtime in a process that has made some before, freed again. The first runtime of
+  a process takes longer on every engine.
 - The original and rquickjs were not built for wasm32, so there are no wasm figures for them.
 
-**Conformance.** test262 `e4a5a93`, `language` and `built-ins`. The C engines run in `tools/t262-native.c`, one
-process for each test, with a module loader, so module tests count here. The rules are those of `t262`.
+**Conformance.** test262 `e4a5a93`, `language` and `built-ins`, modules included. The C engines run in
+`tools/t262-native.c`, one process for each test, with what their own test262 runners give a test: a module
+loader, realms, agents (threads), shared memory. They get 30 s for a test, fabric-engine 4 billion units of fuel.
 
 | tests passed | tests | QuickJS | QuickJS-NG | fabric-engine |
 |---|---|---|---|---|
-| **every feature** (`--no-default-skips`) | 47,888 | 41,582 (86.83%) | 42,328 (88.39%) | 41,395 (86.44%) |
-| without the features `t262` skips | 41,200 | 40,637 (98.63%) | 41,035 (99.60%) | 41,046 (99.63%) |
-| of these, modules and dynamic `import()` | 1,237 | 1,228 | 1,230 | 1,236 |
+| **every feature** (`--no-default-skips`) | 47,888 | 41,845 (87.38%) | 42,606 (88.97%) | 41,401 (86.45%) |
+| without the features `t262` skips | 41,200 | 40,653 (98.67%) | 41,050 (99.64%) | 41,052 (99.64%) |
+| of these, in the directories of modules and `import()` | 1,237 | 1,228 | 1,230 | 1,236 |
 
-rquickjs's QuickJS-NG gives the same result as `vendor/quickjs` on each of the 41,200.
+rquickjs's QuickJS-NG gives the same result as `vendor/quickjs` on each of the 47,888.
 
 The first row is the one to compare engines by: the skip list was written for fabric-engine and leaves out
-features that it does not have and QuickJS-NG does. Among the 6,688 tests it skips:
+features that it does not have and QuickJS-NG does. The 6,688 tests it skips, each counted once, under the first
+of these features that it needs:
 
 | feature | tests | QuickJS | QuickJS-NG | fabric-engine |
 |---|---|---|---|---|
 | Temporal | 4,636 | 0 | 0 | 0 |
-| explicit resource management (`using`) | 423 | 68 | 420 | 68 |
-| Atomics | 384 | 208 | 204 | 0 |
-| SharedArrayBuffer | 221 | 214 | 212 | 0 |
+| explicit resource management (`using`) | 430 | 70 | 427 | 68 |
+| Atomics | 384 | 274 | 270 | 0 |
+| SharedArrayBuffer | 221 | 218 | 221 | 0 |
 | Set methods (`union` and the others) | 186 | 186 | 186 | 35 |
+| more than one realm | 174 | 169 | 171 | 0 |
 | `caller` and `arguments` of functions | 23 | 23 | 23 | 0 |
-| all others | 815 | 246 | 248 | 246 |
+| text and bytes imports | 11 | 5 | 11 | 0 |
+| all others | 623 | 247 | 247 | 246 |
 
-A test of a missing feature can pass when it expects an error. Some of the others need a host that none of the
-runners has, such as a second realm.
+A test of a missing feature can pass when it expects an error. Among the tests of the second row,
+fabric-engine's runner has no `evalScript` and a clock that stands still, which fail 11 that its engine might pass.
 
 ## Conformance: the same test262 revision, the same rules
 
@@ -133,8 +135,8 @@ prepended, sloppy and strict variants both run, negative tests pass on the expec
 | QuickJS-NG | | 39,332 | **99.05%** |
 
 Both pass 10,076. The engine passes 4 that QuickJS does not (`language/global-code/decl-lex-restricted-global`,
-three `for`/`continue` scope tests); I have not checked whether those are QuickJS bugs or differences in how
-the runner drives it. QuickJS passes 29,256 the engine does not.
+three `for`/`continue` scope tests). The first was a fault of the runner, since fixed: QuickJS passes it. The
+others also fail in QuickJS-NG's own runner. QuickJS passes 29,256 the engine does not.
 
 Where the gap is (tests, engine passes, QuickJS passes):
 
@@ -412,10 +414,11 @@ node engine/tools/irbench.mjs --check engine/bench/ir-baseline.json   # instruct
 node engine/tools/determinism.mjs                       # native vs wasm32, also run by check.sh
 
 # the four engines. DIR: https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz unpacked (sha256 b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a)
-node engine/bench/engines/compare.mjs --original DIR --rounds 8 --reps 3     # an idle machine
+node engine/bench/engines/compare.mjs --original DIR --rounds 9 --reps 3     # an idle machine
 node engine/bench/engines/compare.mjs --original DIR --instructions          # needs valgrind
-node engine/tools/t262-qjs.mjs <test262-root> --native DIR --timeout 30000 --save /tmp/quickjs.tsv   # and vendor/quickjs
-node engine/tools/t262-compare.mjs --all QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/engine.tsv      # --no-default-skips on both for every feature
+node engine/tools/t262-qjs.mjs <test262-root> --native DIR --timeout 30000 --no-default-skips --save /tmp/quickjs.tsv   # and vendor/quickjs
+./engine/target/release/t262 --no-default-skips --fuel 4000000000 --save /tmp/all.tsv <test262-root>
+node engine/tools/t262-compare.mjs --all QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/all.tsv
 
 # profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source
 (cd engine && CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example runfile --target-dir target-prof)
