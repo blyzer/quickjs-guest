@@ -2848,11 +2848,12 @@ percent-decoding, case folding or guessing of extensions. Errors repeat the spec
 An `import()` belongs to the module whose text it is in, also inside `Function` and `eval` text made there.
 
 **What the host decides.** `dynamic_import: false` makes `import()` reject, so that only what the first module needs can run;
-a later `set_modules` adds modules but cannot turn it on again. An
+a later `set_modules` adds modules but cannot turn it on again. If it comes between two runs, an `import()` that was called
+before and has not started its module is rejected as well. An
 entry is JavaScript or JSON; `with { type: 'json' }` must match it both ways, so that who writes a data file cannot have it run.
 Any other attribute or type fails. `import.meta` is an empty object without a prototype, with a `url` only if the host wrote one.
 A module that still waits when no job is left ends as `Outcome::Pending`. When a limit, or something the engine
-does not support, stops a run, every module that was not done fails for good. If the host goes on with the machine, the next run
+does not support, stops a run, every module that had begun and was not done fails for good; one that had not begun can still run. If the host goes on with the machine, the next run
 first rejects each `import()` that waits for one, with a RangeError that every later import gets as well, and so the `import()` whose
 own job was stopped. A job can be what was stopped: the host is then told that, and not the result of the script that queued the job.
 A script or module that the host starts and a limit stops while it is compiled or linked has run nothing, and stops no module.
@@ -2866,7 +2867,7 @@ can see are in one scope object, which the linker makes; the body is a function 
 imported name is a slot with a reference to the exporter's scope and slot, read by its own op (`Op::GetImport`) that checks the
 dead zone every time. A module's error, from its syntax or from running it, is kept, and every later import gets the same value.
 The steps that the specification attaches to promises are one native made at the first use, so a program without modules
-costs what it did.
+does not pay for them.
 
 **Cost.** Reading an imported name takes about 95 instructions more than reading a captured variable, since its op runs out of
 line: a loop that only calls an imported function with an imported argument executes 21% more instructions.
@@ -2878,4 +2879,5 @@ One `import()` test fails for good: it waits for the clock to move, and the engi
 
 **Differences from V8, where the specification is clear:** a namespace lists its names by code unit, integers included; an
 assignment through an object that inherits from a namespace fails; the failure of a module reaches those who wait for that module
-before those who wait for its importers. QuickJS as shipped rejects `import('x')` with a ReferenceError, not a TypeError.
+before those who wait for its importers; `import * as x` with `export { x }` is the same as `export * as x from`, also where two
+`export *` meet, which is the rule since 2025. QuickJS as shipped rejects `import('x')` with a ReferenceError, not a TypeError.

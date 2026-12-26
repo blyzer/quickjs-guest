@@ -765,6 +765,27 @@ fn adding_modules_later_loosens_nothing() {
     assert_eq!(text(vm.run_source("told")), "\"import() is not allowed here\"");
 }
 
+/// The host turns `import()` off after a run was stopped: what was called before does not start its module either.
+#[test]
+fn an_import_that_has_not_started_its_module_heeds_the_host() {
+    let mut vm = Vm::new(Budget::new(2_000_000_000, 8 << 20)).unwrap();
+    vm.set_modules(config(vec![entry("a", "log.push('ran')")])).unwrap();
+    let ended = vm.run_source(
+        "var log = []; Promise.resolve().then(() => 'x'.repeat(50000000));
+         import('a').then(() => log.push('in'), (e) => log.push(e.name + ': ' + e.message)); 0",
+    );
+    assert!(matches!(ended, Outcome::Trap(_)), "{ended:?}");
+    let mut closed = config(Vec::new());
+    closed.dynamic_import = false;
+    vm.set_modules(closed).unwrap();
+    vm.run_source("0");
+    assert_eq!(
+        text(vm.run_source("log.join()")),
+        "\"TypeError: import() is not allowed here\""
+    );
+    assert!(matches!(vm.run_module("a"), Outcome::Ok { .. }));
+}
+
 #[test]
 fn a_specifier_with_half_a_character_names_nothing() {
     let program = "var log = [];

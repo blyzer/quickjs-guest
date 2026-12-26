@@ -14,6 +14,9 @@ use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Str, Value, OBJ_BASE, STR_BASE};
 
+/// To an `import()` where the host does not let it work.
+const NOT_ALLOWED: &str = "import() is not allowed here";
+
 /// Index into `Realm::promise_fns`.
 const MODULE_STEP: usize = 25;
 
@@ -115,7 +118,7 @@ impl Vm {
         self.with_root(Value::String(specifier), |vm| {
             let kind = vm.import_type(options)?;
             if !vm.modules.dynamic {
-                return Err(vm.type_error("import() is not allowed here"));
+                return Err(vm.type_error(NOT_ALLOWED));
             }
             let kind = kind.map(|k| vm.flat_in_room(k)).transpose()?;
             let specifier = vm.flat_in_room(specifier)?;
@@ -173,7 +176,12 @@ impl Vm {
     }
 
     fn link_and_evaluate(&mut self, m: u32, promise: Handle<Obj>) -> R<()> {
-        match self.link(m) {
+        // The host can have turned `import()` off since the call, between two runs.
+        let linked = match self.modules.dynamic {
+            true => self.link(m),
+            false => Err(self.type_error(NOT_ALLOWED)),
+        };
+        match linked {
             Ok(()) => {
                 let done = self.evaluate(m)?;
                 self.then_steps(done, (GIVE_NAMESPACE, REJECT), m, Value::Object(promise))

@@ -788,10 +788,6 @@ impl Vm {
         self.load_eval_sites(&mut module)?;
         let base = self.codes.len() as u32;
         let source_id = self.sources.len() as u32;
-        // What `Function` and `eval` compile belongs to the module that calls them.
-        if let Some(m) = self.running_module() {
-            self.modules.origins.entry(source_id).or_insert(m);
-        }
         // Source text and compiled code live as long as the machine; count them.
         // Fixed per-item costs, not `size_of`: struct sizes differ between wasm32 and x86-64,
         // and the cost model must be identical on every target.
@@ -814,6 +810,10 @@ impl Vm {
         let bytes = code_bytes + source_bytes + sites * ic::IC_BYTES;
         self.make_room(bytes);
         self.heap.reserve_external(bytes)?;
+        // What `Function` and `eval` compile belongs to the module that calls them.
+        if let Some(m) = self.running_module() {
+            self.modules.origins.insert(source_id, m);
+        }
         self.sources.push(source);
         for mut c in module.codes {
             c.base = base;

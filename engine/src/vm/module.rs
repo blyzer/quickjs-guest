@@ -51,8 +51,8 @@ pub struct ModuleConfig {
     pub entries: Vec<ModuleEntry>,
     /// Other names for keys: `("lodash", "npm/lodash/index.js")`.
     pub aliases: Vec<(String, String)>,
-    /// Whether `import()` works. If not, only what the first module needs can ever run. Once a machine was
-    /// given `false`, it stays so.
+    /// Whether `import()` works. If not, only what the first module needs can ever run, and an `import()` from
+    /// before whose module has not started is rejected as well. Once a machine was given `false`, it stays so.
     pub dynamic_import: bool,
     /// The key that scripts count as having: a relative `import()` in one starts from there. `None` leaves
     /// it as it is, which is the empty text at first.
@@ -907,8 +907,8 @@ impl Vm {
     }
 
     /// A limit, or something the engine does not support, has stopped the run. That can be anywhere in the
-    /// evaluation of a module, or in a job that would have gone on with one. So no module that is not done yet
-    /// will ever be, even if the host goes on with the machine.
+    /// evaluation of a module, or in a job that would have gone on with one. So no module that has begun and
+    /// is not done yet will ever be, even if the host goes on with the machine.
     pub(super) fn cut_off_modules(&mut self) {
         for r in &mut self.modules.records {
             if matches!(r.state, State::Evaluating | State::Waiting) {

@@ -118,8 +118,8 @@ Also built: `eval`, direct and indirect, `with`, and modules: `import` and `expo
 `await` and JSON modules, all from a fixed map that the host gives (`docs/engine-plan.md`).
 Not built yet, and reported as `unsupported` instead of guessed: part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
 `JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,
-the `arguments` object, the `Iterator` helpers and the `Error` family exist; the rest do not). A script that ends in a promise is awaited: the job queue drains and the outcome is
-the promise's, and a promise that never settles is `unsupported`. The M0 evaluator in
+the `arguments` object, the `Iterator` helpers and the `Error` family exist; the rest do not). The outcome of a script is its
+last value, taken before the queued jobs run: a promise is not awaited. The M0 evaluator in
 `src/lang/` is kept only for its `Limits`, `Outcome` and `Report` types and will be
 retired. `use strict` affects assignment to undeclared names, read-only
 properties, and the early errors for strict-only reserved words.
