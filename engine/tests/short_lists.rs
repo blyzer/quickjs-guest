@@ -19,8 +19,7 @@ fn most() -> u64 {
 /// One test, as the figure is that of the whole process. Every program fills the memory it may count.
 #[test]
 fn what_lists_were_does_not_stay() {
-    let before = most();
-    for each in [
+    let programs = [
         "var s = [], t = []; for (var j = 0; j < 1000; j++) { s.push(j); t.push(j) } s.length = t.length = 3; k.push(s, t)",
         "var s = []; for (var j = 0; j < 257; j++) s.push(j); while (s.length > 3) s.pop(); k.push(s)",
         "var s = []; for (var j = 0; j < 257; j++) s.push(j); s.splice(3); k.push(s)",
@@ -28,16 +27,28 @@ fn what_lists_were_does_not_stay() {
         "var m = new Map; for (var j = 0; j < 257; j++) m.set(j, j); for (var j = 0; j < 254; j++) m.delete(j);
          for (var j = 0; j < 300; j++) { m.set(1000, 1); m.delete(1000) } k.push(m)",
         "var b = new ArrayBuffer(5000, { maxByteLength: 5000 }); b.resize(8); k.push(b)",
-        "var g = (async function* () { for (var i = 0; i < 297; i++) yield 1; await new Promise(() => 0) })();
-         for (var j = 0; j < 300; j++) g.next(); k.push(g); for (j = 0; j < 950; j++) await 0",
-    ] {
-        let limits = Limits {
-            fuel: 1 << 40,
-            memory: LIMIT,
-        };
-        let r = Vm::run(&format!("var k = []; (async () => {{ for (;;) {{ {each} }} }})()"), limits);
+        // Two at once, so that the queues grow in turn and neither is alone at the end of the memory.
+        "var f = async function* () { for (var i = 0; i < 497; i++) yield 1; await new Promise(() => 0) }, g = f(), h = f();
+         for (var j = 0; j < 500; j++) { g.next(); h.next() } k.push(g, h); for (j = 0; j < 1550; j++) await 0",
+    ];
+    let run = |each: &str, memory: u64| {
+        let limits = Limits { fuel: 1 << 40, memory };
+        let r = Vm::run(
+            &format!("var k = []; (async () => {{ for (;;) {{ {each} }} }})()"),
+            limits,
+        );
         assert!(matches!(r.outcome, Outcome::Trap(_)), "{each}: {:?}", r.outcome);
+    };
+    // The figure has the pages of this program that were used, too, many in a debug build: each part runs once before.
+    programs.iter().for_each(|each| run(each, 1_000_000));
+    let before = most();
+    for each in programs {
+        let start = std::time::Instant::now();
+        run(each, LIMIT);
         let took = most() - before;
-        assert!(took < 4 * LIMIT, "{each}: {took} bytes under a limit of {LIMIT}");
+        if std::env::var_os("SHOW").is_some() {
+            println!("{took:>10} {:?} {each}", start.elapsed());
+        }
+        assert!(took < 3 * LIMIT, "{each}: {took} bytes under a limit of {LIMIT}");
     }
 }
