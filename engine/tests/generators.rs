@@ -131,6 +131,10 @@ fn deep_recursion_through_generator_bodies_is_bounded() {
 
 #[test]
 fn fuel_is_charged_per_resume() {
+    let none = run_with(
+        "function* g() { for (var i = 0; i < 0; i++) yield i; } var s = 0; for (var v of g()) s += v; s",
+        Limits::default(),
+    );
     let few = run_with(
         "function* g() { for (var i = 0; i < 100; i++) yield i; } var s = 0; for (var v of g()) s += v; s",
         Limits::default(),
@@ -139,13 +143,9 @@ fn fuel_is_charged_per_resume() {
         "function* g() { for (var i = 0; i < 10000; i++) yield i; } var s = 0; for (var v of g()) s += v; s",
         Limits::default(),
     );
-    // The fixed cost of the realm is the same in both, so the difference is the resumes.
-    assert!(
-        many.fuel_used > few.fuel_used * 20,
-        "{} {}",
-        few.fuel_used,
-        many.fuel_used
-    );
+    // The fixed cost of the realm is the same in all, so the differences are the resumes.
+    let (few, many) = (few.fuel_used - none.fuel_used, many.fuel_used - none.fuel_used);
+    assert!(few >= 100 && many >= 90 * few, "{few} {many}");
     // And a generator that never yields cannot run past the fuel limit.
     let r = run_with(
         "function* g() { while (true) {} } g().next()",

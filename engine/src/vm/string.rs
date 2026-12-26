@@ -14,7 +14,7 @@ use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::num::is_js_space;
-use crate::value::{Class, Str, Value, MAX_STRING_LEN};
+use crate::value::{Class, Str, Value, MAX_STRING_LEN, STR_BASE};
 
 /// The contents of a string: cheap to copy, and safe to hold while the heap changes.
 type Cs = Chars;
@@ -119,8 +119,10 @@ impl Vm {
     /// are paid for, before it runs. A collection can run here, so whatever the caller goes on with has to be
     /// rooted, and so has the string whose text `fill` reads: it is counted only while that one is alive.
     fn filled_value(&mut self, units: usize, fill: impl FnOnce(&mut Vec<u16>)) -> R<Value> {
-        self.make_room(UNIT_BYTES * units as u64);
+        // The buffer and the string are there together.
+        self.make_room(2 * UNIT_BYTES * units as u64);
         self.guard_units(units)?;
+        self.heap.budget.check_fits(2 * UNIT_BYTES * units as u64)?;
         self.heap.budget.charge(Budget::copy_fuel(units as u64))?;
         let mut out: Vec<u16> = Vec::with_capacity(units);
         fill(&mut out);
@@ -262,14 +264,36 @@ impl Text {
     }
 }
 
-/// Append `c` over and over, `units` units in all.
-fn append_cycle(out: &mut Vec<u16>, c: &Chars, units: usize) {
-    let start = out.len();
-    c.append_to(out, 0, c.len().min(units));
-    while out.len() - start < units {
-        let have = out.len() - start;
-        out.extend_from_within(start..start + have.min(units - have));
+/// A new string of `before`, then `c` over and over for `units` units, then `after`. It is written once, in
+/// place, so it needs no room beside its own. A collection can run first, so a string that one of them is the
+/// text of has to be rooted.
+fn cycle(vm: &mut Vm, before: &Chars, c: &Chars, units: usize, after: &Chars) -> R<Value> {
+    // A few times over at once, so that a short text is not copied one unit at a time.
+    const PIECE: usize = 1024;
+    let mut piece: Vec<u16> = Vec::new();
+    c.append_to(&mut piece, 0, c.len().min(units));
+    while piece.len() < PIECE.min(units) {
+        let left = units - piece.len();
+        piece.extend_from_within(..left.min(piece.len()));
     }
+    let piece = if piece.len() == c.len() {
+        c.clone()
+    } else {
+        Chars::from_vec(piece)
+    };
+    let rest = piece.slice(0, units % piece.len());
+    let wide = before.is_wide() || piece.is_wide() || after.is_wide();
+    let total = before.len() + units + after.len();
+    vm.make_room(STR_BASE + 32 + ((total as u64) << u32::from(wide)));
+    vm.guard_units(total >> u32::from(!wide))?;
+    vm.heap.budget.charge(Budget::copy_fuel(total as u64))?;
+    let mut last_first = [after, &rest]
+        .into_iter()
+        .chain(std::iter::repeat_n(&piece, units / piece.len()))
+        .chain([before])
+        .map(Chars::view);
+    let text = Chars::join_back(|| last_first.next(), total, wide);
+    Ok(Value::String(vm.heap.new_str(text.expect("the width is right"))?))
 }
 
 // ---- abstract operations -----------------------------------------------------------------
@@ -744,15 +768,12 @@ fn pad_text(vm: &mut Vm, h: Handle<Str>, c: Cs, args: Argv, at_start: bool) -> R
     }
     let max = max as usize;
     let fill = max - c.len();
-    vm.filled_value(max, |out| {
-        if at_start {
-            append_cycle(out, &filler, fill);
-            c.append_to(out, 0, c.len());
-        } else {
-            c.append_to(out, 0, c.len());
-            append_cycle(out, &filler, fill);
-        }
-    })
+    let none = Chars::empty();
+    if at_start {
+        cycle(vm, &none, &filler, fill, &c)
+    } else {
+        cycle(vm, &c, &filler, fill, &none)
+    }
 }
 
 fn pad_start(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
@@ -781,7 +802,7 @@ fn repeat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     }
     let total = total as usize;
     vm.with_root(Value::String(h), |vm| {
-        vm.filled_value(total, |out| append_cycle(out, &c, total))
+        cycle(vm, &Chars::empty(), &c, total, &Chars::empty())
     })
 }
 

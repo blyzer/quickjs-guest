@@ -8,6 +8,7 @@
 //! A sweep drops the free slots at the end and their storage. The other free slots are used again from
 //! the lowest up, so that the end comes free sooner.
 
+use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -53,7 +54,7 @@ impl<T> Handle<T> {
 struct Slot<T> {
     gen: u32,
     /// `UNMARKED` or `MARKED` with a value, and the next free slot without one.
-    link: u32,
+    link: Cell<u32>,
     value: Option<T>,
 }
 
@@ -92,6 +93,9 @@ pub(crate) fn grow<T>(list: &mut Vec<T>, more: u64) {
 }
 
 impl<T> Arena<T> {
+    /// Bytes of one slot on this target.
+    pub const SLOT: usize = std::mem::size_of::<Slot<T>>();
+
     pub fn new() -> Arena<T> {
         Arena {
             slots: Vec::new(),
@@ -129,9 +133,9 @@ impl<T> Arena<T> {
     pub fn alloc(&mut self, value: T, more: impl FnOnce() -> u64) -> Handle<T> {
         let index = self.first_free;
         if let Some(slot) = self.slots.get_mut(index as usize) {
-            self.first_free = slot.link;
+            self.first_free = slot.link.get();
             self.free -= 1;
-            slot.link = UNMARKED;
+            slot.link.set(UNMARKED);
             slot.value = Some(value);
             Handle {
                 index,
@@ -145,7 +149,7 @@ impl<T> Arena<T> {
             let (index, gen) = (self.slots.len() as u32, self.fresh_gen);
             self.slots.push(Slot {
                 gen,
-                link: UNMARKED,
+                link: Cell::new(UNMARKED),
                 value: Some(value),
             });
             Handle {
@@ -174,20 +178,21 @@ impl<T> Arena<T> {
         }
     }
 
-    /// Mark `h`; true when it was not marked before (so the caller traces it).
-    pub fn mark(&mut self, h: Handle<T>) -> bool {
-        match self.slots.get_mut(h.index as usize) {
-            Some(slot) if slot.gen == h.gen && slot.value.is_some() && slot.link == UNMARKED => {
-                slot.link = MARKED;
-                true
-            }
-            _ => false,
+    /// Mark `h`. Its value when it was not marked before, so that the caller goes on with what it refers to.
+    #[inline(always)]
+    pub fn mark(&self, h: Handle<T>) -> Option<&T> {
+        let slot = self.slots.get(h.index as usize)?;
+        if slot.gen != h.gen || slot.link.get() != UNMARKED {
+            return None;
         }
+        let value = slot.value.as_ref()?;
+        slot.link.set(MARKED);
+        Some(value)
     }
 
     pub fn is_marked(&self, h: Handle<T>) -> bool {
         match self.slots.get(h.index as usize) {
-            Some(slot) => slot.gen == h.gen && slot.value.is_some() && slot.link == MARKED,
+            Some(slot) => slot.gen == h.gen && slot.value.is_some() && slot.link.get() == MARKED,
             None => false,
         }
     }
@@ -221,7 +226,7 @@ impl<T> Arena<T> {
         let (mut end, mut gen) = (self.slots.len(), self.fresh_gen);
         while let Some(slot) = self.slots[..end].last() {
             if let Some(v) = &slot.value {
-                if slot.link == MARKED {
+                if slot.link.get() == MARKED {
                     break;
                 }
                 bytes += size(v);
@@ -235,8 +240,8 @@ impl<T> Arena<T> {
         let (mut first, mut free) = (NO_SLOT, 0u32);
         for (i, slot) in self.slots.iter_mut().enumerate().rev() {
             if let Some(v) = &slot.value {
-                if slot.link == MARKED {
-                    slot.link = UNMARKED;
+                if slot.link.get() == MARKED {
+                    slot.link.set(UNMARKED);
                     continue;
                 }
                 bytes += size(v);
@@ -244,7 +249,7 @@ impl<T> Arena<T> {
                 slot.gen = slot.gen.wrapping_add(1);
                 freed += 1;
             }
-            slot.link = first;
+            slot.link.set(first);
             first = i as u32;
             free += 1;
         }
@@ -284,7 +289,7 @@ mod tests {
             // Different numbers of slots are dropped, and a few that were free before go with them.
             let fresh: Vec<_> = (0..100 + round * 37 % 90).map(|i| a.alloc(i, || 1 << 20)).collect();
             for &h in &old {
-                assert!(a.get(h).is_none() && a.get_mut(h).is_none() && !a.mark(h) && !fresh.contains(&h));
+                assert!(a.get(h).is_none() && a.get_mut(h).is_none() && a.mark(h).is_none() && !fresh.contains(&h));
             }
             keep(&mut a, &fresh[..round as usize % 3]);
             old.extend(&fresh[round as usize % 3..]);

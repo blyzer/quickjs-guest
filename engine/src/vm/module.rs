@@ -18,7 +18,7 @@ use crate::atom::Atom;
 use crate::budget::Budget;
 use crate::chars::{Chars, DetMap, DetSet};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
+use crate::value::{exact, list, Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 /// How many modules a machine can be given, and how large the source of one may be.
@@ -81,8 +81,10 @@ pub enum ModuleConfigError {
 }
 
 /// What a record costs in the memory model, on top of its tables, and an entry of a namespace.
-const RECORD_BYTES: u64 = 256;
+const RECORD_BYTES: u64 = 768;
 const NAME_BYTES: u64 = 48;
+/// The tables of a namespace themselves.
+const NAMES_BYTES: u64 = 160;
 /// What `ResolveExport` keeps for each name it looked for in a module, and how many it counts at once.
 const WALK_BYTES: u64 = 96;
 const WALK_TURN: usize = 64;
@@ -590,7 +592,7 @@ impl Vm {
         for &m in &order {
             let slots = self.module_at(m).code.slots;
             self.heap.budget.charge(1 + u64::from(slots) / 8)?;
-            self.make_room(OBJ_BASE + u64::from(slots) * SLOT_BYTES);
+            self.make_room(OBJ_BASE + exact(slots as usize, SLOT_BYTES));
             let env = self.heap.new_env(None, slots as usize)?;
             self.modules.records[m as usize].env = Some(env);
         }
@@ -620,7 +622,7 @@ impl Vm {
                 Some(first) => {
                     for (i, &(slot, idx)) in code.functions.iter().enumerate() {
                         self.heap.budget.charge(1)?;
-                        self.room_each(i, 2 * OBJ_BASE);
+                        self.room_each(i, 2 * (OBJ_BASE + list(1, SLOT_BYTES)));
                         let f = self.make_closure(first + idx, Some(env))?;
                         self.heap.env_set(env, slot as usize, f);
                     }
@@ -778,8 +780,8 @@ impl Vm {
             .budget
             .charge(Budget::copy_fuel(units.saturating_mul(rounds)))?;
         list.sort_by(|(a, _), (b, _)| atoms.chars(*a).cmp_units(atoms.chars(*b)));
-        self.make_room(n * NAME_BYTES);
-        self.heap.reserve_external(n * NAME_BYTES)?;
+        self.make_room(NAMES_BYTES + n * NAME_BYTES);
+        self.heap.reserve_external(NAMES_BYTES + n * NAME_BYTES)?;
         let places = list.iter().enumerate().map(|(i, (a, _))| (*a, i as u32)).collect();
         let o = self.heap.new_object_of(None, Class::Namespace(m))?;
         let tag = self.new_str("Module")?;

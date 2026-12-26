@@ -318,13 +318,18 @@ fn the_wrapper_of_a_string_is_kept_while_its_properties_are_listed() {
     let rope = "let s = ''; for (let i = 0; i < 10; i++) s += 'b'.repeat(2000); let g = 0; for (let i = 0; i < 3000; i++) g = { i }; ";
     for f in ["values", "entries", "getOwnPropertyDescriptors"] {
         let src = format!("{rope}Object.keys(Object.{f}(s)).length");
-        for memory in (680_000..730_000).step_by(4000) {
-            // It ends one way or the other; a stale handle would panic.
+        // It ends one way or the other; a stale handle would panic.
+        let works = |memory| {
             let limits = Limits {
                 fuel: 100_000_000,
                 memory,
             };
-            stack::on_test_stack(|| Vm::run(&src, limits));
+            let r = stack::on_test_stack(|| Vm::run(&src, limits));
+            !matches!(r.outcome, Outcome::Trap(_))
+        };
+        let first = (500_000..16_000_000).step_by(20_000).find(|&m| works(m)).unwrap();
+        for memory in (first - 40_000..first + 40_000).step_by(4000) {
+            works(memory);
         }
     }
 }

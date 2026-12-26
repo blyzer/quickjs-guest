@@ -29,7 +29,7 @@ use super::{Argv, Ex, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::heap::shrink_spare;
 use crate::shape::PropFlags;
-use crate::value::{Class, FinCell, FinReg, Obj, Value, FIN_CELL_BYTES, KEPT_BYTES};
+use crate::value::{list_step, Class, FinCell, FinReg, Obj, Value, FIN_CELL_BYTES, KEPT_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -79,8 +79,12 @@ impl Vm {
             return;
         }
         self.heap.budget.release(KEPT_BYTES * self.kept.len() as u64);
-        self.kept.clear();
-        self.kept_set.clear();
+        if self.kept.len() > 64 {
+            (self.kept, self.kept_set) = Default::default();
+        } else {
+            self.kept.clear();
+            self.kept_set.clear();
+        }
     }
 
     /// Take what the collector that just ran found dead, and queue it. Called before anything
@@ -109,15 +113,19 @@ impl Vm {
             _ => 0,
         };
         let compact = self.heap.budget.charge(len);
+        let mut freed = 0;
         let again = match self.heap.class_mut(reg) {
             Class::FinReg(f) => {
+                let before = f.bytes();
                 f.cells.retain(|c| !c.is_spent());
+                freed = before - f.bytes();
                 shrink_spare(&mut f.cells);
                 f.queued = f.cells.iter().any(|c| c.is_due());
                 f.queued
             }
             _ => false,
         };
+        self.heap.budget.release(freed);
         if again {
             self.cleanup_queue.push_back(reg);
         }
@@ -154,7 +162,6 @@ impl Vm {
                 held: Value::Empty,
                 token: Value::Empty,
             };
-            self.heap.budget.release(FIN_CELL_BYTES);
             self.heap.budget.charge(passed)?;
             let keep = self.temp_roots.len();
             self.temp_roots.push(held);
@@ -229,7 +236,7 @@ fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Valu
     if let Value::Object(default) = vm.realm.fin_reg_proto {
         vm.proto_from_nt_for(o, nt, default)?;
     }
-    vm.heap.set_class(
+    vm.heap.set_class_charged(
         o,
         Class::FinReg(Box::new(FinReg {
             cleanup,
@@ -237,7 +244,7 @@ fn fin_reg_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Valu
             queued: false,
             epoch: 0,
         })),
-    );
+    )?;
     Ok(this)
 }
 
@@ -271,7 +278,11 @@ fn fin_reg_register(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             "FinalizationRegistry.prototype.register: invalid unregister token {what}"
         )));
     }
-    vm.heap.alloc_charge(FIN_CELL_BYTES)?;
+    let n = match vm.heap.class(h) {
+        Class::FinReg(f) => f.cells.len(),
+        _ => 0,
+    };
+    vm.heap.alloc_charge(list_step(n, FIN_CELL_BYTES))?;
     if let Class::FinReg(f) = vm.heap.class_mut(h) {
         f.cells.push(FinCell {
             target,
@@ -295,6 +306,7 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
         return Ok(Value::Bool(false));
     };
     let before = f.cells.len();
+    let had = f.bytes();
     // A token the collector already cleared is `Empty` and matches nothing.
     f.cells.retain(|c| match (c.token, token) {
         (Value::Object(a), Value::Object(b)) => a != b,
@@ -303,11 +315,12 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
     });
     shrink_spare(&mut f.cells);
     let removed = (before - f.cells.len()) as u64;
+    let freed = had - f.bytes();
     if removed > 0 {
         // A cleanup walking the cells with a cursor starts over.
         f.epoch = f.epoch.wrapping_add(1);
     }
     vm.heap.budget.charge(1 + before as u64)?;
-    vm.heap.budget.release(FIN_CELL_BYTES * removed);
+    vm.heap.budget.release(freed);
     Ok(Value::Bool(removed > 0))
 }

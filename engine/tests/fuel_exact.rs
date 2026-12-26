@@ -20,8 +20,16 @@ use fabric_engine::vm::run;
 struct Case {
     name: &'static str,
     src: &'static str,
-    memory: u64,
+    memory: Memory,
 }
+
+/// The limit of a case. What the built-ins take changes with every one that is added, so a small limit says how
+/// much there is beside them.
+enum Memory {
+    Big,
+    Near(u64),
+}
+use Memory::{Big, Near};
 
 const BIG: u64 = 1 << 30;
 
@@ -30,79 +38,79 @@ fn cases() -> Vec<Case> {
         Case {
             name: "arithmetic loop",
             src: "var s = 0; for (var i = 0; i < 60; i++) { s += i * 2; } s",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "property reads and writes",
             src: "var o = {x: 1, y: 2}; var t = 0; for (var i = 0; i < 40; i++) { o.x = o.x + i; t += o.y; o.y++; } t + o.x",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "method on a prototype",
             src: "function P() { this.n = 0; } P.prototype.inc = function () { this.n++; }; var p = new P(); for (var i = 0; i < 30; i++) p.inc(); p.n",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "recursion",
             src: "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } fib(9)",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "exceptions",
             src: "var c = 0; for (var i = 0; i < 25; i++) { try { if (i % 3 == 0) throw new Error('e' + i); c++; } catch (e) { c += 2; } } c",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "allocation and collection",
             src: "var keep = []; for (var i = 0; i < 3000; i++) { var o = {a: i, b: 's' + i, c: [i, i]}; if (i % 500 == 0) keep.push(o); } keep.length",
-            memory: 400_000,
+            memory: Near(170_000),
         },
         Case {
             name: "out of memory",
             src: "var a = []; for (;;) { a.push({k: a.length}); }",
-            memory: 700_000,
+            memory: Near(800_000),
         },
         Case {
             name: "string building",
             src: "var s = ''; for (var i = 0; i < 300; i++) { s += i; } s.length",
-            memory: 500_000,
+            memory: Near(300_000),
         },
         Case {
             name: "shapes change under a cached site",
             src: "function f(o) { return o.x; } var a = {x: 1}, b = {y: 0, x: 2}, t = 0; for (var i = 0; i < 40; i++) { t += f(i % 2 ? a : b); if (i == 20) { delete a.x; a.x = 9; } a.x = a.x + 1; } t",
-            memory: BIG,
+            memory: Big,
         },
         // The cases below run their loops in functions, so the counters and arrays are locals and
         // the fused ops for locals and array elements are what executes.
         Case {
             name: "locals loop with steps, compares and accumulators",
             src: "function f(n) { var s = 0, t = 1; for (var i = 0; i < n; i++) { s += i; t = t * 2 % 7; if (i > 40) s -= 1; } var j = n; while (j--) s++; return s + t; } f(60)",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "element reads and writes on locals",
             src: "function f(n) { var a = []; for (var i = 0; i <= n; i++) a.push(true); a[0] = a[1] = false; for (var p = 2; p * p <= n; p++) if (a[p]) for (var m = p * p; m <= n; m += p) a[m] = false; var c = 0; for (var k = 0; k <= n; k++) if (a[k]) c++; return c; } f(60)",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "nested element reads",
             src: "function mul(a, b, n) { var c = []; for (var i = 0; i < n; i++) { var r = []; for (var j = 0; j < n; j++) { var s = 0; for (var k = 0; k < n; k++) s += a[i][k] * b[k][j]; r.push(s); } c.push(r); } return c; } mul([[1, 2, 3], [4, 5, 6], [7, 8, 9]], [[9, 8, 7], [6, 5, 4], [3, 2, 1]], 3)[2][1]",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "element paths that leave the fast path",
             src: "function f() { var a = [1, , 3, 4], s = 0; Object.defineProperty(Array.prototype, 1, {get: function () { return 7; }, set: function (v) { s += v; }, configurable: true}); for (var i = 0; i < 4; i++) s += a[i]; a[1] = 5; a[0] = 6; var z = [1, 2]; Object.defineProperty(z, 0, {get: function () { return 10; }}); s += z[0]; z[0] = 3; var u = new Uint8Array(2); for (var k = 0; k < 3; k++) { u[k] = 300 + k; s += u[k]; } return s; } f()",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "locals that are not numbers",
             src: "function f() { var a = '1', b = {valueOf: function () { return 2; }}, c = 3n, s = ''; for (var i = 0; i < 6; i++) { a++; b--; c++; s += a; s += b < 3; } var o = {valueOf: function () { return 4; }}; var t = 1; t += o; t *= o; return [a, b, c, s, t].join(); } f()",
-            memory: BIG,
+            memory: Big,
         },
         Case {
             name: "collection inside a fused op",
             src: "function f() { var junk = []; var o = {valueOf: function () { for (var i = 0; i < 100; i++) junk.push([i, {x: i}]); junk.length = 0; return 1; }}; var s = 0, k = 0; for (var i = 0; i < 40; i++) { s += o; if (o < s) k++; var a = [o, s]; k += a[0]; } return s + k; } f()",
-            memory: 300_000,
+            memory: Near(200_000),
         },
     ]
 }
@@ -143,25 +151,26 @@ fn limits_for(total: u64) -> Vec<u64> {
 }
 
 fn scan(c: &Case) -> (u64, usize, u64) {
-    let full = run(
-        c.src,
-        Limits {
-            fuel: u64::MAX,
-            memory: c.memory,
-        },
-    );
+    let memory = match c.memory {
+        Big => BIG,
+        Near(more) => {
+            let limits = Limits {
+                fuel: u64::MAX,
+                memory: BIG,
+            };
+            run("0", limits).mem_peak + more
+        }
+    };
+    let full = run(c.src, Limits { fuel: u64::MAX, memory });
+    if matches!(c.memory, Near(_)) && c.name != "string building" {
+        assert!(full.collections > 0, "{} does not collect", c.name);
+    }
     let mut h = 0xcbf29ce484222325u64;
     digest_of(&full, &mut h);
     let total = full.fuel_used;
     let limits = limits_for(total);
     for &l in &limits {
-        let r = run(
-            c.src,
-            Limits {
-                fuel: l,
-                memory: c.memory,
-            },
-        );
+        let r = run(c.src, Limits { fuel: l, memory });
         fnv(&mut h, &l.to_le_bytes());
         digest_of(&r, &mut h);
     }

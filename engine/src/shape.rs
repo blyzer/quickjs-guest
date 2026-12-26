@@ -39,9 +39,9 @@ impl PropFlags {
 /// Shapes with more keys than this get a hash index.
 pub const INDEX_THRESHOLD: usize = 8;
 
-pub const SHAPE_BASE: u64 = 48;
+pub const SHAPE_BASE: u64 = 176;
 pub const SHAPE_KEY: u64 = 8;
-pub const SHAPE_TRANSITION: u64 = 24;
+pub const SHAPE_TRANSITION: u64 = 80;
 pub const SHAPE_INDEX_ENTRY: u64 = 16;
 
 /// Where each key of a shape is in its key list.

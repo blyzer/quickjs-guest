@@ -18,7 +18,7 @@ use crate::chars::DetSet;
 use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
+use crate::value::{exact, list, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -634,7 +634,7 @@ impl Vm {
         // Everything the call goes on with is on the stack, or is the callee's.
         if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
             let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
-            self.make_room(lists * SLOT_BYTES * argc as u64);
+            self.make_room(lists * list(argc, SLOT_BYTES));
         }
         // A rest parameter takes the arguments past the named ones, as an array.
         let rest = if code.rest_slot.is_some() {
@@ -913,7 +913,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn room_for_scope(&mut self, n: u32) {
-        self.make_room(OBJ_BASE + SLOT_BYTES * u64::from(n));
+        self.make_room(OBJ_BASE + exact(n as usize, SLOT_BYTES));
     }
 
     /// `stack_room_beside` for the `n` places of a frame, with what `enter_rare` made for it.
@@ -1055,13 +1055,9 @@ impl Vm {
     #[inline]
     fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
         let i = a.id() as usize;
-        if i >= self.gcache.len() {
-            if i > (1 << 20) {
-                return;
-            }
-            self.gcache.resize(i + 1, GlobalSlot::NONE);
-        }
-        self.gcache[i] = GlobalSlot {
+        // There is a place for every name that code uses, up to a limit (`Vm::load`).
+        let Some(place) = self.gcache.get_mut(i) else { return };
+        *place = GlobalSlot {
             epoch: self.heap.layout_epoch,
             idx: idx as u32,
             which,
@@ -2275,6 +2271,7 @@ impl Vm {
             crate::shape::PropFlags::FROZEN_HIDDEN,
         )?;
         self.set_integrity(template, true)?;
+        self.heap.reserve_external(super::TEMPLATE_BYTES)?;
         self.template_cache.insert((code.base, site), template);
         Ok(Value::Object(template))
     }

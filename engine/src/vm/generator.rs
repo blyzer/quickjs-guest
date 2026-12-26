@@ -26,7 +26,7 @@ use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, GenPhase, GenState, Obj, Value, GEN_BYTES, HANDLER_BYTES, OBJ_BASE, SLOT_BYTES};
+use crate::value::{exact, Class, GenPhase, GenState, Obj, Value, GEN_BYTES, HANDLER_BYTES, OBJ_BASE, SLOT_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 pub(super) const GEN_CONFIG: PropFlags = CONFIG;
@@ -163,7 +163,7 @@ impl Vm {
     fn room_to_save(&mut self, v: Value) {
         let f = self.frames.last().expect("a frame is running");
         let (values, open) = (self.stack.len() - f.ret_sp, self.handlers.len() - f.handlers);
-        let bytes = OBJ_BASE + GEN_BYTES + SLOT_BYTES * values as u64 + HANDLER_BYTES * open as u64;
+        let bytes = OBJ_BASE + GEN_BYTES + exact(values, SLOT_BYTES) + exact(open, HANDLER_BYTES);
         if self.lacks_room(bytes, true) {
             self.collect_beside(v, bytes);
             self.heap.will_take(bytes);

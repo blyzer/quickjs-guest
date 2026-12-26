@@ -79,10 +79,12 @@ impl Vm {
     /// left behind are names, which stay.
     fn compile_in_room<P, T>(
         &mut self,
-        source: Vec<char>,
+        mut source: Vec<char>,
         parse: impl Fn(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
         compile: impl Fn(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
+        // It is counted by its length.
+        source.shrink_to_fit();
         let source = Rc::new(source);
         let r = self.compile_tree(source.clone(), &parse, &compile);
         // The text is not in the budget between the two. It is no more than it was then, and there.

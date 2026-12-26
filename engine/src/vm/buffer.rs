@@ -12,7 +12,7 @@ use crate::budget::Budget;
 use crate::float16;
 use crate::num::{number_to_string, string_to_number, text_fuel};
 use crate::shape::PropFlags;
-use crate::value::{Buf, Class, Obj, Value, LEN_AUTO};
+use crate::value::{exact, Buf, Class, Obj, Value, LEN_AUTO};
 
 /// The element types, in the order `Class::Typed::kind` numbers them: name and bytes per element.
 pub(super) const KINDS: [(&str, usize); N_KINDS] = [
@@ -535,11 +535,11 @@ impl Vm {
             immutable: false,
             max,
         };
-        self.room_beside(Value::Object(proto), n as u64);
+        self.room_beside(Value::Object(proto), exact(n, 1));
         // The bytes are charged before they are allocated and cleared.
         let h = self.heap.new_object_of(Some(proto), Class::ArrayBuffer(Box::new(b)))?;
         if n > 0 {
-            self.heap.alloc_charge(n as u64)?;
+            self.heap.alloc_charge(exact(n, 1))?;
             self.put_bytes(h, vec![0; n]);
         }
         Ok(h)
@@ -551,7 +551,7 @@ impl Vm {
             b.data = Vec::new();
             b.detached = true;
         }
-        self.heap.budget.release(n as u64);
+        self.heap.budget.release(exact(n, 1));
     }
 
     pub(super) fn buffer_max(&self, buf: Handle<Obj>) -> Option<u32> {
@@ -808,9 +808,9 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.heap.budget.charge(Budget::copy_fuel(n.min(cur) as u64))?;
     if n > cur {
         vm.make_room((n - cur) as u64);
-        vm.heap.alloc_charge((n - cur) as u64)?;
+        vm.heap.alloc_charge(exact(n, 1) - exact(cur, 1))?;
     } else {
-        vm.heap.budget.release((cur - n) as u64);
+        vm.heap.budget.release(exact(cur, 1) - exact(n, 1));
     }
     if let Class::ArrayBuffer(b) = vm.heap.class_mut(o) {
         if n > cur {

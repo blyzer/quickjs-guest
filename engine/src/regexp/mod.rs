@@ -119,14 +119,19 @@ pub struct Program {
 impl Program {
     /// Bytes this program is accounted as: fixed constants, never `size_of`.
     pub fn mem_bytes(&self) -> u64 {
-        let ranges: usize = self.sets.iter().map(|(s, _)| s.len_ranges()).sum();
-        let names: usize = self.names.iter().map(|(n, _)| n.len() + 16).sum();
-        let switched: usize = self.switches.iter().map(Vec::len).sum();
-        64 + INST_BYTES * self.insts.len() as u64
-            + 8 * ranges as u64
-            + 24 * self.sets.len() as u64
-            + 8 * switched as u64
-            + names as u64
+        let list = |n: usize, bytes: u64| if n == 0 { 0 } else { 16 + bytes };
+        let sets: u64 = self
+            .sets
+            .iter()
+            .map(|(s, _)| 32 + 16 + 8 * s.len_ranges().max(2) as u64)
+            .sum();
+        let switches: u64 = self.switches.iter().map(|t| 24 + 16 + 8 * t.len() as u64).sum();
+        let names: u64 = self.names.iter().map(|(n, _)| 32 + 16 + n.len().max(16) as u64).sum();
+        144 + 16
+            + INST_BYTES * self.insts.len() as u64
+            + list(self.sets.len(), sets)
+            + list(self.switches.len(), switches)
+            + list(self.names.len(), names)
     }
 }
 
@@ -139,7 +144,14 @@ pub fn compile(pattern: &[u16], flags: Flags) -> Result<Program, Error> {
 /// at the end is the caller's to free, with the meter; the program itself is `mem_bytes`.
 pub fn compile_metered(pattern: &[u16], flags: Flags, meter: &Meter) -> Result<Program, Error> {
     let parsed = parse::parse(pattern, flags, meter)?;
-    let out = compile::compile(&parsed.node, parsed.ncap, &parsed.names, flags, meter)?;
+    let mut parsed = parsed;
+    let mut out = compile::compile(&parsed.node, parsed.ncap, &parsed.names, flags, meter)?;
+    out.insts.shrink_to_fit();
+    out.sets.shrink_to_fit();
+    out.sets.iter_mut().for_each(|(s, _)| s.ranges.shrink_to_fit());
+    out.switches.shrink_to_fit();
+    parsed.names.shrink_to_fit();
+    parsed.names.iter_mut().for_each(|(n, _)| n.shrink_to_fit());
     Ok(Program {
         insts: out.insts,
         sets: out.sets,

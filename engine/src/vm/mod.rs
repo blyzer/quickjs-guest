@@ -63,7 +63,7 @@ use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{Obj, Str, Value};
+use crate::value::{exact, Obj, Str, Value, BLOCK};
 use code::Code;
 use std::rc::Rc;
 
@@ -595,9 +595,20 @@ impl GlobalSlot {
 /// What compiled code and source text cost in the memory model. Constants on purpose (see
 /// `exec_module`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
-pub const CODE_BASE_BYTES: u64 = 192;
+pub const CODE_BASE_BYTES: u64 = 256;
+/// A string of the code beside its text, and the handle of a regular expression.
+const CODE_STR_BYTES: u64 = 24;
+const CODE_RE_BYTES: u64 = 8;
+/// A source text beside its characters.
+const SOURCE_BYTES: u64 = 112;
+/// A place of `Vm::gcache`, and the most there are: programs with more names are rare, and the others are found
+/// without it.
+const GLOBAL_SLOT_BYTES: u64 = 12;
+const GLOBAL_SLOTS: usize = 1 << 16;
+/// A tagged template that was run once, beside its two arrays.
+pub(crate) const TEMPLATE_BYTES: u64 = 48;
 /// The jump table of a `finally`, and one entry of it.
-pub const FIN_TABLE_BYTES: u64 = 24;
+pub const FIN_TABLE_BYTES: u64 = 24 + BLOCK;
 pub const FIN_ACTION_BYTES: u64 = 24;
 pub const SOURCE_CHAR_BYTES: u64 = 4;
 
@@ -609,7 +620,7 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 
 /// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
 /// made right after them, before the next instruction may collect.
-const ROOM_SLACK: u64 = 4096;
+const ROOM_SLACK: u64 = 12 * 1024;
 /// How many turns of a loop `room_each` asks for at once.
 const ROOM_TURNS: u32 = 64;
 
@@ -791,13 +802,18 @@ impl Vm {
         // Source text and compiled code live as long as the machine; count them.
         // Fixed per-item costs, not `size_of`: struct sizes differ between wasm32 and x86-64,
         // and the cost model must be identical on every target.
+        let block = |n: usize| if n == 0 { 0 } else { BLOCK };
         let code_bytes: u64 = module
             .codes
             .iter()
             .map(|c| {
                 c.ops.len() as u64 * CODE_OP_BYTES
-                    + c.strs.iter().map(|s| s.byte_size()).sum::<u64>()
-                    + c.regexps.iter().map(|p| p.mem_bytes()).sum::<u64>()
+                    + block(c.strs.len())
+                    + c.strs.iter().map(|s| CODE_STR_BYTES + s.mem_size()).sum::<u64>()
+                    + block(c.regexps.len())
+                    + c.regexps.iter().map(|p| CODE_RE_BYTES + p.mem_bytes()).sum::<u64>()
+                    + exact(c.args_map.len(), 8)
+                    + block(c.fin_tables.len())
                     + c.fin_tables
                         .iter()
                         .map(|t| FIN_TABLE_BYTES + t.len() as u64 * FIN_ACTION_BYTES)
@@ -807,9 +823,18 @@ impl Vm {
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
-        let bytes = code_bytes + source_bytes + sites * ic::IC_BYTES;
+        // Every name the code uses gets its place now, so that a global can be remembered without a charge.
+        let (names, places) = (self.heap.atoms.slot_count() as usize, self.gcache.len());
+        let more = if names > places {
+            names.max(places + places / 2).min(GLOBAL_SLOTS) - places
+        } else {
+            0
+        };
+        let bytes = SOURCE_BYTES + code_bytes + source_bytes + sites * ic::IC_BYTES + more as u64 * GLOBAL_SLOT_BYTES;
         self.make_room(bytes);
         self.heap.reserve_external(bytes)?;
+        self.gcache.reserve_exact(more);
+        self.gcache.resize(places + more, GlobalSlot::NONE);
         // What `Function` and `eval` compile belongs to the module that calls them.
         if let Some(m) = self.running_module() {
             self.modules.origins.insert(source_id, m);
@@ -890,7 +915,10 @@ impl Vm {
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         self.heap.collect(&roots, &self.temp_atoms);
         self.queue_dead_registries();
-        // One call may have needed a long list of names; its room is not kept for the next.
+        // One call may have needed a long list; its room is not kept for the next.
+        if self.temp_roots.capacity() > 4096 && self.temp_roots.len() < 1024 {
+            self.temp_roots.shrink_to(1024);
+        }
         if self.temp_atoms.capacity() > 4096 && self.temp_atoms.len() < 1024 {
             self.temp_atoms.shrink_to(1024);
         }
@@ -1110,7 +1138,7 @@ impl Vm {
 
     /// A new string where script could run as well.
     pub(crate) fn new_str_in_room(&mut self, c: Chars) -> Result<Handle<Str>, Trap> {
-        self.make_room(crate::value::STR_BASE + c.byte_size());
+        self.make_room(crate::value::STR_BASE + c.mem_size());
         self.heap.new_str(c)
     }
 
@@ -1204,12 +1232,42 @@ mod cost_tests {
     fn the_cost_constants_are_not_under_estimates() {
         assert!(std::mem::size_of::<code::Op>() as u64 <= CODE_OP_BYTES);
         assert!(std::mem::size_of::<code::FinAction>() as u64 <= FIN_ACTION_BYTES);
-        assert!(std::mem::size_of::<Vec<code::FinAction>>() as u64 <= FIN_TABLE_BYTES);
-        let code = std::mem::size_of::<code::Code>() as u64;
+        assert!(std::mem::size_of::<Vec<code::FinAction>>() as u64 + BLOCK <= FIN_TABLE_BYTES);
+        use crate::arena::Arena;
+        use crate::value::*;
+        use std::mem::size_of;
+        // A block of `n` bytes, as the allocator of glibc makes it.
+        fn block<T>() -> u64 {
+            ((size_of::<T>() as u64 + 23) & !15).max(32)
+        }
+        // One slot of each arena.
+        assert!(Arena::<Str>::SLOT as u64 <= STR_BASE);
+        assert!(Arena::<crate::bigint::Big>::SLOT as u64 <= BIG_BASE);
+        assert!(Arena::<Obj>::SLOT as u64 <= OBJ_BASE);
+        assert!(Arena::<crate::shape::Shape>::SLOT as u64 + BLOCK <= crate::shape::SHAPE_BASE);
+        assert!(crate::atom::PLACE as u64 + 8 <= crate::atom::ATOM_BASE);
+        // What a class keeps in a box, and what its lists hold.
+        assert!(block::<ReData>() <= RE_BYTES);
+        assert!(block::<Buf>() <= BUF_BYTES);
+        assert!(block::<ReIter>() <= REITER_BYTES);
+        assert!(block::<Coll>() <= COLL_BASE);
+        assert!(block::<FinReg>() <= FIN_REG_BYTES);
+        assert!(block::<PState>() <= PROMISE_BYTES);
+        assert!(block::<GenState>() <= GEN_BYTES);
+        assert!(block::<AgData>() <= AG_BYTES);
+        assert!(size_of::<Value>() as u64 <= SLOT_BYTES);
+        assert!(size_of::<CollEntry>() as u64 <= COLL_ENTRY_BYTES);
+        assert!(size_of::<Reaction>() as u64 <= REACTION_BYTES);
+        assert!(size_of::<FinCell>() as u64 <= FIN_CELL_BYTES);
+        assert!(size_of::<AgReq>() as u64 <= AGREQ_BYTES);
+        assert!(size_of::<promise::Job>() as u64 <= JOB_BYTES);
+        let code = size_of::<code::Code>() as u64;
         assert!(
             code <= CODE_BASE_BYTES,
             "Code is {code} bytes, the constant is {CODE_BASE_BYTES}"
         );
+        assert!(std::mem::size_of::<GlobalSlot>() as u64 <= GLOBAL_SLOT_BYTES);
+        assert!(std::mem::size_of::<Chars>() as u64 <= CODE_STR_BYTES);
         assert!(std::mem::size_of::<ic::Ic>() as u64 <= ic::IC_BYTES);
         assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);
     }

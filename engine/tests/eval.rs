@@ -80,8 +80,9 @@ fn a_failed_eval_declares_nothing_and_keeps_no_code() {
     };
     assert_eq!(ok(&src(20)), "\"undefined\"");
     let peak = |n: u32| report(&src(n), u64::MAX, 1 << 30).mem_peak;
-    let (few, many) = (peak(2000), peak(20_000));
-    assert!(many < few + 100_000, "2000 failures: {few} bytes, 20000: {many}");
+    // Enough failures that the first collections have been.
+    let (few, many) = (peak(5000), peak(50_000));
+    assert!(many < few + 100_000, "5000 failures: {few} bytes, 50000: {many}");
 }
 
 /// `f` is a function's source text.

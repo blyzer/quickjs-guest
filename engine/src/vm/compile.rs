@@ -1534,6 +1534,8 @@ impl Compiler<'_> {
             t.shrink_to_fit();
         }
         f.fin_tables.shrink_to_fit();
+        f.strs.shrink_to_fit();
+        f.regexps.shrink_to_fit();
         Code {
             name,
             nparams,

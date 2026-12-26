@@ -13,6 +13,8 @@ use std::rc::Rc;
 
 /// The most Latin-1 units a string keeps inside itself: what makes `Chars` 24 bytes.
 const INLINE: usize = 22;
+/// What the block of a longer text costs beside the text: two counts, and the allocator (`value::BLOCK`).
+const TEXT_BLOCK: u64 = 32;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Repr {
@@ -372,7 +374,16 @@ impl Chars {
         }
     }
 
-    /// Bytes this text occupies in the deterministic cost model.
+    /// Bytes outside the value in the memory model: none for a short text. A long one has a block of its own, with
+    /// the counts of its owners in front.
+    pub fn mem_size(&self) -> u64 {
+        match &self.0 {
+            Repr::Small { .. } => 0,
+            _ => TEXT_BLOCK + self.byte_size(),
+        }
+    }
+
+    /// Bytes of the text itself.
     pub fn byte_size(&self) -> u64 {
         match &self.0 {
             Repr::Small { len, .. } => *len as u64,

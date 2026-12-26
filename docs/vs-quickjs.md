@@ -35,16 +35,16 @@ programs, 1.24x on all 20.
 
 | library program | wall, mean of 6 | instructions | memory |
 |---|---|---|---|
-| regexp-replace | 1.96x | 1.54x | 2.63x |
-| classes | 1.72x | 1.65x | 2.41x |
-| promise-chain | 1.45x | 0.97x | 3.55x |
+| regexp-replace | 1.96x | 1.54x | 2.03x |
+| classes | 1.72x | 1.65x | 2.45x |
+| promise-chain | 1.45x | 0.97x | 2.74x |
 | regexp-scan | 1.44x | 1.03x | 4.12x |
-| async-await | 1.09x | 0.77x | 2.38x |
-| json-roundtrip | 0.78x | 0.69x | 2.23x |
+| async-await | 1.09x | 0.77x | 2.33x |
+| json-roundtrip | 0.78x | 0.69x | 2.27x |
 
-**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.40x on the 14
-workloads (worst: `string-scan` 14.59x, `binary-trees` 4.09x, `text-processing` 3.44x) and 2.81x on the
-library programs.
+**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.21x on the 14
+workloads (worst: `string-scan` 7.86x, `text-processing` 3.43x, `tokenizer` 3.22x) and 2.58x on the
+library programs. It was 2.40x and 2.81x before the prices of the memory model covered what values really take.
 
 **Size and startup** (`node bench/startup.mjs`): 2,729,222 B against 1,324,534 B raw (2.06x), 867,877
 against 470,892 gzipped (1.84x). Median startup 0.356 ms against 0.266 ms (1.34x).
