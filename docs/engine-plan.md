@@ -334,7 +334,7 @@ step is the inline cache. Wall-clock time on the micro programs is about 1.8x Qu
 noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
 
 **Property inline caches (landed).** `vm/ic.rs`. Every `GetProp`, `SetProp` and fused form gets a cache site
-when its code loads (a table in the machine, 64 bytes per site in the memory model). A site remembers the
+when its code loads (a list in the function's code, 64 bytes per site in the memory model). A site remembers the
 receiver's *shape* and the slot, so a hit is a shape compare and a slot read. It caches an own data property, a
 data property of the receiver's direct prototype (checking the `proto` link and the prototype's shape too), and
 an own writable data property for a write. A shared shape is immutable and a shape handle carries a generation,
@@ -2423,7 +2423,7 @@ never longer than there are objects and ropes.
 
 ## Collections near the memory limit
 
-After a collection the next one is due when the bytes in use have doubled, and at least 1 MiB has been taken, or when they are half way from
+After a collection the next one is due when the bytes in use have doubled (compiled code is left out of what has to double), and at least 1 MiB has been taken, or when they are half way from
 what is alive to the limit, if that comes first (`keep_soft_limit_below_room`). Where one arena has free slots for more than what is alive (see the next section), as many
 bytes as those slots count for come before the next one, since it visits them too. An allocation that does not fit stops the run, because no collection can run inside an
 instruction, so the point must lie below the limit. Bytes held outside the heap leave less room: `Heap::reserve_external` brings
@@ -2458,10 +2458,12 @@ generation: only what keeps the unit alive may keep one. In a stress run a freed
 only by number, so nothing may collect from the start of a compilation until the unit is loaded; `with_loaded` roots them before it
 makes room.
 
-**Fuel.** A collection is paid for by what was allocated since the last one, and code counts there for its slot only
-(`Units::extra`): visiting a unit takes no longer for a long text. So a program with much code collects as often as it did.
+**Fuel.** The next collection is due after as many bytes as are alive, and code is left out of those but for its slot
+(`Units::extra`), as visiting a unit takes no longer for a long text. So a long program that is loaded collects as often as it did. One
+that makes code collects more often, up to 2.6 times in the loops tried, as the bytes of new code now bring the next collection nearer.
 
-`tests/dropped_code.rs` runs 15 kinds of loop that drop their code, 24,000 times each: the memory they need is that of 6,000 times.
+`tests/dropped_code.rs` runs 15 kinds of loop that drop their code, 24,000 times each: they never need more than the
+megabyte that comes before a collection.
 `corpus/dropped-code.js` compares with QuickJS what is left when the rest of a text's code is gone.
 
 ## Free slots of the arenas

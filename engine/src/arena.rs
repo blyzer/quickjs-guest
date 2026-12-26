@@ -25,6 +25,11 @@ impl<T> Clone for Handle<T> {
     }
 }
 impl<T> Copy for Handle<T> {}
+impl<T> Default for Handle<T> {
+    fn default() -> Self {
+        Handle::NONE
+    }
+}
 impl<T> PartialEq for Handle<T> {
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index && self.gen == other.gen

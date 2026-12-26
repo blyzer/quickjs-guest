@@ -103,7 +103,9 @@ fn list_bytes<'a>(names: usize, evals: impl Iterator<Item = &'a EvalSite>, chars
 #[derive(Default)]
 pub struct Units {
     units: Arena<Unit>,
-    codes: Vec<Option<Rc<Code>>>,
+    codes: Vec<Rc<Code>>,
+    /// What a free place has: a code of no unit, without a single op.
+    nothing: Rc<Code>,
     /// The free places of `codes`. The lowest is used first, so that the end comes free.
     free: BTreeSet<u32>,
     /// Leave the places of freed codes empty (`Heap::stress_gc`), so that a stale one is noticed.
@@ -120,7 +122,9 @@ impl Units {
     /// The code at `place`.
     #[inline(always)]
     pub fn code(&self, place: u32) -> &Rc<Code> {
-        self.codes[place as usize].as_ref().expect("the code of a live unit")
+        let code = &self.codes[place as usize];
+        debug_assert!(code.unit != Handle::NONE, "the code of a live unit");
+        code
     }
 
     pub fn get(&self, u: Handle<Unit>) -> &Unit {
@@ -134,8 +138,9 @@ impl Units {
 
     /// Whether `place` has a code of a live unit.
     pub fn is_live(&self, place: u32) -> bool {
-        let code = self.codes.get(place as usize).and_then(Option::as_ref);
-        code.is_some_and(|c| self.units.get(c.unit).is_some())
+        self.codes
+            .get(place as usize)
+            .is_some_and(|c| self.units.get(c.unit).is_some())
     }
 
     pub fn never_reuse(&mut self) {
@@ -194,7 +199,7 @@ impl Units {
                 }
             }
             finish(&mut c);
-            self.codes[place as usize] = Some(Rc::new(c));
+            self.codes[place as usize] = Rc::new(c);
         }
         self.extra += self.bytes(self.get(h)) - UNIT_BASE;
         h
@@ -202,7 +207,7 @@ impl Units {
 
     fn free_place(&mut self) -> u32 {
         self.free.pop_first().unwrap_or_else(|| {
-            self.codes.push(None);
+            self.codes.push(self.nothing.clone());
             self.codes.len() as u32 - 1
         })
     }
@@ -225,7 +230,7 @@ impl Units {
     /// Mark the unit of the code at `place`, as `mark` does.
     #[inline(always)]
     pub(crate) fn mark_code(&self, place: u32) -> Option<Handle<Unit>> {
-        self.mark(self.codes.get(place as usize)?.as_ref()?.unit)
+        self.mark(self.codes.get(place as usize)?.unit)
     }
 
     /// Free the units that were not marked, and unpin their names, which the sweep of the atoms frees next.
@@ -247,11 +252,11 @@ impl Units {
             }
         }
         for &p in &places {
-            self.codes[p as usize] = None;
+            self.codes[p as usize] = self.nothing.clone();
         }
         if !self.keep_free {
             self.free.extend(&places);
-            while let Some(None) = self.codes.last() {
+            while self.codes.last().is_some_and(|c| Rc::ptr_eq(c, &self.nothing)) {
                 self.codes.pop();
                 self.free.remove(&(self.codes.len() as u32));
             }
@@ -286,7 +291,7 @@ impl Units {
             codes += u.codes.len();
             for &p in &*u.codes {
                 match self.codes.get(p as usize) {
-                    Some(Some(c)) if c.unit == h => {}
+                    Some(c) if c.unit == h => {}
                     _ => return Err(format!("unit {h:?} has lost its code {p}")),
                 }
             }
@@ -298,7 +303,7 @@ impl Units {
             }
             u.names.iter().for_each(|&a| *pins.entry(a).or_default() += 1);
         }
-        if codes != self.codes.iter().flatten().count() {
+        if codes != self.codes.iter().filter(|c| !Rc::ptr_eq(c, &self.nothing)).count() {
             return Err("a code without a unit".into());
         }
         if self.extra + u64::from(self.len()) * UNIT_BASE != self.total_bytes() {

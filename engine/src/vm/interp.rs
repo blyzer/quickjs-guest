@@ -1329,7 +1329,6 @@ impl Vm {
                 let f = self.frames.last().expect("a frame is running");
                 (f.code.clone(), f.pc, f.base)
             };
-            let strict = code.strict;
             let ops: &[Op] = &code.ops;
             let ics: &[std::cell::Cell<super::ic::Ic>] = &code.ics;
             macro_rules! tri {
@@ -1621,7 +1620,7 @@ impl Vm {
                     Op::SetProp(a, ic) => {
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_prop_ic(base, a, v, &ics[ic as usize], strict));
+                        tri!(self.put_prop_ic(base, a, v, &ics[ic as usize], code.strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
@@ -1634,7 +1633,7 @@ impl Vm {
                         let v = pop!();
                         let k = pop!();
                         let base = pop!();
-                        tri!(self.elem_write(base, k, v, strict));
+                        tri!(self.elem_write(base, k, v, code.strict));
                         self.stack.push(v);
                     }
                     Op::NewObject => {
@@ -2143,7 +2142,7 @@ impl Vm {
                     Op::SetPropPop(a, ic) => {
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_prop_ic(o, a, v, &ics[ic as usize], strict));
+                        tri!(self.put_prop_ic(o, a, v, &ics[ic as usize], code.strict));
                         pc += 1;
                     }
                     Op::GetGlobalProp(g, a, ic) => {
@@ -2212,7 +2211,7 @@ impl Vm {
                         let v = pop!();
                         let k = pop!();
                         let o = pop!();
-                        tri!(self.elem_write(o, k, v, strict));
+                        tri!(self.elem_write(o, k, v, code.strict));
                         pc += 1;
                     }
                     Op::BinSetLocal(bk, s) => {

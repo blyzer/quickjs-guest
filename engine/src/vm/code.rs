@@ -195,7 +195,7 @@ pub enum Op {
     SuperBind,
     /// Before the call of a callee named `eval` with so many arguments ([`EVAL_SPREAD`]: one array of
     /// them): `callee this a1 .. an -> value true` when the callee is the intrinsic `eval`, having run
-    /// the text at this site of the machine's `eval_sites`; else push `false`.
+    /// the text at this site of its unit's `Unit::evals`; else push `false`.
     DirectEval(u32, u32),
     /// A step of a `with` statement, by one of the `WITH_` kinds, on the name that is its atom.
     With(Atom, u8),
@@ -463,7 +463,7 @@ pub struct FinAction {
     pub keep: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Code {
     pub name: Option<Atom>,
     /// Arguments copied into the frame (the named parameters; a rest parameter is separate).

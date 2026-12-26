@@ -10,8 +10,8 @@ use fabric_engine::vm::Vm;
 use stack::on_test_stack;
 
 const MB: u64 = 1 << 20;
-/// Enough for the first collections. What is counted is the same in a debug build, which is slow.
-const TIMES: u32 = if cfg!(debug_assertions) { 2500 } else { 6000 };
+/// Enough for some collections. What is counted is the same in a debug build, which is slow.
+const TIMES: u32 = if cfg!(debug_assertions) { 8000 } else { 24_000 };
 
 fn run(src: &str, memory: u64) -> Report {
     on_test_stack(|| Vm::run(src, Limits { fuel: 1 << 40, memory }))
@@ -50,17 +50,17 @@ const DROPPED: &[&str] = &[
 
 #[test]
 fn a_loop_that_drops_its_code_stays_small() {
+    let base = run("0", 64 * MB).mem_peak;
     for body in DROPPED {
-        let peak = |n: u32| {
-            let src = times(n, body);
-            let r = run(&src, 64 * MB);
-            assert_eq!(value_of(&r, &src), "0");
-            r.mem_peak
-        };
-        let (few, many) = (peak(TIMES), peak(4 * TIMES));
+        let src = times(TIMES, body);
+        let r = run(&src, 64 * MB);
+        assert_eq!(value_of(&r, &src), "0");
+        // The first collection is due after a megabyte, and so is every other, as little stays.
+        assert!(r.collections > 1, "{body}");
         assert!(
-            many < few + 60_000,
-            "{TIMES} times: {few} bytes, 4 times that: {many}: {body}"
+            r.mem_peak < base + MB + MB / 8,
+            "{} bytes, {base} without: {body}",
+            r.mem_peak
         );
     }
 }
