@@ -5,7 +5,7 @@
 use super::array::to_integer;
 use super::ops::{to_int32, to_uint32};
 use super::{Argv, Key, NativeFn, Vm, R};
-use crate::arena::Handle;
+use crate::arena::{move_to_room, Handle};
 use crate::atom::Atom;
 use crate::bigint::Big;
 use crate::budget::Budget;
@@ -817,7 +817,9 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             b.data.reserve_exact(n - cur);
         }
         b.data.resize(n, 0);
-        b.data.shrink_to_fit();
+        if b.data.capacity() > n {
+            move_to_room(&mut b.data, 0);
+        }
     }
     Ok(Value::Undefined)
 }

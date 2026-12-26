@@ -8,7 +8,7 @@ use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::{
     fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW,
-    MAX_FRAMES, R,
+    GLOBAL_SLOTS, MAX_FRAMES, R,
 };
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -1055,9 +1055,15 @@ impl Vm {
     #[inline]
     fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
         let i = a.id() as usize;
-        // There is a place for every name that code uses, up to a limit (`Vm::load`).
-        let Some(place) = self.gcache.get_mut(i) else { return };
-        *place = GlobalSlot {
+        // The cache does not count as memory: how far it reaches depends on the free places in the table of names, and
+        // so on the limit. It has 12 bytes for a place of the table, 768 KB at most.
+        if i >= self.gcache.len() {
+            if i >= GLOBAL_SLOTS {
+                return;
+            }
+            self.gcache.resize(i + 1, GlobalSlot::NONE);
+        }
+        self.gcache[i] = GlobalSlot {
             epoch: self.heap.layout_epoch,
             idx: idx as u32,
             which,

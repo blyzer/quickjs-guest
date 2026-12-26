@@ -19,7 +19,7 @@ use super::array::same_value_zero;
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
-use crate::arena::Handle;
+use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
 use crate::shape::PropFlags;
@@ -234,7 +234,9 @@ impl Vm {
             let had_tombstones = c.entries.len() != c.live as usize;
             c.entries.retain(|e| !e.key.is_empty());
             // Room for the entries this index takes, and no more: only live ones are counted now.
-            c.entries.shrink_to(new_tlen / 2);
+            if c.entries.capacity() > new_tlen / 2 {
+                move_to_room(&mut c.entries, new_tlen / 2);
+            }
             c.first = 0;
             if had_tombstones {
                 c.epoch = c.epoch.wrapping_add(1);

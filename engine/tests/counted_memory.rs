@@ -434,8 +434,8 @@ fn what_dropped_values_leave_behind_is_given_back() {
         "a(70000, i => ({ ['k' + i]: 1 }))",
     ];
     let each = |f: fn(&str) -> String| kinds.map(f).join(";");
-    // Small things take up to 3.3 times what they count for, and a list of them is copied to grow. Either came to 164 MB,
-    // and comes to 125 MB when the last of each kind stays and to 72 MB when none does.
+    // Lists that have just doubled take up to twice what they count for, and are copied to grow. This came to 164 MB, and
+    // comes to 133 MB when the last of each kind stays and to 72 MB when none does.
     for (src, most) in [
         (each(|k| format!("k.push({k})")), 140 * MB),
         (each(|k| format!("{k}; for (var i = 0; i < 9e5; i++) [i]")), 90 * MB),

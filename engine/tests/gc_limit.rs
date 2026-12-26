@@ -39,7 +39,7 @@ fn most(memory: u64) -> u32 {
 
 #[test]
 fn garbage_does_not_use_up_the_memory() {
-    // 45 MB of live arrays under a limit of 80 MB: the next collection used to be due at the limit itself.
+    // 56 MB of live arrays under a limit of 80 MB: the next collection used to be due at the limit itself.
     let r = run(&[&churn(280_000, 500_000)], 80 * MB);
     assert!(ok(&r, "280000"), "{:?}", r.outcome);
     // The same with anything from a tenth to nearly all of the memory in use.

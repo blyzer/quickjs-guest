@@ -6,7 +6,7 @@
 //! reachable from the roots passed in, the persistent roots, or the realm's base
 //! shape is freed.
 
-use crate::arena::{Arena, Handle};
+use crate::arena::{move_to_room, Arena, Handle};
 use crate::atom::{Atom, AtomTable, ATOM_BASE};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
@@ -129,7 +129,7 @@ pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
     #[cold]
     #[inline(never)]
     fn shrink<T>(list: &mut Vec<T>) {
-        list.shrink_to(list.len() + list.len() / 2);
+        move_to_room(list, list.len() + list.len() / 2);
     }
     if list.capacity() * std::mem::size_of::<T>() > FEW && list.len() < list.capacity() / 2 {
         shrink(list);
@@ -1090,21 +1090,24 @@ impl Heap {
         }
         if !shared {
             // Private shape: edit in place.
-            let indexed_after = nkeys + 1 > INDEX_THRESHOLD;
-            let had_index = self.shape(sid).index.is_some();
-            let mut need = SHAPE_KEY + list_step(nkeys, SLOT_BYTES);
-            if indexed_after {
-                need += SHAPE_INDEX_ENTRY * if had_index { 1 } else { (nkeys + 1) as u64 };
-            }
             self.budget.charge(1)?;
-            self.budget.reserve(need)?;
             let sh = self.shapes.get_mut(sid).expect("live");
             let slots = &mut self.objs.get_mut(h).expect("live").slots;
             if sh.must_compact_to_grow() {
                 self.stats.keys_moved += sh.keys.len() as u64;
+                let before = sh.size() + list(slots.len(), SLOT_BYTES);
                 sh.compact(slots);
+                self.budget.release(before - sh.size() - list(slots.len(), SLOT_BYTES));
             }
-            let at = sh.keys.len() as u32;
+            // Deleted keys that are still there count as well.
+            let nkeys = sh.keys.len();
+            let indexed_after = nkeys + 1 > INDEX_THRESHOLD;
+            let mut need = SHAPE_KEY + list_step(nkeys, SLOT_BYTES);
+            if indexed_after {
+                need += SHAPE_INDEX_ENTRY * if sh.index.is_some() { 1 } else { (nkeys + 1) as u64 };
+            }
+            self.budget.reserve(need)?;
+            let at = nkeys as u32;
             sh.keys.push((a, flags));
             if indexed_after {
                 match sh.index.as_mut() {
@@ -1839,7 +1842,7 @@ impl Heap {
                     if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());
-                        c.entries.shrink_to_fit();
+                        move_to_room(&mut c.entries, 0);
                         c.first = 0;
                         c.epoch = c.epoch.wrapping_add(1);
                         c.table = table;

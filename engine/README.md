@@ -79,10 +79,7 @@ fingerprint for the same program (`tools/determinism.mjs` checks it). The consta
 
 | What | Cost |
 |---|---|
-| String cell | 24 + payload (1 byte per unit Latin-1, 2 per unit UTF-16); a rope node is 24 + 16 |
-| Object cell | 32 + 16 per property slot |
-| Shape | 48 + 8 per key + 24 per transition + 16 per hash-index entry |
-| Atom | 24 + payload |
+| Memory | fixed prices, listed under "What memory counts" in `docs/engine-plan.md` |
 | Fuel, allocation | 1 + bytes / 64 |
 | Fuel, copying or scanning | units / 16 |
 | Fuel, evaluation | 1 per node; 1 per property-chain hop |

@@ -16,7 +16,7 @@ use super::realm::HIDDEN;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES};
+use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -177,7 +177,7 @@ impl Vm {
 
     /// Settle `p` (`state` 1 fulfilled, 2 rejected) and queue the reactions waiting on it.
     pub(super) fn settle(&mut self, p: Handle<Obj>, state: u8, v: Value) -> R<()> {
-        let (reactions, freed) = {
+        let (reactions, mut freed) = {
             let Class::Promise(ps) = self.heap.class_mut(p) else {
                 return Ok(());
             };
@@ -199,6 +199,9 @@ impl Vm {
         // Nothing collects in here, so what the reactions hold needs no root before it is in the queue.
         let mut res = Ok(());
         for r in reactions {
+            // The reactions for both ways go, and a job takes the place of the two: this never needs more room.
+            self.heap.budget.release(2 * REACTION_BYTES);
+            freed -= 2 * REACTION_BYTES;
             res = self.enqueue(Job {
                 kind: state - 1,
                 a: r.handler,

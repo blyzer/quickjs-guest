@@ -70,7 +70,7 @@ fn a_call_costs_the_same_every_time() {
 
 #[test]
 fn a_parameter_default_that_throws_for_a_later_parameter_leaves_no_trace() {
-    // The peak settles where the collector's trigger falls (about 630 KB here, the same as for a
+    // The peak settles where the collector's trigger falls (about 1.6 MB here, the same as for a
     // function that throws a plain error); a leak would keep growing with the number of calls.
     let run = |n: u32| {
         run_with(

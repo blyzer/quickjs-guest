@@ -306,6 +306,14 @@ const KINDS: &[(&str, &str)] = &[
     ),
     ("class", r"var a=[];for(var i=0;i<@N;i++)a.push(class{m(){}}); 1"),
     (
+        "large object, half deleted",
+        r"var a=[];for(var i=0;i<(@N/100);i++){var o={};for(var j=0;j<129;j++)o[j*5]=j;for(var j=0;j<64;j++)delete o[j*5];a.push(o)}1",
+    ),
+    (
+        "large object, few left",
+        r"var a=[];for(var i=0;i<(@N/100);i++){var o={};for(var j=0;j<129;j++)o[j*5]=j;for(var j=0;j<119;j++)delete o[j*5];a.push(o)}1",
+    ),
+    (
         "deleted key object",
         r"var a=[];for(var i=0;i<@N;i++){var o={x:1,y:2};delete o.x;a.push(o)}1",
     ),

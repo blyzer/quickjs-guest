@@ -601,10 +601,8 @@ const CODE_STR_BYTES: u64 = 24;
 const CODE_RE_BYTES: u64 = 8;
 /// A source text beside its characters.
 const SOURCE_BYTES: u64 = 112;
-/// A place of `Vm::gcache`, and the most there are: programs with more names are rare, and the others are found
-/// without it.
-const GLOBAL_SLOT_BYTES: u64 = 12;
-const GLOBAL_SLOTS: usize = 1 << 16;
+/// The most places of `Vm::gcache`: programs with more names are rare, and the others are found without it.
+pub(crate) const GLOBAL_SLOTS: usize = 1 << 16;
 /// A tagged template that was run once, beside its two arrays.
 pub(crate) const TEMPLATE_BYTES: u64 = 48;
 /// The jump table of a `finally`, and one entry of it.
@@ -823,18 +821,9 @@ impl Vm {
             .sum();
         let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
         let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
-        // Every name the code uses gets its place now, so that a global can be remembered without a charge.
-        let (names, places) = (self.heap.atoms.slot_count() as usize, self.gcache.len());
-        let more = if names > places {
-            names.max(places + places / 2).min(GLOBAL_SLOTS) - places
-        } else {
-            0
-        };
-        let bytes = SOURCE_BYTES + code_bytes + source_bytes + sites * ic::IC_BYTES + more as u64 * GLOBAL_SLOT_BYTES;
+        let bytes = SOURCE_BYTES + code_bytes + source_bytes + sites * ic::IC_BYTES;
         self.make_room(bytes);
         self.heap.reserve_external(bytes)?;
-        self.gcache.reserve_exact(more);
-        self.gcache.resize(places + more, GlobalSlot::NONE);
         // What `Function` and `eval` compile belongs to the module that calls them.
         if let Some(m) = self.running_module() {
             self.modules.origins.insert(source_id, m);
@@ -1266,7 +1255,8 @@ mod cost_tests {
             code <= CODE_BASE_BYTES,
             "Code is {code} bytes, the constant is {CODE_BASE_BYTES}"
         );
-        assert!(std::mem::size_of::<GlobalSlot>() as u64 <= GLOBAL_SLOT_BYTES);
+        // What the comment in `remember_global` says.
+        assert!(std::mem::size_of::<GlobalSlot>() * GLOBAL_SLOTS <= 768 << 10);
         assert!(std::mem::size_of::<Chars>() as u64 <= CODE_STR_BYTES);
         assert!(std::mem::size_of::<ic::Ic>() as u64 <= ic::IC_BYTES);
         assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);

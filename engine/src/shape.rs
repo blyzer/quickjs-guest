@@ -3,10 +3,10 @@
 //! transition to a child shape. Transitions are *weak*: the collector drops a
 //! transition whose child nobody else holds.
 
-use crate::arena::Handle;
+use crate::arena::{move_to_room, Handle};
 use crate::atom::Atom;
 use crate::index::Index;
-use crate::value::{Value, SLOT_BYTES};
+use crate::value::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PropFlags(pub u8);
@@ -217,8 +217,8 @@ impl Shape {
         self.keys.retain(|(a, _)| *a != Atom::NONE);
         // The deleted keys are no longer counted, so their storage goes too.
         let room = self.keys.len() + self.keys.len() / 2;
-        self.keys.shrink_to(room);
-        slots.shrink_to(room);
+        move_to_room(&mut self.keys, room);
+        move_to_room(slots, room);
         self.dead = 0;
         self.index = None;
         if self.keys.len() > INDEX_THRESHOLD {
@@ -228,15 +228,13 @@ impl Shape {
         }
     }
 
-    /// Bytes in the deterministic cost model. A deleted key costs nothing, like the spare room of a
-    /// list; its slot is still counted in the object's own size and taken off here, where the count
-    /// is. There are never more deleted keys than others, so the sum stays positive.
+    /// Bytes in the deterministic cost model. A deleted key counts, like its slot in the object, until `compact`
+    /// takes it out: that is how long they hold their storage.
     pub fn size(&self) -> u64 {
-        let len = self.len() as u64;
+        let len = self.keys.len() as u64;
         SHAPE_BASE
             + SHAPE_KEY * len
             + SHAPE_TRANSITION * self.transitions.len() as u64
             + SHAPE_INDEX_ENTRY * if self.index.is_some() { len } else { 0 }
-            - SLOT_BYTES * self.dead as u64
     }
 }

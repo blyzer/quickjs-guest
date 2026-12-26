@@ -15,6 +15,7 @@
 //! call, the state array hangs off the receiver, and a value between steps is pushed to
 //! `temp_roots`.
 
+use super::array::MADE_BYTES;
 use super::desc::Desc;
 use super::iter::{HELPER, WRAP};
 use super::realm::HIDDEN;
@@ -1148,6 +1149,7 @@ fn iter_to_array(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     let r = (|| {
         let mut n = 0;
         while let Some(v) = vm.iterator_step(o, next)? {
+            vm.room_each_beside(v, n, MADE_BYTES);
             vm.heap.array_set(out, n, v)?;
             n += 1;
         }

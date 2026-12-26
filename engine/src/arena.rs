@@ -74,6 +74,15 @@ pub struct Arena<T> {
     fresh_gen: u32,
 }
 
+/// Move a list to storage for `room` items, or for all it has if that is more. `Vec::shrink_to` cuts the end off the
+/// block instead, and that leaves a gap that no other block of the old size fits in: a program that makes lists
+/// long and then short would take new memory for each, though the short ones are all that is counted.
+pub(crate) fn move_to_room<T>(list: &mut Vec<T>, room: usize) {
+    let mut small = Vec::with_capacity(room.max(list.len()));
+    small.append(list);
+    *list = small;
+}
+
 /// Give storage back when more than half of it is unused: as much as doubling a full list leaves.
 pub(crate) fn shrink_to_double<T>(list: &mut Vec<T>) {
     let room = 2 * list.len().max(FEW_SLOTS / 2);

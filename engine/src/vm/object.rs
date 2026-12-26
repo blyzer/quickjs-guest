@@ -290,7 +290,10 @@ impl Vm {
             } else {
                 self.own_key_list(o, false, KeyKind::All)?
             };
-            for k in keys {
+            // The first element that changes makes properties of them all, each with a name of its own.
+            self.make_room(self.heap.array_dense_len(o) as u64 * MADE_BYTES);
+            for (i, k) in keys.into_iter().enumerate() {
+                self.room_each(i, MADE_BYTES);
                 self.heap.budget.charge(look_fuel(k))?;
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
