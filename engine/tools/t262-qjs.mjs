@@ -12,8 +12,13 @@
 // reports Test262:AsyncTestComplete through `print` once the jobs have run. Differences: QuickJS has no "unsupported"
 // status (a missing feature is a fail), and the per-test limit is wall time, not fuel.
 // Needs ../fabric-guest.wasm (scripts/build-wasm.sh).
+//
+// --native DIR runs the QuickJS or QuickJS-NG whose source is in DIR instead, built with gcc and one process per
+// test (t262-native.c). That host reads modules from files, so module tests run too, and it has realms and agents.
+// --no-default-skips runs the tests of every feature, as the option of t262.rs with the same name.
 
-import { readFileSync, readdirSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
@@ -25,7 +30,7 @@ const wasmPath = join(dirname(dirname(here)), "fabric-guest.wasm");
 const SKIP_FEATURES = new Set([
   "Atomics", "SharedArrayBuffer", "ShadowRealm", "Temporal", "IsHTMLDDA", "cross-realm", "Intl",
   "host-gc-required", "set-methods", "decorators",
-  "source-phase-imports", "import-defer", "tail-call-optimization", "explicit-resource-management", "caller",
+  "source-phase-imports", "import-defer", "import-text", "import-bytes", "tail-call-optimization", "explicit-resource-management", "caller",
 ]);
 
 function listItems(v) {
@@ -40,7 +45,7 @@ function parseMeta(src) {
   if (len < 0) return m;
   const body = src.slice(start + 5, len);
   let key = "", phase = "", ty = "";
-  for (const line of body.split("\n")) {
+  for (const line of body.split(/[\n\r]/)) {
     if (!line.trim()) continue;
     const indented = /^[ \t]/.test(line);
     const t = line.trim();
@@ -67,7 +72,7 @@ function parseMeta(src) {
   return m;
 }
 
-// The part of $262 the engine's runner offers too (src/bin/t262.rs), so both see the same host.
+// The part of $262 the engine's runner offers too (src/bin/t262.rs). The native host has its own.
 const HOST_262 = "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 const RANK = { pass: 0, skip: 1, fail: 3 };
 const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
@@ -85,7 +90,7 @@ function collect(dir, out) {
 
 // ---- worker side ---------------------------------------------------------------------
 async function worker() {
-  const { root, files, counter, timeoutMs } = workerData;
+  const { root, files, counter, timeoutMs, native, all } = workerData;
   const te = new TextEncoder(), td = new TextDecoder();
   let memory, w, deadline = Infinity;
   async function boot() {
@@ -96,7 +101,7 @@ async function worker() {
       qg_now_us() { return Date.now() * 1000; },
     } })).instance.exports;
   }
-  await boot();
+  if (!native) await boot();
   const harness = new Map();
   const read = (n) => {
     if (!harness.has(n)) { try { harness.set(n, readFileSync(join(root, "harness", n), "utf8")); } catch { harness.set(n, ""); } }
@@ -113,6 +118,20 @@ async function worker() {
     w.qg_dealloc(slot, bytes.length + 1);
     return { status, body };
   }
+  const named = (body) => {
+    const m = /^([A-Za-z0-9_$]*Error)\b(?:: ?([^\n]*))?/.exec(body);
+    return { ok: false, name: m ? m[1] : "", message: m ? (m[2] ?? "") : body.split("\n")[0] };
+  };
+  function evaluateNative(path, harness, source, flags) {
+    const input = Buffer.from(harness + source);
+    const mode = harness ? "module" : "script";
+    const r = spawnSync(native, [path, mode, String(Buffer.byteLength(harness)), ...(flags.includes("CanBlockIsFalse") ? ["no-wait"] : [])], { input, timeout: timeoutMs, maxBuffer: 1 << 28, encoding: "utf8" });
+    if (r.error) return { ok: false, name: "", message: r.error.code === "ETIMEDOUT" ? "time limit" : String(r.error.code) };
+    if (r.status !== 0) return { ok: false, name: "", message: `the process ended with ${r.signal ?? r.status}` };
+    const cut = r.stdout.indexOf("\n"), body = r.stdout.slice(cut + 1);
+    const kind = r.stdout.slice(0, cut);
+    return kind === "ok" ? { ok: true, out: body } : { ...named(body), early: harness ? undefined : kind === "early" };
+  }
   // `readOut`: an async test reports through `print`; its output is read after the jobs ran.
   function evaluate(source, readOut) {
     deadline = Date.now() + timeoutMs;
@@ -122,13 +141,13 @@ async function worker() {
     const tail = status === 1 && readOut ? evalIn(id, "__out") : null;
     w.qg_session_free(id);
     if (status === 1) return { ok: true, out: tail ? tail.body : "" };
-    const m = /^([A-Za-z0-9_$]*Error)\b: ?([^\n]*)/.exec(body);
-    return { ok: false, name: m ? m[1] : "", message: m ? m[2] : body.split("\n")[0] };
+    return named(body);
   }
-  function judge(src, meta, strict, hs) {
+  function judge(path, src, meta, strict, hs) {
     const source = (strict ? '"use strict";\n' : "") + (hs ? hs + "\n" : "") + src;
     const isAsync = meta.flags.includes("async");
-    const o = evaluate(source, isAsync);
+    const isModule = meta.flags.includes("module");
+    const o = isModule ? evaluateNative(path, hs || "\n", src, meta.flags) : native ? evaluateNative(path, "", source, meta.flags) : evaluate(source, isAsync);
     const neg = meta.negative;
     const early = neg && ["parse", "early", "resolution"].includes(neg[0]) && neg[1] === "SyntaxError";
     if (!neg && o.ok && isAsync) {
@@ -137,9 +156,9 @@ async function worker() {
     }
     if (!neg) return o.ok ? ["pass", ""] : ["fail", `threw ${o.name}: ${o.message}`];
     if (o.ok) return ["fail", `expected ${neg[1]} at ${neg[0]}, but it ran to completion`];
-    if (early) return o.name === "SyntaxError" ? ["pass", ""] : ["fail", `expected SyntaxError, got ${o.name}: ${o.message}`];
-    if (o.name === "SyntaxError") return ["fail", `expected ${neg[1]} at ${neg[0]}, got SyntaxError: ${o.message}`];
-    return neg[0] === "runtime" && neg[1] === o.name ? ["pass", ""] : ["fail", `expected ${neg[1]} at ${neg[0]}, got ${o.name}: ${o.message}`];
+    // `o.early`: whether a script failed to compile. Not known for modules and for the wasm module.
+    if (early) return o.name === "SyntaxError" && o.early !== false ? ["pass", ""] : ["fail", `expected SyntaxError, got ${o.name}: ${o.message}`];
+    return neg[0] === "runtime" && neg[1] === o.name && !o.early ? ["pass", ""] : ["fail", `expected ${neg[1]} at ${neg[0]}, got ${o.name}: ${o.message}`];
   }
   const out = [];
   for (;;) {
@@ -151,23 +170,24 @@ async function worker() {
       const src = readFileSync(path, "utf8");
       const meta = parseMeta(src);
       const raw = meta.flags.includes("raw");
-      if (meta.flags.includes("module")) res = ["skip", "module code"];
+      if (meta.flags.includes("module") && !native) res = ["skip", "module code"];
       else {
-        const f = meta.features.find((x) => SKIP_FEATURES.has(x));
+        const f = !all && meta.features.find((x) => SKIP_FEATURES.has(x));
         if (f) res = ["skip", `feature ${f}`];
         else {
           let hs = "";
           if (!raw) {
-            hs = read("assert.js") + "\n" + read("sta.js") + "\n" + HOST_262 + "\n";
+            hs = read("assert.js") + "\n" + read("sta.js") + "\n" + (native ? "" : HOST_262 + "\n");
             if (meta.flags.includes("async")) hs += 'var __out = ""; function print(m) { __out += String(m) + "\\n"; }\n' + read("doneprintHandle.js") + "\n";
+            else hs += "function print() {}\n";
             for (const inc of meta.includes) hs += read(inc) + "\n";
           }
           const only = meta.flags.includes("onlyStrict");
           const no = meta.flags.includes("noStrict") || raw;
-          const variants = only ? [true] : no ? [false] : [false, true];
+          const variants = only ? [true] : no || meta.flags.includes("module") ? [false] : [false, true];
           let r = null;
           for (const s of variants) {
-            const v = judge(src, meta, s, hs);
+            const v = judge(path, src, meta, s, hs);
             if (!r || (RANK[v[0]] > RANK[r[0]])) r = v;
           }
           res = r;
@@ -187,17 +207,24 @@ async function worker() {
 async function main() {
   const a = process.argv.slice(2);
   const opt = (name, dflt) => { const i = a.indexOf(name); return i >= 0 ? a[i + 1] : dflt; };
-  const root = a.find((x, i) => !x.startsWith("--") && !["--save", "--jobs", "--timeout", "--dir"].includes(a[i - 1]));
-  if (!root || !existsSync(wasmPath)) { console.error(`usage: t262-qjs.mjs <test262-root> (needs ${wasmPath})`); process.exit(64); }
+  const root = a.find((x, i) => !x.startsWith("--") && !["--save", "--jobs", "--timeout", "--dir", "--native"].includes(a[i - 1]));
+  const source = opt("--native", null);
+  if (!root || !(source || existsSync(wasmPath))) { console.error(`usage: t262-qjs.mjs <test262-root> (needs ${wasmPath})`); process.exit(64); }
   const dirs = a.flatMap((x, i) => (x === "--dir" ? [a[i + 1]] : []));
   const jobs = Number(opt("--jobs", Math.max(1, os.availableParallelism?.() ?? 4)));
   const timeoutMs = Number(opt("--timeout", 3000));
   const save = opt("--save", null);
+  let native = null;
+  if (source) {
+    native = join(mkdtempSync(join(os.tmpdir(), "t262-")), "t262-native");
+    const parts = ["quickjs", "libregexp", "libunicode", "cutils", "dtoa"].map((f) => join(source, `${f}.c`)).filter((f) => existsSync(f));
+    execFileSync("gcc", ["-w", "-O2", "-fwrapv", "-D_GNU_SOURCE", '-DCONFIG_VERSION="t262"', `-I${source}`, join(here, "t262-native.c"), ...parts, "-lm", "-lpthread", "-o", native], { stdio: "inherit" });
+  }
   const files = [];
   for (const d of dirs.length ? dirs : ["language", "built-ins"]) collect(join(root, "test", d), files);
   const counter = new Int32Array(new SharedArrayBuffer(4));
   const parts = await Promise.all(Array.from({ length: jobs }, () => new Promise((res, rej) => {
-    const wk = new Worker(fileURLToPath(import.meta.url), { workerData: { root, files, counter, timeoutMs } });
+    const wk = new Worker(fileURLToPath(import.meta.url), { workerData: { root, files, counter, timeoutMs, native, all: a.includes("--no-default-skips") } });
     wk.once("message", res); wk.once("error", rej);
   })));
   const results = parts.flat().sort((x, y) => x[0] - y[0]);
@@ -210,7 +237,7 @@ async function main() {
     if (st === "fail") { const k = why.slice(0, 90); reasons[k] = (reasons[k] ?? 0) + 1; }
   }
   const elig = results.length - tot.skip;
-  console.log(`test262 on QuickJS-NG: ${results.length} tests under ${root}`);
+  console.log(`test262 on ${source ?? "QuickJS-NG (fabric-guest.wasm)"}: ${results.length} tests under ${root}`);
   console.log(`\n${"group".padEnd(28)} ${"pass".padStart(7)} ${"fail".padStart(7)} ${"skip".padStart(7)}`);
   for (const g of Object.keys(groups).sort()) console.log(`${g.padEnd(28)} ${String(groups[g].pass).padStart(7)} ${String(groups[g].fail).padStart(7)} ${String(groups[g].skip).padStart(7)}`);
   console.log(`${"TOTAL".padEnd(28)} ${String(tot.pass).padStart(7)} ${String(tot.fail).padStart(7)} ${String(tot.skip).padStart(7)}`);
@@ -218,7 +245,7 @@ async function main() {
   console.log("\nmost common failures:");
   for (const [r, n] of Object.entries(reasons).sort((x, y) => y[1] - x[1]).slice(0, 12)) console.log(`  ${String(n).padStart(7)}  ${r}`);
   if (save) {
-    writeFileSync(save, `# t262-qjs results; fabric-guest.wasm (QuickJS-NG); dirs ${dirs.length ? dirs.join(",") : "language,built-ins"}\n` +
+    writeFileSync(save, `# t262-qjs results; ${source ?? "fabric-guest.wasm (QuickJS-NG)"}; dirs ${dirs.length ? dirs.join(",") : "language,built-ins"}\n` +
       results.map(([i, st]) => `${st}\t${rel(files[i])}`).join("\n") + "\n");
   }
 }

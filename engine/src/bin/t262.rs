@@ -98,7 +98,8 @@ fn parse_meta(src: &str) -> Meta {
     let mut key = String::new();
     let mut phase = String::new();
     let mut ty = String::new();
-    for line in body.lines() {
+    // One test ends its lines with a lone CR.
+    for line in body.split(['\n', '\r']) {
         if line.trim().is_empty() {
             continue;
         }
@@ -521,6 +522,8 @@ fn run_test(cfg: &Config, path: &Path) -> Verdict {
             harness.push_str("var __out = \"\"; function print(m) { __out += String(m) + \"\\n\"; }\n");
             harness.push_str(&read_harness(&cfg.root, "doneprintHandle.js"));
             harness.push('\n');
+        } else {
+            harness.push_str("function print() {}\n");
         }
         for inc in &meta.includes {
             harness.push_str(&read_harness(&cfg.root, inc));
