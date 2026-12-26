@@ -74,11 +74,25 @@ Every program gives the same result on all four.
 
 | over QuickJS-NG, geometric mean of 20 | QuickJS | QuickJS-NG | rquickjs | fabric-engine |
 |---|---|---|---|---|
-@@TIME@@
+| time, first run (median of 9 rounds, each the best of 3) | 0.80x | 1 | 1.06x | 1.74x |
+| time, second run | 0.81x | 1 | 1.06x | 1.73x |
 | instructions retired | 0.79x | 1 | 1.11x | 1.32x |
-@@MEM@@
+| most memory of the process | 0.92x | 1 | 1.10x | 1.67x |
 
-@@TEXT@@
+| | QuickJS | QuickJS-NG | rquickjs | fabric-engine |
+|---|---|---|---|---|
+| a process that runs `1`, MiB | 3.1 | 3.4 | 3.7 | 4.9 |
+| startup, ms | 0.07 | 0.11 | 0.12 | 0.33 |
+| stripped program, bytes | 973,048 | 1,231,080 | 1,550,008 | 3,006,472 |
+| the same, gzip | 471,550 | 604,824 | 766,566 | 1,436,105 |
+
+The original QuickJS is the fastest on the mean and the smallest. QuickJS-NG is faster than it on `async-await` and
+`promise-chain`. fabric-engine takes 2.18x and 2.13x the time of the original in the two runs. It is behind
+QuickJS-NG on 19 of the 20 programs, the furthest on `text-processing` (2.4x), and ahead on `json-roundtrip` (0.93x
+and 0.94x).
+
+The two runs are the first two in a row that agreed: 3 of the 80 medians differ by more than 5%. An earlier pair, in
+which 48 did, was thrown out: the virtual machine is shared, and its instruction counts had not changed.
 
 - **Limits are not the reason for the gap.** The QuickJS engines count memory and poll for an interrupt whether
   or not a limit is set: setting both changes their instructions by less than 0.1%. What they do not have is a
