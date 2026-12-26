@@ -10,7 +10,7 @@ use crate::budget::Budget;
 use crate::chars::Chars;
 use crate::shape::PropFlags;
 use crate::syntax::ast::{Expr, Stmt};
-use crate::syntax::ParseContext;
+use crate::syntax::{id_part, id_start, ParseContext, Source};
 use crate::value::{exact, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
 impl Vm {
@@ -116,15 +116,7 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         // Each character is looked at on top of the copy, which the text is paid for.
         vm.heap.budget.charge(Budget::read_fuel(at.len() as u64))?;
         return Text::build_near(vm, at.len(), false, |vm, out| {
-            let mut units = [0u16; 128];
-            for part in source[at].chunks(units.len() / 2) {
-                let mut n = 0;
-                for c in part {
-                    n += c.encode_utf16(&mut units[n..]).len();
-                }
-                out.push_units(vm, &units[..n])?;
-            }
-            Ok(())
+            source.units_of(at, |units| out.push_units(vm, units))
         });
     }
     // A proxy has no name of its own, and asking would run its traps.
@@ -136,12 +128,41 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
             _ => Chars::empty(),
         }
     };
+    // The text has to be a function's, which it is not with a name like `get $&`.
+    vm.heap.budget.charge(Budget::read_fuel(name.len() as u64))?;
+    let name = if can_be_written(&name) { name } else { Chars::empty() };
     let parts = [
         &Chars::from_text("function "),
         &name,
         &Chars::from_text("() { [native code] }"),
     ];
     Ok(Value::String(vm.join_in_room(&parts)?))
+}
+
+/// Whether the name of a built-in function can stand in its text: an identifier, or names with dots between them in `[]`,
+/// maybe after `get` or `set`.
+fn can_be_written(name: &Chars) -> bool {
+    let after = |word: &str| name.len() > 4 && name.units_in(0, 4).eq(word.encode_utf16());
+    let mut from = if after("get ") || after("set ") { 4 } else { 0 };
+    let mut to = name.len();
+    let bracket = to > from + 2 && name.unit(from) == u16::from(b'[') && name.unit(to - 1) == u16::from(b']');
+    if bracket {
+        (from, to) = (from + 1, to - 1);
+    }
+    let mut starts = true;
+    let good = char::decode_utf16(name.units_in(from, to)).all(|c| match c {
+        Ok('.') if bracket && !starts => {
+            starts = true;
+            true
+        }
+        Ok(c) => {
+            let good = if starts { id_start(c) } else { id_part(c) };
+            starts = false;
+            good
+        }
+        Err(_) => false,
+    });
+    good && (!starts || name.is_empty())
 }
 
 /// `Function`, `AsyncFunction` and `GeneratorFunction`: build the source text the way the
@@ -161,7 +182,7 @@ pub(super) fn dynamic_function(
     let nt = vm.take_new_target(construct);
     let n = args.len;
     let keep = vm.temp_roots.len();
-    let source: R<Vec<char>> = (|| {
+    let source: R<Source> = (|| {
         // Converting a later argument may run a script, and so a collection.
         let strings = new_list(vm)?;
         for i in 0..n {

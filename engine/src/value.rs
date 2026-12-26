@@ -279,9 +279,18 @@ impl FinCell {
 pub struct ReData {
     pub prog: Rc<crate::regexp::Program>,
     pub source: Handle<Str>,
-    /// For a literal the place of a code of its text, which counts the program and lives as long as this object.
-    /// Without one the program is the object's own.
-    pub code: Option<u32>,
+    pub origin: ReOrigin,
+}
+
+/// Where a `RegExp` object is from. One word with its number, since `ReData` counts `RE_BYTES`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ReOrigin {
+    /// A literal: the place of a code of its text, which counts the program and lives as long as the object.
+    Literal(u32),
+    /// `RegExp` itself. The program is the object's own.
+    Own,
+    /// A subclass, whose matches `RegExp.$1` and the like do not tell of. The program is the object's own.
+    Subclass,
 }
 
 /// The box of a `RegExp`, of an `ArrayBuffer`, and of an iterator of `matchAll`.
@@ -291,7 +300,19 @@ pub const REITER_BYTES: u64 = 48;
 
 impl ReData {
     pub fn bytes(&self) -> u64 {
-        RE_BYTES + if self.code.is_none() { self.prog.mem_bytes() } else { 0 }
+        RE_BYTES
+            + if self.code().is_none() {
+                self.prog.mem_bytes()
+            } else {
+                0
+            }
+    }
+
+    pub fn code(&self) -> Option<u32> {
+        match self.origin {
+            ReOrigin::Literal(place) => Some(place),
+            _ => None,
+        }
     }
 }
 

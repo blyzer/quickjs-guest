@@ -1,7 +1,7 @@
 //! Tokens. A pull lexer: the parser asks for the next token, and re-lexes a `/`
 //! as a regular expression when the grammar says an expression may start there.
 
-use super::{ErrKind, ParseError};
+use super::{ErrKind, ParseError, Source};
 use crate::budget::{Meter, Trap};
 use crate::num::digits_fuel;
 use std::rc::Rc;
@@ -24,7 +24,7 @@ pub enum Tok {
         octal: bool,
     },
     Regex {
-        pattern: String,
+        pattern: Vec<u16>,
         flags: String,
     },
     Punct(&'static str),
@@ -118,7 +118,7 @@ pub struct TemplateChunk {
 }
 
 pub struct Lexer {
-    chars: Rc<Vec<char>>,
+    chars: Rc<Source>,
     /// Shared by every copy, so text a look-ahead reads is paid for too.
     meter: Meter,
     pub pos: usize,
@@ -178,7 +178,7 @@ impl From<Trap> for ParseError {
 }
 
 impl Lexer {
-    pub fn new(chars: Rc<Vec<char>>, meter: Meter) -> Lexer {
+    pub fn new(chars: Rc<Source>, meter: Meter) -> Lexer {
         Lexer {
             chars,
             meter,
@@ -591,8 +591,7 @@ impl Lexer {
                 return Err(syntax("line break in a string", at));
             }
             if c != '\\' {
-                let mut buf = [0u16; 2];
-                out.extend_from_slice(c.encode_utf16(&mut buf));
+                self.chars.push_units(self.pos - 1, &mut out);
                 continue;
             }
             let Some(e) = self.at(self.pos) else {
@@ -654,10 +653,7 @@ impl Lexer {
                         None => out.push(cp as u16),
                     }
                 }
-                other => {
-                    let mut buf = [0u16; 2];
-                    out.extend_from_slice(other.encode_utf16(&mut buf));
-                }
+                _ => self.chars.push_units(self.pos - 1, &mut out),
             }
         }
     }
@@ -673,10 +669,6 @@ impl Lexer {
         let mut cooked: Vec<u16> = Vec::new();
         let mut raw: Vec<u16> = Vec::new();
         let mut valid = true;
-        let push = |v: &mut Vec<u16>, c: char| {
-            let mut buf = [0u16; 2];
-            v.extend_from_slice(c.encode_utf16(&mut buf));
-        };
         loop {
             let Some(c) = self.at(self.pos) else {
                 return Err(syntax("unterminated template literal", at));
@@ -744,12 +736,12 @@ impl Lexer {
                         }
                         'u' => match self.unicode_escape_body(at) {
                             Ok(cp) => match char::from_u32(cp) {
-                                Some(ch) => push(&mut cooked, ch),
+                                Some(ch) => cooked.extend_from_slice(ch.encode_utf16(&mut [0u16; 2])),
                                 None => cooked.push(cp as u16),
                             },
                             Err(_) => valid = false,
                         },
-                        other => push(&mut cooked, other),
+                        _ => self.chars.push_units(self.pos - 1, &mut cooked),
                     }
                     // The raw text is the escape exactly as written, with line breaks normalised.
                     let mut i = esc_start;
@@ -761,14 +753,14 @@ impl Lexer {
                             }
                             raw.push(10);
                         } else {
-                            push(&mut raw, ch);
+                            self.chars.push_units(i, &mut raw);
                         }
                         i += 1;
                     }
                 }
-                other => {
-                    push(&mut cooked, other);
-                    push(&mut raw, other);
+                _ => {
+                    self.chars.push_units(self.pos - 1, &mut cooked);
+                    self.chars.push_units(self.pos - 1, &mut raw);
                 }
             }
         }
@@ -778,7 +770,7 @@ impl Lexer {
     pub fn regex_from(&mut self, start: usize) -> R<Token> {
         self.begin(start + 1);
         let mut in_class = false;
-        let mut body = String::new();
+        let mut body: Vec<u16> = Vec::new();
         loop {
             let Some(c) = self.at(self.pos) else {
                 return Err(syntax("unterminated regular expression", start));
@@ -786,14 +778,14 @@ impl Lexer {
             if is_line_terminator(c) {
                 return Err(syntax("line break in a regular expression", start));
             }
-            self.tick_text(body.len())?;
+            self.tick_text(2 * body.len())?;
             self.pos += 1;
             match c {
                 '\\' => {
-                    body.push(c);
+                    body.push(c as u16);
                     match self.at(self.pos) {
                         Some(n) if !is_line_terminator(n) => {
-                            body.push(n);
+                            self.chars.push_units(self.pos, &mut body);
                             self.pos += 1;
                         }
                         _ => return Err(syntax("unterminated regular expression", start)),
@@ -801,14 +793,14 @@ impl Lexer {
                 }
                 '[' => {
                     in_class = true;
-                    body.push(c);
+                    body.push(c as u16);
                 }
                 ']' => {
                     in_class = false;
-                    body.push(c);
+                    body.push(c as u16);
                 }
                 '/' if !in_class => break,
-                _ => body.push(c),
+                _ => self.chars.push_units(self.pos - 1, &mut body),
             }
         }
         let mut flags = String::new();
@@ -821,7 +813,7 @@ impl Lexer {
             }
             flags.push(c);
             self.pos += 1;
-            self.tick_text(body.len() + flags.len())?;
+            self.tick_text(2 * body.len() + flags.len())?;
         }
         self.pay(TOKEN_FUEL)?;
         self.emitted = true;

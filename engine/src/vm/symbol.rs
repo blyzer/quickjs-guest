@@ -11,7 +11,7 @@ use crate::value::{Class, Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Configurable only: how the spec marks accessors and `@@` properties on built-ins.
-const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
+pub(super) const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
 /// Bytes of a symbol in the registry, for its places in both tables.
 const REGISTERED_BYTES: u64 = 80;

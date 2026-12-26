@@ -1208,8 +1208,7 @@ fold classes. Native and wasm32 agree on all 2,067 corpus programs; `tests/regex
 - **Unicode data is pinned** (see "Pinned Unicode tables" below): it no longer comes from the Rust toolchain, so a
   toolchain upgrade cannot change results.
 
-**Not built, reported as `Unsupported` and never guessed:** the legacy statics (`RegExp.$1`, `lastMatch`). Built after the
-first merge: the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named groups in different
+Built after the first merge: the legacy statics (`RegExp.$1`, `lastMatch`; see "Annex B in test262"), the ES2025 modifiers `(?i:...)`, `(?-m:...)`, `(?s-i:...)`, duplicate named groups in different
 alternatives, and `RegExp.escape` (see "Modifiers, duplicate names and `escape`" below), then every `\p{...}`
 property (see "Pinned Unicode tables") and the `v` flag (see "The `v` flag"). Of the `built-ins/RegExp` tests that
 fail, 1 needs a host `print`; the 19 that are `Unsupported` are not about regular expressions (BigInt, direct
@@ -2823,9 +2822,7 @@ again in the calling function, where QuickJS and V8 make a global. Two functions
 do. A function named `arguments` in a block of an arrow function that does not declare that name itself stays in the block, and the
 arrow function is `Unsupported` if it reads `arguments` outside that block or calls `eval`.
 
-test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 are not about functions in blocks: 18 need
-`$262.evalScript`, which the runner does not have; 5 end as they should, by throwing a `Test262Error`, which the runner does not
-recognize; and 7 want an assignment to a call (`f() = 1`) to be a ReferenceError when it runs, not a SyntaxError.
+test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 were not about functions in blocks and pass now (see "Annex B in test262").
 
 **Labelled functions** (B.3.1). `l: function f() {}` was never declared, silently. A label changes nothing now: such a function is
 hoisted at the top of a function, script or `eval` text, and in a block it follows the rules above. The forms the grammar
@@ -2951,3 +2948,30 @@ One `import()` test fails for good: it waits for the clock to move, and the engi
 assignment through an object that inherits from a namespace fails; the failure of a module reaches those who wait for that module
 before those who wait for its importers; `import * as x` with `export { x }` is the same as `export * as x from`, also where two
 `export *` meet, which is the rule since 2025. QuickJS as shipped rejects `import('x')` with a ReferenceError, not a TypeError.
+
+## Annex B in test262
+
+The runner reads `test/annexB` by default too, and both baselines and the CI checkout have it: of 1,086 tests 42 are skipped (35
+need an object like `document.all`, 7 a second realm). Of the other 1,044, 963 passed at first and all pass now. What was missing:
+
+- **`escape` and `unescape`**, in `vm/uri.rs`.
+- **`RegExp.$1` to `$9`, `input`, `lastMatch`, `lastParen`, `leftContext`, `rightContext`** and their short names, in
+  `vm/regexp_statics.rs`. QuickJS has none of them. They follow the proposal "Legacy RegExp features": accessors that work on `RegExp`
+  itself and on nothing else, and that throw after a match by an object of a subclass. The machine keeps the text of the last
+  match and where the match and its groups were, and a property cuts its part out when it is read, so a match pays only for noting
+  the places. The text stays alive until the next match. `compile` throws on an object of a subclass, as the proposal says.
+- **`f() = 1`.** Sloppy code may assign to a call, also with `+=`, `++` and in the head of `for-in` and `for-of`: the call is made, and
+  then it is a ReferenceError, before the right side runs. It is still a SyntaxError in strict code, in a destructuring
+  pattern and with `&&=`, `||=` and `??=`. V8 accepts it in strict code as well; QuickJS never does.
+- **`$262.evalScript`**, for the runner only. A host asks for it with `eval_script` in `vm/steps.rs`; no other script can reach it.
+
+**Half of a surrogate pair in a source text** became U+FFFD, in text for `eval` and `Function`. Two tests that make a regular
+expression of each of 65,536 units found it. A source text is still a list of characters, with the halves noted beside it
+(`syntax/source.rs`, 8 bytes each in the memory model); strings, templates, regular expressions and `toString` give them back. Those two
+tests get the fuel of the property escapes.
+
+Also corrected: `exec` reads the program of the regular expression after it has converted `lastIndex`, which can run a script that
+calls `compile`; the text of a built-in function leaves a name out that no function can have; and a long string that a
+program ends with, gives to `JSON.stringify` or uses as a name asks for all the room it takes, escapes included.
+
+`corpus/annexb-globals.js` compares what QuickJS has with it; `tests/annexb_legacy.rs` has the rest.

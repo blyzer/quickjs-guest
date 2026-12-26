@@ -10,7 +10,8 @@
 // without onlyStrict/noStrict/raw runs sloppy and strict and reports the worse result; a
 // negative test passes on the expected error type and phase; an async test passes when it
 // reports Test262:AsyncTestComplete through `print` once the jobs have run. Differences: QuickJS has no "unsupported"
-// status (a missing feature is a fail), and the per-test limit is wall time, not fuel.
+// status (a missing feature is a fail), and the per-test limit is wall time, not fuel. The module has no evalScript, so
+// the tests that call it are skipped (not with --native). The default directories do not have annexB, which t262.rs runs too.
 // Needs ../fabric-guest.wasm (scripts/build-wasm.sh).
 //
 // --native DIR runs the QuickJS or QuickJS-NG whose source is in DIR instead, built with gcc and one process per
@@ -72,7 +73,7 @@ function parseMeta(src) {
   return m;
 }
 
-// The part of $262 the engine's runner offers too (src/bin/t262.rs). The native host has its own.
+// The part of $262 the engine's runner offers (src/bin/t262.rs) without its evalScript. The native host has its own.
 const HOST_262 = "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 const RANK = { pass: 0, skip: 1, fail: 3 };
 const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
@@ -172,6 +173,7 @@ async function worker() {
       const meta = parseMeta(src);
       const raw = meta.flags.includes("raw");
       if (meta.flags.includes("module") && !native) res = ["skip", "module code"];
+      else if (!native && src.includes("$262.evalScript")) res = ["skip", "host has no evalScript"];
       else {
         const f = !all && meta.features.find((x) => SKIP_FEATURES.has(x));
         if (f) res = ["skip", `feature ${f}`];

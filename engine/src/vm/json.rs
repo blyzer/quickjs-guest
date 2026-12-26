@@ -121,13 +121,25 @@ impl Text {
         Ok(())
     }
 
-    /// About what the chunks for `more` further units take, and no less if they are written as they are.
+    /// About what the chunks for `more` further units take, and no less. The units can come in pieces of any size: the
+    /// chunks that get full hold no more than `more` units, and the last one is as long as the text at most.
     fn bytes_for(&self, more: usize, wide: bool) -> u64 {
         if more <= self.room && (self.wide || !wide) {
             return 0;
         }
+        // A longer text is an error, and a longer number may not fit 32 bits.
+        let more = more.min(MAX_STRING_LEN);
         let chunk = (self.len + more).clamp(MIN_CHUNK, MAX_CHUNK);
-        CHUNK_BYTES * (1 + more / MAX_CHUNK) as u64 + (((chunk + more) as u64) << (self.wide || wide) as u32)
+        // Chunks double until they are `chunk` long.
+        let doubled = (chunk / self.len.clamp(MIN_CHUNK, MAX_CHUNK)).ilog2() as usize;
+        let chunks = CHUNK_BYTES * (3 + doubled + more / MAX_CHUNK) as u64;
+        // The first unit that is not Latin-1 leaves the rest of a Latin-1 chunk unused.
+        let left = if wide && !self.wide {
+            CHUNK_BYTES + chunk as u64
+        } else {
+            0
+        };
+        chunks + left + (((chunk + more) as u64) << (self.wide || wide) as u32)
     }
 
     fn end_chunk(&mut self) {
@@ -1074,6 +1086,20 @@ fn plain_run<T: Copy + Into<u16>>(s: &[T]) -> usize {
     i
 }
 
+/// How many units `s` has in quotes.
+fn quoted_len<T: Copy + Into<u16>>(mut s: &[T]) -> usize {
+    let mut n = s.len() + 2;
+    loop {
+        s = &s[plain_run(s)..];
+        let Some((&c, rest)) = s.split_first() else { return n };
+        s = rest;
+        n = n.saturating_add(match c.into() {
+            0x22 | 0x5c | 0x08 | 0x09 | 0x0a | 0x0c | 0x0d => 1,
+            _ => 5,
+        });
+    }
+}
+
 /// Append `s` to `out` in quotes. `put` appends a part of `s` as it is. Escapes and the short parts between
 /// them are gathered first, because each time that something is appended has a cost of its own.
 fn quote<T: Copy + Into<u16>>(
@@ -1241,10 +1267,29 @@ impl Vm {
         })
     }
 
+    /// What the chunks for `s` in quotes take, or 0 if there is room for them whatever its escapes are.
+    fn json_quoted_bytes(&self, st: &Ser, s: &Chars) -> u64 {
+        let most = st
+            .out
+            .bytes_for(s.len().saturating_mul(6).saturating_add(2), s.is_wide());
+        if most == 0 || !self.lacks_room(most, true) {
+            return 0;
+        }
+        let n = match s.view() {
+            Units::Latin1(b) => quoted_len(b),
+            Units::Utf16(u) => quoted_len(u),
+        };
+        st.out.bytes_for(n, s.is_wide())
+    }
+
     /// The contents of `s`, which is about to be written, with room for what that takes.
-    fn json_piece(&mut self, st: &Ser, s: Handle<Str>) -> R<Chars> {
+    fn json_piece(&mut self, st: &Ser, s: Handle<Str>, quoted: bool) -> R<Chars> {
         let c = self.flat_in_room(s)?;
-        let bytes = st.out.bytes_for(c.len() + 2, c.is_wide());
+        let bytes = if quoted {
+            self.json_quoted_bytes(st, &c)
+        } else {
+            st.out.bytes_for(c.len(), c.is_wide())
+        };
         if bytes > 0 {
             self.room_beside(Value::String(s), bytes);
         }
@@ -1266,11 +1311,11 @@ impl Vm {
                 }
             }
             Prep::Str(s) => {
-                let c = self.json_piece(st, s)?;
+                let c = self.json_piece(st, s, true)?;
                 self.json_quote(st, &c)
             }
             Prep::Raw(s) => {
-                let c = self.json_piece(st, s)?;
+                let c = self.json_piece(st, s, false)?;
                 self.heap.budget.charge(Budget::copy_fuel(c.len() as u64))?;
                 match c.view() {
                     Units::Latin1(b) => st.out.push_latin1(&mut self.heap, b)?,
@@ -1295,7 +1340,10 @@ impl Vm {
                 Key::Index(i) => Chars::from_text(&i.to_string()),
                 Key::Atom(a) => self.heap.atom_chars(a).clone(),
             };
-            self.json_room(st, name.len() + 2, name.is_wide());
+            let bytes = self.json_quoted_bytes(st, &name);
+            if bytes > 0 {
+                self.make_room(bytes);
+            }
             self.json_quote(st, &name)?;
             self.json_push(st, 0x3a)?;
             if !st.gap.is_empty() {

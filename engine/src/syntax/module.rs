@@ -4,13 +4,13 @@ use super::*;
 use crate::chars::DetSet;
 
 /// Parse `source` as a module, charging `meter` as `parse_text` does.
-pub fn parse_module(source: Rc<Vec<char>>, meter: &Meter) -> R<ModuleText> {
+pub fn parse_module(source: Rc<Source>, meter: &Meter) -> R<ModuleText> {
     let r = parse(source, meter);
     meter.check().map_err(|t| stopped(t, 0))?;
     r
 }
 
-fn parse(source: Rc<Vec<char>>, meter: &Meter) -> R<ModuleText> {
+fn parse(source: Rc<Source>, meter: &Meter) -> R<ModuleText> {
     let ctx = ParseContext {
         strict: true,
         ..ParseContext::default()

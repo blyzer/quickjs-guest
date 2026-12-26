@@ -50,11 +50,11 @@ mismatch against QuickJS or a test262 regression. `tools/check.sh` is for runnin
 `tools/check.sh` needs `../fabric-guest.wasm` as the oracle (`scripts/build-wasm.sh`
 at the repo root) and Node. The probe needs `rustup target add wasm32-unknown-unknown`.
 
-Getting test262 (about 230 MB for the two directories used):
+Getting test262 (about 235 MB for the three directories used):
 
 ```sh
 git clone --depth 1 --filter=blob:none --sparse https://github.com/tc39/test262
-cd test262 && git sparse-checkout set harness test/language test/built-ins
+cd test262 && git sparse-checkout set harness test/language test/built-ins test/annexB
 ```
 
 ```sh

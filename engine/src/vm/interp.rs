@@ -1731,6 +1731,7 @@ impl Vm {
                     | Op::ImportCall
                     | Op::ImportMeta
                     | Op::SuperDelete
+                    | Op::BadTarget
                     | Op::SuperGetKeep
                     | Op::SuperSet(..)
                     | Op::TypeofGlobal(..)
@@ -2804,6 +2805,7 @@ impl Vm {
             Op::SuperDelete => {
                 return Err(self.reference_error("Unsupported reference to 'super'"));
             }
+            Op::BadTarget => return Err(self.reference_error("Invalid left-hand side in assignment")),
             Op::SuperGetKeep => {
                 let n = self.stack.len();
                 let (proto, this, k) = (self.stack[n - 3], self.stack[n - 2], self.stack[n - 1]);

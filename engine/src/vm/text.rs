@@ -3,13 +3,14 @@
 //! the text can be anything a script can build.
 
 use super::compile::CompileError;
+use super::units::source_bytes;
 use super::{code::Module, Ex, Vm, R, SOURCE_CHAR_BYTES};
 use crate::arena::Handle;
 use crate::budget::{Budget, Meter, Trap};
 use crate::chars::Units;
 use crate::heap::Heap;
 use crate::syntax::ast::Program;
-use crate::syntax::{parse_text, ErrKind, ParseContext, ParseError};
+use crate::syntax::{parse_text, ErrKind, ParseContext, ParseError, Source, HALF_BYTES};
 use crate::value::Str;
 use std::rc::Rc;
 
@@ -22,13 +23,13 @@ pub(super) enum Piece<'a> {
 /// Compiled code with the text it came from, not in the machine yet (see `Vm::with_loaded`).
 pub(super) struct Compiled {
     pub module: Module,
-    pub source: Rc<Vec<char>>,
+    pub source: Rc<Source>,
 }
 
 impl Vm {
-    /// The characters of `pieces`, one after another. A lone surrogate becomes U+FFFD. The copy is
+    /// The characters of `pieces`, one after another. The copy is
     /// charged; the bytes are counted from `compile_source` on. The strings are rooted by the caller.
-    pub(super) fn source_text(&mut self, pieces: &[Piece]) -> R<Vec<char>> {
+    pub(super) fn source_text(&mut self, pieces: &[Piece]) -> R<Source> {
         let units: u64 = pieces
             .iter()
             .map(|p| match p {
@@ -37,22 +38,27 @@ impl Vm {
             })
             .sum();
         self.heap.budget.charge(1 + Budget::copy_fuel(units))?;
+        let mut halves = 0;
         for p in pieces {
             if let Piece::Str(h) = p {
                 self.flatten_in_room(*h)?;
+                let text = self.heap.flat(*h)?;
+                if let Units::Utf16(u) = text.view() {
+                    self.heap.budget.charge(Budget::read_fuel(u.len() as u64))?;
+                    halves += Source::halves_in(u);
+                }
             }
         }
-        self.make_room(units.saturating_mul(SOURCE_CHAR_BYTES));
-        self.heap.budget.check_fits(units.saturating_mul(SOURCE_CHAR_BYTES))?;
-        let mut out: Vec<char> = Vec::with_capacity(units as usize);
+        let bytes = units.saturating_mul(SOURCE_CHAR_BYTES) + halves as u64 * HALF_BYTES;
+        self.make_room(bytes);
+        self.heap.budget.check_fits(bytes)?;
+        let mut out = Source::with_capacity(units as usize, halves);
         for p in pieces {
             match p {
-                Piece::Text(t) => out.extend(t.chars()),
+                Piece::Text(t) => out.push_str(t),
                 Piece::Str(h) => match self.heap.flat(*h)?.view() {
-                    Units::Latin1(b) => out.extend(b.iter().map(|&c| c as char)),
-                    Units::Utf16(u) => {
-                        out.extend(char::decode_utf16(u.iter().copied()).map(|c| c.unwrap_or('\u{fffd}')))
-                    }
+                    Units::Latin1(b) => out.push_latin1(b),
+                    Units::Utf16(u) => out.push_utf16(u),
                 },
             }
         }
@@ -68,7 +74,7 @@ impl Vm {
     /// the names in the code.
     pub(super) fn compile_source<T>(
         &mut self,
-        source: Vec<char>,
+        source: Source,
         ctx: ParseContext,
         compile: impl Fn(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
@@ -80,8 +86,8 @@ impl Vm {
     /// left behind are names, which that collection frees.
     fn compile_in_room<P, T>(
         &mut self,
-        mut source: Vec<char>,
-        parse: impl Fn(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        mut source: Source,
+        parse: impl Fn(Rc<Source>, &Meter) -> Result<P, ParseError>,
         compile: impl Fn(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
         // It is counted by its length.
@@ -98,8 +104,8 @@ impl Vm {
     /// One try at `compile_in_room`.
     fn compile_tree<P, T>(
         &mut self,
-        source: Rc<Vec<char>>,
-        parse: impl FnOnce(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        source: Rc<Source>,
+        parse: impl FnOnce(Rc<Source>, &Meter) -> Result<P, ParseError>,
         compile: impl FnOnce(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
     ) -> Result<(Compiled, T), CompileError> {
         let meter = self.open_meter();
@@ -111,12 +117,12 @@ impl Vm {
 
     fn compile_metered<P, T>(
         &mut self,
-        source: Rc<Vec<char>>,
-        parse: impl FnOnce(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        source: Rc<Source>,
+        parse: impl FnOnce(Rc<Source>, &Meter) -> Result<P, ParseError>,
         compile: impl FnOnce(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
         meter: &Meter,
     ) -> Result<(Compiled, T), CompileError> {
-        meter.hold(source.len() as u64 * SOURCE_CHAR_BYTES)?;
+        meter.hold(source_bytes(&source))?;
         let program = parse(source.clone(), meter).map_err(|e| match e.kind {
             ErrKind::Syntax => CompileError::Syntax(e.msg),
             ErrKind::TooDeep => CompileError::Trap(Trap::TooDeep),
@@ -133,7 +139,7 @@ impl Vm {
     /// still ends the run.
     pub(super) fn compile_text<T>(
         &mut self,
-        source: Vec<char>,
+        source: Source,
         ctx: ParseContext,
         what: &'static str,
         compile: impl Fn(&mut Heap, &Program, &Meter) -> Result<(Module, T), CompileError>,
@@ -144,8 +150,8 @@ impl Vm {
     /// `compile_text` with any parser.
     pub(super) fn compile_parsed<P, T>(
         &mut self,
-        source: Vec<char>,
-        parse: impl Fn(Rc<Vec<char>>, &Meter) -> Result<P, ParseError>,
+        source: Source,
+        parse: impl Fn(Rc<Source>, &Meter) -> Result<P, ParseError>,
         what: &'static str,
         compile: impl Fn(&mut Heap, &P, &Meter) -> Result<(Module, T), CompileError>,
     ) -> R<(Compiled, T)> {

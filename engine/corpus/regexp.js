@@ -264,3 +264,7 @@ var junk; function churn() { for (var i = 0; i < 2000; i++) junk = { a: i }; } v
 var s = 'ab'.repeat(3000); var out = s.replace(/a(b)/g, function (m, g) { return g + 'a' }); [out.length, out.slice(0, 8)].join()
 //// gc inside a symbol-keyed replace on a custom object
 var junk; function churn() { for (var i = 0; i < 3000; i++) junk = { a: i, s: 't' + i }; } var o = {}; o[Symbol.replace] = function (s, r) { churn(); return s + '|' + r }; 'abc'.replace(o, 'Z')
+//// exec: compile while lastIndex is converted
+var r = /(b)/g; r.lastIndex = {valueOf() { r.compile('(c)'); return 0 }}; String(r.exec('abc'))
+//// exec: compile adds the g flag while lastIndex is converted
+var r = /(b)/; r.lastIndex = {valueOf() { r.compile('(b)', 'g'); return 2 }}; String(r.exec('abc')) + r.lastIndex

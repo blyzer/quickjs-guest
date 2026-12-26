@@ -78,6 +78,8 @@ pub enum Op {
     ImportMeta,
     /// `delete super.x`: always a ReferenceError (after `this` was checked and the key evaluated).
     SuperDelete,
+    /// `f() = 1`: the call was made, and then it is a ReferenceError.
+    BadTarget,
     /// `proto this key -> proto this key current`: read `super[key]`, keeping the three.
     SuperGetKeep,
     /// `proto this key value -> value`, or with bit 1 set `value proto this key -> `: set `super[key]`

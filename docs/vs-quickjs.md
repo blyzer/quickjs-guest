@@ -135,7 +135,8 @@ of these features that it needs:
 | all others | 623 | 247 | 247 | 246 |
 
 A test of a missing feature can pass when it expects an error. Among the tests of the second row,
-fabric-engine's runner has no `evalScript` and a clock that stands still, which fail 11 that its engine might pass.
+fabric-engine's runner had no `evalScript` when this was measured (it has one now, and the 10 tests that need it pass) and has a
+clock that stands still, which failed 11 that its engine might pass.
 All three tables come from one command, `t262-compare.mjs --all --root`.
 
 ## Conformance: the same test262 revision, the same rules
@@ -423,7 +424,7 @@ node engine/bench/bench.mjs --reps 5 --no-write          # the micro programs
 node engine/bench/memory.mjs --programs library
 node engine/tools/irbench.mjs --programs library        # needs valgrind
 node engine/bench/startup.mjs
-./engine/target/release/t262 --save /tmp/engine.tsv <test262-root>
+./engine/target/release/t262 --dir language --dir built-ins --save /tmp/engine.tsv <test262-root>
 node engine/tools/t262-qjs.mjs <test262-root> --save /tmp/qjs.tsv
 node engine/tools/t262-compare.mjs /tmp/engine.tsv /tmp/qjs.tsv
 node engine/bench/memory.mjs
@@ -435,7 +436,7 @@ node engine/tools/determinism.mjs                       # native vs wasm32, also
 node engine/bench/engines/compare.mjs --original DIR --rounds 9 --reps 3     # an idle machine
 node engine/bench/engines/compare.mjs --original DIR --instructions          # needs valgrind
 node engine/tools/t262-qjs.mjs <test262-root> --native DIR --timeout 30000 --no-default-skips --save /tmp/quickjs.tsv   # and vendor/quickjs
-./engine/target/release/t262 --no-default-skips --fuel 4000000000 --save /tmp/all.tsv <test262-root>
+./engine/target/release/t262 --dir language --dir built-ins --no-default-skips --fuel 4000000000 --save /tmp/all.tsv <test262-root>
 node engine/tools/t262-compare.mjs --all --root <test262-root> QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/all.tsv
 
 # profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source

@@ -1449,7 +1449,7 @@ impl Heap {
                                 }
                                 Class::RegExp(r) => {
                                     self.reach_str(&mut work, r.source);
-                                    if let Some(place) = r.code {
+                                    if let Some(place) = r.code() {
                                         self.reach_code(&mut work, place);
                                     }
                                 }
@@ -2017,7 +2017,7 @@ impl Heap {
                 Class::Function { code, .. } if !self.units.is_live(*code) => {
                     return Err(format!("function {hd:?} has dead code"))
                 }
-                Class::RegExp(r) if r.code.is_some_and(|c| !self.units.is_live(c)) => {
+                Class::RegExp(r) if r.code().is_some_and(|c| !self.units.is_live(c)) => {
                     return Err(format!("the program of {hd:?} is that of dead code"))
                 }
                 Class::Generator(g) if matches!(g.phase, GenPhase::Start | GenPhase::Suspended) => {

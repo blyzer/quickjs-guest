@@ -3,7 +3,7 @@
 use super::ahead::{Ahead, Closed, AWAIT, YIELD};
 use super::ast::*;
 use super::lexer::{stopped, Lexer, Tok, Token};
-use super::{ErrKind, ParseContext, ParseError, PrivateNames};
+use super::{ErrKind, ParseContext, ParseError, PrivateNames, Source};
 use crate::bigint;
 use crate::budget::Meter;
 use crate::chars::{Chars, DetMap};
@@ -114,7 +114,7 @@ pub struct Parser {
     /// The next `function_rest` reads an async function (set by the caller that consumed `async`).
     next_async: bool,
     lex: Lexer,
-    src: Rc<Vec<char>>,
+    src: Rc<Source>,
     cur: Token,
     prev_end: usize,
     strict: bool,
@@ -246,13 +246,13 @@ pub fn parse_script(src: &str, strict: bool) -> R<Program> {
 
 /// Parse `source` as a script in the surroundings `ctx`, charging `meter` for the text read and for
 /// the tree as it grows. A meter that stopped decides the result, whatever the parser made of it.
-pub fn parse_text(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<Program> {
+pub fn parse_text(source: Rc<Source>, ctx: ParseContext, meter: &Meter) -> R<Program> {
     let r = parse_metered(source, ctx, meter);
     meter.check().map_err(|t| stopped(t, 0))?;
     r
 }
 
-fn parse_metered(source: Rc<Vec<char>>, ctx: ParseContext, meter: &Meter) -> R<Program> {
+fn parse_metered(source: Rc<Source>, ctx: ParseContext, meter: &Meter) -> R<Program> {
     let mut p = Parser::new(source, ctx, false, meter)?;
     let (body, strict) = p.body(true)?;
     if !matches!(p.cur.tok, Tok::Eof) {
@@ -276,7 +276,7 @@ fn string_literal(value: &[u16]) -> Expr {
 }
 
 impl Parser {
-    fn new(source: Rc<Vec<char>>, outer: ParseContext, module: bool, meter: &Meter) -> R<Parser> {
+    fn new(source: Rc<Source>, outer: ParseContext, module: bool, meter: &Meter) -> R<Parser> {
         let mut lex = Lexer::new(source.clone(), meter.clone());
         lex.module = module;
         let first = lex.next_token()?;
@@ -419,6 +419,8 @@ impl Parser {
         // What only closes or separates makes no node of its own.
         let node = match &t.tok {
             Tok::Punct(")" | "]" | "}" | "," | ";") => cost::SEPARATOR,
+            // The text is UTF-16.
+            Tok::Regex { pattern, .. } => cost::TOKEN + pattern.len() as u64,
             _ => cost::TOKEN,
         };
         self.meter.step(PARSE_FUEL + text as u64 / 2)?;
@@ -1149,7 +1151,7 @@ impl Parser {
         if matches!(e, Expr::Array(_) | Expr::Object(_)) && self.prev_end != self.last_paren_end {
             return Ok(ForTarget::Pattern(self.cover_pattern(e)?));
         }
-        self.check_target(&e, at)?;
+        self.check_target(&e, at, true)?;
         Ok(ForTarget::Expr(e))
     }
 
@@ -2213,7 +2215,7 @@ impl Parser {
             let value = self.assign(allow_in)?;
             return Ok(Expr::AssignPattern(Box::new(pat), Box::new(value)));
         }
-        self.check_target(&target, start)?;
+        self.check_target(&target, start, !matches!(op, AssignOp::Logical(_)))?;
         let paren = self.prev_end == self.last_paren_end;
         self.advance()?;
         let mut value = self.assign(allow_in)?;
@@ -2234,7 +2236,9 @@ impl Parser {
         })
     }
 
-    fn check_target(&self, e: &Expr, at: usize) -> R<()> {
+    /// Whether `e` can be assigned to. With `call`, a call can in sloppy code: old web pages have `f() = 1` in places that
+    /// never run, so it is an error only when it does.
+    fn check_target(&self, e: &Expr, at: usize, call: bool) -> R<()> {
         match e {
             Expr::Ident(n) => {
                 if self.strict && (&**n == "eval" || &**n == "arguments") {
@@ -2247,6 +2251,7 @@ impl Parser {
                 Ok(())
             }
             Expr::Member(..) | Expr::Index(..) | Expr::SuperMember(_) | Expr::SuperIndex(_) => Ok(()),
+            Expr::Call(..) if call && !self.strict => Ok(()),
             _ => Err(ParseError {
                 kind: ErrKind::Syntax,
                 msg: "invalid assignment target".into(),
@@ -2425,7 +2430,7 @@ impl Parser {
             let at = self.cur.start;
             self.advance()?;
             let target = self.unary()?;
-            self.check_target(&target, at)?;
+            self.check_target(&target, at, true)?;
             // An update expression may be the base of `**`; `last_unary_end` stays put.
             return Ok(Expr::Update {
                 increment,
@@ -2451,7 +2456,7 @@ impl Parser {
         let e = self.lhs()?;
         if (self.is_punct("++") || self.is_punct("--")) && !self.cur.nl_before {
             let increment = self.is_punct("++");
-            self.check_target(&e, start)?;
+            self.check_target(&e, start, true)?;
             self.advance()?;
             return Ok(Expr::Update {
                 increment,
