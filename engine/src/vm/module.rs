@@ -4,7 +4,7 @@
 //! Modules are plain records in a table, addressed by number, and every walk over their graph keeps its
 //! own stack: a chain of imports is as long as the host's map allows, not as the native stack is deep.
 //! Loading and linking a graph makes room for what it takes, so it can collect: what is kept of a module is
-//! in its record or in `by_key`, which are roots, and its names are permanent.
+//! in its record or in `by_key`, which are roots. Its code stays for good (`Units::kept`), and with it its names.
 
 use super::compile::module::{compile_module, Export, ModuleCode};
 use super::desc::Desc;
@@ -12,6 +12,7 @@ use super::object::KeyKind;
 use super::props::{OwnProp, KEY_BYTES};
 use super::string::well_formed;
 use super::text::Piece;
+use super::units::Unit;
 use super::{Ex, Key, Outcome, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -109,8 +110,8 @@ pub(crate) struct Record {
     key: Rc<str>,
     pub(super) state: State,
     pub(super) code: Rc<ModuleCode>,
-    /// The module's first code in the machine's table: its body. A JSON module has none.
-    first: Option<u32>,
+    /// The code of its text, whose first is the body. A JSON module has none.
+    unit: Option<Handle<Unit>>,
     /// The value of a JSON module.
     json: Value,
     pub(super) url: Option<Rc<str>>,
@@ -168,8 +169,6 @@ pub(crate) struct Modules {
     /// Whether `import()` is allowed.
     pub(super) dynamic: bool,
     script_key: Rc<str>,
-    /// The module that a source of the machine belongs to, if it is not a script's.
-    pub(super) origins: DetMap<u32, u32>,
     /// How many modules have begun to wait.
     waited: u64,
     /// What `import()` gave out, where the job that would have settled it was stopped itself.
@@ -193,7 +192,6 @@ impl Default for Modules {
             aliases: DetMap::default(),
             dynamic: true,
             script_key: Rc::from(""),
-            origins: DetMap::default(),
             waited: 0,
             left: Vec::new(),
             any_cut_off: false,
@@ -451,44 +449,54 @@ impl Vm {
     fn compile_key(&mut self, key: &Rc<str>) -> R<u32> {
         let Source { text, kind, url } = &self.modules.sources[key];
         let (text, kind, url) = (text.clone(), *kind, url.clone());
-        let (mut json, mut first) = (Value::Undefined, None);
-        let code = if kind == ModuleKind::Json {
+        if kind == ModuleKind::Json {
             self.make_room(STR_BASE + 2 * text.len() as u64);
             let text = self.new_str(&text)?;
             // The value keeps its names alive from here on, and `json` the value.
             let atoms = self.key_mark();
             let value = self.json_of(text);
             self.unroot_atoms(atoms);
-            json = value?;
+            let json = value?;
             let default = self.heap.intern_permanent("default")?;
-            ModuleCode {
+            let code = ModuleCode {
                 slots: 1,
                 exports: [(default, Export::Slot(0))].into_iter().collect(),
                 export_names: vec![default],
                 default: Some(default),
                 ..ModuleCode::default()
-            }
+            };
+            self.add_record(key, url, code, json, None)
         } else {
             let source = self.source_text(&[Piece::Text(&text)])?;
             let what = "a construct in a module";
             let (compiled, code) = self.compile_parsed(source, crate::syntax::parse_module, what, compile_module)?;
-            first = Some(self.load(compiled)?);
-            let source_id = self.sources.len() as u32 - 1;
-            self.modules
-                .origins
-                .insert(source_id, self.modules.records.len() as u32);
-            code
-        };
+            let m = self.modules.records.len() as u32;
+            self.with_loaded(compiled, Some(m), None, |vm, unit| {
+                vm.add_record(key, url, code, Value::Undefined, Some(unit))
+            })
+        }
+    }
+
+    /// Add a module. Its code stays from now on.
+    fn add_record(
+        &mut self,
+        key: &Rc<str>,
+        url: Option<Rc<str>>,
+        code: ModuleCode,
+        json: Value,
+        unit: Option<Handle<Unit>>,
+    ) -> R<u32> {
         let bytes = RECORD_BYTES + key.len() as u64 + code.bytes();
         self.room_beside(json, bytes);
         self.heap.reserve_external(bytes)?;
+        self.heap.units.kept.extend(unit);
         self.modules.records.push(Record {
             key: key.clone(),
             state: State::Unlinked,
             requests: vec![None; code.requests.len()],
             complete: code.requests.is_empty(),
             code: Rc::new(code),
-            first,
+            unit,
             json,
             url,
             env: None,
@@ -609,21 +617,21 @@ impl Vm {
             self.heap.env_set(self.module_env(m), slot as usize, Value::Object(v));
         }
         for &m in &order {
-            let (code, first, env) = (
+            let (code, unit, env) = (
                 self.module_at(m).code.clone(),
-                self.module_at(m).first,
+                self.module_at(m).unit,
                 self.module_env(m),
             );
             for &slot in &code.vars {
                 self.heap.env_set(env, slot as usize, Value::Undefined);
             }
-            match first {
+            match unit {
                 None => self.heap.env_set(env, 0, self.module_at(m).json),
-                Some(first) => {
+                Some(unit) => {
                     for (i, &(slot, idx)) in code.functions.iter().enumerate() {
                         self.heap.budget.charge(1)?;
                         self.room_each(i, 2 * (OBJ_BASE + list(1, SLOT_BYTES)));
-                        let f = self.make_closure(first + idx, Some(env))?;
+                        let f = self.make_closure(self.heap.units.place(unit, idx), Some(env))?;
                         self.heap.env_set(env, slot as usize, f);
                     }
                 }
@@ -878,7 +886,7 @@ impl Vm {
     }
 
     /// `Vm::own_keys_of` for a namespace: the exports by name, whether that spells an index or not, and then the
-    /// symbols. All these names are permanent.
+    /// symbols. The names of exports are those of loaded modules, whose code stays.
     pub(super) fn ns_own_keys(&mut self, h: Handle<Obj>, m: u32, kind: KeyKind) -> R<Vec<(Key, bool)>> {
         let symbols = self.heap.list_keys(h, false, !matches!(kind, KeyKind::Strings))?.named;
         let exports = match kind {
@@ -1071,10 +1079,10 @@ impl Vm {
 
     /// Run the code of a module. One with `await` gives a promise.
     pub(super) fn run_body(&mut self, m: u32) -> R<Value> {
-        let Some(first) = self.module_at(m).first else {
+        let Some(unit) = self.module_at(m).unit else {
             return Ok(Value::Undefined);
         };
-        let body = self.make_closure(first, Some(self.module_env(m)))?;
+        let body = self.make_closure(self.heap.units.place(unit, 0), Some(self.module_env(m)))?;
         self.call_value(body, Value::Undefined, &[])
     }
 

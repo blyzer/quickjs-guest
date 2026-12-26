@@ -5,6 +5,7 @@
 use super::code::*;
 use super::free::*;
 use super::{CODE_BASE_BYTES, CODE_OP_BYTES, FIN_ACTION_BYTES, FIN_TABLE_BYTES};
+use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::budget::{Meter, Trap};
 use crate::chars::Chars;
@@ -292,6 +293,8 @@ struct Compiler<'h> {
     free: FreeCache,
     /// The atoms of the names met so far. (A map ordered by name: see `NameMap`.)
     atoms: NameMap<Atom>,
+    /// The atoms of texts that are no `Name`, some of them twice.
+    text_atoms: Vec<Atom>,
     depth: u32,
     /// The role of the next function compiled.
     role: FnRole,
@@ -377,6 +380,7 @@ impl<'h> Compiler<'h> {
             objects: Vec::new(),
             free: FreeCache::new(meter),
             atoms: NameMap::new(),
+            text_atoms: Vec::new(),
             depth: 0,
             role: FnRole::default(),
             opt_short: Vec::new(),
@@ -393,6 +397,7 @@ impl<'h> Compiler<'h> {
                 .map(|c| c.expect("every code is filled"))
                 .collect(),
             evals: self.evals,
+            names: self.atoms.into_values().chain(self.text_atoms).collect(),
         }
     }
 }
@@ -430,16 +435,25 @@ impl Compiler<'_> {
         if let Some(a) = self.atoms.get(n) {
             return Ok(*a);
         }
-        self.meter.hold(ATOM_BYTES + 2 * n.len() as u64)?;
-        let a = self.heap.intern_permanent(n)?;
+        self.meter.hold(ATOM_BYTES + ATOM_ITEM_BYTES + 2 * n.len() as u64)?;
+        let a = self.heap.intern(n)?;
         self.atoms.insert(n.clone(), a);
+        Ok(a)
+    }
+
+    /// The atom of a text that may have lone surrogates.
+    fn text_atom(&mut self, c: &Chars) -> CR<Atom> {
+        let a = self.heap.intern_chars(c)?;
+        // Twice, for the list that is made of these and the others.
+        self.meter.hold(ATOM_ITEM_BYTES)?;
+        self.meter.push(&mut self.text_atoms, a, ATOM_ITEM_BYTES)?;
         Ok(a)
     }
 
     fn key_atom(&mut self, k: &PropKey) -> CR<Atom> {
         Ok(match k {
             PropKey::Name(n) => self.atom(n)?,
-            PropKey::Str(c) => self.heap.intern_chars_permanent(c)?,
+            PropKey::Str(c) => self.text_atom(c)?,
             PropKey::Num(n) => {
                 let s = number_to_string(*n);
                 self.atom(&Name::from(s))?
@@ -460,7 +474,7 @@ impl Compiler<'_> {
         // A key with a lone surrogate is no Rust string.
         let units: Vec<u16> = prefix.encode_utf16().chain(key.units()).collect();
         self.meter.hold(ATOM_BYTES + 2 * units.len() as u64)?;
-        Ok(self.heap.intern_chars_permanent(&Chars::from_units(&units))?)
+        self.text_atom(&Chars::from_units(&units))
     }
 
     /// The index of the string constant `c`.
@@ -1552,11 +1566,14 @@ impl Compiler<'_> {
             is_generator: false,
             is_async: false,
             rare_entry: f.role.class_kind != 0,
-            base: 0,
-            source: 0,
+            long_name: false,
+            unit: Handle::NONE,
+            #[cfg(feature = "spike")]
+            reg: None,
             ops,
             strs: f.strs,
             regexps: f.regexps,
+            ics: Box::default(),
             fin_tables: f.fin_tables,
             src,
         }
@@ -3296,7 +3313,7 @@ impl Compiler<'_> {
                         // A constant key names an anonymous function or class through the hint;
                         // a computed one names it when it is made.
                         let hint = match &**k {
-                            Expr::Str(c) => Some(self.heap.intern_chars_permanent(c)?),
+                            Expr::Str(c) => Some(self.text_atom(c)?),
                             Expr::Num(n) => {
                                 let s = number_to_string(*n);
                                 Some(self.atom(&Name::from(s))?)

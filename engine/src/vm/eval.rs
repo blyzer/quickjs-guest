@@ -1,9 +1,10 @@
 //! `eval`: the text runs as code of its own. Called as an ordinary function ("indirect") it runs in
 //! the global scope; a call written `eval(...)` ("direct") runs it in the scope of the call.
 
-use super::code::{Module, Op, EVAL_SPREAD};
+use super::code::EVAL_SPREAD;
 use super::compile::eval::{compile_eval, EvalSite, GlobalDecls};
 use super::text::Piece;
+use super::units::Unit;
 use super::{Argv, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -14,28 +15,10 @@ use crate::stack;
 use crate::syntax::ast::Program;
 use crate::syntax::ParseContext;
 use crate::value::{Str, Value};
-use std::rc::Rc;
 
 impl Vm {
     pub(super) fn install_eval(&mut self) -> R<()> {
         self.realm.eval = Value::Object(self.method(self.global, "eval", 1, eval_fn)?);
-        Ok(())
-    }
-
-    /// Add a module's direct calls of `eval` to the machine's, and point its code at them.
-    pub(super) fn load_eval_sites(&mut self, module: &mut Module) -> R<()> {
-        if module.evals.is_empty() {
-            return Ok(());
-        }
-        let bytes = module.evals.iter().map(EvalSite::bytes).sum();
-        self.heap.reserve_external(bytes)?;
-        let first = self.eval_sites.len() as u32;
-        self.eval_sites.extend(module.evals.drain(..).map(Rc::new));
-        for op in module.codes.iter_mut().flat_map(|c| &mut c.ops) {
-            if let Op::DirectEval(_, site) = op {
-                *site += first;
-            }
-        }
         Ok(())
     }
 
@@ -58,8 +41,9 @@ impl Vm {
         };
         let v = match arg {
             Value::String(h) => {
-                let site = self.eval_sites[site as usize].clone();
-                self.eval_text(h, Some(&site))?
+                let unit = self.frames.last().expect("a frame").code.unit;
+                let site = self.heap.units.get(unit).evals[site as usize].clone();
+                self.eval_text(h, Some((&site, unit)))?
             }
             v => v,
         };
@@ -69,8 +53,8 @@ impl Vm {
     }
 
     /// Run `text` (which the caller keeps rooted) as eval code and return its completion value. With a
-    /// site it runs there, in the scope of the running function; without one, in the global scope.
-    fn eval_text(&mut self, text: Handle<Str>, site: Option<&EvalSite>) -> R<Value> {
+    /// site, of the given unit, it runs there, in the scope of the running function; without one, in the global scope.
+    fn eval_text(&mut self, text: Handle<Str>, site: Option<(&EvalSite, Handle<Unit>)>) -> R<Value> {
         // The code runs in a nested interpreter loop.
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
@@ -84,7 +68,8 @@ impl Vm {
         r
     }
 
-    fn eval_text_inner(&mut self, text: Handle<Str>, site: Option<&EvalSite>) -> R<Value> {
+    fn eval_text_inner(&mut self, text: Handle<Str>, site: Option<(&EvalSite, Handle<Unit>)>) -> R<Value> {
+        let (site, outer) = site.unzip();
         let source = self.source_text(&[Piece::Str(text)])?;
         let what = "a construct in eval source";
         let ctx = match site {
@@ -99,10 +84,12 @@ impl Vm {
         let compile = |heap: &mut Heap, p: &Program, m: &Meter| compile_eval(heap, p, m, site);
         let (compiled, decls) = self.compile_text(source, ctx, what, compile)?;
         self.check_global_decls(&decls)?;
-        let first = self.load(compiled)?;
-        self.make_global_decls(&decls)?;
-        let env = site.and_then(|_| self.frames.last().expect("a frame").env);
-        self.run_code(self.codes[first as usize].clone(), env)
+        let module = self.running_module();
+        self.with_loaded(compiled, module, outer, |vm, unit| {
+            vm.make_global_decls(&decls)?;
+            let env = site.and_then(|_| vm.frames.last().expect("a frame").env);
+            vm.run_unit(unit, env)
+        })
     }
 
     /// Whether the global scope can take the declarations of a script or of sloppy eval code. Nothing

@@ -20,6 +20,7 @@ wasm export shim, and is not part of the engine.
 | `src/shape.rs` | Hidden classes: transitions, an index past 8 keys, a private dictionary shape past 64. |
 | `src/budget.rs` | Fuel and memory limits and counters. |
 | `src/num.rs` | `Number::toString`, `StringToNumber`, array-index test. |
+| `src/vm/units.rs` | The compiled code of each text: loaded, collected and freed as a whole. |
 | `src/lang/` | A small evaluator so the harnesses have something to run. **Thrown away in M1.** |
 | `src/bin/jsr.rs` | Run one script: `jsr -e '1 + 2'`, `jsr --json file.js`. |
 | `src/bin/t262.rs` | test262 runner with a baseline ratchet. |
@@ -91,7 +92,7 @@ check this after every collection.
 
 `Heap::collect(roots, atom_roots)` is the only way memory is freed, and the caller
 names every root. Persistent roots (`add_root`) survive it, and so do permanent
-atoms and the base shape. The bytecode interpreter's value stack is the root set:
+atoms, the base shape, code that runs and the code of modules. The bytecode interpreter's value stack is the root set:
 it collects at an instruction boundary, never inside a native, and a native that
 calls back into script keeps its live values on the stack or in `temp_roots`.
 

@@ -111,7 +111,6 @@ pub fn lower(code: &Code) -> Result<RegCode, Unsupported> {
         ops: lw.out,
         nregs: nl + maxd as u32 + SCRATCH,
         strs: code.strs.clone(),
-        base: code.base,
     })
 }
 

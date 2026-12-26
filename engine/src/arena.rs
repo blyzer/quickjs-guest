@@ -25,6 +25,11 @@ impl<T> Clone for Handle<T> {
     }
 }
 impl<T> Copy for Handle<T> {}
+impl<T> Default for Handle<T> {
+    fn default() -> Self {
+        Handle::NONE
+    }
+}
 impl<T> PartialEq for Handle<T> {
     fn eq(&self, other: &Self) -> bool {
         self.index == other.index && self.gen == other.gen
@@ -44,6 +49,13 @@ impl<T> fmt::Debug for Handle<T> {
 }
 
 impl<T> Handle<T> {
+    /// A handle to no slot.
+    pub const NONE: Handle<T> = Handle {
+        index: u32::MAX,
+        gen: 0,
+        _marker: PhantomData,
+    };
+
     /// Slot index; stable for the life of the object and used for identity
     /// ordering in the deterministic fingerprint.
     pub fn index(self) -> u32 {

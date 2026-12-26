@@ -342,7 +342,7 @@ impl Vm {
                 }
                 RI::Closure(d, i) => {
                     let env = self.frames.last().expect("a frame").env;
-                    let f = tri!(self.make_closure(rc.base + i, env));
+                    let f = tri!(self.make_closure(i, env));
                     reg!(d) = f;
                 }
 

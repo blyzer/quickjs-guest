@@ -279,9 +279,9 @@ impl FinCell {
 pub struct ReData {
     pub prog: Rc<crate::regexp::Program>,
     pub source: Handle<Str>,
-    /// The program is this object's own. That of a literal belongs to the code, which counts it and lives as
-    /// long as the machine.
-    pub owned: bool,
+    /// For a literal the place of a code of its text, which counts the program and lives as long as this object.
+    /// Without one the program is the object's own.
+    pub code: Option<u32>,
 }
 
 /// The box of a `RegExp`, of an `ArrayBuffer`, and of an iterator of `matchAll`.
@@ -291,7 +291,7 @@ pub const REITER_BYTES: u64 = 48;
 
 impl ReData {
     pub fn bytes(&self) -> u64 {
-        RE_BYTES + if self.owned { self.prog.mem_bytes() } else { 0 }
+        RE_BYTES + if self.code.is_none() { self.prog.mem_bytes() } else { 0 }
     }
 }
 
@@ -522,8 +522,8 @@ pub enum GenPhase {
 }
 
 /// A suspended generator: the frame, as plain data, and the slice of the operand stack it
-/// owned (callee, `this`, locals and temporaries). The code is an index into the code table,
-/// so a snapshot of the heap holds all of it.
+/// owned (callee, `this`, locals and temporaries). The code is a place in the code table, and `callee` is a
+/// function with it, which keeps it. While there is no frame here it is a number without a meaning.
 pub struct GenState {
     pub phase: GenPhase,
     pub code: u32,

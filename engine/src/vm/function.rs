@@ -104,12 +104,10 @@ fn to_string(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     };
     let text = match vm.heap.class(h) {
         Class::Function { code, .. } => {
-            let c = &vm.codes[*code as usize];
+            let c = vm.heap.units.code(*code);
             let (start, end) = (c.src.0 as usize, c.src.1 as usize);
-            match vm.sources.get(c.source as usize) {
-                Some(src) if start < end && end <= src.len() => Some((src.clone(), start..end)),
-                _ => None,
-            }
+            let source = &vm.heap.units.get(c.unit).source;
+            (start < end && end <= source.len()).then(|| (source.clone(), start..end))
         }
         Class::Native(_) | Class::Bound { .. } | Class::Proxy { call: true, .. } => None,
         _ => return Err(vm.type_error("Function.prototype.toString requires that 'this' be a Function")),

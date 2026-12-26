@@ -169,7 +169,7 @@ What M0 found, so M1 starts informed:
    interpreter must collect at allocation sites, so it needs a precise stack map
    or a shadow stack of roots. That is the first M1 design decision.
 3. **Atoms need an owner.** An atom held only in a Rust local is dead after a
-   collection. Source-level names are permanent; computed keys are safe only
+   collection. Source-level names are kept by the code that uses them; computed keys are safe only
    because no collection runs mid-statement. M1 must pin atoms on the shadow stack.
 4. **Property order and `-0`** needed explicit handling (array indices first;
    `-0` prints `0`). The differential corpus caught both.
@@ -265,9 +265,8 @@ Review follow-ups for this stage, all fixed with tests:
 - Atoms held in Rust locals across a getter call (`assign`, `values`/`entries`,
   `defineProperties`) are now rooted. Names built at run time are collected and their ids
   reused, so an unrooted one could resolve to a name added later.
-- Source text (4 bytes a character) and compiled code are never freed, but now count
-  against the memory limit (`Budget::reserve_external`), so a long-lived session cannot grow
-  outside the budget. `mem_used` still counts heap bytes only.
+- Source text (4 bytes a character) and compiled code count against the memory limit, so a
+  long-lived session cannot grow outside the budget. They used to stay for good; see "Dropped code".
 - `Object.assign` skips a key that an earlier getter deleted, as the specification says.
   QuickJS still copies it (as `undefined`), so this is a second deliberate difference
   and is not in the differential corpus; `entries` and `values` agree and are.
@@ -335,7 +334,7 @@ step is the inline cache. Wall-clock time on the micro programs is about 1.8x Qu
 noise of this machine (runs range 1.70x to 1.95x), so the instruction count is the number to trust.
 
 **Property inline caches (landed).** `vm/ic.rs`. Every `GetProp`, `SetProp` and fused form gets a cache site
-when its code loads (a table in the machine, 64 bytes per site in the memory model). A site remembers the
+when its code loads (a list in the function's code, 64 bytes per site in the memory model). A site remembers the
 receiver's *shape* and the slot, so a hit is a shape compare and a slot read. It caches an own data property, a
 data property of the receiver's direct prototype (checking the `proto` link and the prototype's shape too), and
 an own writable data property for a write. A shared shape is immutable and a shape handle carries a generation,
@@ -1700,9 +1699,9 @@ skips.
 tagged template), `String.raw`, and an invalid escape allowed in a tagged template (the cooked string is `undefined`; an
 untagged template still rejects it).
 - **The template object** is a frozen array of the cooked strings with a frozen, non-enumerable, non-writable `raw` array of
-  the raw ones (line breaks normalized to `\n`, escapes as written). It is made on the first evaluation of a site and cached
-  per machine under the module's base and the site's number: the same object every time the site runs, a different one for
-  every site, even two with identical text. The cache is a collector root.
+  the raw ones (line breaks normalized to `\n`, escapes as written). It is made on the first evaluation of a site and kept
+  with the code of its text (`Unit::templates`) under the site's number: the same object every time the site runs, a different one for
+  every site, even two with identical text.
 - **Compilation.** The tag is pushed like a callee (so ``o.t`x` `` and ``o['t']`x` `` keep `this`), then the template object, then
   the substitutions, then `Call`. The site's cooked and raw strings are kept in the code's string table. The object is made by
   the out-of-line arm of `Op::RegExp` (a flag in its second operand picks it), so the op enum did not grow and the
@@ -2402,6 +2401,7 @@ place on each. The number is what the thing takes on a 64-bit target, where it t
 | promise | 80, 64 for each reaction |
 | generator | 128 and its frame |
 | any block of memory beside its contents | 16 |
+| compiled code | 288 for a text and 4 for each character of it; see `src/vm/units.rs` for the rest |
 
 The constants are in `src/value.rs`, `src/atom.rs`, `src/shape.rs` and next to what they are for. A list counts for its items, and for four when it
 has fewer (`list`), as that is what it starts with.
@@ -2423,7 +2423,7 @@ never longer than there are objects and ropes.
 
 ## Collections near the memory limit
 
-After a collection the next one is due when the bytes in use have doubled, and at least 1 MiB has been taken, or when they are half way from
+After a collection the next one is due when the bytes in use have doubled (compiled code is left out of what has to double), and at least 1 MiB has been taken, or when they are half way from
 what is alive to the limit, if that comes first (`keep_soft_limit_below_room`). Where one arena has free slots for more than what is alive (see the next section), as many
 bytes as those slots count for come before the next one, since it visits them too. An allocation that does not fit stops the run, because no collection can run inside an
 instruction, so the point must lie below the limit. Bytes held outside the heap leave less room: `Heap::reserve_external` brings
@@ -2437,6 +2437,34 @@ objects hold (an object itself is two). Roots beyond the first 4,096 are charged
 Two cases still stop a run while garbage is left: one instruction (a native call included) that makes many small things, more than
 what is left above the garbage, and a heap in which not one byte is free after a collection. Large ones make room first, see
 below. `tests/gc_limit.rs` covers this section.
+
+## Dropped code
+
+A loop of `eval` or `new Function` used to grow until it met the memory limit, as compiled code stayed for good. Now it is collected with
+everything else (`src/vm/units.rs`).
+
+**Units.** All that one text compiled to is one unit: the code of the text and of its functions, the text itself, the names it uses, the
+template objects and the scopes its `eval` calls see. It goes as a whole, because any function of it can make the others, show its text or
+name its caller. A unit is alive while one of its functions is, or a regular expression that shares the program of one of its literals, or
+a unit that was compiled by an `eval` inside it and has `eval` calls of its own (their scopes lead out through it). It is also kept from
+the moment it is loaded until it has run (`Units::running`), and a module's for good (`Units::kept`), as modules stay in the host's map.
+A generator that has ended keeps nothing.
+
+**Places.** A function names its code by a place in one table. The operands of `Closure` and `ClassDef` are made places when a unit is
+loaded, so making a closure costs what it did. A place is used again after the collection that freed it, the lowest first, and has no
+generation: only what keeps the unit alive may keep one. In a stress run a freed place stays empty, so a stale one is noticed.
+
+**Names.** A unit pins its names (`AtomTable::pin`), and unpins them when it goes. They used to be permanent. The compiler holds them
+only by number, so nothing may collect from the start of a compilation until the unit is loaded; `with_loaded` roots them before it
+makes room.
+
+**Fuel.** The next collection is due after as many bytes as are alive, and code is left out of those but for its slot
+(`Units::extra`), as visiting a unit takes no longer for a long text. So a long program that is loaded collects as often as it did. One
+that makes code collects more often, up to 2.6 times in the loops tried, as the bytes of new code now bring the next collection nearer.
+
+`tests/dropped_code.rs` runs 15 kinds of loop that drop their code, 24,000 times each: they never need more than the
+megabyte that comes before a collection.
+`corpus/dropped-code.js` compares with QuickJS what is left when the rest of a text's code is gone.
 
 ## Free slots of the arenas
 
@@ -2511,6 +2539,7 @@ native code that needs much at once does not refuse before a collection has show
 - `flat_in_room` makes a rope flat after that. Everything that reads the text of a string goes through it (or through
   `flatten_pair` for two): element and character reads, comparisons, collection keys, `in`, regexps, conversions, `Symbol()`,
   `eval` and `Function`, JSON, URI functions, the result of the program. `atom_in_room` does it for a string that becomes a name.
+  A literal of more than 1,024 characters does so each time it is evaluated, and so does a function with a name as long.
 - New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
   a JSON text and each property of `defineProperties` ask `make_room`.
 - A generator asks before its values and handlers are saved, and before they are put back; so does an async function. A call asks when
@@ -2848,10 +2877,10 @@ can add variables to the calling function. The cost must fall only on functions 
 
 A function that no direct call can see compiles to the code it had before.
 
-**Limits.** The record of a scope and the code of a text last as long as the machine and count against the memory limit; a run pays fuel
-for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
+**Limits.** The record of a scope and the code of a text last until no function can use them (see "Dropped code") and count against the
+memory limit; a run pays fuel for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
 most 1,000 scopes can be around one call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level
-takes 3,920 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
+takes 4,096 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
 script can catch (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works
 in the methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
@@ -2900,7 +2929,7 @@ A script or module that the host starts and a limit stops while it is compiled o
 A module may export a function called `then`, which `import()` calls as for any promise. If a limit stops that call, the
 promise stays pending, like every promise that waits for such a call.
 
-**How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
+**How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine, with their code. Every walk over the
 graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
 modules needs no native stack; each step costs fuel. `ResolveExport` can meet every name in every module, so what it keeps counts
 as memory while it runs (96 bytes for a name in a module); the others keep no more than the modules count for already. The names of a module that a function inside it, another module or an `eval`

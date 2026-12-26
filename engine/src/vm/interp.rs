@@ -6,6 +6,7 @@ use super::binops::cmp_num;
 use super::code::*;
 use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
+use super::units::{Unit, LONG_TEXT, TEMPLATE_BYTES};
 use super::{
     fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW,
     GLOBAL_SLOTS, MAX_FRAMES, R,
@@ -18,7 +19,7 @@ use crate::chars::DetSet;
 use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{exact, list, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
+use crate::value::{exact, list, Class, Obj, Value, OBJ_BASE, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -91,11 +92,12 @@ fn fin_action(code: &Code, table: u32, kind: u32) -> FinAction {
 impl Vm {
     // ---- entry points -----------------------------------------------------------
 
-    /// Run a program's top-level code, or eval code in the scope `env`.
-    pub(super) fn run_code(&mut self, code: Rc<Code>, env: Option<Handle<Obj>>) -> R<Value> {
+    /// Run the text of `unit`, which `with_loaded` keeps: a program, or eval code in the scope `env`.
+    pub(super) fn run_unit(&mut self, unit: Handle<Unit>, env: Option<Handle<Obj>>) -> R<Value> {
+        let code = self.heap.units.code(self.heap.units.place(unit, 0)).clone();
         let base = self.stack.len();
         #[cfg(feature = "spike")]
-        let reg = self.rcodes.get(code.base as usize).and_then(|r| r.clone());
+        let reg = code.reg.clone();
         #[cfg(feature = "spike")]
         let nlocals = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
@@ -478,7 +480,7 @@ impl Vm {
         }
         let ok = match self.heap.class(h) {
             Class::Function { code, .. } => {
-                let c = &self.codes[*code as usize];
+                let c = self.heap.units.code(*code);
                 if c.class_kind == 2 {
                     return Ok(Value::Empty);
                 }
@@ -543,7 +545,7 @@ impl Vm {
     /// Whether `h` can be used with `new`.
     pub(super) fn is_constructor(&self, h: Handle<Obj>) -> bool {
         match self.heap.class(h) {
-            Class::Function { code, .. } => !self.codes[*code as usize].is_method,
+            Class::Function { code, .. } => !self.heap.units.code(*code).is_method,
             Class::Native(i) => self.natives[*i as usize].ctor,
             Class::Bound { ctor, .. } | Class::Proxy { ctor, .. } => *ctor,
             _ => false,
@@ -665,7 +667,7 @@ impl Vm {
         if self.frames.len() >= MAX_FRAMES {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
-        let code = self.codes[code_idx as usize].clone();
+        let code = self.heap.units.code(code_idx).clone();
         let base = f_idx + 2;
         let np = code.nparams as usize;
         let (rest, all_args) = if code.rare_entry {
@@ -677,7 +679,7 @@ impl Vm {
             self.stack.truncate(base + np);
         }
         #[cfg(feature = "spike")]
-        let reg = self.rcodes.get(code_idx as usize).and_then(|r| r.clone());
+        let reg = code.reg.clone();
         #[cfg(feature = "spike")]
         let nslots = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
@@ -1327,8 +1329,8 @@ impl Vm {
                 let f = self.frames.last().expect("a frame is running");
                 (f.code.clone(), f.pc, f.base)
             };
-            let strict = code.strict;
             let ops: &[Op] = &code.ops;
+            let ics: &[std::cell::Cell<super::ic::Ic>] = &code.ics;
             macro_rules! tri {
                 ($e:expr) => {
                     match $e {
@@ -1457,6 +1459,9 @@ impl Vm {
                     Op::Num(n) => self.stack.push(Value::Number(n)),
                     Op::Str(i) => {
                         let c: Chars = code.strs[i as usize].clone();
+                        if c.len() > LONG_TEXT {
+                            self.make_room(STR_BASE + c.mem_size());
+                        }
                         let s = tri!(self.heap.new_str(c).map_err(Ex::from));
                         self.stack.push(Value::String(s));
                     }
@@ -1609,13 +1614,13 @@ impl Vm {
                     // ---- properties
                     Op::GetProp(a, ic) => {
                         let base = top!();
-                        let v = tri!(self.get_prop_ic(base, a, ic));
+                        let v = tri!(self.get_prop_ic(base, a, &ics[ic as usize]));
                         set_top!(v);
                     }
                     Op::SetProp(a, ic) => {
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_prop_ic(base, a, v, ic, strict));
+                        tri!(self.put_prop_ic(base, a, v, &ics[ic as usize], code.strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
@@ -1628,7 +1633,7 @@ impl Vm {
                         let v = pop!();
                         let k = pop!();
                         let base = pop!();
-                        tri!(self.elem_write(base, k, v, strict));
+                        tri!(self.elem_write(base, k, v, code.strict));
                         self.stack.push(v);
                     }
                     Op::NewObject => {
@@ -1762,7 +1767,7 @@ impl Vm {
                     }
                     Op::Closure(i) => {
                         let env = self.frames.last().expect("a frame").env;
-                        let f = tri!(self.make_closure(code.base + i, env));
+                        let f = tri!(self.make_closure(i, env));
                         self.stack.push(f);
                     }
 
@@ -2137,18 +2142,18 @@ impl Vm {
                     Op::SetPropPop(a, ic) => {
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_prop_ic(o, a, v, ic, strict));
+                        tri!(self.put_prop_ic(o, a, v, &ics[ic as usize], code.strict));
                         pc += 1;
                     }
                     Op::GetGlobalProp(g, a, ic) => {
                         let o = tri!(self.global_get(g));
-                        let v = tri!(self.get_prop_ic(o, a, ic));
+                        let v = tri!(self.get_prop_ic(o, a, &ics[ic as usize]));
                         self.stack.push(v);
                         pc += 1;
                     }
                     Op::GetLocalProp(s, a, ic) => {
                         let o = self.stack[base + s as usize];
-                        let v = tri!(self.get_prop_ic(o, a, ic));
+                        let v = tri!(self.get_prop_ic(o, a, &ics[ic as usize]));
                         self.stack.push(v);
                         pc += 1;
                     }
@@ -2206,7 +2211,7 @@ impl Vm {
                         let v = pop!();
                         let k = pop!();
                         let o = pop!();
-                        tri!(self.elem_write(o, k, v, strict));
+                        tri!(self.elem_write(o, k, v, code.strict));
                         pc += 1;
                     }
                     Op::BinSetLocal(bk, s) => {
@@ -2241,14 +2246,16 @@ impl Vm {
 
     /// The template object of a tagged template site: the frozen array of the cooked pieces with a
     /// frozen `raw` array of the raw ones. It is made on the first evaluation and the same object
-    /// every time after, for each site of each module, per machine (the one realm).
+    /// every time after, for each site of each text, as long as its code is there.
     #[inline(never)]
     fn template_object(&mut self, code: &Rc<Code>, site: u32, first: usize) -> R<Value> {
-        if let Some(&h) = self.template_cache.get(&(code.base, site)) {
+        if let Some(&h) = self.heap.units.get(code.unit).templates.get(&site) {
             return Ok(Value::Object(h));
         }
         let flags = code.strs[first].clone();
         let n = flags.len();
+        let texts = code.strs[first + 1..=first + 2 * n].iter();
+        self.make_room(texts.map(|s| STR_BASE + SLOT_BYTES + s.mem_size()).sum());
         let mut cooked = Vec::with_capacity(n);
         let mut raw = Vec::with_capacity(n);
         for i in 0..n {
@@ -2281,8 +2288,8 @@ impl Vm {
             crate::shape::PropFlags::FROZEN_HIDDEN,
         )?;
         self.set_integrity(template, true)?;
-        self.heap.reserve_external(super::TEMPLATE_BYTES)?;
-        self.template_cache.insert((code.base, site), template);
+        self.heap.budget.reserve(TEMPLATE_BYTES)?;
+        self.heap.units.set_template(code.unit, site, template);
         Ok(Value::Object(template))
     }
 
@@ -2395,8 +2402,7 @@ impl Vm {
             }
             Op::RegExp(site, p) => {
                 let code = self.frames.last().expect("a frame").code.clone();
-                let prog = code.regexps[site as usize].clone();
-                let r = self.regexp_from_program(prog, code.strs[p as usize].clone())?;
+                let r = self.regexp_from_literal(&code, site, p)?;
                 self.stack.push(r);
             }
             Op::With(name, kind) => self.with_step(name, kind)?,
@@ -2969,12 +2975,20 @@ impl Vm {
         } else {
             (Some(self.realm.object_proto), self.realm.function_proto)
         };
-        let (base, env) = {
-            let f = self.frames.last().expect("a frame");
-            (f.code.base, f.env)
-        };
+        let code = self.heap.units.code(ci).clone();
+        if code.long_name {
+            // The heritage is off the stack.
+            let parent = parent_proto.map_or(Value::Undefined, Value::Object);
+            self.with_root(Value::Object(ctor_parent), |vm| {
+                vm.with_root(parent, |vm| {
+                    vm.room_for_name(&code);
+                    Ok(())
+                })
+            })?;
+        }
+        let env = self.frames.last().expect("a frame").env;
         let proto = self.heap.new_object(parent_proto)?;
-        let Value::Object(f) = self.make_closure(base + ci, env)? else {
+        let Value::Object(f) = self.closure_of(&code, ci, env)? else {
             unreachable!("a closure")
         };
         self.heap.set_proto(f, Some(ctor_parent));

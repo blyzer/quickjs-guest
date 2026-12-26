@@ -3,10 +3,11 @@
 //! compile time, and variables captured by inner functions live in heap
 //! scopes reached by (hops, index).
 //!
-//! Everything here is plain data with no heap handles except atoms (which the
-//! compiler makes permanent), so a compiled function can be kept, shared
-//! between runs, and serialized for a snapshot.
+//! Everything here is plain data with no heap handles except atoms, which stay as long as the unit the code
+//! was loaded with (`units.rs`), and the caches of its property sites.
 
+use super::units::Unit;
+use crate::arena::Handle;
 use crate::atom::Atom;
 use crate::chars::Chars;
 
@@ -194,7 +195,7 @@ pub enum Op {
     SuperBind,
     /// Before the call of a callee named `eval` with so many arguments ([`EVAL_SPREAD`]: one array of
     /// them): `callee this a1 .. an -> value true` when the callee is the intrinsic `eval`, having run
-    /// the text at this site of the machine's `eval_sites`; else push `false`.
+    /// the text at this site of its unit's `Unit::evals`; else push `false`.
     DirectEval(u32, u32),
     /// A step of a `with` statement, by one of the `WITH_` kinds, on the name that is its atom.
     With(Atom, u8),
@@ -462,7 +463,7 @@ pub struct FinAction {
     pub keep: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Code {
     pub name: Option<Atom>,
     /// Arguments copied into the frame (the named parameters; a rest parameter is separate).
@@ -493,15 +494,20 @@ pub struct Code {
     /// Set when entering the function needs more than the common path: it has a rest parameter
     /// or is a class constructor. One flag so an ordinary call tests one field, not two.
     pub rare_entry: bool,
-    /// Index of this module's first code in the machine's code table.
-    pub base: u32,
-    /// Which source text (an index into the machine's sources) `src` points into.
-    pub source: u32,
+    /// Its name is long (`units::LONG_TEXT`), so a function of it takes much at once.
+    pub long_name: bool,
+    /// The unit it was loaded with (`units.rs`), whose text `src` points into. `Handle::NONE` before.
+    pub unit: Handle<Unit>,
+    /// Its register code, when the spike lowered it.
+    #[cfg(feature = "spike")]
+    pub reg: Option<std::rc::Rc<super::reg::RegCode>>,
     pub ops: Vec<Op>,
     pub strs: Vec<Chars>,
     /// The compiled programs of this function's regular-expression literals, shared by every
     /// object a literal makes.
     pub regexps: Vec<std::rc::Rc<crate::regexp::Program>>,
+    /// One inline cache per property site (`ic.rs`), made when the code is loaded.
+    pub ics: Box<[std::cell::Cell<super::ic::Ic>]>,
     /// For each `finally` what it does for each kind, in the order of the kinds.
     pub fin_tables: Vec<Vec<FinAction>>,
     /// Source text range, for `Function.prototype.toString`.
@@ -514,4 +520,7 @@ pub struct Module {
     pub codes: Vec<Code>,
     /// The places of its direct calls of `eval`, by the second operand of their `Op::DirectEval`.
     pub evals: Vec<super::compile::eval::EvalSite>,
+    /// The atoms its code and its declarations name, some of them twice. Nothing keeps them before it is loaded,
+    /// so no collection may run between.
+    pub names: Vec<Atom>,
 }

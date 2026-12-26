@@ -126,7 +126,7 @@ fn the_template_object_is_one_per_site() {
 
 #[test]
 fn a_template_survives_collections_while_it_is_cached() {
-    // The cache is a root: the object is still the same one after the heap churned.
+    // The code of the text keeps the object: it is still the same one after the heap churned.
     let src = "function t(s) { return s; } function site() { return t`k${1}`; } \
                var a = site(); var junk = []; \
                for (var i = 0; i < 6000; i++) { junk.push({i: i, s: 'x' + i}); if (i % 7 == 0) junk = []; } \

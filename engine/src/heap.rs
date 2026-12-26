@@ -19,6 +19,7 @@ use crate::value::{
     AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
     REACTION_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
+use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
 
 /// A shape with this many keys moves to a private "dictionary" shape that is
@@ -51,6 +52,7 @@ pub struct GcStats {
     pub freed_objects: u64,
     pub freed_shapes: u64,
     pub freed_atoms: u64,
+    pub freed_units: u64,
     pub freed_bytes: u64,
     /// Keys looked at or moved to delete a key or to make room for one, which no fuel is charged
     /// for: in proportion to the calls, whatever the size of the object. For tests.
@@ -70,6 +72,7 @@ pub enum SetResult {
 enum Edge {
     Rope(Handle<Str>),
     Obj(Handle<Obj>),
+    Unit(Handle<Unit>),
 }
 
 /// Rounds of the ephemeron pass that look at every entry, before `Waiting` is made.
@@ -146,6 +149,8 @@ pub struct Heap {
     objs: Arena<Obj>,
     shapes: Arena<Shape>,
     pub atoms: AtomTable,
+    /// The compiled code.
+    pub units: Units,
     /// Bumped whenever the property layout (keys, order or flags) of a watched
     /// object changes, so a cache of slot positions can tell it is stale.
     pub layout_epoch: u32,
@@ -189,6 +194,7 @@ impl Heap {
             objs: Arena::new(),
             shapes,
             atoms: AtomTable::new(),
+            units: Units::default(),
             layout_epoch: 1,
             watched: [None, None],
             roots: Vec::new(),
@@ -465,12 +471,6 @@ impl Heap {
         let c = Chars::from_text(s);
         self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
         self.atoms.intern(&c, true, &mut self.budget)
-    }
-
-    /// A permanent atom for arbitrary text (a string literal used as a property name).
-    pub fn intern_chars_permanent(&mut self, c: &Chars) -> Result<Atom, Trap> {
-        self.budget.charge(1 + Budget::copy_fuel(c.len() as u64))?;
-        self.atoms.intern(c, true, &mut self.budget)
     }
 
     /// `atom_of_str` for a text that takes little memory: `None`, and nothing done, for a rope and a long one.
@@ -1242,14 +1242,27 @@ impl Heap {
 
     // ---- collection ----------------------------------------------------
 
-    /// For tests: from now on collect at every point where a collection may run, and never use the slot of
-    /// a freed atom again. A value that native code holds without a root is then gone the next time script
+    /// For tests: from now on collect at every point where a collection may run, and never use the place of
+    /// a freed atom or code again. A value that native code holds without a root is then gone the next time script
     /// runs, instead of once in a while. Only `collect` and
     /// `Vm::make_room` look at the setting, so a normal run pays nothing.
     pub fn stress_gc(&mut self) {
         self.stress = true;
         self.soft_limit = 0;
         self.atoms.never_reuse();
+        self.units.never_reuse();
+    }
+
+    /// Add a loaded text, whose `Parts::bytes` the caller has made room for. The caller sees to it that something
+    /// keeps the unit.
+    pub(crate) fn add_unit(
+        &mut self,
+        parts: Parts,
+        finish: impl FnMut(&mut crate::vm::code::Code),
+    ) -> Result<Handle<Unit>, Trap> {
+        self.budget.reserve(parts.bytes())?;
+        let more = self.budget.room() / UNIT_BASE;
+        Ok(self.units.add(parts, more, &mut self.atoms, finish))
     }
 
     /// Say after a collection for want of room whether there is enough now.
@@ -1330,6 +1343,16 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
+    fn reach_unit(&self, work: &mut Vec<Edge>, u: Handle<Unit>) {
+        work.extend(self.units.mark(u).map(Edge::Unit));
+    }
+
+    #[inline(always)]
+    fn reach_code(&self, work: &mut Vec<Edge>, place: u32) {
+        work.extend(self.units.mark_code(place).map(Edge::Unit));
+    }
+
     // Called from every arm of the marking loop; a call per value costs real time.
     #[inline(always)]
     fn reach_value(&self, work: &mut Vec<Edge>, v: &Value) {
@@ -1374,6 +1397,15 @@ impl Heap {
                         self.reach_str(&mut work, *right);
                     }
                 }
+                Edge::Unit(u) => {
+                    let u = self.units.get(u);
+                    for &t in u.templates.values() {
+                        self.reach(&mut work, t);
+                    }
+                    if let Some(o) = u.outer {
+                        self.reach_unit(&mut work, o);
+                    }
+                }
                 Edge::Obj(h) => {
                     if WAITS {
                         reached.push(h);
@@ -1396,7 +1428,10 @@ impl Heap {
                                 | Class::ArrayBuffer(_) => {}
                                 Class::Typed { buf, .. } | Class::DataView { buf, .. } => self.reach(&mut work, *buf),
                                 Class::Array { elems, .. } => elems.iter().for_each(|v| self.reach_value(&mut work, v)),
-                                Class::Function { env, .. } => self.reach_some(&mut work, *env),
+                                Class::Function { code, env } => {
+                                    self.reach_code(&mut work, *code);
+                                    self.reach_some(&mut work, *env);
+                                }
                                 Class::ModRef { env, .. } => self.reach(&mut work, *env),
                                 Class::Env { parent, vars } => {
                                     self.reach_some(&mut work, *parent);
@@ -1412,7 +1447,12 @@ impl Heap {
                                         self.reach_value(&mut work, &Value::String(*s));
                                     }
                                 }
-                                Class::RegExp(r) => self.reach_value(&mut work, &Value::String(r.source)),
+                                Class::RegExp(r) => {
+                                    self.reach_str(&mut work, r.source);
+                                    if let Some(place) = r.code {
+                                        self.reach_code(&mut work, place);
+                                    }
+                                }
                                 Class::ReIter(r) => {
                                     self.reach_value(&mut work, &r.matcher);
                                     self.reach_value(&mut work, &r.string);
@@ -1421,6 +1461,7 @@ impl Heap {
                                     self.reach_value(&mut work, target)
                                 }
                                 Class::Arguments { env, .. } => self.reach_some(&mut work, *env),
+                                // The function in `callee` keeps the code.
                                 Class::Generator(g) => {
                                     self.reach_some(&mut work, g.env);
                                     self.reach_value(&mut work, &g.this);
@@ -1506,6 +1547,9 @@ impl Heap {
         self.last_key = None;
         let mut work: Vec<Edge> = Vec::new();
         self.reach_shape(self.empty_shape);
+        for &u in self.units.running.iter().chain(&self.units.kept) {
+            self.reach_unit(&mut work, u);
+        }
         for v in roots {
             self.reach_value(&mut work, v);
         }
@@ -1575,8 +1619,10 @@ impl Heap {
         let (fb, bb) = self.bigs.sweep(big_size);
         let (fo, bo) = self.objs.sweep(|o| o.size());
         let (fh, bh) = self.shapes.sweep(|s| s.size());
+        // Before the atoms, so that the names of a unit go with it.
+        let (fu, bu) = self.units.sweep(&mut self.atoms);
         let (fa, ba) = self.atoms.sweep();
-        let freed = bs + bb + bo + bh + ba + pruned * SHAPE_TRANSITION;
+        let freed = bs + bb + bo + bh + bu + ba + pruned * SHAPE_TRANSITION;
         self.budget.release(freed);
         self.stats.collections += 1;
         self.stats.freed_strings += fs as u64;
@@ -1584,6 +1630,7 @@ impl Heap {
         self.stats.freed_objects += fo as u64;
         self.stats.freed_shapes += fh as u64;
         self.stats.freed_atoms += fa as u64;
+        self.stats.freed_units += fu as u64;
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.price = self.price_of_collection();
@@ -1597,34 +1644,39 @@ impl Heap {
         }
     }
 
-    fn free_slots(&self) -> [u64; 5] {
+    fn free_slots(&self) -> [u64; 6] {
         [
             self.strs.free_count(),
             self.bigs.free_count(),
             self.objs.free_count(),
             self.shapes.free_count(),
             self.atoms.free_count(),
+            self.units.free_count(),
         ]
     }
 
     /// Bytes of the free slots of each arena, each slot for as much as the smallest value of its kind.
-    fn free_bytes(&self) -> [u64; 5] {
-        let [strs, bigs, objs, shapes, atoms] = self.free_slots();
+    fn free_bytes(&self) -> [u64; 6] {
+        let [strs, bigs, objs, shapes, atoms, units] = self.free_slots();
         [
             STR_BASE * strs,
             BIG_BASE * bigs,
             OBJ_BASE * objs,
             SHAPE_BASE * shapes,
             ATOM_BASE * atoms,
+            UNIT_BASE * units,
         ]
     }
 
     /// Bytes to allocate between two collections, so that they pay for the second: as many as are alive, whose
     /// values it visits, or as the free slots of one arena, which it visits as well. Not of all together: work that
     /// goes from one kind of value to the next would add to one arena what is free in the others, again and again.
-    /// `charge_collection` charges for the others.
+    /// `charge_collection` charges for the others. Of the compiled code it visits only the units, whatever is in
+    /// them: a program is not to have more garbage for being long.
     fn price_of_collection(&self) -> u64 {
-        self.free_bytes().into_iter().fold(self.live, u64::max)
+        self.free_bytes()
+            .into_iter()
+            .fold(self.live - self.units.extra, u64::max)
     }
 
     /// An allocation that does not fit stops the run, and a collection cannot run inside one, so the next
@@ -1639,8 +1691,8 @@ impl Heap {
         }
     }
 
-    /// Account for `bytes` kept outside the heap for the life of the machine. They leave less room, so the
-    /// next collection may be due earlier.
+    /// Account for `bytes` kept outside the heap. They leave less room, so the next collection may be due
+    /// earlier.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
         self.budget.reserve_external(bytes)?;
         self.keep_soft_limit_below_room();
@@ -1673,11 +1725,12 @@ impl Heap {
             self.objs.slot_count(),
             self.shapes.slot_count(),
             self.atoms.slot_count(),
+            self.units.slot_count(),
         ];
         let values: u64 = self.objs.iter().map(|(_, o)| 2 + o.values() as u64).sum();
         let work = GC_SLOT_FUEL * slots.iter().sum::<u64>() + values / GC_VALUES_PER_FUEL;
         self.budget
-            .charge((work as u128 * missing as u128 / self.price as u128) as u64)
+            .charge((work as u128 * missing as u128 / self.price.max(1) as u128) as u64)
     }
 
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only
@@ -1871,7 +1924,7 @@ impl Heap {
         let g: u64 = self.bigs.iter().map(|(_, b)| big_size(b)).sum();
         let o: u64 = self.objs.iter().map(|(_, o)| o.size()).sum();
         let h: u64 = self.shapes.iter().map(|(_, s)| s.size()).sum();
-        s + g + o + h + self.atoms.total_bytes()
+        s + g + o + h + self.atoms.total_bytes() + self.units.total_bytes()
     }
 
     /// Bytes of storage that lists hold beyond their length, at the prices of the cost model, which
@@ -1961,6 +2014,17 @@ impl Heap {
                 Class::Function { env: Some(p), .. } if dead_obj(p) => {
                     return Err(format!("function {hd:?} has a dead scope"))
                 }
+                Class::Function { code, .. } if !self.units.is_live(*code) => {
+                    return Err(format!("function {hd:?} has dead code"))
+                }
+                Class::RegExp(r) if r.code.is_some_and(|c| !self.units.is_live(c)) => {
+                    return Err(format!("the program of {hd:?} is that of dead code"))
+                }
+                Class::Generator(g) if matches!(g.phase, GenPhase::Start | GenPhase::Suspended) => {
+                    if !self.units.is_live(g.code) {
+                        return Err(format!("generator {hd:?} waits in dead code"));
+                    }
+                }
                 Class::ModRef { env, .. } if dead_obj(env) => {
                     return Err(format!("import {hd:?} leads to a dead scope"))
                 }
@@ -2024,6 +2088,6 @@ impl Heap {
                 }
             }
         }
-        Ok(())
+        self.units.verify(&self.atoms, |o| self.objs.get(o).is_some())
     }
 }

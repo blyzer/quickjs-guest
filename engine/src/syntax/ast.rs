@@ -183,6 +183,10 @@ impl<V> NameMap<V> {
     pub fn iter(&self) -> impl Iterator<Item = (&Name, &V)> + '_ {
         self.0.iter().map(|(k, v)| (&k.name, v))
     }
+
+    pub fn into_values(self) -> impl Iterator<Item = V> {
+        self.0.into_values()
+    }
 }
 
 impl<V> Extend<(Name, V)> for NameMap<V> {

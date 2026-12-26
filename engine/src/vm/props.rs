@@ -2,6 +2,7 @@
 //! string exotics, key conversion, and the errors the engine itself throws.
 
 use super::buffer::TaKey;
+use super::code::Code;
 use super::desc::Desc;
 use super::object::{look_fuel, KeyKind};
 use super::{Ex, Key, Vm, R};
@@ -9,7 +10,7 @@ use crate::arena::Handle;
 use crate::atom::{Atom, ATOM_BASE};
 use crate::heap::{list_fuel, SetResult, DICT_THRESHOLD};
 use crate::shape::{PropFlags, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
-use crate::value::{Class, Obj, Value, SLOT_BYTES};
+use crate::value::{Class, Obj, Value, SLOT_BYTES, STR_BASE};
 
 /// What an element counts for as a property: a name, a key with its place in the index, and a slot.
 pub(super) const NAMED_ELEMENT_BYTES: u64 = ATOM_BASE + SHAPE_KEY + SHAPE_INDEX_ENTRY + SLOT_BYTES;
@@ -908,9 +909,28 @@ impl Vm {
             .new_object_of(Some(self.realm.array_proto), Class::array(elems))?)
     }
 
-    /// A closure over `env` for the code at `idx` (a code-table index).
-    pub(super) fn make_closure(&mut self, idx: u32, env: Option<Handle<Obj>>) -> R<Value> {
-        let code = self.codes[idx as usize].clone();
+    /// A closure over `env` for the code at `place` (`Units::code`). `env` is rooted, as this makes room for a
+    /// long name.
+    pub(super) fn make_closure(&mut self, place: u32, env: Option<Handle<Obj>>) -> R<Value> {
+        let code = self.heap.units.code(place).clone();
+        if code.long_name {
+            self.room_for_name(&code);
+        }
+        self.closure_of(&code, place, env)
+    }
+
+    /// Make room for the name of a function of `code`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn room_for_name(&mut self, code: &Code) {
+        if let Some(name) = code.name {
+            self.make_room(STR_BASE + self.heap.atom_chars(name).mem_size());
+        }
+    }
+
+    /// `make_closure` where nothing may collect.
+    #[inline]
+    pub(super) fn closure_of(&mut self, code: &Code, place: u32, env: Option<Handle<Obj>>) -> R<Value> {
         let fproto = if code.is_generator && code.is_async {
             self.realm.async_generator_function_proto
         } else if code.is_generator {
@@ -922,7 +942,7 @@ impl Vm {
         };
         let f = self
             .heap
-            .new_object_of(Some(fproto), Class::Function { code: idx, env })?;
+            .new_object_of(Some(fproto), Class::Function { code: place, env })?;
         let configurable = PropFlags(PropFlags::CONFIGURABLE);
         self.heap
             .define(f, self.atoms.length, Value::Number(code.length as f64), configurable)?;

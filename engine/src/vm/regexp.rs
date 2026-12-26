@@ -8,6 +8,7 @@
 //! `exec`, a replacement function) is rooted for the call.
 
 use super::array::{list_push, new_list, to_integer, to_length, with_external};
+use super::code::Code;
 use super::string::{code_point_at_index, Text};
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
@@ -15,7 +16,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::regexp::{self, Flags, UNSET};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, ReData, ReIter, Str, Value, RE_BYTES, SLOT_BYTES};
+use crate::value::{Class, Obj, ReData, ReIter, Str, Value, OBJ_BASE, RE_BYTES, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 /// `lastIndex` is writable and nothing else.
@@ -140,7 +141,7 @@ impl Vm {
         *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
             prog: Rc::new(prog),
             source: p,
-            owned: true,
+            code: None,
         }));
         self.set_last_index(o, 0.0)
     }
@@ -148,18 +149,19 @@ impl Vm {
     /// A new `RegExp` for a literal in a program: the object only, around the program the
     /// compiler built when it read the script. Nothing is parsed or compiled here, so a literal
     /// inside a loop costs one object per evaluation, as in QuickJS.
-    pub(super) fn regexp_from_program(&mut self, prog: Rc<regexp::Program>, pattern: Chars) -> R<Value> {
+    pub(super) fn regexp_from_literal(&mut self, code: &Code, site: u32, pattern: u32) -> R<Value> {
+        self.make_room(OBJ_BASE + STR_BASE + code.strs[pattern as usize].mem_size());
         let o = self.regexp_alloc(self.realm.regexp_proto)?;
-        let src = self.re_str(pattern)?;
+        let src = self.re_str(code.strs[pattern as usize].clone())?;
         let Value::String(source) = src else {
             unreachable!("re_str makes a string")
         };
         // The program is counted with the code.
         self.heap.alloc_charge(RE_BYTES)?;
         *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
-            prog,
+            prog: code.regexps[site as usize].clone(),
             source,
-            owned: false,
+            code: Some(self.heap.units.place(code.unit, 0)),
         }));
         Ok(Value::Object(o))
     }

@@ -6,7 +6,8 @@
 
 use super::*;
 
-/// What the linker needs to know about a compiled module. Names are permanent atoms.
+/// What the linker needs to know about a compiled module. Names are atoms that
+/// the module's code keeps.
 #[derive(Debug, Default)]
 pub struct ModuleCode {
     /// Every `from 'x'` and `import 'x'`, in source order.

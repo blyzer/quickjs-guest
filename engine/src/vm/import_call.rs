@@ -195,7 +195,7 @@ impl Vm {
 
     /// The module whose text the running code is from.
     pub(super) fn running_module(&self) -> Option<u32> {
-        self.modules.origins.get(&self.frames.last()?.code.source).copied()
+        self.heap.units.get(self.frames.last()?.code.unit).module
     }
 
     pub(super) fn import_meta(&mut self) -> R<Value> {
