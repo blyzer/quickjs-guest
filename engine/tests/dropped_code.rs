@@ -124,6 +124,22 @@ fn async_code_goes_when_it_has_run() {
     assert_eq!(value_of(&r, src), "{}");
 }
 
+/// The bytes are counted again after each step of a stress run, also when a limit stopped it with jobs waiting.
+#[test]
+fn a_run_that_a_limit_stops_counts_right() {
+    for src in [
+        "Promise.resolve().then(() => 1); Promise.resolve().then(() => 2); for (;;);",
+        "var t = {}, w = new WeakRef(t); Promise.resolve().then(() => { w.deref(); for (;;); }); 0",
+        "Promise.resolve().then(() => 1); for (;;) (0, eval)('(s => s)`x${/a/}`; class A { #p = eval(\"1\") }; new A')",
+    ] {
+        for fuel in (12_000..20_000).step_by(if cfg!(debug_assertions) { 1999 } else { 499 }) {
+            let limits = Limits { fuel, memory: 64 * MB };
+            let r = on_test_stack(|| Vm::run_steps_with(&[src], limits, true));
+            assert_eq!(r.outcome, Outcome::Trap(Trap::OutOfFuel), "{src}");
+        }
+    }
+}
+
 /// What live functions count for is not what a collection costs: as many come with them as without.
 #[test]
 fn live_code_does_not_make_collections_frequent() {

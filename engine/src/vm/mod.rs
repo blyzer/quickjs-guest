@@ -64,7 +64,7 @@ use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{Obj, Str, Value, BLOCK};
+use crate::value::{Obj, Str, Value, BLOCK, JOB_BYTES, KEPT_BYTES};
 use code::Code;
 use std::rc::Rc;
 use units::{Parts, Unit};
@@ -681,7 +681,13 @@ impl Vm {
             if stress {
                 // Nothing that survived may point at something that was freed.
                 vm.heap.verify().expect("a consistent heap");
-                assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used(), "bytes miscounted");
+                // A run that a limit stopped can leave jobs, and targets of `WeakRef`s that its last job looked at.
+                let waiting = JOB_BYTES * vm.jobs.len() as u64 + KEPT_BYTES * vm.kept.len() as u64;
+                assert_eq!(
+                    vm.heap.recount() + waiting,
+                    vm.heap.budget.mem_used(),
+                    "bytes miscounted"
+                );
                 // And nothing may stay a root once the script is done.
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
                     let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);

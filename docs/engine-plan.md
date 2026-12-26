@@ -2880,7 +2880,7 @@ A function that no direct call can see compiles to the code it had before.
 **Limits.** The record of a scope and the code of a text last until no function can use them (see "Dropped code") and count against the
 memory limit; a run pays fuel for every name in sight, and 1 more for each 128 characters of a long one, since the compiler is put back in that state each time. At
 most 1,000 scopes can be around one call. A running `eval` counts on the native stack like a callback (`stack::NATIVE_CALL`; a level
-takes 3,920 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
+takes 4,096 bytes on wasm32), and its text is compiled with what is left, so recursion and text nested too deeply end in a `RangeError` a
 script can catch (`corpus/determinism/eval-depth.js` looks for the limits at several depths, on both targets). `super` in the text works
 in the methods of an object literal too: a literal with a method that calls `eval` keeps itself as their home object.
 
