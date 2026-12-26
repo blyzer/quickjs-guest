@@ -22,6 +22,10 @@ const KIND_UNDEFINED: i32 = 0;
 const KIND_JSON: i32 = 1;
 const KIND_TEXT: i32 = 2;
 const MAX_JOBS: u32 = 200_000;
+/// The fewest newly held values that make a sweep of `js_held` due.
+const HELD_SWEEP_MIN: usize = 64;
+/// The smallest growth of the C heap that does, away from its cap.
+const HEAP_SWEEP_MIN: usize = 64 * 1024;
 const STACK_BYTES: usize = 256 * 1024;
 
 #[repr(C)]
@@ -187,6 +191,11 @@ struct Session {
     fun_js: Vec<u64>,
     /// QuickJS values held for [`vm::Value::Opaque`] ids. Zero means vacant.
     js_held: Vec<u64>,
+    /// Values added to `js_held` since the last sweep, and the count or the C
+    /// heap size that makes the next one due.
+    held_new: usize,
+    held_due: usize,
+    heap_due: usize,
     /// The QuickJS function made for each closure id that QuickJS may hold, so
     /// one closure is one function object. Zero means vacant. An entry pins
     /// its closure.
@@ -803,7 +812,7 @@ pub unsafe extern "C" fn fg_rust_resume(
         if let Some(reject) = (*session).machine.abandon(id as u32) {
             let _ = call_settler(session, reject, JS_DupValue(ctx, arg));
         }
-        release_unbound(session);
+        release_if_due(session);
         return fg_undefined();
     }
     let value = match js_arg(session, arg, &[]) {
@@ -830,7 +839,7 @@ pub unsafe extern "C" fn fg_rust_resume(
         }
         Err(vm::Fail::Thrown(_)) | Err(vm::Fail::Suspended) => {}
     }
-    release_unbound(session);
+    release_if_due(session);
     fg_undefined()
 }
 
@@ -1417,6 +1426,7 @@ unsafe fn hold_js(session: *mut Session, value: u64) -> u32 {
         JS_FreeValue(ctx, value);
         return index as u32;
     }
+    (*session).held_new += 1;
     if let Some(index) = table.iter().position(|slot| *slot == 0) {
         table[index] = value;
         return index as u32;
@@ -1428,6 +1438,19 @@ unsafe fn hold_js(session: *mut Session, value: u64) -> u32 {
 pub(crate) unsafe fn sweep_held(session_id: u32) {
     let session = raw_session(session_id);
     if !session.is_null() {
+        release_if_due(session);
+    }
+}
+
+/// A sweep reads every binding and frame and the whole table, too much to do
+/// after each instruction or call. It is due once as many values were held as
+/// survived the last one, or the C heap grew by a quarter since then, so dead
+/// values stay in proportion to the live ones by count and by size. Near the
+/// cap the heap may grow only by half of what is left.
+unsafe fn release_if_due(session: *mut Session) {
+    if (*session).held_new > 0
+        && ((*session).held_new >= (*session).held_due || alloc::used() >= (*session).heap_due)
+    {
         release_unbound(session);
     }
 }
@@ -1458,12 +1481,22 @@ unsafe fn release_unbound(session: *mut Session) {
         }
     }
     let table = &mut (*session).js_held;
+    let mut kept = 0;
     for (index, slot) in table.iter_mut().enumerate() {
         if *slot != 0 && !live[index] {
             JS_FreeValue(ctx, *slot);
             *slot = 0;
         }
+        kept += usize::from(*slot != 0);
     }
+    (*session).held_new = 0;
+    (*session).held_due = kept.max(HELD_SWEEP_MIN);
+    let used = alloc::used();
+    let mut growth = (used / 4).max(HEAP_SWEEP_MIN);
+    if alloc::limit() != 0 {
+        growth = growth.min(alloc::limit().saturating_sub(used) / 2);
+    }
+    (*session).heap_due = used + growth;
 }
 
 unsafe fn throw_named(ctx: *mut JsContext, text: &str) -> u64 {
@@ -1751,7 +1784,7 @@ unsafe fn rust_call(
     let receiver = match js_arg(session, this, &[]) {
         Ok(value) => value,
         Err(()) => {
-            release_unbound(session);
+            release_if_due(session);
             return fg_throw_type(ctx, c"unsupported receiver".as_ptr());
         }
     };
@@ -1761,7 +1794,7 @@ unsafe fn rust_call(
         match js_arg(session, *argv.add(index), &args) {
             Ok(value) => args.push(value),
             Err(()) => {
-                release_unbound(session);
+                release_if_due(session);
                 let msg = CString::new("unsupported argument").unwrap_or_else(|_| c"error".into());
                 return fg_throw_type(ctx, msg.as_ptr());
             }
@@ -1791,12 +1824,12 @@ unsafe fn rust_call(
             let js = value_to_js(session, "function", value, None);
             // Frame stacks and bindings are traced, so a nested call can drop
             // held values that no frame still names.
-            release_unbound(session);
+            release_if_due(session);
             js
         }
         Err(vm::Fail::Thrown(id)) => {
             let exception = dup_held(session, id);
-            release_unbound(session);
+            release_if_due(session);
             JS_Throw(ctx, exception)
         }
         Err(vm::Fail::Error(text)) => throw_named(ctx, &text),
@@ -2733,6 +2766,9 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             engine: 0,
             fun_js: Vec::new(),
             js_held: Vec::new(),
+            held_new: 0,
+            held_due: HELD_SWEEP_MIN,
+            heap_due: 0,
             closure_funs: Vec::new(),
             closure_cached: 0,
             closure_limit: CLOSURE_FUN_LIMIT,
