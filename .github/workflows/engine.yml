@@ -207,6 +207,11 @@ jobs:
       - name: QuickJS oracle (the shipped module)
         run: scripts/build-wasm.sh
         working-directory: .
+      - name: Properties of the module's limits and host boundary
+        run: |
+          npm ci --no-audit --no-fund --prefix scripts/properties
+          node scripts/properties/properties.mjs
+        working-directory: .
       - name: Engine and wasm32 probe
         run: |
           cargo build --release
