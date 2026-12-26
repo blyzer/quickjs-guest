@@ -11,7 +11,7 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::value::{Class, Coll, Obj, Value};
 
-/// About what one value takes on its way: the result object of `next`, and an entry in the new set.
+/// About what one value takes on its way: what `next` or `has` makes, and an entry in the new set.
 const EACH_BYTES: u64 = 256;
 
 /// `GetSetRecord(other)`: its parts are roots in `temp_roots`.
@@ -148,12 +148,20 @@ impl Vm {
     /// Whether the other set's `has` answers `want` to every value of `own`.
     fn each_own_is(&mut self, own: Handle<Obj>, other: &SetRecord, want: bool) -> R<bool> {
         let mut at = Walk::default();
-        while let Some((v, _)) = self.coll_walk(own, &mut at)? {
+        for i in 0.. {
+            let Some(v) = self.next_in(own, &mut at, i)? else { break };
             if self.other_has(other, v)? != want {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// The value of turn `i` of a walk over `set`, with room for what the turn makes. The value of the turn
+    /// before is no longer needed.
+    fn next_in(&mut self, set: Handle<Obj>, at: &mut Walk, i: usize) -> R<Option<Value>> {
+        self.room_each(i, EACH_BYTES);
+        Ok(self.coll_walk(set, at)?.map(|(v, _)| v))
     }
 
     fn new_set(&mut self) -> R<Handle<Obj>> {
@@ -171,13 +179,6 @@ impl Vm {
         }
     }
 
-    /// Add `v`, which is a root, to a new set.
-    fn set_append(&mut self, set: Handle<Obj>, v: Value) -> R<()> {
-        self.heap.budget.charge(1)?;
-        self.coll_room(set);
-        self.coll_put(set, v, Value::Undefined)
-    }
-
     /// A set that values were taken out of, without the places of many of them.
     fn set_without_gaps(&mut self, set: Handle<Obj>) -> R<Value> {
         let sparse = match self.heap.class(set) {
@@ -192,7 +193,7 @@ fn union(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.set_method(this, args, "Set.prototype.union", |vm, own, other| {
         let keys = vm.keys_of(&other)?;
         let out = vm.set_copy(own)?;
-        vm.each_key(&keys, |vm, v| vm.set_append(out, v).map(|()| true))?;
+        vm.each_key(&keys, |vm, v| vm.set_add_in_room(out, v).map(|()| true))?;
         Ok(Value::Object(out))
     })
 }
@@ -202,11 +203,12 @@ fn intersection(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let out = vm.new_set()?;
         if vm.set_size(own) <= other.size {
             let mut at = Walk::default();
-            while let Some((v, _)) = vm.coll_walk(own, &mut at)? {
+            for i in 0.. {
+                let Some(v) = vm.next_in(own, &mut at, i)? else { break };
                 // `has` can take the value out of the receiver, which then holds it no more.
                 vm.with_root(v, |vm| {
                     if vm.other_has(&other, v)? {
-                        vm.set_append(out, v)?;
+                        vm.set_add_in_room(out, v)?;
                     }
                     Ok(())
                 })?;
@@ -215,7 +217,7 @@ fn intersection(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             let keys = vm.keys_of(&other)?;
             vm.each_key(&keys, |vm, v| {
                 if vm.coll_get(own, v)?.is_some() {
-                    vm.set_append(out, v)?;
+                    vm.set_add_in_room(out, v)?;
                 }
                 Ok(true)
             })?;
@@ -231,7 +233,8 @@ fn difference(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         if by_has {
             // Over the copy, so what `has` does to the receiver changes nothing.
             let mut at = Walk::default();
-            while let Some((v, _)) = vm.coll_walk(out, &mut at)? {
+            for i in 0.. {
+                let Some(v) = vm.next_in(out, &mut at, i)? else { break };
                 if vm.other_has(&other, v)? {
                     vm.coll_delete(out, v)?;
                 }
@@ -253,7 +256,7 @@ fn symmetric_difference(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Valu
             if vm.coll_get(own, v)?.is_some() {
                 vm.coll_delete(out, v)?;
             } else {
-                vm.set_append(out, v)?;
+                vm.set_add_in_room(out, v)?;
             }
             Ok(true)
         })?;

@@ -2984,11 +2984,21 @@ program ends with, gives to `JSON.stringify` or uses as a name asks for all the 
 - **The other side** can be any object with a `size`, a `has` and a `keys`. A copy of the receiver is made at once and not
   value by value. The own iterator of a `Set` or a `Map` is walked without its `next` being called, so without an object for
   each value, which nothing can observe.
-- **Memory.** The interpreter collects between instructions, and a method can go through many values within one. So it asks for
-  room on the way, for the objects that `next` makes and for the index of the new set before that grows. A set that most
-  values were taken out of is copied once more, without their places.
+- **Memory.** The interpreter collects between instructions, and a method can go through many values within one. So every loop asks
+  for room on the way, for the objects that `next` and `has` make and for the entries of the new set; the index asks when it
+  grows, which only a value that is not there yet can cause, and so does the ordered index that takes over from it when keys collide. A set
+  that most values were taken out of is copied once more, without their places.
 - **Where the receiver is changed by `has` or `keys`**, the specification says what happens, and V8 and QuickJS do something else in a
   few cases: `union` and `symmetricDifference` copy the receiver after `keys` was called, and `difference` asks `has` about every value
   of its copy. QuickJS also rejects a size between -1 and 0.
 
 `corpus/set-methods.js` and `corpus/set-methods-random.js` have what QuickJS agrees with, and `tests/collections.rs` the rest and the limits.
+
+Three things in older code came up on the way:
+
+- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home. Ordinary
+  keys lie nearer than that; chosen ones went 128 places for nothing, up to 360 ns per fuel, and now 45.
+- **Deleted entries.** A walk passes over 8 of them for one fuel, no longer 32.
+- **Transitions.** A shape with many transitions remembers the one that was found last. Seven new names had moved the key of an object
+  literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions; it now runs 1% fewer
+  than before, whatever names there are.

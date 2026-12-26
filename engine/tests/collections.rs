@@ -269,7 +269,7 @@ fn passing_over_deleted_entries_is_charged() {
     let (few, many) = ("var k = m.keys(); k.next(); k.next()", "all()");
     for body in [few, many] {
         let more = cost(&with_deleted(front, 4000), body) - cost(&with_deleted(front, 10), body);
-        assert!((120..=130).contains(&more), "{body:?}: {more}");
+        assert!((495..=505).contains(&more), "{body:?}: {more}");
     }
 }
 
@@ -339,17 +339,13 @@ fn set_methods_copy_the_receiver_when_the_specification_does() {
 #[test]
 fn set_methods_work_on_keys_that_collide() {
     // The numbers whose bits hash to a multiple of 2^32, as in `corpus/collections.js`.
-    let src = "var M = (1n << 64n) - 1n; var inv = a => { var x = 1n; for (var i = 0; i < 7; i++) x = x * (2n - a * x) & M; return x & M }; \
-        var i1 = inv(0xff51afd7ed558ccdn), i2 = inv(0xc4ceb9fe1a85ec53n), xs = x => x ^ (x >> 33n); \
-        var un = y => { var x = xs(y); x = x * i2 & M; x = xs(x); x = x * i1 & M; return xs(x) }; \
-        var u = new BigUint64Array(1), f = new Float64Array(u.buffer), keys = []; \
-        for (var k = 1n; keys.length < 300; k++) { u[0] = (un(k << 32n) & M) ^ 0x9e3779b97f4a7c15n; if (Number.isFinite(f[0])) keys.push(f[0]) } \
-        var a = new Set(keys.slice(0, 200)), b = new Set(keys.slice(100)); \
+    let src = "var a = new Set(keys.slice(0, 200)), b = new Set(keys.slice(100)); \
         var same = (s, l) => s.size === l.length && [...s].every((v, i) => v === l[i]) && l.every(v => s.has(v)) && !s.has(0.1); \
         [same(a.union(b), keys), same(a.intersection(b), keys.slice(100, 200)), same(a.difference(b), keys.slice(0, 100)), \
          same(a.symmetricDifference(b), [...keys.slice(0, 100), ...keys.slice(200)]), a.isSubsetOf(a.union(b)), a.isDisjointFrom(b), \
          same(a.difference(new Set(keys.slice(3))), keys.slice(0, 3))].join()";
-    assert_eq!(text(src), "true,true,true,true,true,false,true");
+    let src = format!("{}; {src}", colliding(300));
+    assert_eq!(text(&src), "true,true,true,true,true,false,true");
 }
 
 #[test]
@@ -427,14 +423,45 @@ fn what_set_methods_leave_behind_is_collected_while_they_run() {
     assert!(kept(60) < kept(5) + 1_000_000, "{} and {}", kept(5), kept(60));
 }
 
+/// Numbers that collide in the index of a collection, `n` of them, as `keys`.
+fn colliding(n: u32) -> String {
+    format!(
+        "var M = (1n << 64n) - 1n; var inv = a => {{ var x = 1n; for (var i = 0; i < 7; i++) x = x * (2n - a * x) & M; return x & M }}; \
+         var i1 = inv(0xff51afd7ed558ccdn), i2 = inv(0xc4ceb9fe1a85ec53n), xs = x => x ^ (x >> 33n); \
+         var un = y => {{ var x = xs(y); x = x * i2 & M; x = xs(x); x = x * i1 & M; return xs(x) }}; \
+         var u = new BigUint64Array(1), f = new Float64Array(u.buffer), keys = []; \
+         for (var k = 1n; keys.length < {n}; k++) {{ u[0] = (un(k << 32n) & M) ^ 0x9e3779b97f4a7c15n; if (Number.isFinite(f[0])) keys.push(f[0]) }}"
+    )
+}
+
 #[test]
 fn a_limit_that_works_for_a_set_method_works_when_raised() {
-    let made = "var a = new Set, b = new Set; for (var i = 0; i < 3000; i++) { a.add(i); b.add('k' + i) }";
-    for end in [
-        "a.union(b).size",
-        "a.symmetricDifference({size: 9, has() {}, keys: () => b.keys().map(x => x)}).size",
-        "a.intersection(new Set(a)).size",
-        "a.difference(b).size",
+    let two =
+        |n: u32| format!("var a = new Set, b = new Set; for (var i = 0; i < {n}; i++) {{ a.add(i); b.add('k' + i) }}");
+    // Garbage that waits for a collection when the method begins.
+    let garbage = |n: u32| format!("var g; for (var i = 0; i < {n}; i++) g = [i, i, i];");
+    let with_garbage = format!("{} {}", two(3000), garbage(1500));
+    // A `has` that makes an object and is no script.
+    let makes = "{size: 1e9, has: Object.create.bind(null, null), keys() {}}";
+    let collide = format!(
+        "{} var a = new Set; for (var k of keys) a.add(k); keys = 0; {}",
+        colliding(1000),
+        garbage(3000)
+    );
+    for (made, end) in [
+        (&two(3000), "a.union(b).size"),
+        (
+            &two(3000),
+            "a.symmetricDifference({size: 9, has() {}, keys: () => b.keys().map(x => x)}).size",
+        ),
+        (&two(3000), "a.intersection(new Set(a)).size"),
+        (&two(3000), "a.difference(b).size"),
+        (&with_garbage, "b = a; a.intersection(b).size"),
+        (&with_garbage, &format!("a.isSubsetOf({makes})")),
+        (&with_garbage, &format!("a.difference({makes}).size")),
+        (&with_garbage, &format!("a.intersection({makes}).size")),
+        (&collide, "a.union(new Set).size"),
+        (&collide, "a.intersection(a).size"),
     ] {
         let works = |memory: u64| {
             let r = run_with(&format!("{made} {end}"), Limits { fuel: u64::MAX, memory });
@@ -445,8 +472,35 @@ fn a_limit_that_works_for_a_set_method_works_when_raised() {
             let mid = (low + high) / 2;
             *(if works(mid) { &mut high } else { &mut low }) = mid;
         }
-        for memory in (high..high + high / 4).step_by(high as usize / 400) {
+        for memory in (high..2 * high).step_by(high as usize / 60) {
             assert!(works(memory), "{end}: {memory}, and {high} is enough");
         }
     }
+}
+
+#[test]
+fn a_value_that_is_there_already_asks_for_no_room() {
+    // The index of the copy is full, and there is no room for the next size. No value needs it.
+    let src = "var a = new Set; for (var i = 0; i < 4096; i++) a.add(i); a.METHOD.size";
+    for method in [
+        "union(a)",
+        "symmetricDifference({size: 9, has() {}, keys: () => Array(4096).fill(-1).values()})",
+    ] {
+        let src = src.replace("METHOD", method);
+        let run = |memory| run_with(&src, Limits { fuel: u64::MAX, memory });
+        let free = run(1 << 30);
+        for more in [0, 20_000, 60_000, 120_000] {
+            let r = run(free.mem_peak + more);
+            assert!(matches!(r.outcome, Outcome::Ok { .. }), "{method}: {:?}", r.outcome);
+            assert!(r.collections < 40, "{method}: {} collections", r.collections);
+        }
+    }
+}
+
+#[test]
+fn a_long_search_among_colliding_keys_is_paid_for() {
+    // They all have one home, and the last is 99 places from it.
+    let made = format!("{} var a = new Set(keys);", colliding(100));
+    let (near, far) = (cost(&made, "a.has(keys[0])"), cost(&made, "a.has(keys[99])"));
+    assert_eq!(far - near, 99 / 8);
 }

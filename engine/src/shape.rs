@@ -7,6 +7,7 @@ use crate::arena::{move_to_room, Handle};
 use crate::atom::Atom;
 use crate::index::Index;
 use crate::value::Value;
+use std::cell::Cell;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PropFlags(pub u8);
@@ -86,6 +87,14 @@ fn transition_hash(k: &(Atom, PropFlags)) -> u32 {
     atom_hash(k.0) ^ ((k.1 .0 as u32) << 8)
 }
 
+/// The index of a shape with many transitions.
+struct Wide {
+    index: Index<(Atom, PropFlags)>,
+    /// The transition that was found last. Most often it is the next one too, and then it does not matter how
+    /// far from its home the index has it, which any new name in the realm can change.
+    last: Cell<u32>,
+}
+
 pub struct Shape {
     /// In the order they were added. In a private shape with an index a deleted key leaves
     /// `Atom::NONE` here, and `Undefined` in the object's slot, so that the later keys stay where
@@ -99,7 +108,7 @@ pub struct Shape {
     pub transitions: Vec<Transition>,
     /// Where each transition is, once there are more than `INDEX_THRESHOLD` (one-key objects with
     /// a key each do that to the empty shape).
-    wide: Option<Box<Index<(Atom, PropFlags)>>>,
+    wide: Option<Box<Wide>>,
     pub index: Option<KeyIndex>,
     /// False for the private shape of an object that deleted a property
     /// ("dictionary mode"): it is not reachable from any transition table.
@@ -145,7 +154,14 @@ impl Shape {
     pub fn find_transition(&self, atom: Atom, flags: PropFlags) -> Option<Handle<Shape>> {
         let key = (atom, flags);
         if let Some(wide) = &self.wide {
-            let at = wide.find(transition_hash(&key), &key, transition_of(&self.transitions))?;
+            let (k, child) = &self.transitions[wide.last.get() as usize];
+            if *k == key {
+                return Some(*child);
+            }
+            let at = wide
+                .index
+                .find(transition_hash(&key), &key, transition_of(&self.transitions))?;
+            wide.last.set(at);
             return Some(self.transitions[at as usize].1);
         }
         self.transitions.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)
@@ -156,7 +172,7 @@ impl Shape {
         let at = self.transitions.len() as u32;
         self.transitions.push(((atom, flags), child));
         match &mut self.wide {
-            Some(wide) => wide.insert(at, transition_of(&self.transitions)),
+            Some(wide) => wide.index.insert(at, transition_of(&self.transitions)),
             None => self.index_transitions(),
         }
     }
@@ -172,9 +188,10 @@ impl Shape {
 
     fn index_transitions(&mut self) {
         if self.transitions.len() > INDEX_THRESHOLD {
-            let mut wide = Index::new();
-            wide.rebuild(0..self.transitions.len() as u32, 0, transition_of(&self.transitions));
-            self.wide = Some(Box::new(wide));
+            let mut index = Index::new();
+            index.rebuild(0..self.transitions.len() as u32, 0, transition_of(&self.transitions));
+            let last = Cell::new(0);
+            self.wide = Some(Box::new(Wide { index, last }));
         }
     }
 

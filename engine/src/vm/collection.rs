@@ -23,10 +23,10 @@ use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
 use crate::shape::PropFlags;
-use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY};
+use crate::value::{exact, Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ORDERED_BYTES};
 
 /// How many deleted entries an iterator passes over for one fuel.
-const SKIP: usize = 32;
+const SKIP: usize = 8;
 
 /// Where a walk over a collection is, which goes on whatever happens to the collection meanwhile. It begins with
 /// `default()`: no entry is older than 0, so a wrong hint or epoch does no harm.
@@ -121,6 +121,10 @@ impl Vm {
             if probe > REACH {
                 return Ok(None);
             }
+            // Only chosen keys lie this far from home.
+            if probe.is_multiple_of(8) {
+                self.heap.budget.charge(1)?;
+            }
         }
     }
 
@@ -195,6 +199,7 @@ impl Vm {
         let entries = c.entries.len();
         self.heap.budget.release(before);
         self.heap.budget.reserve(after)?;
+        self.coll_order_room(h);
         for i in 0..entries {
             let key = match self.heap.class(h) {
                 Class::Collection(c) => c.entries[i].key,
@@ -205,6 +210,24 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Room for the ordered index that `h` is about to get. (Its keys can be texts that are put together in room of
+    /// their own, so a collection here is nothing new to the callers.)
+    fn coll_order_room(&mut self, h: Handle<Obj>) {
+        let Class::Collection(c) = self.heap.class(h) else {
+            return;
+        };
+        // A collection takes entries out of a weak one, which has to have its index by then.
+        if c.weak {
+            return;
+        }
+        let bytes = |e: &CollEntry| match e.key {
+            Value::BigInt(b) => COLL_ORDERED_BYTES + exact(self.heap.big(b).limbs(), 4),
+            _ => COLL_ORDERED_BYTES,
+        };
+        let bytes = c.entries.iter().map(bytes).sum();
+        self.room_beside(Value::Object(h), bytes);
     }
 
     /// Add a new entry (the key is known to be absent), making room first.
@@ -305,8 +328,21 @@ impl Vm {
         self.coll_insert(h, key, val, hash)
     }
 
-    /// Room for one more entry in `h`, if its index is about to grow. The caller holds roots of all it goes on with.
-    pub(super) fn coll_room(&mut self, h: Handle<Obj>) {
+    /// `coll_put` of a set, which asks for room if the index has to grow for a value that is not there yet. The
+    /// caller holds roots of all it goes on with, and asks for the room of the entries (`room_each`).
+    pub(super) fn set_add_in_room(&mut self, h: Handle<Obj>, v: Value) -> R<()> {
+        self.heap.budget.charge(3)?;
+        let v = Vm::coll_key(v);
+        let hash = self.hash_key(v)?;
+        if self.coll_find(h, v, hash)?.is_some() {
+            return Ok(());
+        }
+        self.coll_room(h);
+        self.coll_insert(h, v, Value::Undefined, hash)
+    }
+
+    /// Room for one more entry in `h`, if its index is about to grow.
+    fn coll_room(&mut self, h: Handle<Obj>) {
         let Class::Collection(c) = self.heap.class(h) else {
             return;
         };
