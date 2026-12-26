@@ -9,7 +9,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 // One module instance and session, with a host that records what it is asked and says stop on cue.
-async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 }) {
+async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16, rustFront = false }) {
   const memory = new WebAssembly.Memory({ initial: 64, maximum: 1024 });
   const host = { checks: 0, calls: [], stopAt, stopOnce, deadline: Infinity };
   const instance = await WebAssembly.instantiate(module_, {
@@ -34,6 +34,7 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 })
   const session = wasm.qg_session_new(megabytes * 1024 * 1024);
   if (session === 0) throw new Error("no session");
   if (steps !== undefined) wasm.qg_set_step_limit(session, steps);
+  if (rustFront) wasm.qg_set_rust_front(session, 1);
 
   const withText = (text, use) => {
     const bytes = encoder.encode(`${text}\0`);
@@ -121,9 +122,15 @@ const endless = fc.oneof(
 const limit = fc.integer({ min: 1, max: 40 }).map((n) => n * 10_000);
 const entry = fc.constantFrom("qg_eval", "qg_eval_c");
 
-function usable(g, after) {
-  const next = g.run("1 + 1");
-  if (next.status !== 1 || next.body !== "2") throw new Error(`${after}, the next program gave ${next.status} ${next.body}`);
+// One turn of this loop is one step.
+const turns = (n) => `var i = ${n}; while (--i > 0) {}`;
+// Limits large enough that a margin of a few polls is small beside them.
+const wide = fc.integer({ min: 6, max: 40 }).map((n) => n * 10_000);
+const margin = fc.integer({ min: 0, max: 20_000 });
+
+function usable(g, after, source = "1 + 1", entry = "qg_eval", want = "2") {
+  const next = g.run(source, entry);
+  if (next.status !== 1 || next.body !== want) throw new Error(`${after}, the next program gave ${next.status} ${next.body}`);
 }
 
 const properties = {
@@ -135,7 +142,27 @@ const properties = {
     g.host.calls.length = 0;
     usable(g, "after it");
   }),
-  "an endless loop anywhere is reported": fc.asyncProperty(endless, limit, entry, async (source, steps, fn) => {
+  // The limit is met near where it is set: not before it, and not far past it.
+  "a program fits under the limit, and not far over it": fc.asyncProperty(wide, margin, entry, async (steps, by, fn) => {
+    const under = (await guest({ steps })).run(`${turns(steps - by)}; 1`, fn);
+    if (under.status !== 1) throw new Error(`${steps - by} turns: ${under.status} ${under.body}`);
+    const over = (await guest({ steps })).run(`${turns(steps + 20_000 + by)}; 1`, fn);
+    if (over.status !== 2) throw new Error(`${steps + 20_000 + by} turns: ${over.status} ${over.body}`);
+  }),
+  "each settled host call starts the steps afresh": fc.asyncProperty(wide, fc.integer({ min: 1, max: 4 }), async (steps, calls) => {
+    const part = turns(Math.floor(steps * 0.7));
+    const g = await guest({ steps });
+    const got = g.run(`(async function () { ${`${part}; await hostCall("x"); `.repeat(calls)}${part}; return 1 })()`);
+    if (got.status !== 1) throw new Error(`${got.status} ${got.body}`);
+  }),
+  // A chain of jobs longer than the module runs for one program is reported, not passed off as finished.
+  "too many jobs are reported": fc.asyncProperty(fc.constantFrom(1, 1000, 199_999, 200_000, 250_000), async (jobs) => {
+    const g = await guest({ steps: 0 });
+    const got = g.run(`var n = 0; function more() { if (++n < ${jobs}) Promise.resolve().then(more) } Promise.resolve().then(more); 1`);
+    const want = jobs < 200_000 ? "1 1" : "2 interrupted";
+    if (`${got.status} ${got.body}` !== want) throw new Error(`${jobs} jobs: ${got.status} ${got.body}`);
+  }),
+  "an endless loop anywhere is reported": fc.asyncProperty(endless, limit, entry, entry, async (source, steps, fn, then) => {
     // qg_eval_c leaves a promise as it is, so a result that loops only once it settles never runs there.
     fc.pre(fn === "qg_eval" || !source.includes("await 1; return { toJSON"));
     const g = await guest({ steps });
@@ -143,7 +170,8 @@ const properties = {
     if (status !== 2 || body !== "instruction budget exceeded") throw new Error(`${status} ${body}`);
     // The host is asked once for every 10,000 steps, once more past the limit and once for the jobs.
     if (g.host.checks < steps / 10_000 + 2) throw new Error(`asked only ${g.host.checks} times`);
-    usable(g, "after it");
+    // The next program starts with its steps afresh: it needs half of them.
+    usable(g, "after it", `${turns(steps / 2)}; 1 + 1`, then);
   }),
   "a success under a limit is the answer without one": fc.asyncProperty(program, limit, async (source, steps) => {
     const bound = (await guest({ steps })).run(source);
@@ -152,6 +180,16 @@ const properties = {
     if (free.status !== 1 || free.body !== bound.body) {
       throw new Error(`under the limit ${bound.body}, without it ${free.status} ${free.body}`);
     }
+  }),
+  // With the Rust front end, what a stopped program wrote to its `let`s is handed back to them.
+  "a stopped program's writes are kept": fc.asyncProperty(fc.integer({ min: 1, max: 1500 }), async (count) => {
+    const g = await guest({ steps: 400_000, rustFront: true });
+    const names = Array.from({ length: count }, (_, i) => `v${i}`);
+    g.run(names.map((v) => `let ${v} = 0`).join("; "));
+    // The class sends this program to QuickJS.
+    const stopped = g.run(`class Q {}; ${names.map((v) => `${v} = 1`).join("; ")}; for (;;) {}`);
+    if (stopped.body !== "instruction budget exceeded") throw new Error(`${stopped.status} ${stopped.body}`);
+    usable(g, `after a stop with ${count} lets`, `[${names[0]}, ${names[count >> 1]}, ${names[count - 1]}]`, "qg_eval", "[1,1,1]");
   }),
   "a host that says stop is obeyed": fc.asyncProperty(program, fc.integer({ min: 1, max: 30 }), async (source, stopAt) => {
     const g = await guest({ steps: 0, stopAt });
@@ -181,12 +219,15 @@ const properties = {
 
 const seed = Number(process.env.FC_SEED ?? 0x71);
 const numRuns = Number(process.env.FC_RUNS ?? 100);
+// A property that draws from a few slow cases needs no more runs than this.
+const atMost = { "too many jobs are reported": 10 };
 let failed = 0;
 for (const [name, property] of Object.entries(properties)) {
   const started = Date.now();
+  const runs = Math.min(numRuns, atMost[name] ?? Infinity);
   try {
-    await fc.assert(property, { seed, numRuns });
-    console.log(`ok   ${name} (${numRuns} runs, ${Date.now() - started} ms)`);
+    await fc.assert(property, { seed, numRuns: runs });
+    console.log(`ok   ${name} (${runs} runs, ${Date.now() - started} ms)`);
   } catch (error) {
     failed += 1;
     console.log(`FAIL ${name}\n${error.message}\n${error.cause?.message ?? ""}`);
