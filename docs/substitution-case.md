@@ -23,7 +23,7 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 | Exact resource control | fuel per instruction and allocation, depth as a counter | reviews of fuel, memory and rooting are complete and their findings fixed (#42 and the metering of the compiler, #44; internal reviews, not an outside audit). The known limits are in `docs/engine-plan.md`, among them that just above the lowest memory limit that works a program can still fail at a higher one | met, with those limits |
 | Safety | core is `forbid(unsafe_code)` | the engine crate forbids it, in 55,662 lines; the wasm boundary (`probe/`) has 3 `unsafe` blocks. QuickJS's core is 72,613 lines of C | met |
 | Snapshots | whole heap, booted realm, serializes and restores | not built (M5) | not met, nothing to measure |
-| Memory (not in the plan) | none set | 2.22x QuickJS's linear memory on 14 programs, 2.56x on 6 library programs; 8.0x on string concatenation | needs a bar |
+| Memory (not in the plan) | none set | 2.22x QuickJS's linear memory on 14 programs, 2.57x on 6 library programs; 8.0x on string concatenation | needs a bar |
 
 ## Why the owner might accept it
 
@@ -40,7 +40,7 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 |---|---|---|
 | **ES modules** | Built since this comparison was made (`docs/engine-plan.md`, "Modules"). The figures here still count `import()` among the 631 tests reported as `unsupported`, and skip static module tests on both sides | Compare again, with module tests for both engines |
 | **Size** | 2.73 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
-| **Memory** | 2.22x total linear memory on 14 programs and 2.56x on the 6 library programs; `string-scan` 8.0x, `text-processing` 3.4x, `tokenizer` 3.2x | Ropes for string concatenation, then measure the host footprint again |
+| **Memory** | 2.22x total linear memory on 14 programs and 2.57x on the 6 library programs; `string-scan` 8.0x, `text-processing` 3.4x, `tokenizer` 3.2x | Ropes for string concatenation, then measure the host footprint again |
 | **Speed evidence** | QuickJS's own time for a program spans a median 17% from fastest to slowest run, 72% at most | Measure on a quiet bare-metal machine |
 | **Snapshots** | not built | A thin end-to-end slice (serialize, restore, run), if the owner counts them as a reason to switch |
 

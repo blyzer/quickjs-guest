@@ -38,13 +38,13 @@ changed; the wall times are from before.
 |---|---|---|---|
 | regexp-replace | 1.96x | 1.55x | 1.97x |
 | classes | 1.72x | 1.61x | 2.45x |
-| promise-chain | 1.45x | 0.90x | 2.74x |
+| promise-chain | 1.45x | 0.90x | 2.82x |
 | regexp-scan | 1.44x | 0.99x | 4.04x |
 | async-await | 1.09x | 0.77x | 2.33x |
 | json-roundtrip | 0.78x | 0.68x | 2.27x |
 
 **Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.22x on the 14
-workloads (worst: `string-scan` 8.00x, `text-processing` 3.43x, `tokenizer` 3.16x) and 2.56x on the
+workloads (worst: `string-scan` 8.00x, `text-processing` 3.43x, `tokenizer` 3.16x) and 2.57x on the
 library programs. It was 2.40x and 2.81x before the prices of the memory model covered what values really take.
 
 **Size and startup** (`node bench/startup.mjs`): 2,729,222 B against 1,324,534 B raw (2.06x), 867,877
