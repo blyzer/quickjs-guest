@@ -4,6 +4,9 @@
 //! generation advances, so a stale handle is detected instead of aliasing a new
 //! object. The collector never moves objects, so handles stay valid for as long
 //! as the object is reachable.
+//!
+//! A sweep drops the free slots at the end and their storage. The other free slots are used again from
+//! the lowest up, so that the end comes free sooner.
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -49,31 +52,61 @@ impl<T> Handle<T> {
 
 struct Slot<T> {
     gen: u32,
-    marked: bool,
+    /// `UNMARKED` or `MARKED` with a value, and the next free slot without one.
+    link: u32,
     value: Option<T>,
 }
 
+const UNMARKED: u32 = 0;
+const MARKED: u32 = 1;
+/// The end of the list of free slots: an index that no slot has.
+const NO_SLOT: u32 = u32::MAX;
+/// Storage for this many slots is not given back: a small heap would ask for it again after every collection.
+const FEW_SLOTS: usize = 64;
+
 pub struct Arena<T> {
     slots: Vec<Slot<T>>,
-    free: Vec<u32>,
-    live: u32,
+    /// The lowest free slot. Its `link` leads to the others.
+    first_free: u32,
+    free: u32,
+    /// The generation of a slot that is added. No handle to a slot that was dropped has it.
+    fresh_gen: u32,
+}
+
+/// Give storage back when more than half of it is unused: as much as doubling a full list leaves.
+pub(crate) fn shrink_to_double<T>(list: &mut Vec<T>) {
+    let room = 2 * list.len().max(FEW_SLOTS / 2);
+    if list.capacity() > room {
+        list.shrink_to(room);
+    }
+}
+
+/// Make a full list longer: twice as long, or for one item and `more` if that is less. What the memory limit
+/// has no room for needs no storage either, which is up to half of it. The least step keeps the copies few.
+#[cold]
+#[inline(never)]
+pub(crate) fn grow<T>(list: &mut Vec<T>, more: u64) {
+    let len = list.len().max(4);
+    let more = usize::try_from(more).unwrap_or(len).saturating_add(1);
+    list.reserve_exact(more.clamp(len.div_ceil(8), len));
 }
 
 impl<T> Arena<T> {
     pub fn new() -> Arena<T> {
         Arena {
             slots: Vec::new(),
-            free: Vec::new(),
-            live: 0,
+            first_free: NO_SLOT,
+            free: 0,
+            fresh_gen: 0,
         }
     }
 
     pub fn len(&self) -> u32 {
-        self.live
+        self.slots.len() as u32 - self.free
     }
 
     pub fn is_empty(&self) -> bool {
-        self.live == 0
+        self.len() == 0
     }
 
     /// Every slot, those that are free included.
@@ -81,27 +114,43 @@ impl<T> Arena<T> {
         self.slots.len() as u64
     }
 
-    pub fn alloc(&mut self, value: T) -> Handle<T> {
-        self.live += 1;
-        if let Some(index) = self.free.pop() {
-            let slot = &mut self.slots[index as usize];
+    /// The slots that are free.
+    pub fn free_count(&self) -> u64 {
+        self.free as u64
+    }
+
+    /// The slots there is storage for. Differs between targets, so for tests only.
+    pub fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    /// Put `value` in the lowest free slot, or in a new one. `more` says how many others may follow at most: it
+    /// is asked when the storage has to grow.
+    pub fn alloc(&mut self, value: T, more: impl FnOnce() -> u64) -> Handle<T> {
+        let index = self.first_free;
+        if let Some(slot) = self.slots.get_mut(index as usize) {
+            self.first_free = slot.link;
+            self.free -= 1;
+            slot.link = UNMARKED;
             slot.value = Some(value);
-            slot.marked = false;
             Handle {
                 index,
                 gen: slot.gen,
                 _marker: PhantomData,
             }
         } else {
-            let index = self.slots.len() as u32;
+            if self.slots.len() == self.slots.capacity() {
+                grow(&mut self.slots, more());
+            }
+            let (index, gen) = (self.slots.len() as u32, self.fresh_gen);
             self.slots.push(Slot {
-                gen: 0,
-                marked: false,
+                gen,
+                link: UNMARKED,
                 value: Some(value),
             });
             Handle {
                 index,
-                gen: 0,
+                gen,
                 _marker: PhantomData,
             }
         }
@@ -128,8 +177,8 @@ impl<T> Arena<T> {
     /// Mark `h`; true when it was not marked before (so the caller traces it).
     pub fn mark(&mut self, h: Handle<T>) -> bool {
         match self.slots.get_mut(h.index as usize) {
-            Some(slot) if slot.gen == h.gen && slot.value.is_some() && !slot.marked => {
-                slot.marked = true;
+            Some(slot) if slot.gen == h.gen && slot.value.is_some() && slot.link == UNMARKED => {
+                slot.link = MARKED;
                 true
             }
             _ => false,
@@ -138,7 +187,7 @@ impl<T> Arena<T> {
 
     pub fn is_marked(&self, h: Handle<T>) -> bool {
         match self.slots.get(h.index as usize) {
-            Some(slot) => slot.gen == h.gen && slot.value.is_some() && slot.marked,
+            Some(slot) => slot.gen == h.gen && slot.value.is_some() && slot.link == MARKED,
             None => false,
         }
     }
@@ -164,28 +213,44 @@ impl<T> Arena<T> {
         self.iter().map(|(h, _)| h).collect()
     }
 
-    /// Free every unmarked value, clear the marks, and return how many values
-    /// were freed and the sum of `size` over them. Slots are visited in index
-    /// order and pushed on the free list, so reuse order is deterministic.
+    /// Free every unmarked value, clear the marks, and return how many values were freed and the sum
+    /// of `size` over them. The free slots after the last value are dropped, and the others are listed
+    /// from the lowest up: both depend only on which values are alive.
     pub fn sweep(&mut self, size: impl Fn(&T) -> u64) -> (u32, u64) {
-        let mut freed = 0u32;
-        let mut bytes = 0u64;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.value.is_none() {
-                continue;
-            }
-            if slot.marked {
-                slot.marked = false;
-            } else {
-                if let Some(v) = slot.value.take() {
-                    bytes += size(&v);
+        let (mut freed, mut bytes) = (0u32, 0u64);
+        let (mut end, mut gen) = (self.slots.len(), self.fresh_gen);
+        while let Some(slot) = self.slots[..end].last() {
+            if let Some(v) = &slot.value {
+                if slot.link == MARKED {
+                    break;
                 }
-                slot.gen = slot.gen.wrapping_add(1);
-                self.free.push(i as u32);
+                bytes += size(v);
                 freed += 1;
             }
+            gen = gen.max(slot.gen.wrapping_add(1));
+            end -= 1;
         }
-        self.live -= freed;
+        self.fresh_gen = gen;
+        self.slots.truncate(end);
+        let (mut first, mut free) = (NO_SLOT, 0u32);
+        for (i, slot) in self.slots.iter_mut().enumerate().rev() {
+            if let Some(v) = &slot.value {
+                if slot.link == MARKED {
+                    slot.link = UNMARKED;
+                    continue;
+                }
+                bytes += size(v);
+                slot.value = None;
+                slot.gen = slot.gen.wrapping_add(1);
+                freed += 1;
+            }
+            slot.link = first;
+            first = i as u32;
+            free += 1;
+        }
+        self.first_free = first;
+        self.free = free;
+        shrink_to_double(&mut self.slots);
         (freed, bytes)
     }
 }
@@ -193,5 +258,81 @@ impl<T> Arena<T> {
 impl<T> Default for Arena<T> {
     fn default() -> Self {
         Arena::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Collect with only `alive` marked.
+    fn keep(a: &mut Arena<u32>, alive: &[Handle<u32>]) {
+        for &h in alive {
+            a.mark(h);
+        }
+        a.sweep(|_| 1);
+        for &h in alive {
+            assert!(a.get(h).is_some() && !a.is_marked(h));
+        }
+    }
+
+    #[test]
+    fn a_handle_to_a_dropped_slot_stays_stale() {
+        let mut a = Arena::new();
+        let mut old: Vec<Handle<u32>> = Vec::new();
+        for round in 0..20 {
+            // Different numbers of slots are dropped, and a few that were free before go with them.
+            let fresh: Vec<_> = (0..100 + round * 37 % 90).map(|i| a.alloc(i, || 1 << 20)).collect();
+            for &h in &old {
+                assert!(a.get(h).is_none() && a.get_mut(h).is_none() && !a.mark(h) && !fresh.contains(&h));
+            }
+            keep(&mut a, &fresh[..round as usize % 3]);
+            old.extend(&fresh[round as usize % 3..]);
+            keep(&mut a, &[]);
+            old.extend(&fresh[..round as usize % 3]);
+            assert_eq!((a.len(), a.slot_count(), a.free_count()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn storage_is_not_made_for_more_than_can_come() {
+        let mut a = Arena::new();
+        let mut grown = 0;
+        for i in 0..1000u32 {
+            let before = a.capacity();
+            a.alloc(i, || 999 - u64::from(i));
+            grown += u32::from(a.capacity() != before);
+        }
+        assert!(a.capacity() < 1010 && grown < 12, "{} {grown}", a.capacity());
+        // Not one at a time where that is all there seems to be room for.
+        let mut a = Arena::new();
+        for i in 0..1000u32 {
+            let before = a.capacity();
+            a.alloc(i, || 0);
+            grown += u32::from(a.capacity() != before);
+        }
+        assert!(grown < 80, "{grown}");
+    }
+
+    #[test]
+    fn free_slots_at_the_end_go_with_their_storage() {
+        let mut a = Arena::new();
+        let all: Vec<_> = (0..10_000).map(|i| a.alloc(i, || 1 << 20)).collect();
+        keep(&mut a, &[all[9_999]]);
+        assert_eq!((a.slot_count(), a.free_count()), (10_000, 9_999));
+        keep(&mut a, &[all[9_999]]);
+        assert_eq!((a.slot_count(), a.free_count()), (10_000, 9_999));
+        // The lowest is used first, and a value in it does not keep the rest.
+        let low: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20)).collect();
+        assert!(low.iter().enumerate().all(|(i, h)| h.index() == i as u32));
+        keep(&mut a, &[low[100], low[150]]);
+        assert_eq!((a.slot_count(), a.free_count()), (151, 149));
+        assert!(a.capacity() <= 302, "{}", a.capacity());
+        // The list of free slots names none of those that were dropped.
+        let more: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20).index()).collect();
+        let want: Vec<u32> = (0..100).chain(101..150).chain(151..202).collect();
+        assert_eq!(more, want);
+        keep(&mut a, &[]);
+        assert!(a.is_empty() && a.capacity() <= FEW_SLOTS);
     }
 }

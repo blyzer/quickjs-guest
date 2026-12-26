@@ -236,8 +236,7 @@ impl Text {
             // Nothing else needs memory meanwhile: twice the room there was, but no more than half of what is
             // left when the limit is near.
             vm.make_room(UNIT_BYTES * (2 * self.room).max(need) as u64);
-            let b = &vm.heap.budget;
-            let left = b.mem_limit().saturating_sub(b.mem_used()).saturating_sub(b.ext_used()) / UNIT_BYTES;
+            let left = vm.heap.budget.room() / UNIT_BYTES;
             let spare = left.saturating_sub(need as u64) / 2;
             let room = (2 * self.room).max(MIN_UNITS).max(need);
             room.min(need + spare.min(MAX_STRING_LEN as u64) as usize)

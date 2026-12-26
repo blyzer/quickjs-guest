@@ -190,8 +190,72 @@ fn the_matches_of_a_regexp_fit_at_every_higher_limit() {
             "for(let i=0;i<20;i++)n+=s.split(/b/).length;n",
             "for(let i=0;i<20;i++)n+=[...s.matchAll(/b/g)].length;n",
             "for(let i=0;i<20;i++)n+=s.replace(/b/g,String).length;n",
+            "let r=new RegExp('a'+'()'.repeat(20000));for(let i=0;i<20;i++){junk(3000);n+=r.exec(s).length}n",
+            "let r=new RegExp('^a'+'(?:c?d){0,9}'.repeat(20000));for(let i=0;i<20;i++){junk(3000);n+=r.test(s)}n",
         ],
     );
+}
+
+#[test]
+fn the_handlers_of_open_try_blocks_fit_at_every_higher_limit() {
+    works_from_there_on(
+        "const f=Function('f','n','if(n>0){'+'try{'.repeat(200)+'return f(f,n-1)'+'}finally{}'.repeat(200)+'}');",
+        &["for(let i=0;i<5;i++){junk(9000);f(f,300)}1"],
+    );
+}
+
+/// What a generator saved goes back on the stacks when it is resumed: its handlers, and its variables.
+#[test]
+fn a_generator_goes_on_at_every_higher_limit() {
+    works_from_there_on(
+        "const deep=Function('f','n','k','if(n>0){'+'try{'.repeat(400)+'return f(f,n-1,k)'+'}finally{}'.repeat(400)+'}else return k()'), \
+         wide=(f,n,k,...a)=>n>0?f(f,n-1,k,...a):k(), many=new Array(400).fill(0), \
+         g=Function('return function*(){'+'try{'.repeat(400)+'yield 1;yield 2'+'}finally{}'.repeat(400)+'}')()(), \
+         h=Function('return function*(){let '+many.map((_,i)=>'v'+i+'='+i).join()+';yield 1;yield v399}')()(); g.next(); h.next(); ",
+        &[
+            "deep(deep,10,()=>{junk(20000);return g.next().value})",
+            "deep(deep,20,()=>{junk(20000);for(const v of g)return v})",
+            "wide(wide,40,()=>{junk(20000);return h.next().value},...many)",
+        ],
+    );
+}
+
+/// The other way: what a generator or an async function saves when it is made and when it stops. Its frame is
+/// large, and the limits where garbage would be in the way are few, so they are looked for closely.
+#[test]
+fn a_generator_stops_at_every_higher_limit() {
+    let mut wrong = Vec::new();
+    let (step, every) = if DEBUG { (25_000, 3) } else { (4000, 1) };
+    for (head, does, run) in [
+        ("function*", "yield i", "for (const x of make());"),
+        ("function*", "yield* [i]", "for (const x of make());"),
+        ("async function", "await i", "make();"),
+        (
+            "async function*",
+            "yield i",
+            "(async () => { for await (const x of make()); })();",
+        ),
+    ]
+    .into_iter()
+    .step_by(every)
+    {
+        let src = format!(
+            "{JUNK} let vars = 'let ' + new Array(15000).fill(0).map((_, i) => 'v' + i).join() + ';';
+            const make = Function('junk', 'return {head}(){{' + vars + 'for (let i = 0; i < 60; i++) {{ junk(100 + i * 17); {does} }} }}')(junk);
+            vars = 0; const keep = new ArrayBuffer(12e6); {run} 1"
+        );
+        let bad: Vec<u64> = (13_700_000..14_100_000)
+            .step_by(step)
+            .filter(|&memory| {
+                let r = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+                !matches!(r.outcome, Outcome::Ok { .. })
+            })
+            .collect();
+        if !bad.is_empty() {
+            wrong.push(format!("{head} with {does}: not at {bad:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
 /// With a heap that leaves little room, calls that need little or nothing do not each collect all of it.
@@ -256,6 +320,22 @@ fn json_is_read_at_every_higher_limit() {
             "Object.keys(JSON.parse(many)).length",
             "Object.keys(JSON.parse(many, (k, v) => v)).length",
             "Object.keys(JSON.rawJSON(text)).length",
+        ],
+    );
+}
+
+/// Dropped values leave free places in the heap, how many depends on the limit, and they take no room from what
+/// comes next.
+#[test]
+fn places_that_garbage_left_do_not_take_the_room() {
+    works_from_there_on(
+        "",
+        &[
+            "let k=[];for(let i=0;i<20000;i++){k.push({i});for(let j=0;j<3;j++)({j})}new Uint8Array(2e6).length",
+            "let k=[];for(let i=0;i<40000;i++){let s='a'+i+'bcdefghijkl';if(i%50==0)k.push(s)}new Uint8Array(2e6).length",
+            "let k=[];for(let i=0;i<150;i++){junk(400);k.push({i})}'p'.padStart(1500000,'q').length",
+            "let q=[];for(let i=0;i<20000;i++)q.push({i});let s=0;for(const x of q)s+=x.i;q=null;let l={s};('p'.repeat(6e5)+l.s).length",
+            "let k=[],q=[];for(let i=0;i<14000;i++)q.push({i});k.push(q[0]);q=[];for(let i=0;i<5000;i++)q.push('s'+i);k.push(q.at(-1));q=0;'p'.repeat(5e5).length",
         ],
     );
 }

@@ -94,7 +94,7 @@ impl Vm {
     }
 
     fn async_inline_await_in(&mut self, g: Handle<Obj>, p: Handle<Obj>, v: Value, ret_sp: usize) -> R<()> {
-        self.gen_suspend(false)?;
+        self.gen_suspend(v, false)?;
         // The frame is saved and gone; this suspension is not a `yield` for anyone to collect.
         self.gen_yielded = None;
         // Both stay reachable through the roots below while the reaction is made.

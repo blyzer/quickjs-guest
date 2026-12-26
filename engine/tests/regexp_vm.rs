@@ -203,3 +203,56 @@ fn two_groups_with_one_name_must_be_in_different_alternatives() {
         );
     }
 }
+
+fn fuel_of(src: &str) -> u64 {
+    let limits = Limits {
+        fuel: 1 << 40,
+        memory: 1 << 30,
+    };
+    let r = run_with(src, limits);
+    assert!(matches!(r.outcome, Outcome::Ok { .. }), "{src}: {:?}", r.outcome);
+    r.fuel_used
+}
+
+/// Each run sets the counters of the whole pattern to zero, whatever it gets to.
+#[test]
+fn the_counters_of_a_pattern_are_paid_for_by_each_run() {
+    let cost = |loops: u32| {
+        let src = |runs: u32| {
+            format!("var r = new RegExp('^x' + '(?:ab?){{2,100}}'.repeat({loops})); for (var i = 0; i < {runs}; i++) r.test('y')")
+        };
+        (fuel_of(&src(300)) - fuel_of(&src(100))) / 200
+    };
+    // Two counters for each loop.
+    let (small, large) = (cost(10), cost(10_000));
+    assert!(large >= small + 19_900 / 16, "{small} {large}");
+}
+
+/// What a lookaround leaves behind is looked at again by each one around it.
+#[test]
+fn lookarounds_around_each_other_pay_for_what_they_look_at() {
+    let cost = |depth: usize| {
+        let (open, close) = ("(?=".repeat(depth), ")".repeat(depth));
+        let src = |n: u32| format!("var s = 'a'.repeat({n}); /^{open}(?:a|(b))*{close}x/.test(s)");
+        fuel_of(&src(60_000)) - fuel_of(&src(20_000))
+    };
+    let (one, many) = (cost(1), cost(101));
+    assert!(many >= one + 100 * 40_000 / 16, "{one} {many}");
+}
+
+/// One instruction of the matcher can take many steps: the limit sees all of them at the next one.
+#[test]
+fn a_run_with_little_fuel_stops_soon_after_it_is_gone() {
+    for src in [
+        "var r = new RegExp('b' + '()'.repeat(100000) + 'x'); r.test('a'.repeat(200000))",
+        "/^(a+)(?:\\1|b)*c/.test('a'.repeat(20000))",
+    ] {
+        let limits = Limits {
+            fuel: 20_000_000,
+            memory: 1 << 28,
+        };
+        let r = run_with(src, limits);
+        assert!(matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)), "{:?}", r.outcome);
+        assert!(r.fuel_used < limits.fuel + 100_000, "{src}: {}", r.fuel_used);
+    }
+}

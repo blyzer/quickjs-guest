@@ -24,6 +24,10 @@ const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
 /// The most groups a match hands to a replacement function, each as an argument.
 const MAX_ARGS: usize = 65536;
+/// From so many groups on, what `exec` keeps of a match while it makes the result counts: two slots of 4 bytes and
+/// two values for each.
+const MANY_GROUPS: u64 = 400;
+const GROUP_BYTES: u64 = 40;
 
 /// Run `f` with `vals` kept alive, and drop them again whether it succeeds or not.
 fn rooted<T>(vm: &mut Vm, vals: &[Value], f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -221,8 +225,11 @@ impl Vm {
             .iter()
             .filter(|c| c[0] != UNSET && c[1] != UNSET);
         let units: u64 = units.map(|c| u64::from(c[1].saturating_sub(c[0]))).sum();
-        self.make_room(units << u32::from(chars.is_wide()));
-        self.match_result(&prog, &caps, &chars, s)
+        // It keeps the slots and the values of the groups meanwhile.
+        let groups = u64::from(prog.ncap);
+        let held = if groups < MANY_GROUPS { 0 } else { groups * GROUP_BYTES };
+        self.make_room((units << u32::from(chars.is_wide())) + 2 * held);
+        with_external(self, held, |vm| vm.match_result(&prog, &caps, &chars, s))
     }
 
     /// The array `exec` returns: the match and its groups, with `index`, `input`, `groups` and,
