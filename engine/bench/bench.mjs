@@ -57,7 +57,7 @@ async function quickjs() {
   const w = instance.exports;
   const id = w.qg_session_new(256 * 1024 * 1024);
   const text = (s) => new TextEncoder().encode(s + "\0");
-  return (code, forceQuickJS) => {
+  const step = (code, forceQuickJS) => {
     const bytes = text(code);
     const slot = w.qg_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, slot);
@@ -68,6 +68,12 @@ async function quickjs() {
     const n = w.qg_result_len(id);
     const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(w.qg_result_ptr(id), w.qg_result_ptr(id) + n));
     return { status, ms, body: body.split("\n")[0], engine: w.qg_last_engine(id) };
+  };
+  // A line `//@@` splits a program into steps, each with its jobs run before the next. The result
+  // and the engine are the last step's; the time is all of them.
+  return (code, forceQuickJS) => {
+    const rs = code.split("\n//@@\n").map((s) => step(s, forceQuickJS));
+    return { ...rs[rs.length - 1], ms: rs.reduce((t, r) => t + r.ms, 0) };
   };
 }
 
