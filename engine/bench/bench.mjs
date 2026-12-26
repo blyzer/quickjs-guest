@@ -62,7 +62,9 @@ async function quickjs() {
     const slot = w.qg_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, slot);
     const t = performance.now();
-    const status = (forceQuickJS ? w.qg_eval_c : w.qg_eval)(id, slot, bytes.length - 1, 0, 0);
+    let status = (forceQuickJS ? w.qg_eval_c : w.qg_eval)(id, slot, bytes.length - 1, 0, 0);
+    // 0 is pending: qg_eval leaves the jobs of a promise result to the host's polls.
+    for (let i = 0; status === 0 && i < 100; i++) status = w.qg_poll(id);
     const ms = performance.now() - t;
     w.qg_dealloc(slot, bytes.length);
     const n = w.qg_result_len(id);
