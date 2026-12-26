@@ -1177,5 +1177,34 @@ for (const [label, src] of [
   const kept = m.result(m.call("x"));
   if (kept !== "1 2") throw new Error(`a let was lost after a stopped program: ${kept}`);
   wasm.qg_session_free(m.session);
+  // Script reached from inside one of the module's own snippets is stopped like any other.
+  for (const [label, setup, next] of [
+    ["a getter", "class Q {}; Object.defineProperty(globalThis, '__qg_lex', { configurable: true, get() { for (;;) {} }, set(v) {} }); 1", "class Q {}; x"],
+    ["a setter", "class Q {}; Object.defineProperty(globalThis, '__qg_lex', { configurable: true, get() { return 1 }, set(v) { for (;;) {} } }); 1", "class Q {}; x = 2"],
+    ["eval", "class Q {}; eval = function () { for (;;) {} }; 1", "let fresh = 2"],
+  ]) {
+    const e = limitedSession(200000);
+    wasm.qg_set_rust_front(e.session, 1);
+    e.call("let x = 1");
+    e.call(setup);
+    const checks = interruptChecks;
+    e.call(next);
+    if (interruptChecks === checks) throw new Error(`${label}: the host was never asked`);
+    wasm.qg_session_free(e.session);
+  }
+  // Checks cannot be lined up to fall inside the module's snippets.
+  for (const [lets, pad] of [[3, 2], [18, 3], [19, 2], [19, 3]]) {
+    const b = limitedSession(200000);
+    wasm.qg_set_rust_front(b.session, 1);
+    b.call(Array.from({ length: lets }, (_, i) => `let v${i} = ${i}`).join("; ") + "; function f() { return 1 }");
+    b.call(`class Q {}; function g() {}; for (;;) { f(); ${"g(); ".repeat(pad)}}`);
+    wasm.qg_session_free(b.session);
+  }
+  // A stopped qg_eval_c program leaves no jobs for the next one.
+  const c2 = limitedSession(200000);
+  c2.call("Promise.resolve().then(function f() { Promise.resolve().then(f) }); for (;;) {}", wasm.qg_eval_c);
+  const next = c2.result(c2.call("1 + 1"));
+  if (next !== "1 2") throw new Error(`qg_eval_c left jobs behind: ${next}`);
+  wasm.qg_session_free(c2.session);
 }
 console.log("smoke ok");

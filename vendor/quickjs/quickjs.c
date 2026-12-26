@@ -8868,6 +8868,14 @@ void JS_PollNext(JSContext *ctx)
     ctx->interrupt_counter = 0;
 }
 
+/* Added by quickjs-guest: move the next interrupt check later or earlier. */
+void JS_AddPollSteps(JSContext *ctx, int steps)
+{
+    ctx->interrupt_counter += steps;
+    if (ctx->interrupt_counter < 0)
+        ctx->interrupt_counter = 0;
+}
+
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
