@@ -55,6 +55,70 @@ engines print `{}` and nothing is compared. `memory.mjs` runs the file as one sc
 runs the queued jobs. The six are not part of the CI gates, and the hand-dispatched CI `bench` job does not
 run them.
 
+## Four engines, natively: QuickJS, QuickJS-NG, rquickjs and this one (26 December 2026)
+
+`bench/engines/compare.mjs` runs the 20 programs of `bench/workloads` and `bench/library` as native x86-64
+programs on:
+
+- **QuickJS**, the original by Fabrice Bellard, release 2026-06-04, built as its Makefile does (`-O2 -fwrapv`);
+- **QuickJS-NG** 0.18, the copy in `vendor/quickjs`, built as its CMake release does (`-O3 -DNDEBUG`);
+- **rquickjs** 0.15.0 from crates.io: Rust bindings around a bundled QuickJS-NG 0.18, so it measures the
+  packaging, not another engine. Its build keeps the C assertions on by default;
+- **fabric-engine**, with its own release profile.
+
+Every program gives the same result on all four.
+
+| over QuickJS-NG, geometric mean of 20 | QuickJS | QuickJS-NG | rquickjs | fabric-engine |
+|---|---|---|---|---|
+| time, first run (8 rounds, best of 3) | 0.83x | 1 | 1.08x | 1.77x |
+| time, second run | 0.81x | 1 | 1.08x | 1.76x |
+| instructions retired | 0.79x | 1 | 1.11x | 1.32x |
+| most memory of the process | 0.93x | 1 | 1.10x | 1.69x |
+| startup, ms | 0.07 | 0.11 | 0.12 | 0.35 |
+| stripped program, bytes | 973,048 | 1,231,080 | 1,549,032 | 3,016,032 |
+| the same, gzip | 471,516 | 604,753 | 766,048 | 1,440,572 |
+
+The original QuickJS is the fastest and smallest of the four. Against it, fabric-engine takes 2.14x and 2.17x
+the time in the two runs. fabric-engine is behind QuickJS-NG on 19 of the 20 programs: the furthest on
+`text-processing` (2.4x), ahead only on `json-roundtrip` (0.93x and 0.96x). The time ratio is higher here than
+in wasm (1.47x above).
+
+What the figures do not say:
+
+- fabric-engine counts fuel and memory in every run. The QuickJS engines run without a memory limit or an
+  interrupt handler, so the cost of limiting them is not in the table.
+- The process memory includes the program itself: a process that runs `1` takes 3.1, 3.4, 3.7 and 5.0 MiB.
+- 5 of the 80 medians moved by more than 5% between the two runs. The largest was QuickJS on `string-sort`,
+  9.0 ms and then 6.1 ms.
+- The original and rquickjs were not built for wasm32, so there are no wasm figures for them.
+
+**Conformance.** test262 `e4a5a93`, `language` and `built-ins`. The C engines run in `tools/t262-native.c`, one
+process for each test, with a module loader, so module tests count here. The rules are those of `t262`.
+
+| tests passed | tests | QuickJS | QuickJS-NG | fabric-engine |
+|---|---|---|---|---|
+| **every feature** (`--no-default-skips`) | 47,888 | 41,582 (86.83%) | 42,328 (88.39%) | 41,395 (86.44%) |
+| without the features `t262` skips | 41,200 | 40,637 (98.63%) | 41,035 (99.60%) | 41,046 (99.63%) |
+| of these, modules and dynamic `import()` | 1,237 | 1,228 | 1,230 | 1,236 |
+
+rquickjs's QuickJS-NG gives the same result as `vendor/quickjs` on each of the 41,200.
+
+The first row is the one to compare engines by: the skip list was written for fabric-engine and leaves out
+features that it does not have and QuickJS-NG does. Among the 6,688 tests it skips:
+
+| feature | tests | QuickJS | QuickJS-NG | fabric-engine |
+|---|---|---|---|---|
+| Temporal | 4,636 | 0 | 0 | 0 |
+| explicit resource management (`using`) | 423 | 68 | 420 | 68 |
+| Atomics | 384 | 208 | 204 | 0 |
+| SharedArrayBuffer | 221 | 214 | 212 | 0 |
+| Set methods (`union` and the others) | 186 | 186 | 186 | 35 |
+| `caller` and `arguments` of functions | 23 | 23 | 23 | 0 |
+| all others | 815 | 246 | 248 | 246 |
+
+A test of a missing feature can pass when it expects an error. Some of the others need a host that none of the
+runners has, such as a second realm.
+
 ## Conformance: the same test262 revision, the same rules
 
 `tools/t262-qjs.mjs` runs test262 (revision `e4a5a93`) on QuickJS with the selection and judging rules of
@@ -346,6 +410,12 @@ node engine/bench/memory.mjs
 node engine/tools/baseline-check.mjs                    # fuel and peak memory against the baselines
 node engine/tools/irbench.mjs --check engine/bench/ir-baseline.json   # instructions, needs valgrind
 node engine/tools/determinism.mjs                       # native vs wasm32, also run by check.sh
+
+# the four engines. DIR: https://bellard.org/quickjs/quickjs-2026-06-04.tar.xz unpacked (sha256 b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a)
+node engine/bench/engines/compare.mjs --original DIR --rounds 8 --reps 3     # an idle machine
+node engine/bench/engines/compare.mjs --original DIR --instructions          # needs valgrind
+node engine/tools/t262-qjs.mjs <test262-root> --native DIR --timeout 30000 --save /tmp/quickjs.tsv   # and vendor/quickjs
+node engine/tools/t262-compare.mjs --all QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/engine.tsv      # --no-default-skips on both for every feature
 
 # profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source
 (cd engine && CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example runfile --target-dir target-prof)
