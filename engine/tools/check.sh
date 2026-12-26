@@ -21,6 +21,8 @@ echo "== fuel and peak memory of the benchmark programs equal the committed base
 node tools/baseline-check.mjs
 echo "== differential corpus and operator matrix against QuickJS"
 node tools/diff.mjs --matrix
+echo "== modules against Node"
+node --experimental-vm-modules tools/diff-modules.mjs
 if [ -n "${TEST262:-}" ]; then
   echo "== test262 ratchet (no test that passed may stop passing)"
   ./target/release/t262 --baseline baselines/test262-passing.tsv "$TEST262"

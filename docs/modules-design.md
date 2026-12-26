@@ -1,7 +1,7 @@
 # Modules and `import()` in the engine: design proposal
 
-Status: **superseded.** The user accepted a different design, for real modules, in the session that is
-building them. This file is kept for its measurements of the shipped module and its test counts (made as
+Status: **superseded.** Real modules were built instead, as `engine-plan.md` ("Modules") describes. This
+file is kept for its measurements of the shipped module and its test counts (made as
 `eval-design.md` describes).
 
 ## What exists now

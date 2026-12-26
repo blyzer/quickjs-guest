@@ -19,6 +19,7 @@
 use super::array::len_of;
 use super::desc::Desc;
 use super::object::look_fuel;
+use super::Ex;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
@@ -378,6 +379,10 @@ fn unit_text(c: u16) -> String {
 fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (text, reviver) = (vm.arg(args, 0), vm.arg(args, 1));
     let s = vm.to_string(text)?;
+    json_parse_text(vm, s, reviver)
+}
+
+fn json_parse_text(vm: &mut Vm, s: Handle<Str>, reviver: Value) -> R<Value> {
     let chars = vm.flat_in_room(s)?;
     vm.heap.budget.charge(Budget::read_fuel(chars.len() as u64))?;
     // The text in UTF-16.
@@ -396,7 +401,7 @@ fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let r = if vm.is_callable(reviver) {
         scope(vm, |vm| json_revive(vm, &mut p, reviver))
     } else {
-        vm.json_text(&mut p)
+        vm.json_text_in_room(&mut p)
     };
     vm.heap.budget.release_external(p.held);
     r
@@ -410,12 +415,14 @@ struct Revival<'a> {
 
 /// `JSON.parse` with a reviver. The caller drops the roots.
 fn json_revive(vm: &mut Vm, p: &mut P, reviver: Value) -> R<Value> {
-    p.recs = Some(Vec::new());
-    let v = vm.json_text(p)?;
-    let rec = p.recs.take().and_then(|mut r| r.pop());
+    // The object around the value is whole before the text is read: nothing is asked for after that.
     let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.temp_roots.push(Value::Object(root));
     let empty = vm.json_empty_key()?;
+    vm.define_data(root, empty, Value::Undefined, PropFlags::DEFAULT)?;
+    p.recs = Some(Vec::new());
+    let v = vm.json_text_in_room(p)?;
+    let rec = p.recs.take().and_then(|mut r| r.pop());
     vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
     let w = Revival { reviver, text: p.u };
     vm.json_internalize(&w, root, empty, rec.as_ref(), 0)
@@ -430,7 +437,9 @@ fn json_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let text_bytes = 2 * chars.len() as u64;
     vm.room_beside(Value::String(s), text_bytes);
     vm.heap.reserve_external(text_bytes)?;
+    vm.temp_roots.push(Value::String(s));
     let r = json_check_raw(vm, &chars.to_units());
+    vm.temp_roots.pop();
     vm.heap.budget.release_external(text_bytes);
     r?;
     let o = vm.heap.new_object_of(None, Class::RawJson)?;
@@ -447,7 +456,7 @@ fn json_check_raw(vm: &mut Vm, units: &[u16]) -> R<()> {
     if space(units.first()) || space(units.last()) || matches!(units[0], 0x5b | 0x7b) {
         return Err(vm.syntax_error("JSON.rawJSON requires the JSON text of a primitive value"));
     }
-    vm.json_text(&mut P {
+    vm.json_text_in_room(&mut P {
         u: units,
         i: 0,
         recs: None,
@@ -465,6 +474,12 @@ fn json_is_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 impl Vm {
+    /// The value of a JSON text.
+    pub(super) fn json_of(&mut self, text: Value) -> R<Value> {
+        let s = self.to_string(text)?;
+        json_parse_text(self, s, Value::Undefined)
+    }
+
     fn json_empty_key(&mut self) -> R<Key> {
         let a = self.heap.intern("")?;
         self.keep_atom(a)?;
@@ -479,6 +494,28 @@ impl Vm {
                 unit_text(c),
                 p.i
             )),
+        }
+    }
+
+    /// `json_text`, not refused for want of memory because garbage was in the way: then the text is read once
+    /// more, and paid for once more, after a collection.
+    fn json_text_in_room(&mut self, p: &mut P) -> R<Value> {
+        let (roots, atoms, held) = (self.temp_roots.len(), self.key_mark(), p.held);
+        let r = self.json_text(p);
+        if !matches!(r, Err(Ex::Trap(Trap::OutOfMemory))) {
+            return r;
+        }
+        self.temp_roots.truncate(roots);
+        self.unroot_atoms(atoms);
+        self.heap.budget.release_external(p.held - held);
+        (p.held, p.i) = (held, 0);
+        p.recs = p.recs.is_some().then(Vec::new);
+        match self.collect_for_retry() {
+            true => {
+                self.heap.budget.charge(Budget::read_fuel(p.u.len() as u64))?;
+                self.json_text(p)
+            }
+            false => r,
         }
     }
 

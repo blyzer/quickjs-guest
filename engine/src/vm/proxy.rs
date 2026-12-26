@@ -768,8 +768,14 @@ fn proxy_revoke(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 impl Vm {
-    /// `EnumerableOwnProperties`'s keys for a proxy: the trap's keys of the wanted kind, each
-    /// asked for its descriptor.
+    /// Whether each key's descriptor has to be read to know if it is enumerable: that of a proxy runs a
+    /// trap, and that of a namespace fails for a variable that is not initialized yet.
+    pub(super) fn keys_need_asking(&self, h: Handle<Obj>) -> bool {
+        matches!(self.heap.class(h), Class::Proxy { .. } | Class::Namespace(_))
+    }
+
+    /// `EnumerableOwnProperties`'s keys for such an object: its keys of the wanted kind, each asked for
+    /// its descriptor.
     pub(super) fn proxy_enumerable_keys(&mut self, h: Handle<Obj>, kind: super::object::KeyKind) -> R<Vec<Key>> {
         use super::object::KeyKind;
         let mut out = Vec::new();

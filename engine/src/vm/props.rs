@@ -21,7 +21,7 @@ pub(super) struct OwnProp {
 }
 
 impl OwnProp {
-    fn data(value: Value, flags: PropFlags) -> OwnProp {
+    pub(super) fn data(value: Value, flags: PropFlags) -> OwnProp {
         OwnProp {
             value,
             getter: None,
@@ -39,7 +39,7 @@ pub const MAX_DENSE_LEN: usize = 1 << 24;
 pub const DENSE_GAP: usize = 1 << 12;
 
 /// Bytes a listed key takes: in the list, and to keep it alive.
-const KEY_BYTES: u64 = 16;
+pub(super) const KEY_BYTES: u64 = 16;
 /// Copying a name of so many units is worth a look at the room for it.
 const LONG_NAME: usize = 256;
 /// A list of keys that takes no more bytes than this is not worth a look at the room for it.
@@ -226,6 +226,11 @@ impl Vm {
                 TaKey::Invalid => return Ok(None),
                 TaKey::Ordinary => {}
             },
+            Class::Namespace(m) => {
+                if let Some(p) = self.ns_own_prop(*m, key)? {
+                    return Ok(Some(p));
+                }
+            }
             Class::Primitive(Value::String(s)) => {
                 let s = *s;
                 match key {
@@ -528,6 +533,8 @@ impl Vm {
                     TaKey::Index(_) => {}
                     TaKey::Invalid => return Ok(true),
                 }
+            } else if let Class::Namespace(_) = self.heap.class(cur) {
+                return Ok(false);
             }
             let found = match self.heap.class(cur) {
                 // Its text is made flat for a look at one of the characters.
@@ -690,6 +697,11 @@ impl Vm {
                     TaKey::Invalid => return Ok(false),
                     TaKey::Ordinary => {}
                 }
+            } else if let Class::Namespace(m) = self.heap.class(cur) {
+                // Also of a variable that is not initialized yet, which has no descriptor.
+                if self.ns_has(*m, key) {
+                    return Ok(true);
+                }
             }
             if self.own_prop_ordinary(cur, key)?.is_some() {
                 return Ok(true);
@@ -726,6 +738,7 @@ impl Vm {
                 }
             }
             (Class::Array { .. }, Key::Atom(a)) if a == self.atoms.length => return Ok(false),
+            (Class::Namespace(m), _) if self.ns_has(*m, key) => return Ok(false),
             (Class::Primitive(Value::String(_)), _) => {
                 if let Some(p) = self.own_prop(h, key)? {
                     if !p.flags.configurable() {
@@ -768,6 +781,10 @@ impl Vm {
             let keys: Vec<(Key, bool)> = keys.into_iter().map(|k| (k, true)).collect();
             self.keep_listed(0, &keys)?;
             return Ok(keys);
+        }
+        if let Class::Namespace(m) = self.heap.class(h) {
+            let m = *m;
+            return self.ns_own_keys(h, m, kind);
         }
         let strings = !matches!(kind, KeyKind::Symbols);
         let symbols = !matches!(kind, KeyKind::Strings);
@@ -850,7 +867,7 @@ impl Vm {
 
     /// Keep the atoms of `keys` alive, and count the indices. The first `skip` keys are indices, or `length`,
     /// whose atom is permanent.
-    fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
+    pub(super) fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
         let before = self.temp_atoms.len();
         self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
             Key::Atom(a) => Some(*a),

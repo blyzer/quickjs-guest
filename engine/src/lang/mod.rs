@@ -72,6 +72,8 @@ pub enum Outcome {
         what: String,
     },
     Trap(Trap),
+    /// The module still waits at an `await`, and there is no job left that could end that.
+    Pending,
 }
 
 #[derive(Debug)]

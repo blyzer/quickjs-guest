@@ -2493,10 +2493,11 @@ work, natives have called script and written by the time they run out, and the f
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
   arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
-Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
-`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
-`Object.fromEntries`, or of a `Map` or `Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
-`Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
+Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
+`split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of `Object.fromEntries`, or of a `Map` or
+`Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign`, object spread
+and rest, and `getOwnPropertyDescriptors` copy. JSON text that does not fit is read once more after a collection, and paid for once
+more. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
@@ -2829,3 +2830,55 @@ gives `undefined` as the completion value, not the value of the `try` block.
 
 **Not as specified, like QuickJS.** A strict assignment to a variable that a text added, and that its own right side deletes, makes
 the variable again instead of throwing a ReferenceError.
+
+## Modules
+
+Built in `syntax/module.rs`, `vm/compile_module.rs`, `vm/module.rs` and `vm/import_call.rs`: `import` and `export`, `import()`,
+`import.meta`, top-level `await` and JSON modules. The engine is for third-party code, so the first question was what an import
+can reach.
+
+**What a script can reach.** A machine without modules rejects every `import()` with a TypeError. Otherwise the host gives a fixed
+map from keys to sources before anything runs (`Vm::set_modules`, at most 1,000 entries of 1 MiB), and nothing else can be
+imported: no callback runs in the host, and no name reaches it. An entry costs a script nothing until it is imported. Fuel and
+memory are the machine's own, however many modules it loads; modules isolate nothing from each other or from scripts.
+
+**Names.** One rule in the engine: a specifier that starts with `./` or `../` is joined to the directory of the importing module's
+key, and climbing above the root fails. Anything else is looked up in the host's aliases and then used as it is. There is no
+percent-decoding, case folding or guessing of extensions. Errors repeat the specifier as the script wrote it and never a key.
+An `import()` belongs to the module whose text it is in, also inside `Function` and `eval` text made there.
+
+**What the host decides.** `dynamic_import: false` makes `import()` reject, so that only what the first module needs can run;
+a later `set_modules` adds modules but cannot turn it on again. If it comes between two runs, an `import()` that was called
+before and has not started its module is rejected as well. An
+entry is JavaScript or JSON; `with { type: 'json' }` must match it both ways, so that who writes a data file cannot have it run.
+Any other attribute or type fails. `import.meta` is an empty object without a prototype, with a `url` only if the host wrote one.
+A module that still waits when no job is left ends as `Outcome::Pending`. When a limit, or something the engine
+does not support, stops a run, every module that had begun and was not done fails for good; one that had not begun can still run. If the host goes on with the machine, the next run
+first rejects each `import()` that waits for one, with a RangeError that every later import gets as well, and so the `import()` whose
+own job was stopped. A job can be what was stopped: the host is then told that, and not the result of the script that queued the job.
+A script or module that the host starts and a limit stops while it is compiled or linked has run nothing, and stops no module.
+A module may export a function called `then`, which `import()` calls as for any promise. If a limit stops that call, the
+promise stays pending, like every promise that waits for such a call.
+
+**How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
+graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
+modules needs no native stack; each step costs fuel. `ResolveExport` can meet every name in every module, so what it keeps counts
+as memory while it runs (96 bytes for a name in a module); the others keep no more than the modules count for already. The names of a module that a function inside it, another module or an `eval`
+can see are in one scope object, which the linker makes; the body is a function over it, asynchronous if it has an `await`. An
+imported name is a slot with a reference to the exporter's scope and slot, read by its own op (`Op::GetImport`) that checks the
+dead zone every time. A module's error, from its syntax or from running it, is kept, and every later import gets the same value.
+The steps that the specification attaches to promises are one native made at the first use, so a program without modules
+does not pay for them.
+
+**Cost.** Reading an imported name takes about 95 instructions more than reading a captured variable, since its op runs out of
+line: a loop that only calls an imported function with an imported argument executes 21% more instructions.
+
+**Results.** `corpus/modules/` has 80 programs, written as steps (`vm/steps.rs`), that agree with Node 22
+(`tools/diff-modules.mjs`; the QuickJS build here has no module loader); `tests/modules.rs` has what Node cannot say. In test262
+every test of `module-code` that is not skipped passes. `import-text` and `import-bytes` are skipped, as only JSON can be imported.
+One `import()` test fails for good: it waits for the clock to move, and the engine's clock does not.
+
+**Differences from V8, where the specification is clear:** a namespace lists its names by code unit, integers included; an
+assignment through an object that inherits from a namespace fails; the failure of a module reaches those who wait for that module
+before those who wait for its importers; `import * as x` with `export { x }` is the same as `export * as x from`, also where two
+`export *` meet, which is the rule since 2025. QuickJS as shipped rejects `import('x')` with a ReferenceError, not a TypeError.
