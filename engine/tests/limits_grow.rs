@@ -369,6 +369,55 @@ fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {
     );
 }
 
+/// The result of an operator on large BigInts fits however much garbage waits: the lowest limit that works does not
+/// depend on that.
+#[test]
+fn a_large_bigint_needs_the_same_limit_beside_garbage() {
+    let results = [
+        "b * 3n",
+        "b + 1n",
+        "b - 1n",
+        "b / 3n",
+        "d % (b - 1n)",
+        "(b >> 120000n) ** 2n",
+        "b << 9n",
+        "b >> 9n",
+        "b | 1n",
+        "b ^ 1n",
+        "d & b",
+        "-d",
+        "~d",
+        "(() => { let c = b; c++; return c })()",
+        "(() => { let c = b; return --c })()",
+        "BigInt.asIntN(300000, b)",
+        "BigInt.asUintN(300000, d)",
+    ];
+    for result in results {
+        let lowest = |turns: u32, garbage: u32| {
+            let src = format!(
+                "const b = 1n << 240000n, d = -b; let n = 0;
+                 for (let i = 0; i < {turns}; i++) {{ for (let j = 0; j < {garbage}; j++) n += [j].length; n += ({result}) > 0n ? 1 : 0 }} n"
+            );
+            let works = |memory| {
+                let run = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+                matches!(run.outcome, Outcome::Ok { .. })
+            };
+            let (mut low, mut high) = (100_000, 4 << 20);
+            assert!(works(high), "{result}");
+            while high - low > 200 {
+                let middle = (low + high) / 2;
+                match works(middle) {
+                    true => high = middle,
+                    false => low = middle,
+                }
+            }
+            high
+        };
+        let (none, much) = (lowest(1, 0), lowest(6, 400));
+        assert!(much < none + 1000, "{result}: {none} without garbage, {much} beside it");
+    }
+}
+
 /// Garbage does not take the place of a frame that is given back while the generator runs.
 #[test]
 fn a_large_value_fits_beside_a_running_generator() {

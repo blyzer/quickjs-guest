@@ -14,7 +14,7 @@ use crate::bigint::{self, Big, MAX_BITS};
 use crate::budget::Budget;
 use crate::num::is_js_space;
 use crate::shape::PropFlags;
-use crate::value::{Class, Str, Value};
+use crate::value::{big_size, Class, Str, Value};
 use std::cmp::Ordering;
 
 /// The binary operators whose operands are converted with `ToNumeric`.
@@ -81,6 +81,8 @@ pub fn num_op(op: NumOp, x: f64, y: f64) -> f64 {
     }
 }
 
+/// 32-bit digits of a result from which on it asks for room first.
+const LARGE_LIMBS: usize = 256;
 const MIXED: &str = "Cannot mix BigInt and other types, use explicit conversions";
 
 impl Vm {
@@ -92,6 +94,16 @@ impl Vm {
             return Err(self.range_error("Maximum BigInt size exceeded"));
         }
         Ok(Value::BigInt(self.heap.new_big(b)?))
+    }
+
+    /// `make_big` for the result of an operator: if it is large, the garbage is out of the way first (`make_room`).
+    /// Script could run where the operands were converted, so everything but `b`, which is not in the heap yet, is
+    /// rooted.
+    fn make_result(&mut self, b: Big) -> R<Value> {
+        if b.limbs() > LARGE_LIMBS || self.is_eager() {
+            self.make_room(big_size(&b));
+        }
+        self.make_big(b)
     }
 
     fn charge_limbs(&mut self, ops: u64) -> R<()> {
@@ -130,7 +142,10 @@ impl Vm {
             Value::BigInt(h) => Ok(h),
             Value::Bool(b) => Ok(self.heap.new_big(Big::from_u64(b as u64))?),
             Value::String(s) => match self.string_to_bigint(s)? {
-                Some(b) => Ok(self.heap.new_big(b)?),
+                Some(b) => match self.make_result(b)? {
+                    Value::BigInt(h) => Ok(h),
+                    _ => unreachable!("a BigInt"),
+                },
                 None => Err(self.syntax_error("Cannot convert string to a BigInt")),
             },
             Value::Number(_) => Err(self.type_error("Cannot convert a Number to a BigInt")),
@@ -231,7 +246,7 @@ impl Vm {
                 let n = self.heap.big(h).limbs() as u64;
                 self.charge_limbs(n + 1)?;
                 let r = self.heap.big(h).neg();
-                self.make_big(r)
+                self.make_result(r)
             }
             Value::Number(n) => Ok(Value::Number(-n)),
             _ => unreachable!("ToNumeric gives a Number or a BigInt"),
@@ -246,7 +261,7 @@ impl Vm {
                 let n = self.heap.big(h).limbs() as u64;
                 self.charge_limbs(2 * n + 2)?;
                 let r = self.heap.big(h).not();
-                self.make_big(r)
+                self.make_result(r)
             }
             Value::Number(n) => Ok(Value::Number(!to_int32(n) as f64)),
             _ => unreachable!("ToNumeric gives a Number or a BigInt"),
@@ -266,7 +281,7 @@ impl Vm {
                 } else {
                     self.heap.big(h).sub(&one)
                 };
-                self.make_big(r)
+                self.make_result(r)
             }
             Value::Number(n) => Ok(Value::Number(if up { n + 1.0 } else { n - 1.0 })),
             _ => unreachable!("ToNumeric gives a Number or a BigInt"),
@@ -284,7 +299,7 @@ impl Vm {
                 } else {
                     self.heap.big(x).sub(self.heap.big(y))
                 };
-                self.make_big(r)
+                self.make_result(r)
             }
             NumOp::Mul => {
                 let bits = self.heap.big(x).bit_len() + self.heap.big(y).bit_len();
@@ -293,7 +308,7 @@ impl Vm {
                 }
                 self.charge_limbs(lx * ly + lx + ly)?;
                 let r = self.heap.big(x).mul(self.heap.big(y));
-                self.make_big(r)
+                self.make_result(r)
             }
             NumOp::Div | NumOp::Rem => {
                 if self.heap.big(y).is_zero() {
@@ -301,7 +316,7 @@ impl Vm {
                 }
                 self.charge_limbs((lx + 1) * (ly + 1))?;
                 let (q, r) = self.heap.big(x).divrem(self.heap.big(y));
-                self.make_big(if op == NumOp::Div { q } else { r })
+                self.make_result(if op == NumOp::Div { q } else { r })
             }
             NumOp::Exp => self.big_pow(x, y),
             NumOp::Shl => self.big_shift(x, y, true),
@@ -315,7 +330,7 @@ impl Vm {
                     NumOp::Or => a.or(b),
                     _ => a.xor(b),
                 };
-                self.make_big(r)
+                self.make_result(r)
             }
         }
     }
@@ -331,7 +346,7 @@ impl Vm {
         let exp = self.heap.big(y).mag_u64();
         let exp_zero = self.heap.big(y).is_zero();
         if exp_zero {
-            return self.make_big(Big::from_u64(1));
+            return self.make_result(Big::from_u64(1));
         }
         if base_zero {
             return Ok(Value::BigInt(x));
@@ -341,7 +356,7 @@ impl Vm {
             if base_neg && self.heap.big(y).is_odd() {
                 return Ok(Value::BigInt(x));
             }
-            return self.make_big(Big::from_u64(1));
+            return self.make_result(Big::from_u64(1));
         }
         let Some(e) = exp else {
             return Err(self.range_error("Maximum BigInt size exceeded"));
@@ -353,7 +368,7 @@ impl Vm {
         let result_limbs = (base_bits * e / 32 + 1).max(base_limbs as u64);
         self.charge_limbs((result_limbs + 1) * (result_limbs + 1))?;
         let r = self.heap.big(x).pow(e);
-        self.make_big(r)
+        self.make_result(r)
     }
 
     /// `x << y` when `left`, else `x >> y`.
@@ -376,7 +391,7 @@ impl Vm {
             if go_left {
                 return Err(self.range_error("Maximum BigInt size exceeded"));
             }
-            return self.make_big(Big::from_i64(if x_neg { -1 } else { 0 }));
+            return self.make_result(Big::from_i64(if x_neg { -1 } else { 0 }));
         };
         let n = n.unsigned_abs();
         if go_left {
@@ -385,13 +400,13 @@ impl Vm {
             }
             self.charge_limbs(x_limbs + n / 32 + 2)?;
             let r = self.heap.big(x).shl(n as usize);
-            self.make_big(r)
+            self.make_result(r)
         } else {
             // Past the top bit the result is all sign.
             let n = n.min(x_bits + 1);
             self.charge_limbs(x_limbs + 2)?;
             let r = self.heap.big(x).shr(n as usize);
-            self.make_big(r)
+            self.make_result(r)
         }
     }
 
@@ -510,7 +525,7 @@ fn bigint_as_int_n(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let limbs = vm.heap.big(h).limbs() as u64;
     vm.charge_limbs(2 * limbs + bits.min(MAX_BITS + 1) / 32 + 2)?;
     let r = vm.heap.big(h).as_int_n(bits);
-    vm.make_big(r)
+    vm.make_result(r)
 }
 
 fn bigint_as_uint_n(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
@@ -522,7 +537,7 @@ fn bigint_as_uint_n(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let limbs = vm.heap.big(h).limbs() as u64;
     vm.charge_limbs(2 * limbs + bits.min(MAX_BITS + 1) / 32 + 2)?;
     let r = vm.heap.big(h).as_uint_n(bits);
-    vm.make_big(r)
+    vm.make_result(r)
 }
 
 fn bigint_to_string(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

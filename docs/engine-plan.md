@@ -2494,7 +2494,7 @@ work, natives have called script and written by the time they run out, and the f
   arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
-`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
+`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of
 `Object.fromEntries`, or of a `Map` or `Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
 `Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
 35 above it.
