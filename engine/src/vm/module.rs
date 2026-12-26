@@ -83,6 +83,9 @@ pub enum ModuleConfigError {
 /// What a record costs in the memory model, on top of its tables, and an entry of a namespace.
 const RECORD_BYTES: u64 = 256;
 const NAME_BYTES: u64 = 48;
+/// What `ResolveExport` keeps for each name it looked for in a module, and how many it counts at once.
+const WALK_BYTES: u64 = 96;
+const WALK_TURN: usize = 64;
 
 /// What the copies of a text take for each of its characters while a specifier is resolved or an error's
 /// message is put together: up to three bytes in each copy, and room to grow.
@@ -678,8 +681,17 @@ impl Vm {
         Err(self.syntax_error(&format!("The requested module '{specifier}' {problem} '{name}'")))
     }
 
-    /// `ResolveExport`. The frames are the modules whose `export *` are being tried.
+    /// `ResolveExport`. The walk can meet every name of the graph in every module, which is much more than the
+    /// modules themselves count for, so what it keeps is counted while it runs.
     fn resolve_export(&mut self, module: u32, name: Atom) -> R<Resolved> {
+        let mut held = 0;
+        let r = self.walk_exports(module, name, &mut held);
+        self.heap.budget.release_external(held);
+        r
+    }
+
+    /// The frames are the modules whose `export *` are being tried.
+    fn walk_exports(&mut self, module: u32, name: Atom, held: &mut u64) -> R<Resolved> {
         struct Stars {
             module: u32,
             name: Atom,
@@ -695,6 +707,12 @@ impl Vm {
                 self.heap.budget.charge(1)?;
                 if !seen.insert((m, name)) {
                     break;
+                }
+                if seen.len().is_multiple_of(WALK_TURN) {
+                    let bytes = WALK_TURN as u64 * WALK_BYTES;
+                    self.make_room(bytes);
+                    self.heap.reserve_external(bytes)?;
+                    *held += bytes;
                 }
                 match self.module_at(m).code.exports.get(&name) {
                     Some(Export::Slot(slot)) => answer = Some(Target::Slot(m, *slot)),

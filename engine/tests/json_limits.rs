@@ -377,3 +377,28 @@ fn the_search_for_a_cycle_is_charged() {
     let (flat, deep) = (fuel(0), fuel(500));
     assert!(deep > flat + 10000 * 500 / 16, "{flat} {deep}");
 }
+
+/// A text that is read once more after a collection is paid for once more, also for what makes no values.
+#[test]
+fn the_second_reading_of_a_text_is_paid_for() {
+    let second = |spaces: u64| {
+        let src = format!(
+            "let t = '[' + ' '.repeat({spaces}) + '{{}},'.repeat(20000) + '1]', g = []; t.charCodeAt(5);
+             for (let i = 0; i < 9000; i++) g = [i, g.length]; JSON.parse(t).length"
+        );
+        let run = |memory| on_test_stack(|| Vm::run(&src, Limits { fuel: FUEL, memory }));
+        let works = |memory| matches!(run(memory).outcome, Outcome::Ok { .. });
+        let (mut low, mut high) = (MB, 16 * MB);
+        while high - low > 2000 {
+            let middle = (low + high) / 2;
+            match works(middle) {
+                true => high = middle,
+                false => low = middle,
+            }
+        }
+        run(high).fuel_used - run(16 * MB).fuel_used
+    };
+    let (short, long) = (second(0), second(400_000));
+    assert!(short > 50_000, "read once: {short}");
+    assert!(long > short + 90_000, "{short}, with spaces {long}");
+}

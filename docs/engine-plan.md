@@ -2862,7 +2862,8 @@ promise stays pending, like every promise that waits for such a call.
 
 **How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
 graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
-modules needs no native stack; each step costs fuel. The names of a module that a function inside it, another module or an `eval`
+modules needs no native stack; each step costs fuel. `ResolveExport` can meet every name in every module, so what it keeps counts
+as memory while it runs (96 bytes for a name in a module); the others keep no more than the modules count for already. The names of a module that a function inside it, another module or an `eval`
 can see are in one scope object, which the linker makes; the body is a function over it, asynchronous if it has an `await`. An
 imported name is a slot with a reference to the exporter's scope and slot, read by its own op (`Op::GetImport`) that checks the
 dead zone every time. A module's error, from its syntax or from running it, is kept, and every later import gets the same value.

@@ -511,7 +511,10 @@ impl Vm {
         (p.held, p.i) = (held, 0);
         p.recs = p.recs.is_some().then(Vec::new);
         match self.collect_for_retry() {
-            true => self.json_text(p),
+            true => {
+                self.heap.budget.charge(Budget::read_fuel(p.u.len() as u64))?;
+                self.json_text(p)
+            }
             false => r,
         }
     }

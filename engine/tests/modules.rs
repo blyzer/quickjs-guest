@@ -1,7 +1,7 @@
 //! Modules: what the comparison with Node (`tools/diff-modules.mjs`, `corpus/modules`) cannot say. The host's
 //! map, the text of errors, cost, long graphs, and the places where V8 leaves the specification.
 
-use fabric_engine::budget::Budget;
+use fabric_engine::budget::{Budget, Trap};
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::module::{module_requests, ModuleConfig, ModuleConfigError, ModuleEntry, ModuleKind};
 use fabric_engine::vm::steps::Program;
@@ -763,6 +763,40 @@ fn adding_modules_later_loosens_nothing() {
     vm.set_modules(config(vec![entry("z", "")])).unwrap();
     vm.run_source(ask);
     assert_eq!(text(vm.run_source("told")), "\"import() is not allowed here\"");
+}
+
+/// `a` gives each of its names another one in a ring of `export *` that leads back to it: looking for the first
+/// goes through every name in every module, and what that keeps counts as memory while it runs.
+#[test]
+fn looking_for_an_export_counts_what_it_keeps() {
+    let (names, ring) = (2000, 60);
+    let renamed: Vec<String> = (0..names).map(|i| format!("x{} as x{i}", i + 1)).collect();
+    let mut p = Program::parse(
+        "//@@ module m\nimport { x0 } from 'a'\n//@@\nvar told; import('m').catch((e) => { told = e.name })\n//@@\ntold",
+    )
+    .unwrap();
+    let a = format!("export {{ {} }} from 'b0'", renamed.join(","));
+    p.modules.entries.push(entry("a", a));
+    for i in 0..ring {
+        let next = if i + 1 == ring {
+            "a".to_string()
+        } else {
+            format!("b{}", i + 1)
+        };
+        p.modules
+            .entries
+            .push(entry(format!("b{i}"), format!("export * from '{next}'")));
+    }
+    let limits = |memory| Limits { memory, ..LIMITS };
+    let enough = report(p.clone(), limits(64 << 20), false);
+    assert_eq!(text(enough.outcome), "\"SyntaxError\"");
+    assert!(enough.mem_peak > names * ring * 64, "{}", enough.mem_peak);
+    let little = report(p, limits(4 << 20), false);
+    assert!(
+        matches!(little.outcome, Outcome::Trap(Trap::OutOfMemory)),
+        "{:?}",
+        little.outcome
+    );
 }
 
 /// The host turns `import()` off after a run was stopped: what was called before does not start its module either.
