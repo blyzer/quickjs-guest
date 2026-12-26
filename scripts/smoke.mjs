@@ -1007,6 +1007,31 @@ const plain = wasm.qg_session_new(8 * 1024 * 1024);
   const want = ["1 4 2", "1 2 2", "1 5 2"];
   if (got.join("|") !== want.join("|")) throw new Error(`default route: ${got.join("|")}`);
   if (wasm.qg_set_rust_front(plain, 1) !== -1) throw new Error("the route changed after a program ran");
+  // A job the host interrupts fails the program that queued it, though the async function
+  // only rejects its own promise.
+  const before = interruptAfter;
+  interruptAfter = interruptChecks + 200;
+  const stopped = ev("async function spin() { await 1; while (true) {} } spin(); 1");
+  interruptAfter = before;
+  if (stopped !== "2 interrupted 2") throw new Error(`interrupted job: ${stopped}`);
+  if (ev("1 + 1") !== "1 2 2") throw new Error("the session did not recover from an interrupted job");
 }
 wasm.qg_session_free(plain);
+// qg_eval_c is a program too, and asking for the front end to be off leaves it off.
+const fixed = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const code = "1\0";
+  const slot = wasm.qg_alloc(code.length);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+  if (wasm.qg_set_rust_front(fixed, 0) !== 0) throw new Error("could not ask for QuickJS");
+  wasm.qg_eval(fixed, slot, code.length - 1, 0, 0);
+  if (wasm.qg_last_engine(fixed) !== 2) throw new Error("asking for QuickJS chose the Rust front end");
+  const other = wasm.qg_session_new(8 * 1024 * 1024);
+  wasm.qg_eval_c(other, slot, code.length - 1, 0, 0);
+  if (wasm.qg_set_rust_front(other, 1) !== -1) throw new Error("the route changed after qg_eval_c");
+  wasm.qg_session_free(other);
+  wasm.qg_dealloc(slot, code.length);
+}
+wasm.qg_session_free(fixed);
 console.log("smoke ok");

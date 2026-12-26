@@ -220,6 +220,9 @@ struct Session {
     /// Off unless the host asks, before its first program.
     rust_front: bool,
     evaluated: bool,
+    /// Whether the host interrupted QuickJS since the program began. An async
+    /// function turns that into a rejection, which no job reports.
+    interrupted: bool,
     /// The QuickJS function that runs one operator on BigInt or Symbol
     /// operands. Zero until first needed.
     op_fn: u64,
@@ -2121,6 +2124,7 @@ unsafe fn reset_eval(session: *mut Session) {
     (*session).state = STATE_PENDING;
     (*session).kind = KIND_UNDEFINED;
     (*session).result.clear();
+    (*session).interrupted = false;
 }
 
 unsafe fn drain(session: *mut Session) -> bool {
@@ -2201,12 +2205,14 @@ unsafe fn run_queued_jobs(session: *mut Session) {
     } else {
         None
     };
-    drain(session);
+    let finished = drain(session);
     release_unbound(session);
     if let Some((kind, result)) = failed {
         (*session).state = STATE_ERR;
         (*session).kind = kind;
         (*session).result = result;
+    } else if (!finished || (*session).interrupted) && (*session).state == STATE_OK {
+        set_error(session, "interrupted");
     }
 }
 
@@ -2542,7 +2548,11 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
     if session.is_null() {
         return 1;
     }
-    qg_should_interrupt((*session).id)
+    let interrupt = qg_should_interrupt((*session).id);
+    if interrupt != 0 {
+        (*session).interrupted = true;
+    }
+    interrupt
 }
 
 unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
@@ -2794,6 +2804,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             qjs_ran: false,
             rust_front: false,
             evaluated: false,
+            interrupted: false,
             op_fn: 0,
             await_fn,
         });
@@ -2905,6 +2916,7 @@ pub extern "C" fn qg_eval_c(
             return STATE_ERR;
         }
         reset_eval(session);
+        (*session).evaluated = true;
         (*session).engine = 2;
         let ctx = (*session).ctx;
         let source = bytes(ptr, len);

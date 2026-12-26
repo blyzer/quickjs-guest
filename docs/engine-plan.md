@@ -275,7 +275,7 @@ Review follow-ups for this stage, all fixed with tests:
 Constraint to remember when the engine becomes the default: a built-in that ends a run as
 `Unsupported` may do so after side effects, so the run cannot be replayed on QuickJS.
 Either every such case must be made supported first, or the fallback has to check that
-the run had no effects, as the current hybrid does.
+the run had no effects, as the current hybrid does when a host asks for it.
 
 ### Stage 3b: `Array`
 
