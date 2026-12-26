@@ -9,7 +9,7 @@ of the compiler) merged.
 
 **Not yet, but the reasons have changed.** The engine now runs almost as much of test262 as QuickJS
 (98.15% against 98.88%) and its speed is within the bar on the machine measured. What still stands in the
-way: it has no ES modules, its wasm module is larger than the size bar allows, it needs 2.4 to 2.8 times
+way: its ES modules, built since, are not compared with QuickJS's yet, its wasm module is larger than the size bar allows, it needs 2.4 to 2.8 times
 QuickJS's memory, snapshots are not built, and the speed bar has not been measured on a quiet machine.
 
 ## The plan's own criteria, against measurement
