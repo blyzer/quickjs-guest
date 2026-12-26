@@ -96,6 +96,7 @@ unsafe extern "C" {
     fn JS_SetMaxStackSize(rt: *mut JsRuntime, stack_size: usize);
     fn JS_SetRuntimeOpaque(rt: *mut JsRuntime, opaque: *mut c_void);
     fn JS_GetRuntimeOpaque(rt: *mut JsRuntime) -> *mut c_void;
+    fn JS_PollNext(ctx: *mut JsContext);
     fn JS_SetInterruptHandler(rt: *mut JsRuntime, cb: Option<InterruptFn>, opaque: *mut c_void);
     fn JS_FreeValue(ctx: *mut JsContext, value: u64);
     fn JS_DupValue(ctx: *mut JsContext, value: u64) -> u64;
@@ -225,9 +226,13 @@ struct Session {
     /// Off unless the host asks, before its first program.
     rust_front: bool,
     evaluated: bool,
-    /// Whether the host interrupted QuickJS since the program began. An async
-    /// function turns that into a rejection, which no job reports.
+    /// Whether QuickJS was stopped since the program began, by the host or by
+    /// the step limit, and whether it was the limit. Script code can turn a
+    /// stop into a rejection that nothing reports, so it is remembered here.
     interrupted: bool,
+    exhausted: bool,
+    /// How many of this module's own snippets are running. They are not stopped.
+    exempt: u32,
     /// How often QuickJS has checked in since the host last started it, and
     /// how often it may (`0` for any number). See `qg_set_step_limit`.
     polls: u32,
@@ -2134,17 +2139,13 @@ unsafe fn reset_eval(session: *mut Session) {
     (*session).kind = KIND_UNDEFINED;
     (*session).result.clear();
     (*session).interrupted = false;
+    (*session).exhausted = false;
     (*session).polls = 0;
-}
-
-/// Whether QuickJS has used up the steps the program was given.
-unsafe fn over_step_limit(session: *mut Session) -> bool {
-    (*session).poll_limit != 0 && (*session).polls > (*session).poll_limit
 }
 
 /// Why QuickJS was stopped from outside the program.
 unsafe fn stop_reason(session: *mut Session) -> &'static str {
-    if over_step_limit(session) {
+    if (*session).exhausted {
         "instruction budget exceeded"
     } else {
         "interrupted"
@@ -2156,7 +2157,7 @@ unsafe fn drain(session: *mut Session) -> bool {
     let id = (*session).id;
     let mut steps = 0u32;
     while steps < MAX_JOBS {
-        if over_step_limit(session) || qg_should_interrupt(id) != 0 {
+        if qg_should_interrupt(id) != 0 {
             return false;
         }
         let mut ctx = std::ptr::null_mut();
@@ -2173,7 +2174,8 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
     if (*session).state != STATE_PENDING {
         return (*session).state;
     }
-    if !drain(session) && (*session).state == STATE_PENDING {
+    let finished = drain(session);
+    if (*session).state == STATE_PENDING && (!finished || (*session).interrupted) {
         set_error(session, stop_reason(session));
         return (*session).state;
     }
@@ -2198,14 +2200,15 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
         let text = describe(ctx, result);
         JS_FreeValue(ctx, result);
         set_error(session, &text);
-        if over_step_limit(session) {
-            set_error(session, stop_reason(session));
-        }
     } else if state < 0 {
         JS_FreeValue(ctx, result);
         set_error(session, "guest result was not a promise");
     } else {
         capture_success(session, result);
+    }
+    // Turning the result into text runs script too.
+    if (*session).interrupted {
+        set_error(session, stop_reason(session));
     }
     (*session).state
 }
@@ -2228,7 +2231,7 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
 /// chain stops at the cap.
 unsafe fn run_queued_jobs(session: *mut Session) {
     // The limit's own error is uncatchable and reads "interrupted".
-    if (*session).state == STATE_ERR && over_step_limit(session) {
+    if (*session).state == STATE_ERR && (*session).exhausted {
         set_error(session, stop_reason(session));
     }
     let failed = if (*session).state == STATE_ERR {
@@ -2343,6 +2346,7 @@ unsafe fn eval_session_inner(session: *mut Session, source: &[u8], filename: &[u
 /// Whether QuickJS declares a global `let` or `const` of this name. A name that
 /// is a property of the global object, including an inherited one, is not.
 unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     let code = format!(
         "(function(n){{ if (n in globalThis) return false; \
@@ -2366,6 +2370,7 @@ unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
 /// Before a Rust function runs for QuickJS: take in each tracked `let` that
 /// QuickJS changed since both sides last agreed.
 unsafe fn sync_lexicals_to_rust(session: *mut Session) {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     for index in 0..(*session).tracked.len() {
         let (name, before) = {
@@ -2399,6 +2404,7 @@ unsafe fn sync_lexicals_to_rust(session: *mut Session) {
 /// After a Rust function runs for QuickJS: write each tracked `let` the
 /// function changed back, so the rest of the program reads the new value.
 unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     let current = {
         let machine = &(*session).machine;
@@ -2440,6 +2446,7 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
 
 /// Run a snippet in QuickJS's global scope and drop its result.
 unsafe fn run_global(session: *mut Session, code: &str) -> bool {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     let Ok(text) = CString::new(code) else {
         return false;
@@ -2457,6 +2464,7 @@ unsafe fn run_global(session: *mut Session, code: &str) -> bool {
 /// bindings this machine owns, so it sees and can change them. Returns what was
 /// pushed, to tell later which ones QuickJS changed.
 unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     let lexicals = {
         let machine = &(*session).machine;
@@ -2503,6 +2511,7 @@ unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
 /// QuickJS left alone keeps the value the machine has, which a Rust function
 /// called from the program may have written.
 unsafe fn mirror_lexicals_out(session: *mut Session) {
+    let _exempt = Exempt::new(session);
     let ctx = (*session).ctx;
     let pushed = std::mem::take(&mut (*session).tracked);
     for (name, before) in pushed {
@@ -2579,16 +2588,44 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
     if session.is_null() {
         return 1;
     }
-    (*session).polls = (*session).polls.saturating_add(1);
-    let interrupt = if over_step_limit(session) {
-        1
-    } else {
-        qg_should_interrupt((*session).id)
-    };
-    if interrupt != 0 {
-        (*session).interrupted = true;
+    if (*session).exempt > 0 {
+        return 0;
     }
-    interrupt
+    (*session).polls = (*session).polls.saturating_add(1);
+    if (*session).poll_limit != 0 && (*session).polls > (*session).poll_limit {
+        (*session).exhausted = true;
+    }
+    // The host is asked even past the limit: it may stop a script its own way.
+    let host = qg_should_interrupt((*session).id);
+    if !(*session).exhausted && host == 0 {
+        return 0;
+    }
+    (*session).interrupted = true;
+    JS_PollNext(ctx);
+    1
+}
+
+/// Held while this module runs a snippet of its own, which a stopped or spent
+/// program must not cut short.
+struct Exempt(*mut Session);
+
+impl Exempt {
+    unsafe fn new(session: *mut Session) -> Self {
+        (*session).exempt += 1;
+        Exempt(session)
+    }
+}
+
+impl Drop for Exempt {
+    fn drop(&mut self) {
+        unsafe {
+            (*self.0).exempt -= 1;
+            // The snippet may have been checked in the program's place.
+            if (*self.0).interrupted {
+                JS_PollNext((*self.0).ctx);
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn host_call(ctx: *mut JsContext, _this: u64, argc: i32, argv: *mut u64) -> u64 {
@@ -2841,6 +2878,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             rust_front: false,
             evaluated: false,
             interrupted: false,
+            exhausted: false,
+            exempt: 0,
             polls: 0,
             poll_limit: DEFAULT_STEP_LIMIT.div_ceil(STEPS_PER_POLL),
             op_fn: 0,
@@ -2974,7 +3013,7 @@ pub extern "C" fn qg_eval_c(
             let text = take_exception_text(ctx);
             JS_FreeValue(ctx, value);
             set_error(session, &text);
-            if over_step_limit(session) {
+            if (*session).exhausted {
                 set_error(session, stop_reason(session));
             }
             return (*session).state;

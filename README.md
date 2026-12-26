@@ -9,7 +9,7 @@ Callers instantiate `fabric-guest.wasm`. They do not link QuickJS into their pro
 | Piece | Path | Today |
 | --- | --- | --- |
 | Rust edge | `src/lib.rs` | Sessions, eval, job pump, host calls, imported linear memory |
-| Language core | `src/vm/`, `src/regexp.rs`, `src/unicode.rs`, `vendor/quickjs` | QuickJS-NG 0.18.0 (`6ec2310`) runs programs. A host may ask for the Rust bytecode front end, which QuickJS then backs for objects, promises and syntax the parser refuses |
+| Language core | `src/vm/`, `src/regexp.rs`, `src/unicode.rs`, `vendor/quickjs` | QuickJS-NG 0.18.0 (`6ec2310`, with one function added, `JS_PollNext`) runs programs. A host may ask for the Rust bytecode front end, which QuickJS then backs for objects, promises and syntax the parser refuses |
 | Heap | `src/alloc.rs`, `src/libc.rs`, `src/fmt.c` | `malloc` and a byte cap. `memcpy` is a compiler builtin. `strtod`, libm, and `snprintf` are ours. `wasi-libc` is headers only (no `libc.a`) |
 | OS tail | `vendor/wasm-shim` | Clock and stdio stubs |
 
@@ -19,7 +19,7 @@ Statements the Rust parser accepts (`src/vm/`) compile to bytecode and run on a 
 
 ## Step limit
 
-A program that QuickJS runs may take about 100 million steps, roughly one each time it loops or calls, and then fails with `instruction budget exceeded`. `qg_set_step_limit(session, steps)` changes that, and `0` removes it. The count is kept 10,000 steps at a time, starts again at each `qg_eval`, `qg_eval_c` and `qg_settle`, and carries on across `qg_poll`. It bounds how often a script loops and calls, not how long it runs, so a host should still stop long programs through `qg_should_interrupt`. A program that leaves jobs which keep queuing jobs stays queued, and the session should be freed.
+A program that QuickJS runs may take about 100 million steps and then fails with `instruction budget exceeded`. A step is a jump, a branch or a call, so one turn of a simple loop is about two. `qg_set_step_limit(session, steps)` changes the limit, and `0` removes it; the Rust front end, when asked for, keeps its own. The count is kept 10,000 steps at a time, starts again at each `qg_eval`, `qg_eval_c` and `qg_settle`, and carries on across `qg_poll`. It bounds how often a script loops and calls, not how long it runs, so a host should still stop long programs through `qg_should_interrupt`. Jobs that a program over the limit left queued are each stopped at their first step, so the session can be used again.
 
 ## Pending results
 
