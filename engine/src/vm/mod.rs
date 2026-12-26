@@ -39,6 +39,7 @@ mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
+mod regexp_statics;
 pub mod steps;
 mod string;
 mod sum_precise;
@@ -63,7 +64,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
-use crate::syntax::ParseContext;
+use crate::syntax::{ParseContext, Source};
 use crate::value::{Obj, Str, Value, BLOCK, JOB_BYTES, KEPT_BYTES};
 use code::Code;
 use std::rc::Rc;
@@ -558,6 +559,8 @@ pub struct Vm {
     pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
     pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
+    /// What `RegExp.$1` and the like tell of.
+    pub(crate) last_match: regexp_statics::LastMatch,
     /// The host's modules, and those that were loaded (`vm::module`).
     pub(crate) modules: module::Modules,
 }
@@ -601,6 +604,9 @@ pub const MAX_PROXY_DEPTH: u32 = 400;
 /// What `Vm::make_room` leaves next to the bytes it is asked for: enough for the few small things that are
 /// made right after them, before the next instruction may collect.
 const ROOM_SLACK: u64 = 12 * 1024;
+/// The part of it that is asked for even if a collection may gain little: a few records, like the shape and the
+/// property after a long name.
+const LEAST_SLACK: u64 = 1024;
 /// How many turns of a loop `room_each` asks for at once.
 const ROOM_TURNS: u32 = 64;
 
@@ -673,6 +679,10 @@ impl Vm {
             outcome = Outcome::Error { name, message };
             steps.clear();
         }
+        if program.eval_script && vm.install_eval_script().is_err() {
+            outcome = Outcome::Trap(Trap::OutOfMemory);
+            steps.clear();
+        }
         for step in &steps {
             outcome = match step {
                 steps::Step::Script(source) => vm.run_source(source),
@@ -717,7 +727,7 @@ impl Vm {
         if let Some(stopped) = self.fail_cut_off().err().and_then(|e| Vm::stopped(&e)) {
             return stopped;
         }
-        let source: Vec<char> = source.chars().collect();
+        let source: Source = source.chars().collect();
         let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
             Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
@@ -864,6 +874,7 @@ impl Vm {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
         self.modules.roots(&mut roots);
+        roots.extend(self.last_match.roots());
         roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
         roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
         self.heap.collect(&roots, &self.temp_atoms);
@@ -878,7 +889,7 @@ impl Vm {
     }
 
     /// Whether to collect before `bytes` more are taken: they do not fit now with `ROOM_SLACK` to spare. `exact` is
-    /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
+    /// what is really taken and not a guess, so if it does not fit with `LEAST_SLACK` either, a collection is the only way.
     /// Otherwise it has to be worth it (`Heap::is_short`).
     #[inline(always)]
     pub(crate) fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
@@ -891,7 +902,7 @@ impl Vm {
     fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
         self.heap.is_stressed()
             || !self.heap.is_short(if exact { bytes } else { 0 })
-            || (exact && self.heap.budget.check_fits(bytes).is_err())
+            || (exact && self.heap.budget.check_fits(bytes.saturating_add(LEAST_SLACK)).is_err())
     }
 
     #[cold]
@@ -1084,7 +1095,7 @@ impl Vm {
     #[inline(never)]
     fn atom_of_large(&mut self, h: Handle<Str>) -> Result<Atom, Trap> {
         self.flatten_in_room(h)?;
-        let bytes = self.heap.flat_ref(h)?.byte_size();
+        let bytes = crate::atom::ATOM_BASE + self.heap.flat_ref(h)?.mem_size();
         self.room_beside(Value::String(h), bytes);
         self.heap.atom_of_str(h)
     }

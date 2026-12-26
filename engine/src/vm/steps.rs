@@ -24,6 +24,8 @@ pub enum Step {
 pub struct Program {
     pub modules: ModuleConfig,
     pub steps: Vec<Step>,
+    /// Give scripts a global function `evalScript(text)` that runs a text as another script, which test262 needs.
+    pub eval_script: bool,
 }
 
 impl Program {
@@ -31,6 +33,7 @@ impl Program {
         Program {
             modules: ModuleConfig::default(),
             steps: sources.iter().map(|s| Step::Script(s.to_string())).collect(),
+            eval_script: false,
         }
     }
 

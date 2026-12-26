@@ -16,7 +16,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::regexp::{self, Flags, UNSET};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, ReData, ReIter, Str, Value, OBJ_BASE, RE_BYTES, SLOT_BYTES, STR_BASE};
+use crate::value::{Class, Obj, ReData, ReIter, ReOrigin, Str, Value, OBJ_BASE, RE_BYTES, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 /// `lastIndex` is writable and nothing else.
@@ -78,7 +78,7 @@ impl Vm {
     }
 
     /// `RegExpInitialize(o, pattern, flags)`.
-    fn regexp_initialize(&mut self, o: Handle<Obj>, pattern: Value, flags: Value) -> R<()> {
+    fn regexp_initialize(&mut self, o: Handle<Obj>, pattern: Value, flags: Value, origin: ReOrigin) -> R<()> {
         let p = if pattern.is_undefined() {
             self.heap.new_str(Chars::empty())?
         } else {
@@ -141,7 +141,7 @@ impl Vm {
         *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
             prog: Rc::new(prog),
             source: p,
-            code: None,
+            origin,
         }));
         self.set_last_index(o, 0.0)
     }
@@ -161,7 +161,7 @@ impl Vm {
         *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
             prog: code.regexps[site as usize].clone(),
             source,
-            code: Some(self.heap.units.place(code.unit, 0)),
+            origin: ReOrigin::Literal(self.heap.units.place(code.unit, 0)),
         }));
         Ok(Value::Object(o))
     }
@@ -170,7 +170,7 @@ impl Vm {
     pub(super) fn regexp_create(&mut self, pattern: Value, flags: Value) -> R<Handle<Obj>> {
         let o = self.regexp_alloc(self.realm.regexp_proto)?;
         rooted(self, &[Value::Object(o), pattern, flags], |vm| {
-            vm.regexp_initialize(o, pattern, flags)
+            vm.regexp_initialize(o, pattern, flags, ReOrigin::Own)
         })?;
         Ok(o)
     }
@@ -193,13 +193,18 @@ impl Vm {
         self.get_obj(o, Key::Atom(a), Value::Object(o))
     }
 
+    fn is_of_subclass(&self, o: Handle<Obj>) -> bool {
+        matches!(self.heap.class(o), Class::RegExp(r) if r.origin == ReOrigin::Subclass)
+    }
+
     // ---- exec ------------------------------------------------------------------------------
 
     /// `RegExpBuiltinExec(r, s)`: `r` is a RegExp object and both are kept alive by the caller.
     fn builtin_exec(&mut self, r: Handle<Obj>, s: Handle<Str>) -> R<Value> {
-        let (prog, _) = self.re_data(r).expect("a RegExp object");
         let li = self.get_last_index(r)?;
+        // This can run a script, which can `compile` the object anew.
         let last_index = to_length(self, li)?;
+        let (prog, _) = self.re_data(r).expect("a RegExp object");
         let (global, sticky) = (prog.flags.global, prog.flags.sticky);
         let chars = self.flat_in_room(s)?;
         let start = if global || sticky { last_index } else { 0.0 };
@@ -224,6 +229,8 @@ impl Vm {
         if global || sticky {
             self.set_last_index(r, caps[1] as f64)?;
         }
+        let own = !self.is_of_subclass(r);
+        self.note_match(own, s, &caps);
         // The groups can overlap, so they can be much longer than the text together.
         let units = caps
             .as_chunks::<2>()
@@ -407,6 +414,10 @@ fn advance(s: &Chars, index: f64, unicode: bool) -> f64 {
 
 fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
     let nt = vm.take_new_target(construct);
+    let origin = match (nt, vm.realm.regexp_ctor) {
+        (Value::Object(a), Value::Object(b)) if a != b => ReOrigin::Subclass,
+        _ => ReOrigin::Own,
+    };
     let (pattern, flags) = (vm.arg(args, 0), vm.arg(args, 1));
     let pattern_is_regexp = vm.is_regexp(pattern)?;
     let o = if !construct {
@@ -453,7 +464,7 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
             if construct {
                 vm.proto_from_nt_for(o, nt, vm.realm.regexp_proto)?;
             }
-            vm.regexp_initialize(o, p, f)
+            vm.regexp_initialize(o, p, f, origin)
         })?;
         Ok(Value::Object(o))
     })
@@ -461,6 +472,9 @@ fn regexp_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
 
 fn regexp_compile(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let o = vm.this_regexp(this)?;
+    if vm.is_of_subclass(o) {
+        return Err(vm.type_error("RegExp.prototype.compile called on an object of a subclass"));
+    }
     let (pattern, flags) = (vm.arg(args, 0), vm.arg(args, 1));
     rooted(vm, &[pattern, flags], |vm| {
         let existing = match pattern {
@@ -475,7 +489,7 @@ fn regexp_compile(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         } else {
             (pattern, flags)
         };
-        rooted(vm, &[p, f], |vm| vm.regexp_initialize(o, p, f))?;
+        rooted(vm, &[p, f], |vm| vm.regexp_initialize(o, p, f, ReOrigin::Own))?;
         Ok(Value::Object(o))
     })
 }
@@ -1162,6 +1176,7 @@ impl Vm {
         self.realm.regexp_ctor = Value::Object(ctor);
         self.getter(ctor, Key::Atom(w.species), "[Symbol.species]", species_getter)?;
         self.method(ctor, "escape", 1, regexp_escape)?;
+        self.install_regexp_statics(ctor)?;
         let exec = self.method(proto, "exec", 1, regexp_exec)?;
         self.realm.regexp_exec = Value::Object(exec);
         for (name, len, f) in [

@@ -2,6 +2,7 @@
 //! the global scope; a call written `eval(...)` ("direct") runs it in the scope of the call.
 
 use super::code::EVAL_SPREAD;
+use super::compile::compile_script;
 use super::compile::eval::{compile_eval, EvalSite, GlobalDecls};
 use super::text::Piece;
 use super::units::Unit;
@@ -55,17 +56,28 @@ impl Vm {
     /// Run `text` (which the caller keeps rooted) as eval code and return its completion value. With a
     /// site, of the given unit, it runs there, in the scope of the running function; without one, in the global scope.
     fn eval_text(&mut self, text: Handle<Str>, site: Option<(&EvalSite, Handle<Unit>)>) -> R<Value> {
-        // The code runs in a nested interpreter loop.
+        self.nested(|vm| vm.eval_text_inner(text, site))
+    }
+
+    /// Run `f`, which runs code in a nested interpreter loop.
+    #[inline]
+    fn nested(&mut self, f: impl FnOnce(&mut Vm) -> R<Value>) -> R<Value> {
         if !self.may_call() {
             return Err(self.range_error("Maximum call stack size exceeded"));
         }
         // The text is compiled a level deeper too: what called it is on the stack by then.
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.eval_text_inner(text, site);
+        let r = f(self);
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         r
+    }
+
+    /// The global function `evalScript(text)`, for a host that asks for it (`steps::Program::eval_script`): the text
+    /// runs as a script of its own, whose `let` and `const` stay.
+    pub(super) fn install_eval_script(&mut self) -> R<()> {
+        self.method(self.global, "evalScript", 1, eval_script).map(|_| ())
     }
 
     fn eval_text_inner(&mut self, text: Handle<Str>, site: Option<(&EvalSite, Handle<Unit>)>) -> R<Value> {
@@ -155,4 +167,17 @@ fn eval_fn(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         Value::String(h) => vm.eval_text(h, None),
         v => Ok(v),
     }
+}
+
+fn eval_script(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let h = vm.to_string(vm.arg(args, 0))?;
+    vm.with_root(Value::String(h), |vm| {
+        vm.nested(|vm| {
+            let source = vm.source_text(&[Piece::Str(h)])?;
+            let what = "a construct in a script";
+            let (compiled, decls) = vm.compile_text(source, ParseContext::default(), what, compile_script)?;
+            vm.check_global_decls(&decls)?;
+            vm.exec_module(compiled)
+        })
+    })
 }

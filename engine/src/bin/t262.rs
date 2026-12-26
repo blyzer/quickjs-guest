@@ -2,7 +2,7 @@
 //!
 //!   t262 [options] <test262-root> [substring-filter ...]
 //!
-//!   --dir D            test directory under <root>/test (repeatable; default: language, built-ins)
+//!   --dir D            test directory under <root>/test (repeatable; default: language, built-ins, annexB)
 //!   --jobs N           worker threads (default: all cores)
 //!   --fuel N           fuel per test, the deterministic timeout (default 20000000; the generated
 //!                      property-escape tests, which build a string of every code point, get more)
@@ -262,7 +262,8 @@ fn judge_parse(source: &str, meta: &Meta, _strict: bool) -> Verdict {
 
 /// The part of `$262` this runner offers, in script.
 const HOST_262: &str =
-    "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
+    "var $262 = { global: globalThis, evalScript: evalScript, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };\
+     delete globalThis.evalScript;";
 
 fn judge(
     cfg: &Config,
@@ -285,6 +286,7 @@ fn judge(
     let mut program = Program {
         modules: modules.clone(),
         steps: Vec::new(),
+        eval_script: true,
     };
     if meta.is_module() {
         // The harness is a script that runs first.
@@ -416,7 +418,8 @@ fn fuel_for(cfg: &Config, path: &Path) -> u64 {
     if cfg.stress {
         return cfg.fuel;
     }
-    if builds_every_code_point(path) {
+    // `RegExp-leading-escape-BMP.js` and its twin make a regular expression with `eval` for each of 65,536 units.
+    if builds_every_code_point(path) || path.to_string_lossy().ends_with("-escape-BMP.js") {
         cfg.fuel.max(PROPERTY_ESCAPE_FUEL)
     } else {
         cfg.fuel
@@ -686,11 +689,19 @@ fn main() {
         std::process::exit(64);
     };
     if dirs.is_empty() {
-        dirs = vec!["language".into(), "built-ins".into()];
+        dirs = vec!["language".into(), "built-ins".into(), "annexB".into()];
     }
     let mut files = Vec::new();
     for d in &dirs {
-        collect(&root.join("test").join(d), &mut files);
+        let dir = root.join("test").join(d);
+        if !dir.is_dir() {
+            eprintln!(
+                "t262: no directory {} (in a sparse checkout: git sparse-checkout add test/{d})",
+                dir.display()
+            );
+            std::process::exit(64);
+        }
+        collect(&dir, &mut files);
     }
     if !filters.is_empty() {
         files.retain(|f| filters.iter().any(|s| f.to_string_lossy().contains(s.as_str())));
@@ -841,7 +852,7 @@ fn main() {
             })
             .unwrap_or_else(|| "unknown".into());
         let mut out = format!(
-            "# t262 results; test262 revision {rev}; fuel {} ({} and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes); dirs {}\n",
+            "# t262 results; test262 revision {rev}; fuel {} ({} and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes, the fuel for *-escape-BMP.js too); dirs {}\n",
             cfg.fuel,
             PROPERTY_ESCAPE_FUEL,
             cfg.dirs.join(",")

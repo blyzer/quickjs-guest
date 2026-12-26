@@ -16,6 +16,7 @@ use super::compile::eval::EvalSite;
 use super::{ic, CODE_BASE_BYTES, CODE_OP_BYTES, FIN_ACTION_BYTES, FIN_TABLE_BYTES, SOURCE_CHAR_BYTES};
 use crate::arena::{shrink_to_double, Arena, Handle};
 use crate::atom::{Atom, AtomTable};
+use crate::syntax::{Source, HALF_BYTES};
 use crate::value::{exact, Obj, BLOCK};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -40,7 +41,7 @@ pub struct Unit {
     /// The places of its codes, in the order they were compiled in: the text itself is the first.
     codes: Box<[u32]>,
     /// The text, for `Function.prototype.toString`.
-    pub source: Rc<Vec<char>>,
+    pub source: Rc<Source>,
     /// The module the text belongs to, if it is not a script's.
     pub module: Option<u32>,
     /// Its direct calls of `eval`, by the second operand of their `Op::DirectEval`.
@@ -58,7 +59,7 @@ pub struct Unit {
 /// What a unit is made of, before it has places.
 pub struct Parts {
     pub module: Module,
-    pub source: Rc<Vec<char>>,
+    pub source: Rc<Source>,
     pub origin: Option<u32>,
     pub outer: Option<Handle<Unit>>,
 }
@@ -68,7 +69,7 @@ impl Parts {
     pub fn bytes(&self) -> u64 {
         let m = &self.module;
         let codes: u64 = m.codes.iter().map(|c| code_bytes(c, ic::sites(c))).sum();
-        list_bytes(m.names.len(), m.evals.iter(), self.source.len(), 0) + codes
+        list_bytes(m.names.len(), m.evals.iter(), &self.source, 0) + codes
     }
 }
 
@@ -91,11 +92,16 @@ fn code_bytes(c: &Code, cache_sites: usize) -> u64 {
         + cache_sites as u64 * ic::IC_BYTES
 }
 
-fn list_bytes<'a>(names: usize, evals: impl Iterator<Item = &'a EvalSite>, chars: usize, templates: usize) -> u64 {
+/// What a source text counts, while it is compiled and as part of its unit.
+pub(super) fn source_bytes(s: &Source) -> u64 {
+    s.len() as u64 * SOURCE_CHAR_BYTES + s.halves() as u64 * HALF_BYTES
+}
+
+fn list_bytes<'a>(names: usize, evals: impl Iterator<Item = &'a EvalSite>, source: &Source, templates: usize) -> u64 {
     UNIT_BASE
         + names as u64 * NAME_BYTES
         + evals.map(EvalSite::bytes).sum::<u64>()
-        + chars as u64 * SOURCE_CHAR_BYTES
+        + source_bytes(source)
         + templates as u64 * TEMPLATE_BYTES
 }
 
@@ -273,7 +279,7 @@ impl Units {
             + list_bytes(
                 u.names.len(),
                 u.evals.iter().map(|e| &**e),
-                u.source.len(),
+                &u.source,
                 u.templates.len(),
             )
     }

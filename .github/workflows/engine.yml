@@ -252,14 +252,15 @@ jobs:
         id: suite
         with:
           path: ~/test262
-          key: test262-${{ steps.rev.outputs.rev }}
+          # Named after the directories too: a cached checkout has only those it was made with.
+          key: test262-annexB-${{ steps.rev.outputs.rev }}
       - name: test262 checkout
         if: steps.suite.outputs.cache-hit != 'true'
         run: |
           git init -q ~/test262
           cd ~/test262
           git remote add origin https://github.com/tc39/test262
-          git sparse-checkout set harness test/language test/built-ins
+          git sparse-checkout set harness test/language test/built-ins test/annexB
           git fetch -q --depth 1 --filter=blob:none origin "${{ steps.rev.outputs.rev }}"
           git checkout -q FETCH_HEAD
           test "$(git rev-parse HEAD)" = "${{ steps.rev.outputs.rev }}"

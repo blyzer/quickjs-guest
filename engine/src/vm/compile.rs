@@ -2796,6 +2796,11 @@ impl Compiler<'_> {
                 let strict = self.strict() as u8;
                 self.emit(Op::SuperSet(strict | 2));
             }
+            Expr::Call(..) => {
+                self.bad_target(target)?;
+                self.emit(Op::Pop);
+                self.emit(Op::Pop);
+            }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }
         Ok(())
@@ -3225,7 +3230,6 @@ impl Compiler<'_> {
                 self.emit(Op::RegExp(text, super::code::BIGINT_SITE));
             }
             Expr::Regex { pattern, flags } => {
-                let units: Vec<u16> = pattern.encode_utf16().collect();
                 let Some(fl) = crate::regexp::Flags::parse(&flags.encode_utf16().collect::<Vec<u16>>()) else {
                     return syntax("Invalid regular expression flags".to_string());
                 };
@@ -3234,7 +3238,7 @@ impl Compiler<'_> {
                 let before = self.meter.held();
                 let here = self.depth * stack::COMPILE;
                 self.meter.enter(here)?;
-                let compiled = crate::regexp::compile_metered(&units, fl, &self.meter);
+                let compiled = crate::regexp::compile_metered(pattern, fl, &self.meter);
                 self.meter.leave(here);
                 self.meter.free(self.meter.held() - before);
                 let prog = match compiled {
@@ -3249,7 +3253,7 @@ impl Compiler<'_> {
                     f.regexps.push(std::rc::Rc::new(prog));
                     f.regexps.len() as u32 - 1
                 };
-                let p = self.str_const(&Chars::from_text(pattern));
+                let p = self.str_const(&Chars::from_units(pattern));
                 self.emit(Op::RegExp(site, p));
             }
             Expr::Bool(true) => self.emit(Op::True),
@@ -3856,8 +3860,17 @@ impl Compiler<'_> {
                     self.emit(Op::Pop);
                 }
             }
+            Expr::Call(..) => self.bad_target(target)?,
             _ => return syntax("Invalid left-hand side expression in postfix operation".into()),
         }
+        Ok(())
+    }
+
+    /// A call where something is assigned to, which sloppy code may have (`Parser::check_target`): it is made, and
+    /// then it is a ReferenceError. What comes after is compiled for its errors, and as if the call's value were there.
+    fn bad_target(&mut self, call: &Expr) -> CR<()> {
+        self.expr(call)?;
+        self.emit(Op::BadTarget);
         Ok(())
     }
 
@@ -3999,6 +4012,11 @@ impl Compiler<'_> {
                         self.bind(end);
                     }
                 }
+            }
+            Expr::Call(..) => {
+                self.bad_target(target)?;
+                self.expr(value)?;
+                self.emit(Op::Pop);
             }
             _ => return syntax("Invalid left-hand side in assignment".into()),
         }

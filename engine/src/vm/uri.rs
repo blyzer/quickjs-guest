@@ -1,5 +1,6 @@
 //! `encodeURI`, `encodeURIComponent`, `decodeURI` and `decodeURIComponent`, following the
-//! specification's `Encode` and `Decode` algorithms over UTF-16 code units.
+//! specification's `Encode` and `Decode` algorithms over UTF-16 code units, and the older `escape` and `unescape`
+//! (Annex B), which know nothing of characters and write a unit above 255 as `%uXXXX`.
 //!
 //! The work is charged like any other copy: `copy_fuel` of the input length up front, and the
 //! output as it is written (`string::Text`).
@@ -22,6 +23,8 @@ impl Vm {
         self.method(g, "encodeURIComponent", 1, encode_uri_component)?;
         self.method(g, "decodeURI", 1, decode_uri)?;
         self.method(g, "decodeURIComponent", 1, decode_uri_component)?;
+        self.method(g, "escape", 1, escape)?;
+        self.method(g, "unescape", 1, unescape)?;
         Ok(())
     }
 
@@ -105,6 +108,71 @@ fn encode(vm: &mut Vm, args: Argv, whole_uri: bool) -> R<Value> {
                 return Err(vm.range_error("Invalid string length"));
             }
             out.push_units(vm, &escaped[..n])?;
+        }
+        Ok(())
+    })
+}
+
+/// The last `n` hexadecimal digits of `v`, as `%` escapes have them.
+fn hex_digits<const N: usize>(v: u16) -> [u16; N] {
+    std::array::from_fn(|i| u16::from(b"0123456789ABCDEF"[(v >> (4 * (N - 1 - i))) as usize & 15]))
+}
+
+fn escape(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    let stays = |u: u16| u < 128 && ((u as u8).is_ascii_alphanumeric() || b"@*_+-./".contains(&(u as u8)));
+    coded(vm, args, |vm, s, out| {
+        let mut k = 0;
+        while k < s.len() {
+            let run = run_end(s, k, stays);
+            out.push(vm, s, k, run)?;
+            k = run;
+            if k == s.len() {
+                break;
+            }
+            let u = s.unit(k);
+            k += 1;
+            if out.len() + if u < 256 { 3 } else { 6 } > MAX_STRING_LEN {
+                return Err(vm.range_error("Invalid string length"));
+            }
+            if u < 256 {
+                let [a, b] = hex_digits(u);
+                out.push_units(vm, &[u16::from(b'%'), a, b])?;
+            } else {
+                let [a, b, c, d] = hex_digits(u);
+                out.push_units(vm, &[u16::from(b'%'), u16::from(b'u'), a, b, c, d])?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn unescape(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    coded(vm, args, |vm, s, out| {
+        // Every `%` is looked at for digits, which is more than the copy that is paid for.
+        vm.heap.budget.charge(Budget::read_fuel(s.len() as u64))?;
+        // The number in the `n` digits from `i` on.
+        let number = |i: usize, n: usize| -> Option<u16> {
+            (i + n <= s.len()).then_some(())?;
+            s.units_in(i, i + n)
+                .try_fold(0, |v, u| Some(v << 4 | u16::from(hex(u)?)))
+        };
+        let mut k = 0;
+        while k < s.len() {
+            let run = run_end(s, k, |u| u != u16::from(b'%'));
+            out.push(vm, s, k, run)?;
+            k = run;
+            if k == s.len() {
+                break;
+            }
+            let long = k + 1 < s.len() && s.unit(k + 1) == u16::from(b'u');
+            let (u, width) = match (long.then(|| number(k + 2, 4)).flatten(), number(k + 1, 2)) {
+                (Some(u), _) => (u, 6),
+                (None, Some(u)) => (u, 3),
+                // What is no escape stays as it is.
+                (None, None) => (u16::from(b'%'), 1),
+            };
+            out.push_units(vm, &[u])?;
+            k += width;
         }
         Ok(())
     })

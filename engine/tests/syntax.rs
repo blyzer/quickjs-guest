@@ -173,7 +173,7 @@ fn syntax_errors() {
         "{",
         "a = ;",
         "1 = 2",
-        "a() = 1",
+        "'use strict'; a() = 1",
         "a + b = 1",
         "++1",
         "1++",
@@ -357,7 +357,7 @@ fn iteration_and_object_syntax() {
         "for (let x, z of y) ;",
         "for (x of y, z) ;",
         "for (1 of y) ;",
-        "for (f() of y) ;",
+        "'use strict'; for (f() of y) ;",
         "({a(x, x) {}})",
         "({if})",
         "({a(x, ...y,) {}})",
@@ -707,5 +707,29 @@ fn a_private_name_at_the_end_of_an_optional_chain_can_not_be_deleted() {
     must_parse(&[
         "class A { #x; m() { delete this?.#x.y } }",
         "class A { #x; m() { delete this?.x } }",
+    ]);
+}
+
+#[test]
+fn sloppy_code_may_assign_to_a_call() {
+    // Annex B: an error only when it runs (`tests/annexb_legacy.rs`).
+    must_parse(&[
+        "a() = 1",
+        "(a()) = 1",
+        "a() += 1",
+        "a()++",
+        "--a()",
+        "for (f() of y) ;",
+        "for (f() in y) ;",
+    ]);
+    must_reject(&[
+        "a() &&= 1",
+        "a() ??= 1",
+        "[a()] = 1",
+        "({a: b()} = 1)",
+        "a?.() = 1",
+        "new a() = 1",
+        "a`` = 1",
+        "class A { m() { a() = 1 } }",
     ]);
 }

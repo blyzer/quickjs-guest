@@ -4,8 +4,11 @@ mod ahead;
 pub mod ast;
 mod lexer;
 mod parser;
+mod source;
 
+pub use lexer::{id_part, id_start};
 pub use parser::{parse_module, parse_script, parse_text};
+pub use source::{Source, HALF_BYTES};
 
 use crate::budget::{Meter, Trap};
 use ast::{Name, NameSet};

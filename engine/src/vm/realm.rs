@@ -204,6 +204,7 @@ impl Vm {
             now_ms: 0.0,
             native_depth: 0,
             native_stack: 0,
+            last_match: Default::default(),
             modules: Default::default(),
             proxy_depth: 0,
             pending_nt: Value::Undefined,

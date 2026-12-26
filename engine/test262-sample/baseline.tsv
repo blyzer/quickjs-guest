@@ -1,4 +1,5 @@
-# t262 results; test262 revision unknown; fuel 20000000 (4000000000 and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes); dirs language,built-ins
+# t262 results; test262 revision unknown; fuel 20000000 (4000000000 and 256 MB of memory for property-escapes/generated and RegExp/CharacterClassEscapes); dirs language,built-ins,annexB
+pass	annexB/eval-script.js
 pass	built-ins/pass-conditional.js
 fail	built-ins/runaway.js
 skip	built-ins/skip-feature.js

@@ -3,7 +3,7 @@
 
 use fabric_engine::budget::{Budget, Meter};
 use fabric_engine::syntax::ast::{ExportEntry, ImportName, ModuleText};
-use fabric_engine::syntax::{parse_module, parse_script, ErrKind};
+use fabric_engine::syntax::{parse_module, parse_script, ErrKind, Source};
 use std::rc::Rc;
 
 fn parse(src: &str) -> Result<ModuleText, String> {
@@ -260,7 +260,7 @@ fn a_module_is_metered() {
     let many: String = (0..20_000)
         .map(|i| format!("import a{i} from 'x'; export {{a{i}}};\n"))
         .collect();
-    let source: Rc<Vec<char>> = Rc::new(many.chars().collect());
+    let source: Rc<Source> = Rc::new(many.chars().collect());
     let stop = |fuel: u64, memory: u64| {
         let e = parse_module(source.clone(), &Budget::new(fuel, memory).open_meter()).unwrap_err();
         assert!(matches!(e.kind, ErrKind::Stopped(_)), "{e:?}");

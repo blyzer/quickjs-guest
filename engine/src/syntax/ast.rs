@@ -692,7 +692,8 @@ pub enum Expr {
     /// Digits of a BigInt literal, without the `n`.
     BigInt(String),
     Regex {
-        pattern: String,
+        /// In UTF-16.
+        pattern: Vec<u16>,
         flags: String,
     },
     Bool(bool),

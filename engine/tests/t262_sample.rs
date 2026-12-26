@@ -99,4 +99,11 @@ fn filters_and_missing_roots_are_reported() {
         .output()
         .expect("run t262");
     assert_eq!(missing.status.code(), Some(64));
+    // A directory that a checkout lacks is no directory whose tests all pass.
+    let no_dir = Command::new(bin())
+        .args(["--dir", "language", "--dir", "nowhere"])
+        .arg(sample())
+        .output()
+        .expect("run t262");
+    assert_eq!(no_dir.status.code(), Some(64));
 }
