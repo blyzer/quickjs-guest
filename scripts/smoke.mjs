@@ -1105,8 +1105,8 @@ const eased = wasm.qg_session_new(8 * 1024 * 1024);
 }
 wasm.qg_session_free(eased);
 // A stop holds however the script takes it: caught into a rejection, cleared, or hidden in a result.
-function limitedSession(steps) {
-  const session = wasm.qg_session_new(8 * 1024 * 1024);
+function limitedSession(steps, megabytes = 8) {
+  const session = wasm.qg_session_new(megabytes * 1024 * 1024);
   wasm.qg_set_step_limit(session, steps);
   const text = () => new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(session), wasm.qg_result_ptr(session) + wasm.qg_result_len(session)));
   const call = (src, fn = wasm.qg_eval) => {
@@ -1200,6 +1200,32 @@ for (const [label, src] of [
     b.call(`class Q {}; function g() {}; for (;;) { f(); ${"g(); ".repeat(pad)}}`);
     wasm.qg_session_free(b.session);
   }
+  // The module's snippets add no steps of their own to a program that is still running.
+  const n = limitedSession(200000);
+  wasm.qg_set_rust_front(n.session, 1);
+  n.call(Array.from({ length: 2000 }, (_, i) => `let v${i} = 0`).join("; ") + "; function f() { return 1 }");
+  n.call("class Q {}; var on = false; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on) for (var i = 0; i < 480; i++) {} return 0 }, set(v) {} }); 1");
+  n.call("class A {}; on = true; 1");
+  // The next program's lets are handed over with the getter switched on.
+  const free = n.result(n.call("class B {}; on = false; 1"));
+  if (free !== "2 instruction budget exceeded") throw new Error(`work inside a snippet was not counted: ${free}`);
+  wasm.qg_session_free(n.session);
+  // Every let a stopped program changed is written back.
+  const k = limitedSession(400000);
+  wasm.qg_set_rust_front(k.session, 1);
+  k.call(Array.from({ length: 1500 }, (_, i) => `let v${i} = 0`).join("; "));
+  k.call(`class Q {}; ${Array.from({ length: 1500 }, (_, i) => `v${i} = 1`).join("; ")}; for (;;) {}`);
+  const all = k.result(k.call("[v0, v900, v1499]"));
+  if (all !== "1 [1,1,1]") throw new Error(`writes to lets were lost after a stop: ${all}`);
+  wasm.qg_session_free(k.session);
+  // Nor does one snippet reached from inside another get more.
+  const r = limitedSession(200000, 32);
+  wasm.qg_set_rust_front(r.session, 1);
+  r.call("let v0 = 0; let v1 = 0; function f() { v0 = v0 + 1; v1 = v1 + 1 }");
+  r.call("class Q {}; var on = false; Error.stackTraceLimit = 64; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on && new Error().stack.split('\\n').length < 60) f(); return 0 }, set(v) {} }); 1");
+  const stopped = r.result(r.call("class R {}; on = true; f(); 1"));
+  if (stopped !== "2 instruction budget exceeded") throw new Error(`nested snippets: ${stopped}`);
+  wasm.qg_session_free(r.session);
   // A stopped qg_eval_c program leaves no jobs for the next one.
   const c2 = limitedSession(200000);
   c2.call("Promise.resolve().then(function f() { Promise.resolve().then(f) }); for (;;) {}", wasm.qg_eval_c);

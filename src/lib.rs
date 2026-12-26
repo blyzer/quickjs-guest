@@ -232,6 +232,8 @@ struct Session {
     /// stop into a rejection that nothing reports, so it is remembered here.
     interrupted: bool,
     exhausted: bool,
+    /// Whether one of this module's snippets holds extra steps.
+    graced: bool,
     /// How often QuickJS has checked in since the host last started it, and
     /// how often it may (`0` for any number). See `qg_set_step_limit`.
     polls: u32,
@@ -2369,9 +2371,9 @@ unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
 /// Before a Rust function runs for QuickJS: take in each tracked `let` that
 /// QuickJS changed since both sides last agreed.
 unsafe fn sync_lexicals_to_rust(session: *mut Session) {
-    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     for index in 0..(*session).tracked.len() {
+        let _grace = Grace::new(session);
         let (name, before) = {
             let tracked = &(*session).tracked;
             tracked[index].clone()
@@ -2403,7 +2405,6 @@ unsafe fn sync_lexicals_to_rust(session: *mut Session) {
 /// After a Rust function runs for QuickJS: write each tracked `let` the
 /// function changed back, so the rest of the program reads the new value.
 unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
-    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     let current = {
         let machine = &(*session).machine;
@@ -2411,6 +2412,7 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
     };
     let global = JS_GetGlobalObject(ctx);
     for index in 0..(*session).tracked.len() {
+        let _grace = Grace::new(session);
         let (name, before) = {
             let tracked = &(*session).tracked;
             tracked[index].clone()
@@ -2463,7 +2465,6 @@ unsafe fn run_global(session: *mut Session, code: &str) -> bool {
 /// bindings this machine owns, so it sees and can change them. Returns what was
 /// pushed, to tell later which ones QuickJS changed.
 unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
-    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     let lexicals = {
         let machine = &(*session).machine;
@@ -2475,6 +2476,7 @@ unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
     }
     let global = JS_GetGlobalObject(ctx);
     for (name, constant, value) in lexicals {
+        let _grace = Grace::new(session);
         let Some(value) = value else {
             continue;
         };
@@ -2510,10 +2512,10 @@ unsafe fn mirror_lexicals_in(session: *mut Session) -> Vec<(String, u64)> {
 /// QuickJS left alone keeps the value the machine has, which a Rust function
 /// called from the program may have written.
 unsafe fn mirror_lexicals_out(session: *mut Session) {
-    let _grace = Grace::new(session);
     let ctx = (*session).ctx;
     let pushed = std::mem::take(&mut (*session).tracked);
     for (name, before) in pushed {
+        let _grace = Grace::new(session);
         let code = CString::new(name.clone()).unwrap_or_default();
         let now = JS_Eval(ctx, code.as_ptr(), name.len(), c"lexical".as_ptr(), 0);
         if fg_is_exception(now) != 0 {
@@ -2604,22 +2606,32 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
 /// Enough steps for any snippet of this module's own.
 const SNIPPET_STEPS: i32 = 1_000;
 
-/// Held while this module runs a snippet of its own, which a stopped or spent
-/// program must not cut short. The snippet is given a few steps ahead of the
-/// next check, and what it used still counts. A script that gets itself run
-/// from inside one, through a getter, is checked as usual once they are gone.
-struct Grace(*mut Session);
+/// Held while this module runs a snippet of its own, so that a stopped program
+/// does not cut it short: it is given a few steps before the next check. Only
+/// the outermost snippet is given them. A program that has not been stopped is
+/// given nothing, so a script that gets itself run from inside a snippet,
+/// through a getter, gains nothing by it.
+struct Grace(*mut Session, bool);
 
 impl Grace {
     unsafe fn new(session: *mut Session) -> Self {
-        JS_AddPollSteps((*session).ctx, SNIPPET_STEPS);
-        Grace(session)
+        let give = (*session).interrupted && !(*session).graced;
+        if give {
+            (*session).graced = true;
+            JS_AddPollSteps((*session).ctx, SNIPPET_STEPS);
+        }
+        Grace(session, give)
     }
 }
 
 impl Drop for Grace {
     fn drop(&mut self) {
-        unsafe { JS_AddPollSteps((*self.0).ctx, -SNIPPET_STEPS) }
+        if self.1 {
+            unsafe {
+                (*self.0).graced = false;
+                JS_AddPollSteps((*self.0).ctx, -SNIPPET_STEPS);
+            }
+        }
     }
 }
 
@@ -2874,6 +2886,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             evaluated: false,
             interrupted: false,
             exhausted: false,
+            graced: false,
             polls: 0,
             poll_limit: DEFAULT_STEP_LIMIT.div_ceil(STEPS_PER_POLL),
             op_fn: 0,
