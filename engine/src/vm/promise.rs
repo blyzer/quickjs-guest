@@ -83,8 +83,10 @@ impl Vm {
         self.clear_kept();
         self.fail_cut_off()?;
         loop {
-            // A job that only runs native code gets to no other place where a collection may start.
-            if self.heap.should_collect() {
+            // A job that only runs native code gets to no other place where a collection may start. Not after the last
+            // one: nothing would stop the run then if the fuel for the collection is not there.
+            let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
+            if waiting && self.heap.should_collect() {
                 self.collect();
             }
             if let Some(job) = self.jobs.pop_front() {

@@ -14,7 +14,7 @@ use crate::value::{Class, Obj, Value, SLOT_BYTES};
 /// What an element counts for as a property: a name, a key with its place in the index, and a slot.
 pub(super) const NAMED_ELEMENT_BYTES: u64 = ATOM_BASE + SHAPE_KEY + SHAPE_INDEX_ENTRY + SLOT_BYTES;
 
-/// What `n` elements of an array need to become properties. Up to `DICT_THRESHOLD` keys each one also makes a shape,
+/// The most that `n` elements of an array need to become properties. Up to `DICT_THRESHOLD` keys each one also makes a shape,
 /// with all the keys so far.
 fn named_elements_bytes(n: usize) -> u64 {
     let (n, shapes) = (n as u64, n.min(DICT_THRESHOLD) as u64);
@@ -464,7 +464,10 @@ impl Vm {
                 ElemSlot::Data(v) => self.temp_roots.push(v),
                 ElemSlot::Accessor(g, s) => self.temp_roots.extend([g, s].into_iter().flatten().map(Value::Object)),
             }
-            self.make_room(named_elements_bytes(self.heap.array_dense_count(h, iu)));
+            // The names and shapes may be there already, the slots are not.
+            let n = self.heap.array_dense_count(h, iu);
+            self.expect_room(named_elements_bytes(n));
+            self.make_room(n as u64 * SLOT_BYTES);
             self.temp_roots.truncate(keep);
             let tail = self.heap.array_split_off(h, iu);
             self.heap.array_mark_sparse(h);
