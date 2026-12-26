@@ -413,7 +413,8 @@ impl Realm {
 
 pub(crate) struct Handler {
     pub pc: u32,
-    pub sp: usize,
+    /// The height of the value stack, which has less than 2^32 values, as a generator that is saved assumes too.
+    pub sp: u32,
     pub env: Option<Handle<Obj>>,
 }
 
@@ -454,7 +455,8 @@ pub(crate) struct Frame {
     pub env: Option<Handle<Obj>>,
     pub this: Value,
     pub callee: Value,
-    pub handlers: Vec<Handler>,
+    /// Its open `try` handlers are those of `Vm::handlers` from here on.
+    pub handlers: usize,
     /// What this frame does when it finishes besides handing back a value: 0 for a plain call,
     /// else a combination of the `FK_*` bits. One byte, tested once on the hot return path.
     pub kind: u8,
@@ -477,6 +479,9 @@ pub struct Vm {
     pub(crate) stack: Vec<Value>,
     /// How many values `stack` has room for that is counted as memory (`stack_room`).
     pub(crate) stack_counted: usize,
+    /// The open `try` handlers of all frames, and how many of them there is counted room for (`handler_room`).
+    pub(crate) handlers: Vec<Handler>,
+    pub(crate) handlers_counted: usize,
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
@@ -804,7 +809,8 @@ impl Vm {
     pub(crate) fn collect(&mut self) {
         self.numeric_name = None;
         self.shrink_stack();
-        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + 64);
+        self.shrink_handlers();
+        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + self.handlers.len() + 64);
         roots.extend_from_slice(&self.stack);
         roots.extend_from_slice(&self.temp_roots);
         roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
@@ -814,7 +820,14 @@ impl Vm {
             roots.push(f.this);
             roots.push(f.callee);
             roots.extend(f.env.map(Value::Object));
-            roots.extend(f.handlers.iter().filter_map(|h| h.env).map(Value::Object));
+        }
+        // Handlers opened one inside the other have the same scope as a rule.
+        let mut last = None;
+        for h in &self.handlers {
+            if h.env != last {
+                last = h.env;
+                roots.extend(last.map(Value::Object));
+            }
         }
         roots.push(Value::Object(self.global));
         roots.push(Value::Object(self.global_lex));
@@ -837,7 +850,7 @@ impl Vm {
     /// what is really taken and not a guess, so if it does not fit without that either, a collection is the only way.
     /// Otherwise it has to be worth it (`Heap::is_short`).
     #[inline(always)]
-    fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
+    pub(crate) fn lacks_room(&self, bytes: u64, exact: bool) -> bool {
         (self.heap.is_stressed() || self.heap.budget.check_fits(bytes.saturating_add(ROOM_SLACK)).is_err())
             && self.is_worth_a_collection(bytes, exact)
     }
@@ -845,7 +858,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
-        self.heap.is_stressed() || !self.heap.is_short() || (exact && self.heap.budget.check_fits(bytes).is_err())
+        self.heap.is_stressed()
+            || !self.heap.is_short(if exact { bytes } else { 0 })
+            || (exact && self.heap.budget.check_fits(bytes).is_err())
     }
 
     #[cold]
@@ -931,7 +946,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn collect_beside(&mut self, v: Value, bytes: u64) {
+    pub(crate) fn collect_beside(&mut self, v: Value, bytes: u64) {
         self.temp_roots.push(v);
         self.collect_for(bytes);
         self.temp_roots.pop();

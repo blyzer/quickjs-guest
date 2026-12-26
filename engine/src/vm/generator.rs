@@ -26,7 +26,7 @@ use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, GenPhase, GenState, Obj, Value};
+use crate::value::{Class, GenPhase, GenState, Obj, Value, GEN_BYTES, HANDLER_BYTES, OBJ_BASE, SLOT_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 pub(super) const GEN_CONFIG: PropFlags = CONFIG;
@@ -112,6 +112,7 @@ impl Vm {
     /// stack dropped, so the caller sees a call that returned the generator. On failure nothing
     /// has changed.
     pub(super) fn gen_create(&mut self) -> R<(Value, usize)> {
+        self.room_to_save(Value::Undefined);
         let f = self.frames.last().expect("a frame is running");
         let ret_sp = f.ret_sp;
         let callee = f.callee;
@@ -142,35 +143,47 @@ impl Vm {
             env: f.env,
             this: f.this,
             callee: f.callee,
-            handlers: f
-                .handlers
-                .iter()
-                .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
-                .collect(),
+            handlers: self.saved_handlers(f),
             stack: self.stack[ret_sp..].to_vec(),
             ag: None,
         };
+        let handlers = f.handlers;
         let g = self
             .heap
             .new_object_of(Some(proto), Class::Generator(Box::new(state)))?;
+        self.handlers.truncate(handlers);
         self.frames.pop();
         self.stack.truncate(ret_sp);
         Ok((Value::Object(g), ret_sp))
     }
 
-    /// `yield`: save the running frame into the generator being run and pop it. `raw` says the
-    /// value handed back is already an iterator result (`yield*` passes its delegate's through).
+    /// Before the running frame is saved, and `v` handed on: the garbage is out of the way if there is no room
+    /// for what the generator will hold.
+    #[inline]
+    fn room_to_save(&mut self, v: Value) {
+        let f = self.frames.last().expect("a frame is running");
+        let (values, open) = (self.stack.len() - f.ret_sp, self.handlers.len() - f.handlers);
+        let bytes = OBJ_BASE + GEN_BYTES + SLOT_BYTES * values as u64 + HANDLER_BYTES * open as u64;
+        if self.lacks_room(bytes, true) {
+            self.collect_beside(v, bytes);
+            self.heap.will_take(bytes);
+        }
+    }
+
     /// `yield` in an async generator: `gen_suspend`, and tell the driver this suspension is a
     /// `yield` and not an `await`.
     #[inline(never)]
-    pub(super) fn gen_suspend_async(&mut self) -> R<()> {
-        self.gen_suspend(false)?;
+    pub(super) fn gen_suspend_async(&mut self, v: Value) -> R<()> {
+        self.gen_suspend(v, false)?;
         self.ag_yield = true;
         Ok(())
     }
 
+    /// `yield v`: save the running frame into the generator being run and pop it. `raw` says that `v`, which
+    /// is off the stack already, is an iterator result (`yield*` passes its delegate's through).
     #[inline(never)]
-    pub(super) fn gen_suspend(&mut self, raw: bool) -> R<()> {
+    pub(super) fn gen_suspend(&mut self, v: Value, raw: bool) -> R<()> {
+        self.room_to_save(v);
         let g = *self.gen_stack.last().expect("a generator is running");
         let f = self.frames.last().expect("a frame is running");
         let Value::Object(fo) = f.callee else {
@@ -186,20 +199,25 @@ impl Vm {
             env: f.env,
             this: f.this,
             callee: f.callee,
-            handlers: f
-                .handlers
-                .iter()
-                .map(|h| (h.pc, (h.sp - f.ret_sp) as u32, h.env))
-                .collect(),
+            handlers: self.saved_handlers(f),
             stack: self.stack[f.ret_sp..].to_vec(),
             ag: None,
         };
-        let ret_sp = f.ret_sp;
+        let (ret_sp, handlers) = (f.ret_sp, f.handlers);
         self.heap.gen_put(g, state)?;
+        self.handlers.truncate(handlers);
         self.frames.pop();
         self.stack.truncate(ret_sp);
         self.gen_yielded = Some(raw);
         Ok(())
+    }
+
+    /// The open handlers of `f`, the frame on top, as a generator keeps them.
+    fn saved_handlers(&self, f: &Frame) -> Vec<(u32, u32, Option<Handle<Obj>>)> {
+        self.handlers[f.handlers..]
+            .iter()
+            .map(|h| (h.pc, h.sp - f.ret_sp as u32, h.env))
+            .collect()
     }
 
     /// Mark a generator finished and drop what it held.
@@ -289,13 +307,16 @@ impl Vm {
     }
 
     /// Put the frame of a suspended or not yet started generator (or async function) back on the
-    /// stacks, handing it `v` as `mode` says. On failure nothing has changed.
+    /// stacks, handing it `v` as `mode` says. A collection can run first. On failure nothing has changed.
     fn gen_push(&mut self, g: Handle<Obj>, mode: u8, v: Value, kind: u8) -> R<()> {
+        let (n, open) = self.heap.gen_saved(g);
+        self.room_to_resume(g, v, n + 2, open);
         let st = self.heap.gen_take(g);
-        // Copying the saved stack back costs what saving it did.
-        let n = st.stack.len();
-        let paid = self.heap.budget.charge(Budget::copy_fuel(n as u64)).map_err(Ex::from);
-        if let Err(e) = paid.and_then(|()| self.stack_room(n + 2)) {
+        // Copying the saved stack back costs what saving it did, and so does copying the handlers.
+        let fuel = Budget::copy_fuel(n as u64) + Budget::copy_fuel(open as u64);
+        let paid = self.heap.budget.charge(fuel).map_err(Ex::from);
+        let room = paid.and_then(|()| self.stack_room(n + 2));
+        if let Err(e) = room.and_then(|()| self.handler_room(open)) {
             let _ = self.heap.gen_put(g, st);
             return Err(e);
         }
@@ -306,6 +327,12 @@ impl Vm {
             self.stack.push(v);
             self.stack.push(Value::Number(mode as f64));
         }
+        let handlers = self.handlers.len();
+        self.handlers.extend(st.handlers.iter().map(|&(pc, sp, env)| Handler {
+            pc,
+            sp: sp + f_idx as u32,
+            env,
+        }));
         self.frames.push(Frame {
             code: self.codes[st.code as usize].clone(),
             pc: st.pc as usize,
@@ -314,15 +341,7 @@ impl Vm {
             env: st.env,
             this: st.this,
             callee: st.callee,
-            handlers: st
-                .handlers
-                .iter()
-                .map(|&(pc, sp, env)| Handler {
-                    pc,
-                    sp: sp as usize + f_idx,
-                    env,
-                })
-                .collect(),
+            handlers,
             kind,
             #[cfg(feature = "spike")]
             reg: None,
@@ -387,12 +406,12 @@ impl Vm {
     /// The running inline generator yields `v` (an iterator result already when `raw`): save its
     /// frame and hand the value to the frame below.
     pub(super) fn gen_inline_yield(&mut self, v: Value, raw: bool) -> R<()> {
-        self.gen_inline_suspend(raw)?;
+        self.gen_inline_suspend(v, raw)?;
         self.gen_deliver(v, raw, false)
     }
 
-    fn gen_inline_suspend(&mut self, raw: bool) -> R<()> {
-        self.gen_suspend(raw)?;
+    fn gen_inline_suspend(&mut self, v: Value, raw: bool) -> R<()> {
+        self.gen_suspend(v, raw)?;
         // The value goes to the frame below, not to a `gen_run`.
         self.gen_yielded = None;
         self.gen_stack.pop();
@@ -402,6 +421,7 @@ impl Vm {
     /// The body of the running inline generator returned `v`.
     pub(super) fn gen_inline_done(&mut self, v: Value) -> R<()> {
         let f = self.frames.pop().expect("a frame");
+        self.handlers.truncate(f.handlers);
         self.stack.truncate(f.ret_sp);
         let g = self.gen_stack.pop().expect("a generator is running");
         self.gen_finish(g);
@@ -461,7 +481,7 @@ impl Vm {
                         let f = self.frames.last_mut().expect("a frame");
                         f.pc -= 1;
                         if f.kind & FK_GEN_BIT != 0 {
-                            self.gen_inline_suspend(true)?;
+                            self.gen_inline_suspend(r, true)?;
                             continue;
                         }
                         // The body of a `gen_run`: only the op itself can leave that loop.
@@ -513,7 +533,7 @@ impl Vm {
             YStar::Yield(r) => {
                 // Resume at this op again, with the next received value.
                 self.frames.last_mut().expect("a frame").pc -= 1;
-                self.gen_suspend(true)?;
+                self.gen_suspend(r, true)?;
                 Ok(Some(r))
             }
         }

@@ -1167,8 +1167,12 @@ lookahead) and the strict grammar under `u`; `compile.rs` lowers the tree to ins
 - **Resource accounting is exact.** Every 128 instructions cost 128 fuel, and work that one instruction does over many
   units is charged for it: a backreference costs a step per four units it compares, a capture reset a step per four
   slots, and each start position a step per sixteen capture slots (found in review: before this, a pattern with a
-  backreference ran about 240 times longer per unit of fuel than one without). The backtrack stack is charged to the memory
-  budget in 16 KiB chunks and released when the match ends; a compiled program charges `Program::mem_bytes()` (fixed
+  backreference ran about 240 times longer per unit of fuel than one without). Each run costs a step per sixteen counters of the
+  pattern, which it sets to zero (588 ns for each fuel before), and the end of a lookahead one per sixteen entries it looks through, since
+  lookaheads around each other meet the same ones again. What an instruction took is charged in full at the next one: with
+  100,000 groups a run went on to 1.9 billion fuel under a limit of 20 million. The backtrack stack is charged to the memory
+  budget in 16 KiB chunks and released when the match ends, and so are the capture slots and counters from 16 KiB on, and from 400 groups on
+  what `exec` holds until its array is made (40 bytes a group); a compiled program charges `Program::mem_bytes()` (fixed
   constants, never `size_of`) to the heap and gives it back when the `RegExp` is collected. `(a+)+$` on a failing input
   therefore ends in `OutOfFuel` with the same fuel on every target, where QuickJS runs it to completion.
 - **Lookbehind** is compiled backwards, so captures inside it are filled right to left and a backreference sees them in
@@ -2385,7 +2389,8 @@ run does not test for the mode. Nothing but fuel, memory and the number of colle
 ## Collections near the memory limit
 
 After a collection the next one is due when the bytes in use have doubled, or are half way from what is alive to the limit, if that
-comes first (`keep_soft_limit_below_room`). An allocation that does not fit stops the run, because no collection can run inside an
+comes first (`keep_soft_limit_below_room`). Where one arena has free slots for more than what is alive (see the next section), as many
+bytes as those slots count for come before the next one, since it visits them too. An allocation that does not fit stops the run, because no collection can run inside an
 instruction, so the point must lie below the limit. Bytes held outside the heap leave less room: `Heap::reserve_external` brings
 the point forward.
 
@@ -2397,6 +2402,34 @@ objects. Roots beyond the first 4,096 are charged at every collection, one fuel 
 Two cases still stop a run while garbage is left: one instruction (a native call included) that makes many small things, more than
 what is left above the garbage, and a heap in which not one byte is free after a collection. Large ones make room first, see
 below. `tests/gc_limit.rs` covers this section.
+
+## Free slots of the arenas
+
+A collection never moves a value, so one that is alive at the end of an arena holds the storage of every slot before it.
+
+- **A sweep drops the free slots at the end** and gives storage back beyond twice what is left. A slot that is added later starts at
+  a generation above those of all dropped ones (`fresh_gen`), so an old handle to its place stays stale.
+- **Free slots are used again from the lowest up**, so that the end comes free. The list of them runs through the slots and is made
+  anew by each sweep, so it takes no memory and names no slot that was dropped. The table of atoms does the same.
+- **Storage that grows** doubles, as a `Vec` does, but not beyond what the rest of the limit has room for.
+- **A collection visits free slots**, so where one arena has more of them than there are bytes alive, as many bytes as they stand for come
+  before the next one (`price_of_collection`). It charges fuel for those of the other arenas (`GC_FREE_BYTES_PER_FUEL`).
+
+**Free slots do not count as memory.** How many there are depends on when collections come, and so on the limit. When they counted,
+programs that worked at one limit failed at a higher one, and a program that had dropped a long list was refused a buffer that there was
+ample room for (`tests/limits_grow.rs`). So the limit is one on what a program holds, not on the memory of the process: small values take
+up to 3.3 times what they count for, and an arena can keep the storage of its fullest moment. That came to eight times the limit in the
+worst case measured on x86-64 (`tests/counted_memory.rs`), and to 11.3 times on wasm32, where a memory never shrinks and storage that
+grows leaves holes. A host should allow for that, or use a limit of the platform as well, such as the maximum of a wasm memory.
+
+What it costs: after a program has dropped a long list, more garbage waits before the next collection. With 80 MB as the limit, one that
+drops a million strings and goes on with lists of objects has 430 MB of wasm memory where it had 200, still within the factor above.
+And natives that do not ask for room (those not covered under "A limit that works stays enough") meet that garbage: a few programs need
+up to 1.44 times the limit they needed before.
+
+The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
+frees one of theirs, and those of large objects when more keys are deleted than left. The cache of globals has 12 bytes for each place in the table of
+atoms up to the last global that was used; names in code are never freed, so it does not get shorter.
 
 ## What native code holds
 
@@ -2423,6 +2456,13 @@ use. A list with 1,500 references to one string of a megabyte used to become 1.5
 **Places with nothing in them.** `shift`, `splice`, `copyWithin` and `reverse` on `{ length: 1000000 }` delete and look for places
 that are not there. An index is only looked up in the table of names (`known_atom`); it is not added for a question.
 
+**Open `try` handlers.** The handlers of all frames are on one stack of the machine (`Vm::handlers`), and a frame knows where its own
+begin. It is counted as the value stack is: 4,096 are free, then the room counts, in steps that double (40 bytes for each: 20 for the
+handler and the rest for its scope in the collector's list of roots), and a collection gives back what is no longer used. A collection
+pays for the walk of more than 4,096, one fuel for 16, and names a scope once for handlers in a row that share it. A list in each frame
+held 25 MB under a limit of 2 MB, and its walk took up to 181 ns for each fuel; now 14. A generator that is resumed pays for the handlers it
+puts back.
+
 ## A limit that works stays enough
 
 A program that ends well under one memory limit must do so under every higher one. How much garbage waits depends on the limit, so
@@ -2435,6 +2475,9 @@ native code that needs much at once does not refuse before a collection has show
   `eval` and `Function`, JSON, URI functions, the result of the program. `atom_in_room` does it for a string that becomes a name.
 - New buffers and typed arrays, `resize`, sorts, key arrays, `toHex`, `toBase64`, case mapping, `split`, `RegExp.escape`, the pieces of
   a JSON text and each property of `defineProperties` ask `make_room`.
+- A generator asks before its values and handlers are saved, and before they are put back; so does an async function. A call asks when
+  its frame makes the stack of values grow, and `bind` for the arguments it keeps. A scope of more than 64 variables that
+  closures use asks as well.
 - Work that only reads (compiling a regexp or a text, matching) is done again, once, if it ran out of memory and a collection freed
   something. It is paid for again.
 
@@ -2444,13 +2487,15 @@ work, natives have called script and written by the time they run out, and the f
 - The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
   other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `join` and the lists of a sort, an `arguments` object every 8.
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
-  left is taken (`Heap::is_short`), unless what is really needed does not fit. Without that, small calls would each collect the whole
+  left beside what is asked for, and at least 512 bytes, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
+  saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`); it moves down
+  and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
-  arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often.
+  arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
 `JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
-`Object.fromEntries` or of a `Map` made from another, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
+`Object.fromEntries`, or of a `Map` or `Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
 `Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
 35 above it.
 

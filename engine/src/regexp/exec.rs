@@ -17,6 +17,10 @@ pub const UNSET: u32 = u32::MAX;
 const STACK_CHUNK: usize = 1024;
 const STACK_CHUNK_BYTES: u64 = 16 * STACK_CHUNK as u64;
 const FUEL_CHUNK: u64 = 128;
+/// Bytes of a capture slot or a counter.
+const SLOT_BYTES: u64 = 4;
+/// Slots, or entries of the backtrack stack, that are set or moved for one step.
+const SLOTS_PER_STEP: u64 = 16;
 
 trait Unit: Copy {
     fn u(self) -> u32;
@@ -104,14 +108,20 @@ fn run<U: Unit>(
     sticky: bool,
     budget: &mut Budget,
 ) -> Result<Option<Vec<u32>>, Trap> {
+    let (ncaps, nregs) = (2 * (prog.ncap as usize + 1), prog.nregs as usize);
+    // The slots of a large pattern count while it runs, as whole chunks of the stack do.
+    let slots = SLOT_BYTES * (ncaps + nregs) as u64;
+    let slots = if slots < STACK_CHUNK_BYTES { 0 } else { slots };
+    budget.reserve(slots)?;
     let mut m = M {
         prog,
         s,
         unicode: prog.flags.unicode || prog.flags.unicode_sets,
-        caps: vec![UNSET; 2 * (prog.ncap as usize + 1)],
-        regs: vec![0; prog.nregs as usize],
+        caps: vec![UNSET; ncaps],
+        regs: vec![0; nregs],
         stack: Vec::new(),
-        steps: 0,
+        // `search` pays for the captures.
+        steps: nregs as u64 / SLOTS_PER_STEP,
         charged: 0,
         reserved: 0,
         eq: Vec::new(),
@@ -120,7 +130,7 @@ fn run<U: Unit>(
     let rest = m.steps - m.charged;
     m.charged += rest;
     let settled = budget.charge(rest);
-    budget.release(m.reserved);
+    budget.release(m.reserved + slots);
     settled?;
     out
 }
@@ -140,7 +150,7 @@ impl<U: Unit> M<'_, U> {
             self.stack.clear();
             // Resetting the captures costs a step per few slots, so a pattern with many groups
             // cannot make a long input cheap.
-            self.steps += self.caps.len() as u64 / 16;
+            self.steps += self.caps.len() as u64 / SLOTS_PER_STEP;
             if let Some(end) = self.attempt(start, budget)? {
                 let mut caps = std::mem::take(&mut self.caps);
                 caps[0] = start as u32;
@@ -341,9 +351,12 @@ impl<U: Unit> M<'_, U> {
         let (mut pc, mut pos) = (0usize, start);
         loop {
             self.steps += 1;
-            if self.steps - self.charged >= FUEL_CHUNK {
-                budget.charge(FUEL_CHUNK)?;
-                self.charged += FUEL_CHUNK;
+            let due = self.steps - self.charged;
+            if due >= FUEL_CHUNK {
+                // All of it: one instruction can take many steps, and the limit has to see them.
+                let due = due - due % FUEL_CHUNK;
+                budget.charge(due)?;
+                self.charged += due;
             }
             let ok = match prog.insts[pc] {
                 Inst::Char { c, back } => match self.read(pos, back) {
@@ -550,13 +563,17 @@ impl<U: Unit> M<'_, U> {
                     } else {
                         // Commit to the first way the body matched: its choice points go, its
                         // undo records stay, so a later failure still restores the captures.
-                        let tail: Vec<Bt> = self
-                            .stack
-                            .drain(k..)
-                            .skip(1)
-                            .filter(|e| matches!(e, Bt::Cap { .. } | Bt::Reg { .. }))
-                            .collect();
-                        self.stack.extend(tail);
+                        // Lookarounds nested in each other go through the same records again.
+                        self.steps += (self.stack.len() - k) as u64 / SLOTS_PER_STEP;
+                        let mut kept = k;
+                        for i in k + 1..self.stack.len() {
+                            let e = self.stack[i];
+                            if matches!(e, Bt::Cap { .. } | Bt::Reg { .. }) {
+                                self.stack[kept] = e;
+                                kept += 1;
+                            }
+                        }
+                        self.stack.truncate(kept);
                         pos = p0 as usize;
                         pc += 1;
                         true
@@ -581,10 +598,6 @@ impl<U: Unit> M<'_, U> {
                     }
                     // A run of any length is charged for what it read, as the loop it replaces was.
                     self.steps += u64::from(n);
-                    while self.steps - self.charged >= FUEL_CHUNK {
-                        budget.charge(FUEL_CHUNK)?;
-                        self.charged += FUEL_CHUNK;
-                    }
                     if n < min {
                         false
                     } else {

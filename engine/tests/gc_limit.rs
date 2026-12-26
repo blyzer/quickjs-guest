@@ -126,3 +126,42 @@ fn a_chain_of_weak_entries_takes_one_look_at_each() {
     let took = start.elapsed();
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
 }
+
+#[test]
+fn places_that_dropped_values_left_do_not_make_collections_dear() {
+    // The last of the objects keeps the places of all. Each collection visits them, and there used to be one for every 256 KB.
+    let left =
+        "function a(n) { var x = []; for (var i = 0; i < n; i++) x.push({}); return x[n - 1] } var k = a(500000);";
+    let small = |memory| {
+        let without = run(&[left], memory);
+        let with = run(&[left, "for (var i = 0; i < 1500000; i++) [i]; typeof k"], memory);
+        assert!(ok(&with, "\"object\""), "{:?}", with.outcome);
+        (
+            with.collections - without.collections,
+            with.fuel_used - without.fuel_used,
+        )
+    };
+    let (collections, fuel) = small(1024 * MB);
+    assert!(collections <= 6, "{collections}");
+    // Near the limit they come sooner and are paid for.
+    let (_, near) = small(28 * MB);
+    assert!(near < 3 * fuel, "{near} {fuel}");
+}
+
+#[test]
+fn work_that_goes_from_kind_to_kind_does_not_grow_the_heap() {
+    // One in 64 stays, so the places of the others are never at the end.
+    let src = |kinds: &str| {
+        format!(
+            "var k = [], f = [{kinds}]; for (var r = 0; r < 6; r++) for (var i = 0; i < 100000; i++) \
+             {{ var v = f[r % f.length](i); if (i % 64 == 0) k.push(v) }} k.length"
+        )
+    };
+    let peak = |kinds| {
+        let r = run(&[&src(kinds)], 1024 * MB);
+        assert!(ok(&r, "9378"), "{:?}", r.outcome);
+        r.mem_peak
+    };
+    let (one, three) = (peak("i => ({})"), peak("i => ({}), i => 'a' + i + 'b', i => Symbol()"));
+    assert!(three < one + one / 2, "{three} {one}");
+}

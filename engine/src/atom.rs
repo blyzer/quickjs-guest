@@ -5,6 +5,7 @@
 //! root, or permanent entry keeps alive is freed, so untrusted code cannot grow
 //! the table without bound by inventing keys.
 
+use crate::arena::{grow, shrink_to_double};
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::index::Index;
@@ -40,9 +41,31 @@ struct Entry {
     private: bool,
 }
 
+/// A place of the table. An atom has no generation, so nothing may keep one that is not marked.
+enum Place {
+    Used(Entry),
+    /// The next free place.
+    Free(u32),
+}
+
+impl Place {
+    #[inline]
+    fn entry(&self) -> Option<&Entry> {
+        match self {
+            Place::Used(e) => Some(e),
+            Place::Free(_) => None,
+        }
+    }
+}
+
+/// The end of the list of free places: a number that no atom has.
+const NO_PLACE: u32 = u32::MAX;
+
 pub struct AtomTable {
-    entries: Vec<Option<Entry>>,
-    free: Vec<u32>,
+    entries: Vec<Place>,
+    /// The lowest free place, which leads to the others (see `Arena`).
+    first_free: u32,
+    free: u32,
     /// Every string atom, by its text.
     texts: Index<Chars>,
     symbols: usize,
@@ -62,9 +85,9 @@ fn text_hash(c: &Chars) -> u32 {
 
 /// The hash and text of a string atom, for the index.
 #[inline]
-fn text_of<'a>(entries: &'a [Option<Entry>]) -> impl Fn(u32) -> (u32, &'a Chars) + Copy + 'a {
+fn text_of<'a>(entries: &'a [Place]) -> impl Fn(u32) -> (u32, &'a Chars) + Copy + 'a {
     move |i| {
-        let e = entries[i as usize].as_ref().expect("a live atom");
+        let e = entries[i as usize].entry().expect("a live atom");
         (e.hash, &e.chars)
     }
 }
@@ -73,7 +96,8 @@ impl AtomTable {
     pub fn new() -> AtomTable {
         AtomTable {
             entries: Vec::new(),
-            free: Vec::new(),
+            first_free: NO_PLACE,
+            free: 0,
             texts: Index::new(),
             symbols: 0,
             index_atoms: 0,
@@ -109,7 +133,7 @@ impl AtomTable {
         let hash = text_hash(chars);
         if let Some(i) = self.texts.find(hash, chars, text_of(&self.entries)) {
             if permanent {
-                if let Some(Some(e)) = self.entries.get_mut(i as usize) {
+                if let Some(Place::Used(e)) = self.entries.get_mut(i as usize) {
                     e.permanent = true;
                 }
             }
@@ -128,19 +152,32 @@ impl AtomTable {
         if chars.array_index().is_some() {
             self.index_atoms += 1;
         }
-        let index = self.place(entry);
+        let index = self.place(entry, budget);
         self.texts.insert(index, text_of(&self.entries));
         Ok(Atom(index))
     }
 
-    fn place(&mut self, entry: Entry) -> u32 {
-        if let Some(i) = self.free.pop() {
-            self.entries[i as usize] = Some(entry);
+    fn place(&mut self, entry: Entry, budget: &Budget) -> u32 {
+        let i = self.first_free;
+        if let Some(place) = self.entries.get_mut(i as usize) {
+            if let Place::Free(next) = *place {
+                self.first_free = next;
+                self.free -= 1;
+            }
+            *place = Place::Used(entry);
             i
         } else {
-            self.entries.push(Some(entry));
+            if self.entries.len() == self.entries.capacity() {
+                grow(&mut self.entries, budget.room() / ATOM_BASE);
+            }
+            self.entries.push(Place::Used(entry));
             (self.entries.len() - 1) as u32
         }
+    }
+
+    /// The places that are free.
+    pub fn free_count(&self) -> u64 {
+        self.free as u64
     }
 
     /// A new symbol: an atom no string equals. `description` is `None` for `Symbol()`.
@@ -152,7 +189,7 @@ impl AtomTable {
     ) -> Result<Atom, Trap> {
         let chars = description.cloned().unwrap_or_else(Chars::empty);
         budget.reserve(ATOM_BASE + chars.byte_size())?;
-        let index = self.place(Entry {
+        let entry = Entry {
             chars,
             hash: 0,
             marked: false,
@@ -160,7 +197,8 @@ impl AtomTable {
             symbol: true,
             has_description: description.is_some(),
             private: false,
-        });
+        };
+        let index = self.place(entry, budget);
         self.symbols += 1;
         Ok(Atom(index))
     }
@@ -168,7 +206,7 @@ impl AtomTable {
     /// A fresh private name `#x` (`description` is `#x`): a symbol that own-key listing skips.
     pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
         budget.reserve(ATOM_BASE + description.byte_size())?;
-        let index = self.place(Entry {
+        let entry = Entry {
             chars: description.clone(),
             hash: 0,
             marked: false,
@@ -176,7 +214,8 @@ impl AtomTable {
             symbol: true,
             has_description: true,
             private: true,
-        });
+        };
+        let index = self.place(entry, budget);
         self.symbols += 1;
         Ok(Atom(index))
     }
@@ -201,7 +240,7 @@ impl AtomTable {
 
     fn entry(&self, a: Atom) -> &Entry {
         match self.entries.get(a.0 as usize) {
-            Some(Some(e)) => e,
+            Some(Place::Used(e)) => e,
             _ => panic!("stale atom {}", a.0),
         }
     }
@@ -212,48 +251,49 @@ impl AtomTable {
     }
 
     pub fn is_live(&self, a: Atom) -> bool {
-        matches!(self.entries.get(a.0 as usize), Some(Some(_)))
+        matches!(self.entries.get(a.0 as usize), Some(Place::Used(_)))
     }
 
     pub fn mark(&mut self, a: Atom) {
-        if let Some(Some(e)) = self.entries.get_mut(a.0 as usize) {
+        if let Some(Place::Used(e)) = self.entries.get_mut(a.0 as usize) {
             e.marked = true;
         }
     }
 
     /// Free every atom that is neither marked nor permanent. Returns the number
-    /// freed and their cost-model bytes.
+    /// freed and their cost-model bytes. Free places are treated as `Arena::sweep` does.
     pub fn sweep(&mut self) -> (u32, u64) {
-        let mut freed = 0u32;
-        let mut bytes = 0u64;
-        for i in 0..self.entries.len() {
-            let drop_it = match &mut self.entries[i] {
-                Some(e) if e.marked || e.permanent => {
+        let (mut freed, mut bytes) = (0u32, 0u64);
+        let (mut first, mut free, mut end) = (NO_PLACE, 0u32, 0usize);
+        for (i, place) in self.entries.iter_mut().enumerate().rev() {
+            if let Place::Used(e) = place {
+                if e.marked || e.permanent {
                     e.marked = false;
-                    false
+                    end = end.max(i + 1);
+                    continue;
                 }
-                Some(_) => true,
-                None => false,
-            };
-            if drop_it {
-                if let Some(e) = self.entries[i].take() {
-                    bytes += ATOM_BASE + e.chars.byte_size();
-                    if e.symbol {
-                        self.symbols -= 1;
-                    } else {
-                        if e.chars.array_index().is_some() {
-                            self.index_atoms -= 1;
-                        }
-                    }
-                }
-                if !self.keep_free {
-                    self.free.push(i as u32);
+                bytes += ATOM_BASE + e.chars.byte_size();
+                if e.symbol {
+                    self.symbols -= 1;
+                } else if e.chars.array_index().is_some() {
+                    self.index_atoms -= 1;
                 }
                 freed += 1;
             }
+            *place = Place::Free(first);
+            if end != 0 {
+                first = i as u32;
+                free += 1;
+            }
+        }
+        if !self.keep_free {
+            self.first_free = first;
+            self.free = free;
+            self.entries.truncate(end);
+            shrink_to_double(&mut self.entries);
         }
         if freed != 0 {
-            let live = |e: &Option<Entry>| matches!(e, Some(e) if !e.symbol);
+            let live = |p: &Place| matches!(p, Place::Used(e) if !e.symbol);
             let left: Vec<u32> = (0..self.entries.len() as u32)
                 .filter(|&i| live(&self.entries[i as usize]))
                 .collect();
@@ -266,7 +306,7 @@ impl AtomTable {
     pub fn total_bytes(&self) -> u64 {
         self.entries
             .iter()
-            .flatten()
+            .filter_map(Place::entry)
             .map(|e| ATOM_BASE + e.chars.byte_size())
             .sum()
     }

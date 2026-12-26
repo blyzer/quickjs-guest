@@ -133,7 +133,7 @@ impl Budget {
     /// large temporary in Rust memory, so a too-large request fails before it allocates.
     #[inline]
     pub fn check_fits(&self, bytes: u64) -> Result<(), Trap> {
-        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        let total = self.total_used().saturating_add(bytes);
         if total > self.mem_limit {
             Err(Trap::OutOfMemory)
         } else {
@@ -143,7 +143,7 @@ impl Budget {
 
     /// Account for `bytes` kept outside the heap for the life of the machine.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
-        let total = self.mem_used.saturating_add(self.ext_used).saturating_add(bytes);
+        let total = self.total_used().saturating_add(bytes);
         if total > self.mem_limit {
             return Err(Trap::OutOfMemory);
         }
@@ -160,11 +160,7 @@ impl Budget {
         let m = Meter::unlimited();
         m.0.counted.set(true);
         m.0.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
-        m.0.room.set(
-            self.mem_limit
-                .saturating_sub(self.mem_used)
-                .saturating_sub(self.ext_used),
-        );
+        m.0.room.set(self.room());
         m
     }
 
@@ -201,8 +197,19 @@ impl Budget {
         r
     }
 
+    /// Bytes held outside the heap.
     pub fn ext_used(&self) -> u64 {
         self.ext_used
+    }
+
+    /// Everything that counts against the limit.
+    pub fn total_used(&self) -> u64 {
+        self.mem_used.saturating_add(self.ext_used)
+    }
+
+    /// What the limit leaves.
+    pub fn room(&self) -> u64 {
+        self.mem_limit.saturating_sub(self.total_used())
     }
 
     /// Account `bytes` that were allocated before limits applied (the realm's
