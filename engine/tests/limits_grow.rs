@@ -369,6 +369,41 @@ fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {
     );
 }
 
+/// Garbage does not take the place of a frame that is given back while the generator runs.
+#[test]
+fn a_large_value_fits_beside_a_running_generator() {
+    let turn = "for (let i = 0; i < 6; i++) { for (let j = 0; j < [640, 169, 593, 454, 595, 151][i]; j++) s += [j].length; s += b * 3n > 0n ? 1 : 0;";
+    let start = "let V = 'let ' + Array.from({ length: 4000 }, (_, i) => 'v' + i).join() + ';', s = 0; const b = 1n << 230400n;";
+    for (made, run) in [
+        (
+            format!("function* f() {{' + V + '{turn} yield 0 }} }}"),
+            "new Set(f()).size",
+        ),
+        (format!("async function f() {{' + V + '{turn} await 0 }} }}"), "f(); 1"),
+    ] {
+        let src = format!("{start} const f = (0, eval)('({made})'); V = 0; const keep = new ArrayBuffer(4e6); {run}");
+        let works = |memory| {
+            let run = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
+            matches!(run.outcome, Outcome::Ok { .. })
+        };
+        let (mut low, mut high) = (4 << 20, 8 << 20);
+        assert!(works(high), "{run}");
+        while high - low > 100 {
+            let middle = (low + high) / 2;
+            match works(middle) {
+                true => high = middle,
+                false => low = middle,
+            }
+        }
+        let step = if DEBUG { 2000 } else { 500 };
+        let wrong: Vec<u64> = (1..64_000 / step)
+            .map(|i| high + i * step)
+            .filter(|&m| !works(m))
+            .collect();
+        assert!(wrong.is_empty(), "{run}: works at {high}, not at {wrong:?}");
+    }
+}
+
 /// Dropped values leave free places in the heap, how many depends on the limit, and they take no room from what
 /// comes next.
 #[test]

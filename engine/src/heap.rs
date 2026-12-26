@@ -176,6 +176,8 @@ pub struct Heap {
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
+    /// Since `will_take`: the bytes of the frames that were given back and are not saved again yet.
+    frames_out: Option<u64>,
     /// Collect at every point where a collection may run (`stress_gc`).
     stress: bool,
     /// The last string used as a property key and its atom: forgotten by every collection, which
@@ -210,6 +212,7 @@ impl Heap {
             price: 0,
             due_early: false,
             short: false,
+            frames_out: None,
             stress: false,
             last_key: None,
             dead_registries: Vec::new(),
@@ -632,6 +635,10 @@ impl Heap {
         b.ag = st.ag.take();
         let new = Class::extra_size_of_gen(b);
         self.budget.release(old - new);
+        if let Some(out) = &mut self.frames_out {
+            *out += old - new;
+            self.soft_limit = self.soft_limit.saturating_sub(old - new);
+        }
         st
     }
 
@@ -649,6 +656,11 @@ impl Heap {
         if new > old {
             self.budget.charge(Budget::copy_fuel(st.stack.len() as u64))?;
             self.alloc_charge(new - old)?;
+            if let Some(out) = &mut self.frames_out {
+                let back = (new - old).min(*out);
+                *out -= back;
+                self.soft_limit += back;
+            }
         }
         let Class::Generator(b) = &mut self.obj_mut(h).class else {
             panic!("a generator")
@@ -1236,14 +1248,17 @@ impl Heap {
     }
 
     /// All of the `bytes` that a collection was made for are about to be taken. That is no reason for the next
-    /// one, which is due half way from there to the limit. Only for what is really taken: garbage could fill the
-    /// place of anything else, and leave little for what does not ask.
+    /// one, which is due half way from there to the limit. Only for the frame of a generator, which is really taken:
+    /// garbage could fill the place of anything else, and leave little for what does not ask. For the same reason
+    /// the limit goes down when a frame is given back (`gen_take`) and up again when it is saved, until the next
+    /// collection.
     pub(crate) fn will_take(&mut self, bytes: u64) {
         let (used, room) = (self.budget.mem_used(), self.budget.room());
         if bytes <= room && !self.stress {
             let spare = room - bytes;
             let due = used + bytes + (spare / 2).max(GC_LEAST_GAIN).min(spare);
             self.soft_limit = self.soft_limit.max(due);
+            self.frames_out = Some(0);
         }
     }
 
@@ -1535,6 +1550,7 @@ impl Heap {
         self.soft_limit = self.live.saturating_add(self.price).max(GC_MIN_SOFT);
         self.due_early = false;
         self.short = false;
+        self.frames_out = None;
         self.keep_soft_limit_below_room();
         if self.stress {
             self.soft_limit = 0;
