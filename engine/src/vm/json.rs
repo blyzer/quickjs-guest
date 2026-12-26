@@ -435,7 +435,9 @@ fn json_raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let text_bytes = 2 * chars.len() as u64;
     vm.room_beside(Value::String(s), text_bytes);
     vm.heap.reserve_external(text_bytes)?;
+    vm.temp_roots.push(Value::String(s));
     let r = json_check_raw(vm, &chars.to_units());
+    vm.temp_roots.pop();
     vm.heap.budget.release_external(text_bytes);
     r?;
     let o = vm.heap.new_object_of(None, Class::RawJson)?;
@@ -452,7 +454,7 @@ fn json_check_raw(vm: &mut Vm, units: &[u16]) -> R<()> {
     if space(units.first()) || space(units.last()) || matches!(units[0], 0x5b | 0x7b) {
         return Err(vm.syntax_error("JSON.rawJSON requires the JSON text of a primitive value"));
     }
-    vm.json_text(&mut P {
+    vm.json_text_in_room(&mut P {
         u: units,
         i: 0,
         recs: None,

@@ -616,7 +616,7 @@ fn a_link_that_a_limit_ended_is_done_again_from_the_start() {
 #[test]
 fn a_module_that_a_limit_ended_fails_for_good() {
     const HOG: &str = "{ const a = []; for (;;) a.push([a.length]); } export const v = 1";
-    const STOPPED: &str = "RangeError: A module was stopped by a limit before it was done";
+    const STOPPED: &str = "RangeError: A module was stopped before it was done";
     let entries = [
         ("hog", format!("globalThis.runs = (globalThis.runs ?? 0) + 1; {HOG}")),
         ("user", "import { v } from 'hog'; globalThis.used = v".into()),
@@ -651,6 +651,54 @@ fn a_module_that_a_limit_ended_fails_for_good() {
         "0"
     );
     assert_eq!(text(vm.run_source("told")), "\"fine\"");
+}
+
+#[test]
+fn who_waits_for_a_module_that_was_cut_off_is_told() {
+    let entries = [
+        (
+            "slow",
+            "await new Promise((r) => { go = r }); log.push('slow done'); export const v = 1",
+        ),
+        (
+            "user",
+            "import { v } from 'slow'; log.push('user done'); export default v",
+        ),
+        ("top", "import 'user'; log.push('top done')"),
+    ]
+    .map(|(k, s)| (k.to_string(), s.to_string()));
+    let ask = "var go, log = [], errors = [];
+        for (const k of ['slow', 'user', 'top']) import(k).then(() => log.push(k), (e) => { log.push('no ' + k); errors.push(e) });
+        0";
+    let end = "log.join() + '|' + errors.every((e) => e === errors[0]) + '|' + errors[0]";
+    let told = "\"no slow,no user,no top|true|RangeError: A module was stopped before it was done\"";
+    // Something else meets the memory limit, in a script or in a job, or something unsupported in a job.
+    for (stop, trap) in [
+        ("'x'.repeat(5000000).length", true),
+        ("Promise.resolve().then(() => 'x'.repeat(5000000)); 1", true),
+        ("Promise.resolve().then(() => 'x'.repeat(5000000)); throw 1", true),
+        ("Promise.resolve().then(() => 'e\\u0301'.normalize()); 1", false),
+        ("Promise.resolve().then(() => 'e\\u0301'.normalize()); throw 1", false),
+    ] {
+        let mut vm = machine(4 << 20, &entries);
+        assert_eq!(text(vm.run_source(ask)), "0");
+        match vm.run_source(stop) {
+            Outcome::Trap(_) if trap => {}
+            Outcome::Unsupported { .. } if !trap => {}
+            other => panic!("{stop}: {other:?}"),
+        }
+        // No one has to ask for a module again, and any run will do.
+        vm.run_source("0");
+        assert_eq!(text(vm.run_source(end)), told, "{stop}");
+        // What it was waiting for can still come. It is done for all that.
+        vm.run_source("log = []; go(); 0");
+        assert_eq!(text(vm.run_source("log.join()")), "\"slow done\"", "{stop}");
+        assert_eq!(
+            text(vm.run_module("top")),
+            "RangeError: A module was stopped before it was done",
+            "{stop}"
+        );
+    }
 }
 
 #[test]

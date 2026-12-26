@@ -2448,10 +2448,10 @@ work, natives have called script and written by the time they run out, and the f
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
   arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often.
 
-Not covered are things of ordinary size that one native call makes in great number without a collection in between: the values of
-`JSON.parse`, the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
+Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of `split('')`, numbers made into strings by a long search, the digits of a BigInt, the entries of
 `Object.fromEntries` or of a `Map` made from another, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that
-`Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
+`Object.assign`, object spread and rest, and `getOwnPropertyDescriptors` copy. JSON text that does not fit is read once more after a
+collection, and paid for once more. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
@@ -2805,8 +2805,10 @@ An `import()` belongs to the module whose text it is in, also inside `Function` 
 a later `set_modules` adds modules but cannot turn it on again. An
 entry is JavaScript or JSON; `with { type: 'json' }` must match it both ways, so that who writes a data file cannot have it run.
 Any other attribute or type fails. `import.meta` is an empty object without a prototype, with a `url` only if the host wrote one.
-A module that still waits when no job is left ends as `Outcome::Pending`. When a limit ends a run, every module that was not
-done fails for good: a host that goes on with the machine gets a RangeError from it, as do those who import it.
+A module that still waits when no job is left ends as `Outcome::Pending`. When a limit, or something the engine
+does not support, stops a run, every module that was not done fails for good. If the host goes on with the machine, the next run
+first rejects each `import()` that waits for one, with a RangeError that every later import gets as well. A job can be what was
+stopped: the host is then told that, and not the result of the script that queued the job.
 
 **How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
 graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000

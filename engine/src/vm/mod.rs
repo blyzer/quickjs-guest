@@ -710,6 +710,9 @@ impl Vm {
     }
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
+        if let Err(e) = self.fail_cut_off() {
+            return self.finish_run(Err(e));
+        }
         let source: Vec<char> = source.chars().collect();
         let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
             Ok(r) => r,
@@ -735,8 +738,9 @@ impl Vm {
         // What the text for the host takes counts as long as anything can run.
         let held = result.as_ref().map_or(0, |text| text.len() as u64);
         // The host runs the jobs the script queued once the script is done, as a host does. Its
-        // result is already captured, so a job that throws changes nothing; one that runs out
-        // of fuel or memory ends the run. A value the script threw is reported after the jobs.
+        // result is already captured, so a job that throws changes nothing; one that meets a limit
+        // or something unsupported ends the run, and the host is told that and not the result: jobs
+        // are left. A value the script threw is reported after the jobs.
         let keep = self.temp_roots.len();
         if let Err(Ex::Throw(v)) = &result {
             self.temp_roots.push(*v);
@@ -749,7 +753,7 @@ impl Vm {
             self.cut_off_modules();
         }
         let result = match (jobs, result) {
-            (Err(Ex::Trap(t)), Ok(_)) => Err(Ex::Trap(t)),
+            (Err(stop), Ok(_) | Err(Ex::Throw(_))) => Err(stop),
             (_, r) => r,
         };
         self.temp_roots.truncate(keep);

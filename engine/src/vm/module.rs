@@ -118,7 +118,7 @@ pub(crate) struct Record {
     names: Option<Rc<Names>>,
     /// What evaluating it threw: every later import throws the same value.
     pub(super) error: Option<Value>,
-    /// A limit ended a run before the module was done: it will never be, and `error` is still to be made.
+    /// A run was stopped before the module was done: it will never be, and those who wait are still to be told.
     cut_off: bool,
     pub(super) meta: Option<Handle<Obj>>,
     /// Its place in the evaluation under way, and the earliest place it leads back to.
@@ -167,6 +167,8 @@ pub(crate) struct Modules {
     pub(super) origins: DetMap<u32, u32>,
     /// How many modules have begun to wait.
     waited: u64,
+    /// Whether any record has `cut_off` set.
+    any_cut_off: bool,
     pub(super) records: Vec<Record>,
     by_key: DetMap<Rc<str>, Result<u32, Value>>,
 }
@@ -186,6 +188,7 @@ impl Default for Modules {
             script_key: Rc::from(""),
             origins: DetMap::default(),
             waited: 0,
+            any_cut_off: false,
             records: Vec::new(),
             by_key: DetMap::default(),
         }
@@ -295,7 +298,7 @@ impl Vm {
         let key: Rc<str> = key.into();
         // What an earlier run left is out of the way.
         self.make_room(RECORD_BYTES);
-        let ready = self.load_key(&key).and_then(|m| {
+        let ready = self.fail_cut_off().and_then(|()| self.load_key(&key)).and_then(|m| {
             self.load_graph(m)?;
             self.link(m)?;
             Ok(m)
@@ -866,7 +869,6 @@ impl Vm {
     /// done: `Evaluate`.
     pub(super) fn evaluate(&mut self, root: u32) -> R<Handle<Obj>> {
         let root = self.module_at(root).cycle_root.unwrap_or(root);
-        self.fail_cut_off(root)?;
         if let Some(p) = self.module_at(root).done {
             return Ok(p);
         }
@@ -890,31 +892,60 @@ impl Vm {
         Ok(promise)
     }
 
-    /// A limit has ended the run, which can be anywhere in the evaluation of a module, or in a job that would have
-    /// gone on with one. So no module that is not done yet will ever be, even if the host goes on with the machine.
+    /// A limit, or something the engine does not support, has stopped the run. That can be anywhere in the
+    /// evaluation of a module, or in a job that would have gone on with one. So no module that is not done yet
+    /// will ever be, even if the host goes on with the machine.
     pub(super) fn cut_off_modules(&mut self) {
         for r in &mut self.modules.records {
             if matches!(r.state, State::Evaluating | State::Waiting) {
                 (r.state, r.order, r.cut_off) = (State::Evaluated, None, true);
+                self.modules.any_cut_off = true;
             }
         }
     }
 
-    /// If `m` was cut off, make the error it gives from now on, and tell those who wait for it.
-    fn fail_cut_off(&mut self, m: u32) -> R<()> {
-        if !self.module_at(m).cut_off {
-            return Ok(());
+    /// Give the modules that were cut off the error that every import of them throws from now on, and tell those
+    /// who wait for one. Before any script goes on, so that none meets a module in between. If a limit ends this
+    /// too, the next run goes on with it.
+    #[inline]
+    pub(super) fn fail_cut_off(&mut self) -> R<()> {
+        match self.modules.any_cut_off {
+            true => self.fail_cut_off_now(),
+            false => Ok(()),
         }
-        let e = match self.range_error("A module was stopped by a limit before it was done") {
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fail_cut_off_now(&mut self) -> R<()> {
+        // What the stopped run left is out of the way.
+        self.make_room(RECORD_BYTES);
+        let e = match self.range_error("A module was stopped before it was done") {
             Ex::Throw(e) => e,
             trap => return Err(trap),
         };
-        let r = &mut self.modules.records[m as usize];
-        (r.cut_off, r.error) = (false, Some(e));
-        match r.done {
-            Some(p) => self.settle(p, 2, e),
-            None => Ok(()),
+        // From here on the records keep the error.
+        for r in self.modules.records.iter_mut().filter(|r| r.cut_off) {
+            r.error.get_or_insert(e);
         }
+        for m in 0..self.modules.records.len() {
+            let Record {
+                cut_off: true,
+                done,
+                error: Some(e),
+                ..
+            } = self.modules.records[m]
+            else {
+                continue;
+            };
+            self.heap.budget.charge(1)?;
+            if let Some(p) = done {
+                self.settle(p, 2, e)?;
+            }
+            self.modules.records[m].cut_off = false;
+        }
+        self.modules.any_cut_off = false;
+        Ok(())
     }
 
     /// `InnerModuleEvaluation`. The members of a cycle stay on `open` until the first of them is done, and
@@ -976,8 +1007,6 @@ impl Vm {
 
     /// The module `m`, which `by` asked for, has been gone through, now or before.
     fn after_request(&mut self, by: Option<u32>, m: u32) -> R<()> {
-        self.fail_cut_off(m)?;
-        self.fail_cut_off(self.module_at(m).cycle_root.unwrap_or(m))?;
         let Record { state, low, error, .. } = *self.module_at(m);
         let m = match state {
             State::Evaluating => m,
