@@ -9,7 +9,7 @@ const { instance } = await WebAssembly.instantiate(bytes, { env: { memory,
   qg_should_interrupt() { return 0 }, qg_now_us() { return 0 } } });
 const w = instance.exports;
 function run(src) {
-  const id = w.qg_session_new(64 * 1024 * 1024);
+  const id = w.qg_session_new(64 * 1024 * 1024); w.qg_set_rust_front?.(id, 1);
   const text = `${src}\0`; const slot = w.qg_alloc(text.length);
   const u = new Uint8Array(memory.buffer);
   for (let i = 0; i < text.length; i++) u[slot + i] = text.charCodeAt(i);

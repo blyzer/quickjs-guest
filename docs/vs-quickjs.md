@@ -127,7 +127,8 @@ The seven micro programs in `bench/programs` give 1.77x, so the "within 2x" bar 
 fails on realistic programs: 9 of 14 are over 2x and the geomean is 2.10x, above the bar.
 
 The `hybrid` column of `bench.mjs` is the shipped module with the Rust VM from `src/vm/` in front of
-QuickJS. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
+QuickJS. The module no longer does that unless the host asks with `qg_set_rust_front`, as `bench.mjs`
+does. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
 98 ms, about 44x slower. The other thirteen fall through to QuickJS and match it.
 
 ## Where the time goes: profiles of sieve, interpreter and nbody

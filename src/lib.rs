@@ -216,6 +216,10 @@ struct Session {
     tracked: Vec<(String, u64)>,
     /// Whether any program has run on QuickJS, so it may declare globals.
     qjs_ran: bool,
+    /// Whether `qg_eval` offers a program to the Rust machine before QuickJS.
+    /// Off unless the host asks, before its first program.
+    rust_front: bool,
+    evaluated: bool,
     /// The QuickJS function that runs one operator on BigInt or Symbol
     /// operands. Zero until first needed.
     op_fn: u64,
@@ -2208,9 +2212,15 @@ unsafe fn run_queued_jobs(session: *mut Session) {
 
 unsafe fn eval_session_inner(session: *mut Session, source: &[u8], filename: &[u8]) -> i32 {
     reset_eval(session);
-    let quickjs_ran = (*session).qjs_ran;
-    let foreign = move |name: &str| quickjs_ran && quickjs_global_lexical(session, name);
-    match (*session).machine.eval((*session).id, source, &foreign) {
+    (*session).evaluated = true;
+    let tried = if (*session).rust_front {
+        let quickjs_ran = (*session).qjs_ran;
+        let foreign = move |name: &str| quickjs_ran && quickjs_global_lexical(session, name);
+        (*session).machine.eval((*session).id, source, &foreign)
+    } else {
+        vm::EvalResult::Unsupported
+    };
+    match tried {
         vm::EvalResult::Done(vm::Outcome::Undefined) => {
             (*session).engine = 1;
             (*session).state = STATE_OK;
@@ -2257,7 +2267,10 @@ unsafe fn eval_session_inner(session: *mut Session, source: &[u8], filename: &[u
         vm::EvalResult::Unsupported => {
             (*session).engine = 2;
             (*session).qjs_ran = true;
-            publish_vars(session);
+            // Without the Rust machine its copies of host globals only age.
+            if (*session).rust_front {
+                publish_vars(session);
+            }
         }
     }
     let ctx = (*session).ctx;
@@ -2779,6 +2792,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             mirrored: Vec::new(),
             tracked: Vec::new(),
             qjs_ran: false,
+            rust_front: false,
+            evaluated: false,
             op_fn: 0,
             await_fn,
         });
@@ -2926,6 +2941,21 @@ pub extern "C" fn qg_last_engine(id: u32) -> i32 {
         } else {
             (*session).engine
         }
+    }
+}
+
+/// Choose whether this session's `qg_eval` offers programs to the Rust machine
+/// (`on != 0`) or runs them all on QuickJS, the default. The two keep globals
+/// differently, so this returns -1, changing nothing, once a program has run.
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_set_rust_front(id: u32, on: i32) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() || (*session).evaluated {
+            return -1;
+        }
+        (*session).rust_front = on != 0;
+        0
     }
 }
 
