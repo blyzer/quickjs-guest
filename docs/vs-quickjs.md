@@ -7,46 +7,46 @@ so there is nothing to divide by. They are checked by `tools/check.sh`.
 
 Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree after upstream's `String` work (`308ab97`).
 
-## Current measurements (25 December 2026, after PR #42)
+## Current measurements (26 December 2026, after PRs #42 and #44)
 
 These replace the figures in the sections below, which record earlier states of the engine. One shared
-2.3 GHz Xeon VM, Node 22. PR #42 (rooting and limits) is included.
+2.3 GHz Xeon VM, Node 22. PR #42 (rooting and limits) and PR #44 (metering of the compiler) are included.
 
 **Conformance** (test262 `e4a5a93`, `t262`, `tools/t262-qjs.mjs`, `tools/t262-compare.mjs`), 40,514
-tests neither side skipped: engine 39,761 (98.14%), QuickJS 40,062 (98.88%). Module tests are skipped on
+tests neither side skipped: engine 39,763 (98.15%), QuickJS 40,062 (98.88%). Module tests are skipped on
 both sides.
 
 **Wall time, wasm32** (six runs of best-of-5, engine over QuickJS):
 
 | set | geometric mean | sd | range |
 |---|---|---|---|
-| 14 programs, `bench/workloads` | 1.52x | 0.09 | 1.36 to 1.64 |
-| 6 programs, `bench/library` | 1.42x | 0.16 | 1.22 to 1.61 |
-| all 20 | 1.49x | 0.06 | 1.40 to 1.58 |
-| 7 micro programs, `bench/programs` | 1.20x | 0.07 | 1.12 to 1.29 |
+| 14 programs, `bench/workloads` | 1.53x | 0.04 | 1.50 to 1.60 |
+| 6 programs, `bench/library` | 1.34x | 0.07 | 1.25 to 1.43 |
+| all 20 | 1.47x | 0.03 | 1.42 to 1.49 |
+| 7 micro programs, `bench/programs` | 1.29x | 0.05 | 1.20 to 1.35 |
 
-This machine is noisy: QuickJS's own timings vary by a median 17% between runs. Programs with a mean over
-2x: `regexp-replace` 2.52x (sd 0.46), `text-processing` 2.27x (sd 0.65), `classes` 2.17x (sd 0.44). None
-is over 3x.
+This machine is noisy: QuickJS's own timings vary by a median 6% between these runs, and up to 25% for one
+program; earlier sets the same day had a median near 20%. One program has a mean over 2x:
+`text-processing` 2.06x (sd 0.33). None is over 3x.
 
-**Instructions retired** (`tools/irbench.mjs`, native): 1.33x on the 14 workloads, 1.06x on the 6 library
+**Instructions retired** (`tools/irbench.mjs`, native): 1.33x on the 14 workloads, 1.05x on the 6 library
 programs, 1.24x on all 20.
 
 | library program | wall, mean of 6 | instructions | memory |
 |---|---|---|---|
-| regexp-replace | 2.52x | 1.55x | 2.63x |
-| classes | 2.17x | 1.64x | 2.41x |
-| regexp-scan | 1.29x | 1.03x | 4.12x |
-| promise-chain | 1.19x | 0.99x | 3.55x |
-| async-await | 1.12x | 0.77x | 2.38x |
-| json-roundtrip | 0.98x | 0.69x | 2.23x |
+| regexp-replace | 1.96x | 1.54x | 2.63x |
+| classes | 1.72x | 1.65x | 2.41x |
+| promise-chain | 1.45x | 0.97x | 3.55x |
+| regexp-scan | 1.44x | 1.03x | 4.12x |
+| async-await | 1.09x | 0.77x | 2.38x |
+| json-roundtrip | 0.78x | 0.69x | 2.23x |
 
 **Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.40x on the 14
 workloads (worst: `string-scan` 14.59x, `binary-trees` 4.09x, `text-processing` 3.44x) and 2.81x on the
 library programs.
 
-**Size and startup** (`node bench/startup.mjs`): 2,696,068 B against 1,324,534 B raw (2.04x), 841,546
-against 470,892 gzipped (1.79x). Median startup 0.472 ms against 0.334 ms (1.41x).
+**Size and startup** (`node bench/startup.mjs`): 2,729,222 B against 1,324,534 B raw (2.06x), 867,877
+against 470,892 gzipped (1.84x). Median startup 0.356 ms against 0.266 ms (1.34x).
 
 **How the library programs are run.** A program's value is taken before its queued jobs run, in both
 engines, so the two promise programs store their total and read it in a second step (a line `//@@`), and
