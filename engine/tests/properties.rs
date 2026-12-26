@@ -25,6 +25,15 @@ fn config() -> ProptestConfig {
     }
 }
 
+/// Parsing is cheap, and many of its paths are rare among the texts: it gets more cases, in any build.
+fn parsing_config() -> ProptestConfig {
+    let mut config = config();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = 1024;
+    }
+    config
+}
+
 /// Run on a thread with the stack the engine expects; a panic fails the test.
 fn run(src: &str, limits: Limits, stress: bool) -> Report {
     let src = src.to_string();
@@ -116,6 +125,35 @@ fn program() -> impl Strategy<Value = String> {
         .prop_map(|body| format!("var a = 1, b = 'two', c = [3];\n{}\nString([a, b, c])", body.join("\n")))
 }
 
+/// A limit: short of what the program uses without one, any value in a range, or out of the way. One
+/// drawn from the whole range is mostly met while the machine is set up, so the others are what try the
+/// checks made while the program runs.
+#[derive(Clone, Copy, Debug)]
+enum Cap {
+    Short(u64),
+    At(u64),
+    Roomy,
+}
+
+impl Cap {
+    fn of(self, used: u64, roomy: u64) -> u64 {
+        match self {
+            Cap::Short(by) => used.saturating_sub(by),
+            Cap::At(limit) => limit,
+            Cap::Roomy => roomy,
+        }
+    }
+}
+
+/// A fuel cap and a memory cap. Only one is short at a time, so that it is not met after the other.
+fn caps() -> impl Strategy<Value = (Cap, Cap)> {
+    prop_oneof![
+        (1u64..400).prop_map(|by| (Cap::Short(by), Cap::Roomy)),
+        (1u64..65536).prop_map(|by| (Cap::Roomy, Cap::Short(by))),
+        (0u64..200_000, 0u64..4096).prop_map(|(fuel, kib)| (Cap::At(fuel), Cap::At(kib * 1024))),
+    ]
+}
+
 fn source_text() -> impl Strategy<Value = String> {
     const TOKENS: &[&str] = &[
         "var", "let", "const", "function", "class", "return", "if", "else", "for", "of", "in", "new", "this", "async",
@@ -123,7 +161,17 @@ fn source_text() -> impl Strategy<Value = String> {
         ".", ":", "?", "=", "+", "-", "*", "/", "<", ">", "!", "`", "${", "'", "\"", "\\", "#", "/*", "//", "\n", " ",
         "a", "x", "0", "1n", "0x", "1e", "\\u{", "\u{2028}", "é", "😀",
     ];
+    // Lines of the corpus format's module headers, which `TOKENS` cannot spell.
+    const LINES: &[&str] = &[
+        "//@@",
+        "//@@ module a.js",
+        "//@@ alias b a.js",
+        "//@@ run a.js",
+        "//@@ x",
+        "1",
+    ];
     prop_oneof![
+        prop::collection::vec(prop::sample::select(LINES), 0..8).prop_map(|t| t.join("\n")),
         any::<String>(),
         prop::collection::vec(prop::sample::select(TOKENS), 0..60).prop_map(|t| t.concat()),
         prop::collection::vec(prop::sample::select(TOKENS), 0..40).prop_map(|t| t.join(" ")),
@@ -148,10 +196,11 @@ proptest! {
     #[test]
     fn a_limit_ends_a_program_and_never_changes_its_answer(
         src in program(),
-        fuel in 0u64..200_000,
-        memory in (0u64..4096).prop_map(|k| k * 1024),
+        (fuel_cap, memory_cap) in caps(),
     ) {
         let free = run(&src, ROOMY, false);
+        let fuel = fuel_cap.of(free.fuel_used, ROOMY.fuel);
+        let memory = memory_cap.of(free.mem_peak, ROOMY.memory);
         let bound = run(&src, Limits { fuel, memory }, false);
         // The count runs past the limit, to say how far the program got; such a run must have been stopped.
         if bound.fuel_used > fuel {
@@ -162,6 +211,10 @@ proptest! {
             prop_assert_eq!(bound.outcome, free.outcome);
         }
     }
+}
+
+proptest! {
+    #![proptest_config(parsing_config())]
 
     /// Any text is parsed or refused.
     #[test]
