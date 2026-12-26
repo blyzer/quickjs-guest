@@ -15,6 +15,7 @@
 //
 // --native DIR runs the QuickJS or QuickJS-NG whose source is in DIR instead, built with gcc and one process per
 // test (t262-native.c). That host reads modules from files, so module tests run too.
+// --no-default-skips runs the tests of every feature, as the option of t262.rs with the same name.
 
 import { readFileSync, readdirSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -29,7 +30,7 @@ const wasmPath = join(dirname(dirname(here)), "fabric-guest.wasm");
 const SKIP_FEATURES = new Set([
   "Atomics", "SharedArrayBuffer", "ShadowRealm", "Temporal", "IsHTMLDDA", "cross-realm", "Intl",
   "host-gc-required", "set-methods", "decorators",
-  "source-phase-imports", "import-defer", "tail-call-optimization", "explicit-resource-management", "caller",
+  "source-phase-imports", "import-defer", "import-text", "import-bytes", "tail-call-optimization", "explicit-resource-management", "caller",
 ]);
 
 function listItems(v) {
@@ -89,7 +90,7 @@ function collect(dir, out) {
 
 // ---- worker side ---------------------------------------------------------------------
 async function worker() {
-  const { root, files, counter, timeoutMs, native } = workerData;
+  const { root, files, counter, timeoutMs, native, all } = workerData;
   const te = new TextEncoder(), td = new TextDecoder();
   let memory, w, deadline = Infinity;
   async function boot() {
@@ -170,7 +171,7 @@ async function worker() {
       const raw = meta.flags.includes("raw");
       if (meta.flags.includes("module") && !native) res = ["skip", "module code"];
       else {
-        const f = meta.features.find((x) => SKIP_FEATURES.has(x));
+        const f = !all && meta.features.find((x) => SKIP_FEATURES.has(x));
         if (f) res = ["skip", `feature ${f}`];
         else {
           let hs = "";
@@ -221,7 +222,7 @@ async function main() {
   for (const d of dirs.length ? dirs : ["language", "built-ins"]) collect(join(root, "test", d), files);
   const counter = new Int32Array(new SharedArrayBuffer(4));
   const parts = await Promise.all(Array.from({ length: jobs }, () => new Promise((res, rej) => {
-    const wk = new Worker(fileURLToPath(import.meta.url), { workerData: { root, files, counter, timeoutMs, native } });
+    const wk = new Worker(fileURLToPath(import.meta.url), { workerData: { root, files, counter, timeoutMs, native, all: a.includes("--no-default-skips") } });
     wk.once("message", res); wk.once("error", rej);
   })));
   const results = parts.flat().sort((x, y) => x[0] - y[0]);
