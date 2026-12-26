@@ -25,9 +25,9 @@ both sides.
 | all 20 | 1.47x | 0.03 | 1.42 to 1.49 |
 | 7 micro programs, `bench/programs` | 1.29x | 0.05 | 1.20 to 1.35 |
 
-This machine is noisy: QuickJS's own timings vary by a median 6% between these runs, and up to 25% for one
-program; earlier sets the same day had a median near 20%. One program has a mean over 2x:
-`text-processing` 2.06x (sd 0.33). None is over 3x.
+This machine is noisy. Over these six runs, QuickJS's own time for a program has a standard deviation of a
+median 6% of its mean (25% at most); from its fastest to its slowest run it spans a median 17% of the
+median (72% at most). One program has a mean over 2x: `text-processing` 2.06x (sd 0.33). None is over 3x.
 
 **Instructions retired** (`tools/irbench.mjs`, native): 1.33x on the 14 workloads, 1.05x on the 6 library
 programs, 1.24x on all 20.
@@ -49,9 +49,11 @@ library programs.
 against 470,892 gzipped (1.84x). Median startup 0.356 ms against 0.266 ms (1.34x).
 
 **How the library programs are run.** A program's value is taken before its queued jobs run, in both
-engines, so the two promise programs store their total and read it in a second step (a line `//@@`), and
-every runner runs the steps in turn. Without that both engines print `{}` and nothing is compared. The six
-are not part of the CI gates.
+engines, so the two promise programs store their total and read it in a second step (a line `//@@`).
+`bench.mjs`, `ebench`, `runfile` and the native QuickJS runner run the steps in turn; without that both
+engines print `{}` and nothing is compared. `memory.mjs` runs the file as one script, in which QuickJS still
+runs the queued jobs. The six are not part of the CI gates, and the hand-dispatched CI `bench` job does not
+run them.
 
 ## Conformance: the same test262 revision, the same rules
 
@@ -321,18 +323,21 @@ settle it.
 
 ## What this does not cover
 
-* Snapshots, and JSON, regexp and Promise workloads, which need features that do not exist yet.
+* Snapshots, which do not exist yet, and ES modules.
 * A quiet machine. Both environments measured are shared VMs (the 2.1 GHz Xeon VM and an E2B sandbox), and
   neither is quiet enough to settle the 2x bar.
-* Anything that needs a builtin the engine lacks, which is most real code. A workload that parses JSON or
-  matches a regexp cannot run on the engine yet, so it cannot be compared.
 
 ## Reproduce
 
 ```sh
 scripts/build-wasm.sh                                   # fabric-guest.wasm (QuickJS)
 (cd engine && cargo build --release && cd probe && cargo build --release --target wasm32-unknown-unknown)
-node engine/bench/bench.mjs --reps 7 --programs workloads --out workloads-baseline.json
+# wall time: the current figures are six runs of each of these three, best of 5
+node engine/bench/bench.mjs --reps 5 --programs workloads --no-write
+node engine/bench/bench.mjs --reps 5 --programs library --no-write
+node engine/bench/bench.mjs --reps 5 --no-write          # the micro programs
+node engine/bench/memory.mjs --programs library
+node engine/tools/irbench.mjs --programs library        # needs valgrind
 node engine/bench/startup.mjs
 ./engine/target/release/t262 --save /tmp/engine.tsv <test262-root>
 node engine/tools/t262-qjs.mjs <test262-root> --save /tmp/qjs.tsv

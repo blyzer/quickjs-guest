@@ -15,4 +15,4 @@ for (var r = 0; r < 16; r++) {
     days += +m[3];
   }
 }
-(ms * 100000 + errors) * 10 + days % 1000
+(ms * 31 + errors) * 31 + days

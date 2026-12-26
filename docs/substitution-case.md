@@ -2,7 +2,7 @@
 
 For the owner of omp-fabric, who has to decide whether `engine/` should replace QuickJS-NG in
 `fabric-guest.wasm`. Every number is in `docs/vs-quickjs.md` ("Current measurements") with the commands
-that produced it. Measured on 25 December 2026, with PR #42 (rooting and limits) and PR #44 (metering
+that produced it. Measured on 25 and 26 December 2026, with PR #42 (rooting and limits) and PR #44 (metering
 of the compiler) merged.
 
 ## The answer today
@@ -32,7 +32,7 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 2. **Metering is built in**, not a host polling hook, so limits are reproducible.
 3. **The engine core has no `unsafe`**, in a module that runs untrusted guest code.
 4. **Coverage and speed have both moved a long way**: from 25% of test262 and 2.10x to 98% and 1.5x.
-   (The speed figures, then and now, come from different shared machines, so only their direction is comparable.)
+   (The speed figures, then and now, come from different shared machines and program sets, so only their direction is comparable.)
 
 ## What blocks the switch
 
@@ -41,7 +41,7 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 | **ES modules** | `import()` is most of the 631 tests the engine reports as `unsupported`. Static module tests are skipped on both sides, so this comparison does not measure them at all | Build modules (in progress), then stop skipping module tests for both engines |
 | **Size** | 2.73 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
 | **Memory** | 2.40x total linear memory on 14 programs and 2.81x on the 6 library programs; `string-scan` 14.6x, `binary-trees` 4.1x, `text-processing` 3.4x | Ropes for string concatenation, then measure the host footprint again |
-| **Speed evidence** | QuickJS's own timings vary by 6% to 20% between runs here (median, by the set of runs) | Measure on a quiet bare-metal machine |
+| **Speed evidence** | QuickJS's own time for a program spans a median 17% from fastest to slowest run, 72% at most | Measure on a quiet bare-metal machine |
 | **Snapshots** | not built | A thin end-to-end slice (serialize, restore, run), if the owner counts them as a reason to switch |
 
 ## Gates for deciding to switch
