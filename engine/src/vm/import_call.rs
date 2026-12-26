@@ -38,18 +38,18 @@ fn module_step(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         Value::Object(p) => Some(p),
         _ => None,
     };
-    match (step, promise) {
-        (LINK_AND_EVALUATE, Some(p)) => vm.link_and_evaluate(m, p)?,
-        (GIVE_NAMESPACE, Some(p)) => {
-            let ns = vm.namespace(m)?;
-            vm.resolve_promise(p, Value::Object(ns))?;
-        }
-        (REJECT, Some(p)) => vm.settle(p, 2, value)?,
-        (BODY_DONE, _) => vm.body_done(m)?,
-        (BODY_THREW, _) => vm.body_threw(m, value)?,
-        _ => {}
+    let r = match (step, promise) {
+        (LINK_AND_EVALUATE, Some(p)) => vm.link_and_evaluate(m, p),
+        (GIVE_NAMESPACE, Some(p)) => vm.namespace(m).and_then(|ns| vm.resolve_promise(p, Value::Object(ns))),
+        (REJECT, Some(p)) => vm.settle(p, 2, value),
+        (BODY_DONE, _) => vm.body_done(m),
+        (BODY_THREW, _) => vm.body_threw(m, value),
+        _ => Ok(()),
+    };
+    if let (Err(Ex::Trap(_) | Ex::Unsupported(_)), Some(p)) = (&r, promise) {
+        vm.modules.leave_import(p);
     }
-    Ok(Value::Undefined)
+    r.map(|()| Value::Undefined)
 }
 
 impl Vm {

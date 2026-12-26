@@ -715,8 +715,8 @@ impl Vm {
     }
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
-        if let Err(e) = self.fail_cut_off() {
-            return self.finish_run(Err(e));
+        if let Some(stopped) = self.fail_cut_off().err().and_then(|e| Vm::stopped(&e)) {
+            return stopped;
         }
         let source: Vec<char> = source.chars().collect();
         let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
@@ -736,6 +736,15 @@ impl Vm {
             r
         });
         self.finish_run(result)
+    }
+
+    /// The outcome for the host if `e` is a limit or something unsupported.
+    fn stopped(e: &Ex) -> Option<Outcome> {
+        match e {
+            Ex::Trap(t) => Some(Outcome::Trap(*t)),
+            Ex::Unsupported(what) => Some(Outcome::Unsupported { what: what.to_string() }),
+            _ => None,
+        }
     }
 
     /// Run the jobs a script or module queued, and give the outcome of its own `result`.

@@ -415,12 +415,14 @@ struct Revival<'a> {
 
 /// `JSON.parse` with a reviver. The caller drops the roots.
 fn json_revive(vm: &mut Vm, p: &mut P, reviver: Value) -> R<Value> {
-    p.recs = Some(Vec::new());
-    let v = vm.json_text_in_room(p)?;
-    let rec = p.recs.take().and_then(|mut r| r.pop());
+    // The object around the value is whole before the text is read: nothing is asked for after that.
     let root = vm.heap.new_object(Some(vm.realm.object_proto))?;
     vm.temp_roots.push(Value::Object(root));
     let empty = vm.json_empty_key()?;
+    vm.define_data(root, empty, Value::Undefined, PropFlags::DEFAULT)?;
+    p.recs = Some(Vec::new());
+    let v = vm.json_text_in_room(p)?;
+    let rec = p.recs.take().and_then(|mut r| r.pop());
     vm.define_data(root, empty, v, PropFlags::DEFAULT)?;
     let w = Revival { reviver, text: p.u };
     vm.json_internalize(&w, root, empty, rec.as_ref(), 0)

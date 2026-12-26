@@ -702,6 +702,44 @@ fn who_waits_for_a_module_that_was_cut_off_is_told() {
 }
 
 #[test]
+fn an_import_whose_own_job_was_stopped_is_told() {
+    let entries = [
+        ("hog", "const a = []; for (;;) a.push([a.length])"),
+        ("needs", "import 'hog'; log.push('needs ran')"),
+        ("wait", "await new Promise((r) => { go = r }); log.push('waited')"),
+    ]
+    .map(|(k, s)| (k.to_string(), s.to_string()));
+    let mut vm = machine(4 << 20, &entries);
+    let ask = "var go, log = [];
+        const ask = (n, k) => import(k).then(() => log.push(n), (e) => log.push(n + ' ' + e.name));
+        ask('a', 'hog'); ask('b', 'hog'); ask('c', 'needs'); 0";
+    let ended = vm.run_source(ask);
+    assert!(matches!(ended, Outcome::Trap(_)), "{ended:?}");
+    // The jobs that were left ask for the module again, and it does not run twice.
+    vm.run_source("0");
+    let log = text(vm.run_source("log.sort().join()"));
+    assert_eq!(log, "\"a RangeError,b RangeError,c RangeError\"");
+}
+
+#[test]
+fn a_text_that_is_too_large_to_compile_stops_no_module() {
+    let wait = ("wait", "await new Promise((r) => { go = r }); log.push('waited')");
+    let large = ("large", &*format!("0;{}", "f(1);".repeat(50000)));
+    let entries = [wait, large].map(|(k, s)| (k.to_string(), s.to_string()));
+    for as_module in [false, true] {
+        let mut vm = machine(8 << 20, &entries);
+        vm.run_source("var go, log = []; import('wait').then(() => log.push('told'), (e) => log.push(e.name)); 0");
+        let ended = match as_module {
+            true => vm.run_module("large"),
+            false => vm.run_source(&entries[1].1),
+        };
+        assert!(matches!(ended, Outcome::Trap(_)), "{ended:?}");
+        vm.run_source("go(); 0");
+        assert_eq!(text(vm.run_source("log.join()")), "\"waited,told\"", "{as_module}");
+    }
+}
+
+#[test]
 fn a_script_gets_the_memory_that_the_one_before_left() {
     let mut vm = machine(4 << 20, &[]);
     let hog = vm.run_source("{ const a = []; for (;;) a.push([a.length]); }");

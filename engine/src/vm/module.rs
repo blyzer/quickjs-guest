@@ -167,7 +167,9 @@ pub(crate) struct Modules {
     pub(super) origins: DetMap<u32, u32>,
     /// How many modules have begun to wait.
     waited: u64,
-    /// Whether any record has `cut_off` set.
+    /// What `import()` gave out, where the job that would have settled it was stopped itself.
+    left: Vec<Handle<Obj>>,
+    /// Whether any record has `cut_off` set, or something is `left`.
     any_cut_off: bool,
     pub(super) records: Vec<Record>,
     by_key: DetMap<Rc<str>, Result<u32, Value>>,
@@ -188,6 +190,7 @@ impl Default for Modules {
             script_key: Rc::from(""),
             origins: DetMap::default(),
             waited: 0,
+            left: Vec::new(),
             any_cut_off: false,
             records: Vec::new(),
             by_key: DetMap::default(),
@@ -196,8 +199,15 @@ impl Default for Modules {
 }
 
 impl Modules {
+    /// The job that would have settled `p`, the promise of an `import()`, was stopped.
+    pub(super) fn leave_import(&mut self, p: Handle<Obj>) {
+        self.left.push(p);
+        self.any_cut_off = true;
+    }
+
     /// What the collector must keep: the scopes, namespaces and errors.
     pub(super) fn roots(&self, out: &mut Vec<Value>) {
+        out.extend(self.left.iter().map(|&p| Value::Object(p)));
         for r in &self.records {
             let objects = [r.env, r.namespace, r.meta, r.done];
             out.extend(objects.into_iter().flatten().map(Value::Object));
@@ -306,7 +316,11 @@ impl Vm {
         let m = match ready {
             Ok(m) => m,
             Err(e) => {
-                // Nothing has run: a SyntaxError here is one of the source, as in a script.
+                // Nothing has run, so what stopped it stops nothing else, and a SyntaxError is one of the
+                // source: as in a script.
+                if let Some(stopped) = Vm::stopped(&e) {
+                    return stopped;
+                }
                 return match self.finish_run(Err(e)) {
                     Outcome::Error { name, message } if name == "SyntaxError" => Outcome::SyntaxError { message },
                     other => other,
@@ -944,6 +958,13 @@ impl Vm {
             }
             self.modules.records[m].cut_off = false;
         }
+        self.with_root(e, |vm| {
+            while let Some(&p) = vm.modules.left.last() {
+                vm.settle(p, 2, e)?;
+                vm.modules.left.pop();
+            }
+            Ok(())
+        })?;
         self.modules.any_cut_off = false;
         Ok(())
     }

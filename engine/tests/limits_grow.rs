@@ -319,6 +319,7 @@ fn json_is_read_at_every_higher_limit() {
             "JSON.parse(text).length",
             "Object.keys(JSON.parse(many)).length",
             "Object.keys(JSON.parse(many, (k, v) => v)).length",
+            "let n = 0; for (let k = 0; k < 5; k++) { junk(500); n += Object.keys(JSON.parse(many, (k, v) => v)).length } n",
             "Object.keys(JSON.rawJSON(text)).length",
         ],
     );
