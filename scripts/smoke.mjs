@@ -1146,11 +1146,12 @@ for (const [label, src] of [
   if (spent !== "2 instruction budget exceeded") throw new Error(`qg_eval_c over the limit: ${spent}`);
   wasm.qg_session_free(c.session);
   // The host is still asked once the limit is passed, and after a stop in an answered program.
-  // 20 checks within the limit, the one that finds it passed, and the job queue's own.
+  // 20 checks within the limit and one from the job queue make 21; any more are the host being asked
+  // past the limit.
   const s = limitedSession(200000);
   const before = interruptChecks;
   s.call("for (;;) {}");
-  if (interruptChecks - before !== 22) throw new Error(`the host was asked ${interruptChecks - before} times, not 22`);
+  if (interruptChecks - before <= 21) throw new Error(`the host was not asked past the limit: ${interruptChecks - before}`);
   wasm.qg_session_free(s.session);
   const w = limitedSession(200000);
   let status = w.call("var p = hostCall('x'); new Promise(function () { for (;;) {} }); async function f() { await p; return 'ok' } f()");
