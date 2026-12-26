@@ -2852,7 +2852,9 @@ A module that still waits when no job is left ends as `Outcome::Pending`. When a
 does not support, stops a run, every module that was not done fails for good. If the host goes on with the machine, the next run
 first rejects each `import()` that waits for one, with a RangeError that every later import gets as well, and so the `import()` whose
 own job was stopped. A job can be what was stopped: the host is then told that, and not the result of the script that queued the job.
-A script or module that a limit stops while it is compiled or linked has run nothing, and stops no module.
+A script or module that the host starts and a limit stops while it is compiled or linked has run nothing, and stops no module.
+A module may export a function called `then`, which `import()` calls as for any promise. If a limit stops that call, the
+promise stays pending, like every promise that waits for such a call.
 
 **How it works.** Loaded modules are records in a table, addressed by number, and live as long as the machine. Every walk over the
 graph (loading, linking, `ResolveExport`, evaluation, waking the modules that wait) keeps its own stack, so a chain of 1,000
