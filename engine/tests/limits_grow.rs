@@ -244,12 +244,22 @@ fn a_generator_stops_at_every_higher_limit() {
             const make = Function('junk', 'return {head}(){{' + vars + 'for (let i = 0; i < 60; i++) {{ junk(100 + i * 17); {does} }} }}')(junk);
             vars = 0; const keep = new ArrayBuffer(12e6); {run} 1"
         );
-        let bad: Vec<u64> = (13_700_000..14_100_000)
+        let works = |memory: &u64| {
+            let r = on_test_stack(|| {
+                Vm::run(
+                    &src,
+                    Limits {
+                        fuel: 1 << 40,
+                        memory: *memory,
+                    },
+                )
+            });
+            matches!(r.outcome, Outcome::Ok { .. })
+        };
+        let first = (13_000_000..16_000_000).step_by(step).find(works).unwrap();
+        let bad: Vec<u64> = (first..first + 400_000)
             .step_by(step)
-            .filter(|&memory| {
-                let r = on_test_stack(|| Vm::run(&src, Limits { fuel: 1 << 40, memory }));
-                !matches!(r.outcome, Outcome::Ok { .. })
-            })
+            .filter(|memory| !works(memory))
             .collect();
         if !bad.is_empty() {
             wrong.push(format!("{head} with {does}: not at {bad:?}"));
@@ -264,9 +274,9 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
     let mut wrong = Vec::new();
     let kept = if DEBUG { 4000 } else { 20_000 };
     let spares: &[u64] = if DEBUG {
-        &[10_000]
+        &[20_000]
     } else {
-        &[5000, 10_000, 14_000, 40_000]
+        &[14_000, 20_000, 28_000, 80_000]
     };
     for call in [
         "new Array(5000)",
@@ -298,7 +308,7 @@ fn small_calls_near_the_limit_do_not_collect_every_time() {
         }
         for &spare in spares {
             // What `c` is copied to takes 2 KB: it has to fit several times.
-            if call.starts_with("c.") && spare < 10_000 {
+            if call.starts_with("c.") && spare < 20_000 {
                 continue;
             }
             let n = run(memory + spare).collections;
@@ -373,7 +383,7 @@ fn a_large_generator_near_the_limit_does_not_collect_at_every_yield() {
             _ => low = middle,
         }
     }
-    let counts: Vec<u32> = [1000, 2000, 4000, 8000, 12_000]
+    let counts: Vec<u32> = [2000, 4000, 8000, 16_000, 24_000]
         .into_iter()
         .map(|spare| run(memory + spare).collections)
         .collect();
@@ -482,4 +492,31 @@ fn places_that_garbage_left_do_not_take_the_room() {
             "let k=[],q=[];for(let i=0;i<14000;i++)q.push({i});k.push(q[0]);q=[];for(let i=0;i<5000;i++)q.push('s'+i);k.push(q.at(-1));q=0;'p'.repeat(5e5).length",
         ],
     );
+}
+
+/// What is charged in one go does not depend on the garbage: the names that are dropped but not yet swept when code is
+/// loaded, the reactions of a promise that is settled, the properties that `freeze` makes of elements. Jobs that run
+/// no script collect as well.
+#[test]
+fn single_charges_leave_no_gap_above_a_limit_that_works() {
+    // With a limit each that is enough, and was not when the garbage counted.
+    let programs = [
+        ("let o = {}; for (let i = 0; i < 9000; i++) o['k' + i] = i; o = null; junk(1550); new Function('return 1')(); let a = []; for (let i = 0; i < 8500; i++) a.push([i]); a.length", 2_300_000),
+        ("let o = {}; for (let i = 0; i < 9000; i++) o['k' + i] = i; o = null; junk(1550); (0, eval)('var newname = 1; newname'); let a = []; for (let i = 0; i < 8500; i++) a.push([i]); a.length", 2_300_000),
+        ("let r, n = 0, s, g = () => { n++ }, p = new Promise(f => r = f); for (let i = 0; i < 4000; i++) p.then(g); for (let i = 0; i < 3000; i++) s = [i]; r(1)", 2_380_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.freeze(a).length", 1_500_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.seal(a).length", 1_500_000),
+        ("let s = 'x'.repeat(4000); junk(4000); Object.freeze(Object(s)).length", 1_500_000),
+        ("let a = [], n = 0; for (let i = 0; i < 3000; i++) a.push(i); for (let i = 0; i < 24; i++) { junk(150 + i * 37); n += a.values().drop(5).take(2000).toArray().length } n", 1_900_000),
+        ("let a = new Array(20000).fill(0); junk(4000); a.values().toArray().length", 3_000_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.freeze(new Proxy(a, {})).length", 1_600_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.defineProperties(a, { 0: { writable: false } }).length", 1_500_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.defineProperty(a, 0, { writable: false }).length", 1_500_000),
+        ("let r, p = new Promise(f => r = f); for (let i = 0; i < 2500; i++) p.finally(() => 0); r(1)", 4_900_000),
+    ];
+    works_from_there_on("", &programs.map(|(src, _)| src));
+    for (src, memory) in programs {
+        let r = on_test_stack(|| Vm::run(&format!("{JUNK}{src}"), Limits { fuel: 1 << 40, memory }));
+        assert!(!matches!(r.outcome, Outcome::Trap(_)), "{src}: not at {memory}");
+    }
 }

@@ -16,7 +16,7 @@ use super::realm::HIDDEN;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
+use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -83,8 +83,18 @@ impl Vm {
         self.clear_kept();
         self.fail_cut_off()?;
         loop {
+            // A job that only runs native code gets to no other place where a collection may start. Not after the last
+            // one: nothing would stop the run then if the fuel for the collection is not there.
+            let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
+            if waiting && self.heap.should_collect() {
+                self.collect();
+            }
             if let Some(job) = self.jobs.pop_front() {
                 self.heap.budget.release(JOB_BYTES);
+                // Its storage is counted by its length.
+                if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
+                    self.jobs.shrink_to(2 * self.jobs.len());
+                }
                 self.heap.budget.charge(JOB_FUEL)?;
                 let keep = self.temp_roots.len();
                 self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
@@ -173,7 +183,7 @@ impl Vm {
 
     /// Settle `p` (`state` 1 fulfilled, 2 rejected) and queue the reactions waiting on it.
     pub(super) fn settle(&mut self, p: Handle<Obj>, state: u8, v: Value) -> R<()> {
-        let (reactions, freed) = {
+        let (reactions, mut freed) = {
             let Class::Promise(ps) = self.heap.class_mut(p) else {
                 return Ok(());
             };
@@ -182,7 +192,7 @@ impl Vm {
             }
             ps.state = state;
             ps.result = v;
-            let freed = REACTION_BYTES * (ps.fulfill.len() + ps.reject.len()) as u64;
+            let freed = ps.reaction_bytes();
             let rs = if state == 1 {
                 std::mem::take(&mut ps.fulfill)
             } else {
@@ -192,15 +202,12 @@ impl Vm {
             ps.reject = Vec::new();
             (rs, freed)
         };
-        self.heap.budget.release(freed);
-        let keep = self.temp_roots.len();
-        self.temp_roots.push(v);
-        for r in &reactions {
-            self.temp_roots
-                .extend_from_slice(&[r.handler, r.promise, r.resolve, r.reject]);
-        }
+        // Nothing collects in here, so what the reactions hold needs no root before it is in the queue.
         let mut res = Ok(());
         for r in reactions {
+            // The reactions for both ways go, and a job takes the place of the two: this never needs more room.
+            self.heap.budget.release(2 * REACTION_BYTES);
+            freed -= 2 * REACTION_BYTES;
             res = self.enqueue(Job {
                 kind: state - 1,
                 a: r.handler,
@@ -213,7 +220,7 @@ impl Vm {
                 break;
             }
         }
-        self.temp_roots.truncate(keep);
+        self.heap.budget.release(freed);
         res
     }
 
@@ -263,14 +270,20 @@ impl Vm {
             Some(c) => (c.promise, c.resolve, c.reject),
             None => (Value::Undefined, Value::Undefined, Value::Undefined),
         };
-        let (state, result) = match self.heap.class(p) {
-            Class::Promise(ps) => (ps.state, ps.result),
+        let (state, result, waiting) = match self.heap.class(p) {
+            Class::Promise(ps) => (ps.state, ps.result, ps.fulfill.len()),
             _ => return Ok(()),
         };
         match state {
             0 => {
-                self.heap.alloc_charge(2 * REACTION_BYTES)?;
+                self.heap
+                    .alloc_charge(2 * (reactions(waiting + 1) - reactions(waiting)))?;
                 if let Class::Promise(ps) = self.heap.class_mut(p) {
+                    if waiting == 0 {
+                        // As `reactions` counts them.
+                        ps.fulfill.reserve_exact(1);
+                        ps.reject.reserve_exact(1);
+                    }
                     ps.fulfill.push(Reaction {
                         handler: f,
                         promise: cp,

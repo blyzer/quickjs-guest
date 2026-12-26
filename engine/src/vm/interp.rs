@@ -8,7 +8,7 @@ use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::{
     fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW,
-    MAX_FRAMES, R,
+    GLOBAL_SLOTS, MAX_FRAMES, R,
 };
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -18,7 +18,7 @@ use crate::chars::DetSet;
 use crate::heap::list_fuel;
 use crate::shape::PropFlags;
 use crate::stack;
-use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
+use crate::value::{exact, list, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 use std::rc::Rc;
 
 #[cfg(feature = "spike")]
@@ -634,7 +634,7 @@ impl Vm {
         // Everything the call goes on with is on the stack, or is the callee's.
         if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
             let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
-            self.make_room(lists * SLOT_BYTES * argc as u64);
+            self.make_room(lists * list(argc, SLOT_BYTES));
         }
         // A rest parameter takes the arguments past the named ones, as an array.
         let rest = if code.rest_slot.is_some() {
@@ -913,7 +913,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn room_for_scope(&mut self, n: u32) {
-        self.make_room(OBJ_BASE + SLOT_BYTES * u64::from(n));
+        self.make_room(OBJ_BASE + exact(n as usize, SLOT_BYTES));
     }
 
     /// `stack_room_beside` for the `n` places of a frame, with what `enter_rare` made for it.
@@ -1055,9 +1055,15 @@ impl Vm {
     #[inline]
     fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
         let i = a.id() as usize;
+        // The cache does not count as memory: how far it reaches depends on the free places in the table of names, and
+        // so on the limit. It has 12 bytes for a place of the table, 768 KB at most.
         if i >= self.gcache.len() {
-            if i > (1 << 20) {
+            if i >= GLOBAL_SLOTS {
                 return;
+            }
+            if i >= self.gcache.capacity() {
+                let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
+                self.gcache.reserve_exact(places - self.gcache.len());
             }
             self.gcache.resize(i + 1, GlobalSlot::NONE);
         }
@@ -2275,6 +2281,7 @@ impl Vm {
             crate::shape::PropFlags::FROZEN_HIDDEN,
         )?;
         self.set_integrity(template, true)?;
+        self.heap.reserve_external(super::TEMPLATE_BYTES)?;
         self.template_cache.insert((code.base, site), template);
         Ok(Value::Object(template))
     }

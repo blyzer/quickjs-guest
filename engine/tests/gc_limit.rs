@@ -39,8 +39,8 @@ fn most(memory: u64) -> u32 {
 
 #[test]
 fn garbage_does_not_use_up_the_memory() {
-    // 18 MB of live arrays under a limit of 32 MB: the next collection used to be due at the limit itself.
-    let r = run(&[&churn(280_000, 500_000)], 32 * MB);
+    // 56 MB of live arrays under a limit of 80 MB: the next collection used to be due at the limit itself.
+    let r = run(&[&churn(280_000, 500_000)], 80 * MB);
     assert!(ok(&r, "280000"), "{:?}", r.outcome);
     // The same with anything from a tenth to nearly all of the memory in use.
     let top = most(2 * MB);
@@ -82,7 +82,7 @@ fn collections_near_the_limit_are_paid_for() {
 #[test]
 fn a_distant_limit_changes_nothing() {
     let src = churn(50_000, 200_000);
-    let (a, b) = (run(&[&src], 16 * MB), run(&[&src], 1024 * MB));
+    let (a, b) = (run(&[&src], 64 * MB), run(&[&src], 1024 * MB));
     assert!(a.collections > 4);
     assert_eq!(
         (a.fuel_used, a.mem_peak, a.collections),
@@ -98,18 +98,20 @@ fn code_that_takes_the_room_brings_the_next_collection_forward() {
         "/*{}*/ for (var i = 0; i < 100000; i++) [i]; k.length",
         "x".repeat(400_000)
     );
-    let r = run(&[&first, &second], 4 * MB);
+    let r = run(&[&first, &second], 6 * MB);
     assert!(ok(&r, "20000"), "{:?}", r.outcome);
 }
 
 #[test]
 fn one_allocation_larger_than_what_is_left_still_stops_the_run() {
-    // No collection can run inside an allocation, so the garbage of the first line does not help.
-    let r = run(
-        &["var a = 'x'.repeat(2500000); a = 0; a = 'y'.repeat(2500000); a.length"],
-        4 * MB,
-    );
-    assert_eq!(r.outcome, Outcome::Trap(Trap::OutOfMemory));
+    let twice = |between: &str| {
+        let src = format!("var a = 'x'.repeat(2500000), b = a; {between} a = 'y'.repeat(2500000); a.length");
+        run(&[&src], 4 * MB)
+    };
+    assert_eq!(twice("").outcome, Outcome::Trap(Trap::OutOfMemory));
+    // What is garbage by then makes room for it.
+    let r = twice("a = b = 0;");
+    assert!(ok(&r, "2500000"), "{:?}", r.outcome);
 }
 
 #[test]
@@ -144,7 +146,7 @@ fn places_that_dropped_values_left_do_not_make_collections_dear() {
     let (collections, fuel) = small(1024 * MB);
     assert!(collections <= 6, "{collections}");
     // Near the limit they come sooner and are paid for.
-    let (_, near) = small(28 * MB);
+    let (_, near) = small(64 * MB);
     assert!(near < 3 * fuel, "{near} {fuel}");
 }
 

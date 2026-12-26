@@ -200,6 +200,10 @@ const MIXES: &[(&str, &str)] = &[
     ),
 ];
 
+/// What the lists of the heap may have grown by since the run that is compared with. It is the same for a text of
+/// any length.
+const FIXED: u64 = 16 * 1024;
+
 /// Every mix, accepted and refused at its last character: compiling a text allocates no more than is
 /// counted for it. What building the text alone allocates beyond its count is left out: that is the
 /// account of the heap, not of the compiler.
@@ -217,7 +221,7 @@ fn the_memory_counted_for_a_text_covers_what_it_takes() {
             let ratio = real as f64 / counted as f64;
             println!("{name:24} {how:9} real {real:>10} counted {counted:>10} ratio {ratio:.2}");
             assert_eq!(value(&r), format!("{want:?}"), "{name}");
-            if real > counted + base {
+            if real > counted + base + FIXED {
                 bad.push(format!(
                     "{name} ({how}): {real} bytes allocated, {counted} counted, {base} allowed"
                 ));
@@ -277,7 +281,7 @@ fn the_memory_counted_for_data_covers_what_it_takes() {
         let counted = r.mem_peak;
         println!("{name:24} real {real:>10} counted {counted:>10} allowed {base}");
         assert_eq!(value(&r), "\"ok\"", "{name}");
-        if real > counted + base {
+        if real > counted + base + FIXED {
             bad.push(format!(
                 "{name}: {real} bytes allocated, {counted} counted, {base} allowed"
             ));

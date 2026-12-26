@@ -15,7 +15,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::regexp::{self, Flags, UNSET};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, ReData, ReIter, Str, Value, SLOT_BYTES};
+use crate::value::{Class, Obj, ReData, ReIter, Str, Value, RE_BYTES, SLOT_BYTES};
 use std::rc::Rc;
 
 /// `lastIndex` is writable and nothing else.
@@ -126,9 +126,9 @@ impl Vm {
             }
             Err(regexp::Error::Stopped(t)) => return Err(Ex::Trap(t)),
         };
-        let bytes = prog.mem_bytes();
+        let bytes = RE_BYTES + prog.mem_bytes();
         let old = match self.heap.class(o) {
-            Class::RegExp(r) => r.prog.mem_bytes(),
+            Class::RegExp(r) => r.bytes(),
             _ => 0,
         };
         if bytes > old {
@@ -140,6 +140,7 @@ impl Vm {
         *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
             prog: Rc::new(prog),
             source: p,
+            owned: true,
         }));
         self.set_last_index(o, 0.0)
     }
@@ -153,10 +154,13 @@ impl Vm {
         let Value::String(source) = src else {
             unreachable!("re_str makes a string")
         };
-        // The object is charged for the program it points at, as one made by the constructor is,
-        // and gives the bytes back when it is collected.
-        self.heap.alloc_charge(prog.mem_bytes())?;
-        *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData { prog, source }));
+        // The program is counted with the code.
+        self.heap.alloc_charge(RE_BYTES)?;
+        *self.heap.class_mut(o) = Class::RegExp(Box::new(ReData {
+            prog,
+            source,
+            owned: false,
+        }));
         Ok(Value::Object(o))
     }
 

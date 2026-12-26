@@ -9,6 +9,7 @@ use crate::arena::{grow, shrink_to_double};
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::index::Index;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -24,14 +25,17 @@ impl Atom {
     }
 }
 
-/// Fixed cost of an atom entry in the deterministic cost model.
-pub const ATOM_BASE: u64 = 24;
+/// Bytes of one place of the table on this target.
+#[cfg(test)]
+pub const PLACE: usize = std::mem::size_of::<Place>();
+/// Fixed cost of an atom in the cost model: its place, and its part of the index by text.
+pub const ATOM_BASE: u64 = 56;
 
 struct Entry {
     chars: Chars,
     /// `text_hash(chars)`, which only a string atom needs.
     hash: u32,
-    marked: bool,
+    marked: Cell<bool>,
     permanent: bool,
     /// A symbol: unique, never in `texts`, and `chars` is its description (empty for none).
     symbol: bool,
@@ -139,11 +143,11 @@ impl AtomTable {
             }
             return Ok(Atom(i));
         }
-        budget.reserve(ATOM_BASE + chars.byte_size())?;
+        budget.reserve(ATOM_BASE + chars.mem_size())?;
         let entry = Entry {
             chars: chars.clone(),
             hash,
-            marked: false,
+            marked: Cell::new(false),
             permanent,
             symbol: false,
             has_description: false,
@@ -188,11 +192,11 @@ impl AtomTable {
         budget: &mut Budget,
     ) -> Result<Atom, Trap> {
         let chars = description.cloned().unwrap_or_else(Chars::empty);
-        budget.reserve(ATOM_BASE + chars.byte_size())?;
+        budget.reserve(ATOM_BASE + chars.mem_size())?;
         let entry = Entry {
             chars,
             hash: 0,
-            marked: false,
+            marked: Cell::new(false),
             permanent,
             symbol: true,
             has_description: description.is_some(),
@@ -205,11 +209,11 @@ impl AtomTable {
 
     /// A fresh private name `#x` (`description` is `#x`): a symbol that own-key listing skips.
     pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
-        budget.reserve(ATOM_BASE + description.byte_size())?;
+        budget.reserve(ATOM_BASE + description.mem_size())?;
         let entry = Entry {
             chars: description.clone(),
             hash: 0,
-            marked: false,
+            marked: Cell::new(false),
             permanent: false,
             symbol: true,
             has_description: true,
@@ -254,9 +258,9 @@ impl AtomTable {
         matches!(self.entries.get(a.0 as usize), Some(Place::Used(_)))
     }
 
-    pub fn mark(&mut self, a: Atom) {
-        if let Some(Place::Used(e)) = self.entries.get_mut(a.0 as usize) {
-            e.marked = true;
+    pub fn mark(&self, a: Atom) {
+        if let Some(Place::Used(e)) = self.entries.get(a.0 as usize) {
+            e.marked.set(true);
         }
     }
 
@@ -267,12 +271,12 @@ impl AtomTable {
         let (mut first, mut free, mut end) = (NO_PLACE, 0u32, 0usize);
         for (i, place) in self.entries.iter_mut().enumerate().rev() {
             if let Place::Used(e) = place {
-                if e.marked || e.permanent {
-                    e.marked = false;
+                if e.marked.get() || e.permanent {
+                    e.marked.set(false);
                     end = end.max(i + 1);
                     continue;
                 }
-                bytes += ATOM_BASE + e.chars.byte_size();
+                bytes += ATOM_BASE + e.chars.mem_size();
                 if e.symbol {
                     self.symbols -= 1;
                 } else if e.chars.array_index().is_some() {
@@ -307,7 +311,7 @@ impl AtomTable {
         self.entries
             .iter()
             .filter_map(Place::entry)
-            .map(|e| ATOM_BASE + e.chars.byte_size())
+            .map(|e| ATOM_BASE + e.chars.mem_size())
             .sum()
     }
 }

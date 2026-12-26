@@ -219,8 +219,10 @@ fn fuel_runs_out_at_any_point_of_a_deep_chain() {
 fn memory_runs_out_at_any_point_of_a_deep_chain() {
     let src = "function* d(n) { var a = n, b = 'k' + n; if (n) yield* d(n - 1); else yield 1 }
        var all = [], r; try { while (true) { var g = d(300); g.next(); all.push(g) } } catch (e) { r = 'caught' } r";
+    // From where the built-ins just fit.
+    let base = steps(&["0"], BIG).mem_peak;
     for i in 0..60 {
-        let memory = 400_000 + i * 9_973;
+        let memory = base + i * 9_973;
         let r = steps(&[src], Limits { memory, ..BIG });
         assert!(
             matches!(r.outcome, Outcome::Trap(Trap::OutOfMemory)),

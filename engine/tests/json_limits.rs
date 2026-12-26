@@ -400,5 +400,6 @@ fn the_second_reading_of_a_text_is_paid_for() {
     };
     let (short, long) = (second(0), second(400_000));
     assert!(short > 50_000, "read once: {short}");
-    assert!(long > short + 90_000, "{short}, with spaces {long}");
+    // One unit of fuel for eight characters, and a little for the garbage that waits.
+    assert!(long > short + 400_000 / 8, "{short}, with spaces {long}");
 }

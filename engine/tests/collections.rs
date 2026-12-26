@@ -91,12 +91,18 @@ fn memory_comes_back_when_a_collection_shrinks_or_dies() {
 #[test]
 fn deleting_and_adding_for_a_long_time_does_not_leak_entries() {
     // A queue: the table is rebuilt as tombstones pile up, so the size stays near the live count.
+    let empty = run_with("new Map().size", Limits::default());
     let r = run_with(
         "var m = new Map(); for (var i = 0; i < 200000; i++) { m.set(i, i); if (i >= 10) m.delete(i - 10); } m.size",
         Limits::default(),
     );
     assert_eq!(r.outcome, Outcome::Ok { value: "10".into() });
-    assert!(r.mem_peak < 400_000, "{}", r.mem_peak);
+    assert!(
+        r.mem_peak < empty.mem_peak + 20_000,
+        "{} {}",
+        r.mem_peak,
+        empty.mem_peak
+    );
 }
 
 #[test]

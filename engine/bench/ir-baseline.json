@@ -1,117 +1,117 @@
 {
   "arch": "x64",
-  "geometricMean": 1.333,
+  "geometricMean": 1.312,
   "programs": [
     {
       "name": "array-pipeline",
-      "engineIr": 372850446,
-      "engineOwnIr": 366452062,
-      "quickjsIr": 272667669,
-      "ratio": 1.367,
+      "engineIr": 368810804,
+      "engineOwnIr": 362563881,
+      "quickjsIr": 271670750,
+      "ratio": 1.358,
       "resultsAgree": true
     },
     {
       "name": "binary-trees",
-      "engineIr": 1264462243,
-      "engineOwnIr": 1162959664,
-      "quickjsIr": 986585995,
-      "ratio": 1.282,
+      "engineIr": 1251532410,
+      "engineOwnIr": 1142542450,
+      "quickjsIr": 986588636,
+      "ratio": 1.269,
       "resultsAgree": true
     },
     {
       "name": "closures",
-      "engineIr": 609703811,
-      "engineOwnIr": 571572133,
-      "quickjsIr": 425222119,
-      "ratio": 1.434,
+      "engineIr": 592641760,
+      "engineOwnIr": 554750004,
+      "quickjsIr": 425466082,
+      "ratio": 1.393,
       "resultsAgree": true
     },
     {
       "name": "interpreter",
-      "engineIr": 1019195888,
-      "engineOwnIr": 1017144595,
-      "quickjsIr": 695014139,
-      "ratio": 1.466,
+      "engineIr": 1022293694,
+      "engineOwnIr": 1020389867,
+      "quickjsIr": 695018281,
+      "ratio": 1.471,
       "resultsAgree": true
     },
     {
       "name": "matmul",
-      "engineIr": 216242066,
-      "engineOwnIr": 213858836,
-      "quickjsIr": 141764144,
-      "ratio": 1.525,
-      "resultsAgree": true
-    },
-    {
-      "name": "nbody",
-      "engineIr": 1729557674,
-      "engineOwnIr": 1727392802,
-      "quickjsIr": 1140557000,
+      "engineIr": 215103301,
+      "engineOwnIr": 212819505,
+      "quickjsIr": 141844172,
       "ratio": 1.516,
       "resultsAgree": true
     },
     {
+      "name": "nbody",
+      "engineIr": 1729499605,
+      "engineOwnIr": 1727481646,
+      "quickjsIr": 1141959532,
+      "ratio": 1.515,
+      "resultsAgree": true
+    },
+    {
       "name": "objects-oop",
-      "engineIr": 742312627,
-      "engineOwnIr": 732953567,
-      "quickjsIr": 520571010,
-      "ratio": 1.426,
+      "engineIr": 741599451,
+      "engineOwnIr": 730417472,
+      "quickjsIr": 521534285,
+      "ratio": 1.422,
       "resultsAgree": true
     },
     {
       "name": "quicksort",
-      "engineIr": 498157624,
-      "engineOwnIr": 496067196,
-      "quickjsIr": 436785536,
-      "ratio": 1.141,
+      "engineIr": 494472782,
+      "engineOwnIr": 492603051,
+      "quickjsIr": 436788686,
+      "ratio": 1.132,
       "resultsAgree": true
     },
     {
       "name": "sieve",
-      "engineIr": 941671637,
-      "engineOwnIr": 939433636,
-      "quickjsIr": 629772086,
-      "ratio": 1.495,
+      "engineIr": 939670188,
+      "engineOwnIr": 937632608,
+      "quickjsIr": 619774156,
+      "ratio": 1.516,
       "resultsAgree": true
     },
     {
       "name": "string-scan",
-      "engineIr": 182906724,
-      "engineOwnIr": 179915509,
-      "quickjsIr": 178625587,
-      "ratio": 1.024,
+      "engineIr": 166064451,
+      "engineOwnIr": 163210581,
+      "quickjsIr": 178628290,
+      "ratio": 0.93,
       "resultsAgree": true
     },
     {
       "name": "string-sort",
-      "engineIr": 102290616,
-      "engineOwnIr": 98427238,
-      "quickjsIr": 89766167,
-      "ratio": 1.14,
+      "engineIr": 102023160,
+      "engineOwnIr": 98504138,
+      "quickjsIr": 89985027,
+      "ratio": 1.134,
       "resultsAgree": true
     },
     {
       "name": "text-processing",
-      "engineIr": 322400681,
-      "engineOwnIr": 314017597,
-      "quickjsIr": 206609900,
-      "ratio": 1.56,
+      "engineIr": 305123996,
+      "engineOwnIr": 298666635,
+      "quickjsIr": 206647291,
+      "ratio": 1.477,
       "resultsAgree": true
     },
     {
       "name": "tokenizer",
-      "engineIr": 473136197,
-      "engineOwnIr": 468167671,
-      "quickjsIr": 369189659,
-      "ratio": 1.282,
+      "engineIr": 469120692,
+      "engineOwnIr": 464422085,
+      "quickjsIr": 369192477,
+      "ratio": 1.271,
       "resultsAgree": true
     },
     {
       "name": "word-count",
-      "engineIr": 329147889,
-      "engineOwnIr": 321760663,
-      "quickjsIr": 285815423,
-      "ratio": 1.152,
+      "engineIr": 324750433,
+      "engineOwnIr": 317910655,
+      "quickjsIr": 285730870,
+      "ratio": 1.137,
       "resultsAgree": true
     }
   ]

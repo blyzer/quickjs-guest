@@ -2,6 +2,7 @@
 
 use super::array::MADE_BYTES;
 use super::desc::Desc;
+use super::props::NAMED_ELEMENT_BYTES;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -10,12 +11,12 @@ use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value, STR_BASE};
 
 /// Bytes a name on `temp_atoms` takes.
-const ATOM_BYTES: u64 = 4;
+const ATOM_BYTES: u64 = 8;
 /// Bytes a descriptor that waits to be defined takes: in the list, which can have twice the room, and the
 /// roots of its values.
-const DESC_BYTES: u64 = 160;
+const DESC_BYTES: u64 = 224;
 /// Bytes of a key and its string in the array that `Object.keys` and the like make.
-const KEY_ITEM_BYTES: u64 = 64;
+const KEY_ITEM_BYTES: u64 = 80;
 /// What natives keep for keys counts as memory in steps of so many bytes, so a few keys count as nothing.
 const KEPT_STEP: u64 = 4096;
 
@@ -290,7 +291,8 @@ impl Vm {
             } else {
                 self.own_key_list(o, false, KeyKind::All)?
             };
-            for k in keys {
+            for (i, k) in keys.into_iter().enumerate() {
+                self.room_each(i, NAMED_ELEMENT_BYTES);
                 self.heap.budget.charge(look_fuel(k))?;
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
@@ -399,7 +401,8 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
     vm.with_root(Value::Object(o), |vm| {
         let result = vm.heap.new_object(Some(vm.realm.object_proto))?;
         vm.with_root(Value::Object(result), |vm| {
-            for k in vm.own_key_list(o, false, KeyKind::All)? {
+            for (i, k) in vm.own_key_list(o, false, KeyKind::All)?.into_iter().enumerate() {
+                vm.room_each(i, MADE_BYTES);
                 if let Some(p) = vm.listed_prop(o, k)? {
                     let d = vm.descriptor_object(&p)?;
                     vm.define_data(result, k, d, PropFlags::DEFAULT)?;

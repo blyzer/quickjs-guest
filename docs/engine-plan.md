@@ -1404,7 +1404,7 @@ with QuickJS; the unit test is `a_match_that_starts_in_the_middle_of_a_pair_star
 ## `BigInt`
 
 **Representation.** `Value::BigInt(Handle<Big>)`: a sign and a little-endian `Vec<u32>` magnitude in its own arena
-(`bigs`), collected with the rest of the heap and charged by size (`24 + 4 * limbs` bytes). `src/bigint.rs` is the
+(`bigs`), collected with the rest of the heap and charged by size (40 bytes, and `16 + 4 * limbs`, at least 32, beside it). `src/bigint.rs` is the
 arithmetic and has no knowledge of the VM: add, subtract, schoolbook multiply, Knuth algorithm D division (truncating),
 power by squaring, shifts (floor for right shifts of negatives), the bitwise operators in two's complement, exact
 comparison with a Number (no rounding of either side), `asIntN`/`asUintN`, radix 2 to 36 both ways, and correctly rounded
@@ -1764,7 +1764,7 @@ the value, the fuel, the peak memory and the number of collections.
 - **`KeepDuringJob` and `ClearKeptObjects`** (`vm.kept`). Making a `WeakRef` over an object, and every `deref` that finds one,
   adds the object to a list that the collector treats as a root. `Vm::run_jobs` clears the list before the first job and after
   every one, so inside one script, one promise job or one cleanup job a target that was seen cannot vanish, and `deref` answers
-  the same thing twice in a row; the next job may find it gone. The list is a set, each entry charged 24 bytes and given back.
+  the same thing twice in a row; the next job may find it gone. The list is a set, each entry charged 32 bytes and given back.
 - **Cleanup as jobs.** The collector never calls back. After `Vm::collect` the machine moves the registries that had a cell
   become due onto `cleanup_queue` (each at most once, through a `queued` flag), and `run_jobs` runs the next one when no promise
   job is waiting: promise jobs go first, then cleanups in queue order, and within a registry the due cells in the order they were
@@ -1772,8 +1772,8 @@ the value, the fuel, the peak memory and the number of collections.
   (there is no channel to report an error, as for a promise reaction's capability); the cells it did not reach go back on the
   queue, and the cell it was called for is already gone, so a callback that always throws still makes progress. A fuel or memory
   trap ends the run, as anywhere else.
-- **Cost model.** A cell costs 48 bytes while it is in a registry and is given back when it is removed (by `unregister`, by its
-  callback, or with the registry); the keep-alive list is 24 bytes an entry; both are fixed constants (`FIN_CELL_BYTES`,
+- **Cost model.** A cell costs 48 bytes while it is in a registry and is given back when it is removed (by `unregister`, at the end of
+  the cleanup job that called its callback, or with the registry); the keep-alive list is 32 bytes an entry; both are fixed constants (`FIN_CELL_BYTES`,
   `KEPT_BYTES`). `unregister` is a scan, charged one fuel per cell; each cleanup job costs 8 fuel, one per cell handed to the callback and one per
   cell its cursor passes, and a pass over the list at the end.
 
@@ -2372,7 +2372,7 @@ Two rules remain:
   list back themselves after `own_keys` (`unroot_atoms`).
 - Code that takes an atom from the heap itself (`intern`, `atom_of_str`) and runs script before using it calls `keep_atom`.
 
-The list counts against the memory limit as it grows (4 bytes a name, taken 4 KiB at a time).
+The list counts against the memory limit as it grows (8 bytes a name, taken 4 KiB at a time).
 
 A missing root shows only when a collection falls into that one call. `Heap::stress_gc` makes that certain: `should_collect` is
 true at every instruction, and the slot of a freed atom is never used again. `collect` sets the soft limit to 0 for this, so a normal
@@ -2386,17 +2386,52 @@ run does not test for the mode. Nothing but fuel, memory and the number of colle
 - A build with debug assertions also collects wherever a string is made flat or becomes a name, though it would not need room: few
   texts of a test are ropes or large, and every caller has to be ready for one. `JSR=<debug build>` for `tools/stress-gc.mjs`.
 
+## What memory counts
+
+Every price is a fixed number and never `size_of`, so that x86-64, arm64, wasm32 and wasm64 count the same and a program stops at the same
+place on each. The number is what the thing takes on a 64-bit target, where it takes most:
+
+| | bytes |
+|---|---|
+| object, of any class | 104 |
+| string, `BigInt` | 40, a text of more than 22 characters and the digits of a `BigInt` beside it |
+| property, element, captured variable | 16 |
+| name (atom) | 56 and its text |
+| shape | 176, 8 for each key, 80 for each way on from it |
+| `Map` and `Set` | 96, 48 for each entry |
+| promise | 80, 64 for each reaction |
+| generator | 128 and its frame |
+| any block of memory beside its contents | 16 |
+
+The constants are in `src/value.rs`, `src/atom.rs`, `src/shape.rs` and next to what they are for. A list counts for its items, and for four when it
+has fewer (`list`), as that is what it starts with.
+
+**The prices used to be about a third of this.** An object counted as 32 bytes. Many small values took 2 to 7 times what they counted for, an empty
+`Map` the most. Of the 90 kinds of value in `tests/real_memory.rs`, each now takes 0.9 to 1.9 times its count; what is above 1 is mostly a list or an
+arena that has just doubled. The test fails outside 0.8 to 2.1, so a type cannot outgrow its price unnoticed, and `vm::cost_tests` compares
+the prices with the sizes of the types.
+
+What changed with it, for the 21 programs of `bench/`:
+
+- They count 1.48 times as much at their peak (geometric mean), from 0.79 to 2.8 times. The built-ins alone count 531 KB, and 332 KB before. **A limit that was
+  near what a program needs has to be higher.**
+- Instructions of the 14 workloads are up to 9% fewer (`text-processing` 5%, `closures` 3%) and 0.3% more at the most, as garbage waits for at least 1 MiB (256 KiB before).
+- The memory of the process went down: 2.40 to 2.22 times that of QuickJS on wasm32 (`bench/memory.mjs`).
+
+A collection marks a value when it puts it on its list of work, and not when it takes it off, so no value is on the list twice and the list is
+never longer than there are objects and ropes.
+
 ## Collections near the memory limit
 
-After a collection the next one is due when the bytes in use have doubled, or are half way from what is alive to the limit, if that
-comes first (`keep_soft_limit_below_room`). Where one arena has free slots for more than what is alive (see the next section), as many
+After a collection the next one is due when the bytes in use have doubled, and at least 1 MiB has been taken, or when they are half way from
+what is alive to the limit, if that comes first (`keep_soft_limit_below_room`). Where one arena has free slots for more than what is alive (see the next section), as many
 bytes as those slots count for come before the next one, since it visits them too. An allocation that does not fit stops the run, because no collection can run inside an
 instruction, so the point must lie below the limit. Bytes held outside the heap leave less room: `Heap::reserve_external` brings
 the point forward.
 
 Collections are free as long as as much is allocated between two of them as was alive. Near the limit they come sooner, and the
-missing part is charged when one starts (`charge_collection`): one fuel for each slot of the arenas and for every 8 words of the
-objects. Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
+missing part is charged when one starts (`charge_collection`): one fuel for each slot of the arenas and for every 8 values the
+objects hold (an object itself is two). Roots beyond the first 4,096 are charged at every collection, one fuel for 16. With 90%, 99% and 99.9% of the limit alive, a loop that only makes garbage runs 65 to 175 instructions for each fuel, against 116 to
 125 far from the limit. A program that never has more than a third of its limit alive collects where it did and pays nothing.
 
 Two cases still stop a run while garbage is left: one instruction (a native call included) that makes many small things, more than
@@ -2413,23 +2448,26 @@ A collection never moves a value, so one that is alive at the end of an arena ho
   anew by each sweep, so it takes no memory and names no slot that was dropped. The table of atoms does the same.
 - **Storage that grows** doubles, as a `Vec` does, but not beyond what the rest of the limit has room for.
 - **A collection visits free slots**, so where one arena has more of them than there are bytes alive, as many bytes as they stand for come
-  before the next one (`price_of_collection`). It charges fuel for those of the other arenas (`GC_FREE_BYTES_PER_FUEL`).
+  before the next one (`price_of_collection`). It charges fuel for those of the other arenas (`GC_FREE_SLOTS_PER_FUEL`).
 
 **Free slots do not count as memory.** How many there are depends on when collections come, and so on the limit. When they counted,
 programs that worked at one limit failed at a higher one, and a program that had dropped a long list was refused a buffer that there was
-ample room for (`tests/limits_grow.rs`). So the limit is one on what a program holds, not on the memory of the process: small values take
-up to 3.3 times what they count for, and an arena can keep the storage of its fullest moment. That came to eight times the limit in the
-worst case measured on x86-64 (`tests/counted_memory.rs`), and to 11.3 times on wasm32, where a memory never shrinks and storage that
+ample room for (`tests/limits_grow.rs`). So the limit is one on what a program holds, not on the memory of the process: lists that have just doubled take
+up to twice what they count for, and an arena can keep the storage of its fullest moment. That came to 3.0 times the limit in the
+worst case measured on x86-64 (`tests/counted_memory.rs`), and to 3.7 times on wasm32, where a memory never shrinks and storage that
 grows leaves holes. A host should allow for that, or use a limit of the platform as well, such as the maximum of a wasm memory.
 
-What it costs: after a program has dropped a long list, more garbage waits before the next collection. With 80 MB as the limit, one that
-drops a million strings and goes on with lists of objects has 430 MB of wasm memory where it had 200, still within the factor above.
+A list that gets much shorter **moves to storage of its new size** (`move_to_room`). Cut off in place, it would leave a gap that is too small for
+the next long one, and the memory of the process would follow what lists once were (`tests/short_lists.rs`).
+
+What it costs: after a program has dropped a long list, more garbage waits before the next collection.
 And natives that do not ask for room (those not covered under "A limit that works stays enough") meet that garbage: a few programs need
 up to 1.44 times the limit they needed before.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
-frees one of theirs, and those of large objects when more keys are deleted than left. The cache of globals has 12 bytes for each place in the table of
-atoms up to the last global that was used; names in code are never freed, so it does not get shorter.
+frees one of theirs, and those of large objects when more keys are deleted than left. Until
+then the deleted keys count. The cache of globals does not count: it has 12 bytes for each
+place in the table of atoms up to the last global that was used, for 65,536 places (768 KB) at most.
 
 ## What native code holds
 
@@ -2442,7 +2480,7 @@ constants. The means are few:
   `filter` keeps.
 - `Text`, the builder: the text of `Iterator.prototype.join`, `replace`, `String.raw`. `JSON.stringify` has one made of pieces.
 - `count_kept`, next to the names on `temp_atoms` and released with them by `unroot_atoms`: the names themselves, the key lists of
-  `Object.keys`, `assign`, spread and the rest (16 bytes a key), the descriptors of `Object.defineProperties` (160), the names a
+  `Object.keys`, `assign`, spread and the rest (16 bytes a key), the descriptors of `Object.defineProperties` (224), the names a
   `for-in` has seen (16).
 
 `Vm::run_steps_with` asserts that nothing is left counted when a program ends. `tests/counted_memory.rs` measures these with a
@@ -2468,7 +2506,7 @@ puts back.
 A program that ends well under one memory limit must do so under every higher one. How much garbage waits depends on the limit, so
 native code that needs much at once does not refuse before a collection has shown what is alive:
 
-- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave 4 KiB for the small
+- `make_room(bytes)` collects if `bytes` do not fit now. `room_beside(v, bytes)` keeps `v` meanwhile. Both leave 12 KiB for the small
   things made next to the large one.
 - `flat_in_room` makes a rope flat after that. Everything that reads the text of a string goes through it (or through
   `flatten_pair` for two): element and character reads, comparisons, collection keys, `in`, regexps, conversions, `Symbol()`,
@@ -2485,19 +2523,21 @@ A pending "collect, then run this instruction again" would need fewer edits and 
 work, natives have called script and written by the time they run out, and the fuel would have to be given back.
 
 - The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
-  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `join` and the lists of a sort, an `arguments` object every 8.
+  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `freeze`, `seal`, `toArray` of an iterator, `join` and the lists of a sort, an `arguments` object every 8.
+- An element that gets attributes of its own makes properties of all that follow it, which asks for the room of them all (`named_elements_bytes`).
+- A collection that is due also runs between two promise jobs, as a job may run native code only (`run_jobs`).
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
-  left beside what is asked for, and at least 512 bytes, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
+  left beside what is asked for, and at least 2 KiB, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
   saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`); it moves down
   and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
-  arguments) a program can still fail, and that with 4 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
+  arguments) a program can still fail, and that with 12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
 `split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, or of a `Map` or
-`Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign`, object spread
-and rest, and `getOwnPropertyDescriptors` copy. JSON text that does not fit is read once more after a collection, and paid for once
-more. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
+`Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
+and rest copy. JSON text that does not fit is read once more after a collection, and paid for once
+more. `tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer

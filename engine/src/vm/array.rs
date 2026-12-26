@@ -14,7 +14,7 @@ use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
+use crate::value::{list, list_step, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -107,7 +107,7 @@ pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
 
 /// What a loop takes for each value that it gets from native code and puts in an array: a pair with its slot, and the
 /// result object of the iterator it came from.
-pub(super) const MADE_BYTES: u64 = 2 * OBJ_BASE + 5 * SLOT_BYTES;
+pub(super) const MADE_BYTES: u64 = 2 * OBJ_BASE + 11 * SLOT_BYTES;
 
 /// A loop is about to give `o` an element `i` with the value `v`, which it only copies: now and then it asks for the room
 /// of the next ones. All else that the caller goes on with has to be rooted.
@@ -241,10 +241,11 @@ pub(super) fn new_list(vm: &mut Vm) -> R<Handle<Obj>> {
 /// Append to a list. A list filled this way costs what `new_array` charges for as many elements.
 #[inline]
 pub(super) fn list_push(vm: &mut Vm, list: Handle<Obj>, v: Value) -> R<()> {
-    let bytes = SLOT_BYTES * vm.heap.array_len(list) as u64;
-    let fuel = Budget::alloc_fuel(bytes + SLOT_BYTES) - Budget::alloc_fuel(bytes);
+    let n = vm.heap.array_len(list);
+    let (bytes, step) = (OBJ_BASE + crate::value::list(n, SLOT_BYTES), list_step(n, SLOT_BYTES));
+    let fuel = Budget::alloc_fuel(bytes + step) - Budget::alloc_fuel(bytes);
     vm.heap.budget.charge(fuel)?;
-    vm.heap.budget.reserve(SLOT_BYTES)?;
+    vm.heap.budget.reserve(step)?;
     if let Class::Array { elems, len, .. } = vm.heap.class_mut(list) {
         elems.push(v);
         *len = elems.len() as u32;
@@ -300,7 +301,7 @@ pub(super) fn same_value_zero(vm: &mut Vm, a: Value, b: Value) -> R<bool> {
 /// What `new_length` fills with holes.
 fn length_bytes(n: u32) -> u64 {
     if n as usize <= DENSE_GAP {
-        SLOT_BYTES * u64::from(n)
+        list(n as usize, SLOT_BYTES)
     } else {
         0
     }
@@ -331,7 +332,7 @@ fn array_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value>
         vm.room_beside(Value::Object(o), length_bytes(len));
         new_length(vm, o, len)?;
     } else {
-        vm.room_beside(Value::Object(o), SLOT_BYTES * items.len() as u64);
+        vm.room_beside(Value::Object(o), list(items.len(), SLOT_BYTES));
         vm.heap.array_resize(o, items.len())?;
         for (i, v) in items.iter().enumerate() {
             vm.heap.array_set(o, i, *v)?;

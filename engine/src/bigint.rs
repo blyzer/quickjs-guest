@@ -5,6 +5,7 @@
 //! from the operand sizes (the `*_cost` functions) before it runs one, and checks the size of the
 //! result against [`MAX_BITS`].
 
+use crate::arena::move_to_room;
 use std::cmp::Ordering;
 
 /// The largest magnitude a `BigInt` may have, in bits: the 2^20 bits QuickJS allows. QuickJS
@@ -292,7 +293,7 @@ impl Big {
     /// Give back a buffer that is much longer than the number in it.
     pub fn shrink(&mut self) {
         if self.mag.len() < self.mag.capacity() / 2 {
-            self.mag.shrink_to_fit();
+            move_to_room(&mut self.mag, 0);
         }
     }
 

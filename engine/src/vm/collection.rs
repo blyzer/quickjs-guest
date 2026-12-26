@@ -19,11 +19,11 @@ use super::array::same_value_zero;
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
-use crate::arena::Handle;
+use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
 use crate::shape::PropFlags;
-use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ENTRY_BYTES, COLL_SLOT_BYTES};
+use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY};
 
 /// How many deleted entries an iterator passes over for one fuel.
 const SKIP: usize = 32;
@@ -179,9 +179,13 @@ impl Vm {
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return Ok(());
         };
-        let slots = std::mem::take(&mut c.table).len() as u64;
+        let before = c.bytes();
+        c.table = Vec::new();
+        c.ordered = Some(Default::default());
+        let after = c.bytes();
         let entries = c.entries.len();
-        self.heap.budget.release(COLL_SLOT_BYTES * slots);
+        self.heap.budget.release(before);
+        self.heap.budget.reserve(after)?;
         for i in 0..entries {
             let key = match self.heap.class(h) {
                 Class::Collection(c) => c.entries[i].key,
@@ -213,7 +217,7 @@ impl Vm {
         } else {
             (elen, tlen)
         };
-        let after = COLL_ENTRY_BYTES * (new_elen as u64 + 1) + COLL_SLOT_BYTES * new_tlen as u64;
+        let after = Coll::price(new_elen + 1, new_tlen);
         if rebuild {
             self.heap.budget.charge(Budget::copy_fuel(elen as u64))?;
         }
@@ -230,7 +234,9 @@ impl Vm {
             let had_tombstones = c.entries.len() != c.live as usize;
             c.entries.retain(|e| !e.key.is_empty());
             // Room for the entries this index takes, and no more: only live ones are counted now.
-            c.entries.shrink_to(new_tlen / 2);
+            if c.entries.capacity() > new_tlen / 2 {
+                move_to_room(&mut c.entries, new_tlen / 2);
+            }
             c.first = 0;
             if had_tombstones {
                 c.epoch = c.epoch.wrapping_add(1);
@@ -261,7 +267,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn coll_insert_ordered(&mut self, h: Handle<Obj>, key: Value, val: Value, hash: u32) -> R<()> {
-        self.heap.alloc_charge(COLL_ENTRY_BYTES)?;
+        let n = match self.heap.class(h) {
+            Class::Collection(c) => c.entries.len(),
+            _ => 0,
+        };
+        self.heap.alloc_charge(Coll::price(n + 1, 0) - Coll::price(n, 0))?;
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return Ok(());
         };
@@ -349,7 +359,8 @@ impl Vm {
         c.live = 0;
         c.first = 0;
         c.epoch = c.epoch.wrapping_add(1);
-        self.heap.budget.release(bytes);
+        let left = c.bytes();
+        self.heap.budget.release(bytes - left);
     }
 
     /// The first live entry not older than `next_seq`: its position, key, value and sequence number.
@@ -553,7 +564,8 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
     let (true, Value::Object(o)) = (construct, this) else {
         return Err(vm.type_error(&format!("Constructor {name} requires 'new'")));
     };
-    vm.heap.set_class(o, Class::Collection(Box::new(Coll::with(map, weak))));
+    vm.heap
+        .set_class_charged(o, Class::Collection(Box::new(Coll::with(map, weak))))?;
     let iterable = vm.arg(args, 0);
     if matches!(iterable, Value::Undefined | Value::Null) {
         return Ok(this);

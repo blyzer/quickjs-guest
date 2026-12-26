@@ -177,7 +177,7 @@ Object.defineProperty(Int8Array.prototype, 'extra', {get: function () { return t
 //// a larger fill and loop
 var a = new Int32Array(1000); for (var i = 0; i < a.length; i++) a[i] = i * i; var s = 0; for (var i = 0; i < a.length; i++) s += a[i]; [s, a[999], a.slice(990).join(), a.indexOf(250000), a.lastIndexOf(0), a.subarray(10, 13).join(), new Uint8Array(a.buffer, 4, 4).join()]
 //// typed arrays and garbage collection
-var keep = []; for (var i = 0; i < 300; i++) { var a = new Uint8Array(1000); a[999] = i % 256; if (i % 50 === 0) keep.push(a); } var s = 0; keep.forEach(function (a) { s += a[999] + a.length; }); [keep.length, s]
+var keep = []; for (var i = 0; i < 1200; i++) { var a = new Uint8Array(1000); a[999] = i % 256; if (i % 50 === 0) keep.push(a); } var s = 0; keep.forEach(function (a) { s += a[999] + a.length; }); [keep.length, s]
 //// resizable: a length-tracking array follows the buffer
 var b = new ArrayBuffer(8, { maxByteLength: 16 }); var t = new Uint8Array(b); var out = [b.resizable, b.maxByteLength, t.length]; b.resize(12); out.push(t.length, b.byteLength); b.resize(4); out.push(t.length); out.join()
 //// resizable: a fixed-length array goes out of bounds and back

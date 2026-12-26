@@ -416,16 +416,16 @@ fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
     ];
     for (src, want) in runs {
         let fits = |limit: u64| matches!(run(&src, u64::MAX, limit * 50_000).0.outcome, Outcome::Ok { .. });
-        let first = (1..=140).find(|&l| fits(l)).unwrap();
-        assert!(first <= 95, "{src}: {first}");
-        for limit in first..=140 {
+        let first = (1..=200).find(|&l| fits(l)).unwrap();
+        assert!(first <= 125, "{src}: {first}");
+        for limit in first..=first + 45 {
             assert_eq!(value(&src, limit * 50_000).0, want, "{limit}: {src}");
         }
     }
     // Where no script runs, the room is there from the start: no more than the text and a little.
-    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_300_000).0, "300003");
+    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_500_000).0, "300003");
     assert_eq!(
-        value("'\\u0131'.repeat(300000).toUpperCase().length", 1_600_000).0,
+        value("'\\u0131'.repeat(300000).toUpperCase().length", 1_800_000).0,
         "300000"
     );
 }
@@ -439,7 +439,7 @@ fn a_program_that_builds_text_works_at_every_higher_limit() {
         (
             "var s = ('a'.repeat(9999) + 'b').repeat(20); s.replaceAll('b', () => { \
              var t = []; for (var i = 0; i < 20000; i++) t.push(i); return 'c'.repeat(9000) }).length",
-            2_100_000..3_000_000,
+            2_100_000..3_300_000,
             25_000,
         ),
         (
@@ -452,31 +452,31 @@ fn a_program_that_builds_text_works_at_every_higher_limit() {
         (
             "('a'.repeat(2063) + 'b').repeat(28).replace(/b/g, () => { 'q'.repeat(47491).charCodeAt(9); \
              return 'c'.repeat(2308) }).length",
-            850_000..1_000_000,
+            1_000_000..1_200_000,
             3_000,
         ),
         (
             "String.raw({ raw: Array(27).fill('x'.repeat(1916)) }, ...Array(27).fill({ toString() { var t = ''; \
              for (var i = 0; i < 2812; i++) t += i; t.length; return 'c'.repeat(7523) } })).length",
-            1_510_000..1_800_000,
+            1_510_000..2_050_000,
             5_000,
         ),
         (
             "JSON.stringify(Array(5).fill({ toJSON() { 'q'.repeat(67023).charCodeAt(9); \
              return 'c'.repeat(9542) } })).length",
-            540_000..700_000,
+            600_000..800_000,
             3_000,
         ),
         (
             "var r = 0, f = function () { var t = []; for (var i = 0; i < 10760; i++) t.push(i); return 'c'.repeat(10739) }; \
              for (var i = 0; i < 8; i++) r += ('a'.repeat(6143) + 'b').repeat(8).toUpperCase().length + f().length; r",
-            530_000..640_000,
+            650_000..850_000,
             3_000,
         ),
         (
             "var r = ''; for (var i = 0; i < 15; i++) r += (function () { var t = ''; for (var i = 0; i < 228; i++) t += i; \
              t.length; return 'c'.repeat(15920) })(); r.padStart(218363, 'ab').length",
-            810_000..900_000,
+            950_000..1_100_000,
             3_000,
         ),
     ];

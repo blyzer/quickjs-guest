@@ -53,6 +53,8 @@ pub enum Export {
 
 /// What one entry of the tables costs in the memory model.
 const ENTRY_BYTES: u64 = 64;
+/// What a request costs beyond that, before its texts.
+const REQUEST_BYTES: u64 = 80;
 
 impl ModuleCode {
     pub fn bytes(&self) -> u64 {
@@ -61,7 +63,7 @@ impl ModuleCode {
             .iter()
             .map(|r| {
                 let attributes = r.attributes.iter().map(|(k, v)| k.byte_size() + v.byte_size());
-                r.specifier.byte_size() + attributes.sum::<u64>()
+                REQUEST_BYTES + r.specifier.byte_size() + attributes.sum::<u64>()
             })
             .sum();
         let entries = self.requests.len()

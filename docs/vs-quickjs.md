@@ -30,21 +30,22 @@ This machine is noisy. Over these six runs, QuickJS's own time for a program has
 median 6% of its mean (25% at most); from its fastest to its slowest run it spans a median 17% of the
 median (72% at most). One program has a mean over 2x: `text-processing` 2.06x (sd 0.33). None is over 3x.
 
-**Instructions retired** (`tools/irbench.mjs`, native): 1.33x on the 14 workloads, 1.05x on the 6 library
-programs, 1.24x on all 20.
+**Instructions retired** (`tools/irbench.mjs`, native): 1.31x on the 14 workloads, 1.03x on the 6 library
+programs, 1.22x on all 20. These, the memory below and the two columns of the table are from after the prices of the memory model
+changed; the wall times are from before.
 
 | library program | wall, mean of 6 | instructions | memory |
 |---|---|---|---|
-| regexp-replace | 1.96x | 1.54x | 2.63x |
-| classes | 1.72x | 1.65x | 2.41x |
-| promise-chain | 1.45x | 0.97x | 3.55x |
-| regexp-scan | 1.44x | 1.03x | 4.12x |
-| async-await | 1.09x | 0.77x | 2.38x |
-| json-roundtrip | 0.78x | 0.69x | 2.23x |
+| regexp-replace | 1.96x | 1.55x | 1.97x |
+| classes | 1.72x | 1.61x | 2.45x |
+| promise-chain | 1.45x | 0.90x | 2.82x |
+| regexp-scan | 1.44x | 0.99x | 4.04x |
+| async-await | 1.09x | 0.77x | 2.33x |
+| json-roundtrip | 0.78x | 0.68x | 2.27x |
 
-**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.40x on the 14
-workloads (worst: `string-scan` 14.59x, `binary-trees` 4.09x, `text-processing` 3.44x) and 2.81x on the
-library programs.
+**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.22x on the 14
+workloads (worst: `string-scan` 8.00x, `text-processing` 3.43x, `tokenizer` 3.16x) and 2.57x on the
+library programs. It was 2.40x and 2.81x before the prices of the memory model covered what values really take.
 
 **Size and startup** (`node bench/startup.mjs`): 2,729,222 B against 1,324,534 B raw (2.06x), 867,877
 against 470,892 gzipped (1.84x). Median startup 0.356 ms against 0.266 ms (1.34x).
@@ -97,7 +98,7 @@ thrown out as noise of the shared machine; it had fabric-engine at 1.62x and 1.6
 - **Limits are not the reason for the gap.** The QuickJS engines count memory and poll for an interrupt whether
   or not a limit is set: setting both changes their instructions by less than 0.1%. What they do not have is a
   fuel count that is exact and the same on every run.
-- The instruction ratio is higher than the 1.24x above because `irbench.mjs` builds QuickJS-NG with `-O2` and
+- The instruction ratio is higher than the 1.22x above because `irbench.mjs` builds QuickJS-NG with `-O2` and
   assertions. The wasm module does too, so the wasm time ratio above is not only another target but another build.
 - The process memory includes the program itself: the line "a process that runs `1`".
 - The startup line is one more runtime in a process that has made some before, freed again. The first runtime of

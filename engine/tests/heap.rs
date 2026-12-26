@@ -346,7 +346,7 @@ fn the_fingerprint_is_deterministic() {
     assert_eq!(a, GOLDEN, "fingerprint is {a:#018x}");
 }
 
-const GOLDEN: u64 = 0xe9041362aabbcbe2;
+const GOLDEN: u64 = 0x9a730b6e2ed82b51;
 
 /// The language-level workload: counters and fingerprint pinned.
 #[test]
@@ -357,7 +357,7 @@ fn the_language_workload_is_pinned() {
     assert_eq!(a, LANG_GOLDEN, "(fuel, peak, fingerprint) = {:#x?}", a);
 }
 
-const LANG_GOLDEN: (u64, u64, u64) = (128999, 262179, 0xd199_fde6_1d0d_1c48);
+const LANG_GOLDEN: (u64, u64, u64) = (0x20090, 0x100036, 0xed62_14f7_d062_cd75);
 
 #[test]
 fn environments_arrays_and_accessors_are_traced_and_accounted() {
@@ -412,15 +412,15 @@ fn environments_arrays_and_accessors_are_traced_and_accounted() {
 
 #[test]
 fn array_growth_is_charged_and_shrinking_refunds() {
-    use fabric_engine::value::Class;
+    use fabric_engine::value::{Class, BLOCK};
     let mut h = Heap::new(Budget::new(10_000_000, 4096));
     let arr = h.new_object_of(None, Class::array(Vec::new())).unwrap();
     let before = h.budget.mem_used();
     h.array_resize(arr, 100).unwrap();
-    assert_eq!(h.budget.mem_used(), before + 100 * 16);
+    assert_eq!(h.budget.mem_used(), before + BLOCK + 100 * 16);
     check(&h);
     h.array_resize(arr, 10).unwrap();
-    assert_eq!(h.budget.mem_used(), before + 10 * 16);
+    assert_eq!(h.budget.mem_used(), before + BLOCK + 10 * 16);
     check(&h);
     assert_eq!(
         h.array_resize(arr, 1_000_000),

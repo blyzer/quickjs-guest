@@ -61,10 +61,10 @@ fn calls_that_never_settle_run_out_of_memory_not_the_machine() {
 #[test]
 fn memory_comes_back_when_the_calls_finish() {
     // 2000 calls are all pending at once (their jobs run when the script ends), so the peak of one
-    // batch grows with the number of calls: about 400 to 440 bytes each, depending on where the
+    // batch grows with the number of calls: about 810 bytes each, depending on where the
     // collector's trigger falls. What must hold is that the memory is returned once the calls
     // finish. The peak of a session of repeated batches settles after the first few (garbage from
-    // the last batch is collected when the next needs room); a leak would add about 800,000 bytes a
+    // the last batch is collected when the next needs room); a leak would add about 1,600,000 bytes a
     // batch for ever.
     let batch = "async function f(i) { await 0; return i; } for (var i = 0; i < 2000; i++) f(i); 1";
     let one = steps(&[batch], big());
@@ -83,7 +83,7 @@ fn memory_comes_back_when_the_calls_finish() {
         big(),
     );
     assert!(
-        one.mem_peak < few.mem_peak + 2000 * 460,
+        one.mem_peak < few.mem_peak + 2000 * 850,
         "{} vs {}",
         one.mem_peak,
         few.mem_peak

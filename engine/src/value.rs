@@ -27,12 +27,61 @@ pub enum Value {
     Empty,
 }
 
-pub const STR_BASE: u64 = 24;
-pub const ROPE_NODE: u64 = 16;
-pub const OBJ_BASE: u64 = 32;
-/// A `BigInt` cell, before its limbs.
-pub const BIG_BASE: u64 = 24;
+// The memory model. Every price is a fixed number, never `size_of`, so that all targets count the same. It
+// covers what the value takes where it takes most, on a 64-bit target: its slot in an arena, and for each
+// block of its own `BLOCK` bytes for the allocator, whose smallest block has 32 bytes. Tests keep the types
+// within their prices (`vm::cost_tests`) and the prices close to what is held (`tests/real_memory.rs`). A
+// list that doubles when it is full can hold up to twice what it counts for.
+
+/// One slot of a string. A short text is inside it (`Chars::mem_size`), and so are the halves of a rope.
+pub const STR_BASE: u64 = 40;
+/// One slot of an object, of any class.
+pub const OBJ_BASE: u64 = 104;
+/// One slot of a `BigInt`, before its limbs.
+pub const BIG_BASE: u64 = 40;
+/// A property, an element or a captured variable.
 pub const SLOT_BYTES: u64 = 16;
+/// What a block of memory costs beside its contents.
+pub const BLOCK: u64 = 16;
+
+/// Bytes of `n` items of `each` bytes in a block that was made for them.
+#[inline(always)]
+pub fn exact(n: usize, each: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        BLOCK + (each * n as u64).max(16)
+    }
+}
+
+/// Bytes of `n` items of `each` bytes in a list that grows: the first item makes room for four.
+#[inline(always)]
+pub fn list(n: usize, each: u64) -> u64 {
+    if n == 0 {
+        0
+    } else {
+        BLOCK + each * n.max(4) as u64
+    }
+}
+
+/// What one more item adds to `list(n, each)`.
+#[inline(always)]
+pub fn list_step(n: usize, each: u64) -> u64 {
+    match n {
+        0 => BLOCK + 4 * each,
+        1..=3 => 0,
+        _ => each,
+    }
+}
+
+/// Bytes of the reactions to a promise. A list of them starts with room for one: most promises have no more.
+pub fn reactions(n: usize) -> u64 {
+    if n == 1 {
+        BLOCK + REACTION_BYTES
+    } else {
+        list(n, REACTION_BYTES)
+    }
+}
 /// Longest string, in code units.
 pub const MAX_STRING_LEN: usize = (1 << 30) - 1;
 /// Concatenations shorter than this are copied; longer ones become rope nodes.
@@ -40,7 +89,7 @@ pub const ROPE_THRESHOLD: usize = 32;
 
 /// Cost-model bytes of a `BigInt` cell: fixed constants, so the same on every target.
 pub fn big_size(b: &Big) -> u64 {
-    BIG_BASE + 4 * b.limbs() as u64
+    BIG_BASE + exact(b.limbs(), 4)
 }
 
 pub enum StrRepr {
@@ -56,8 +105,8 @@ pub struct Str {
 impl Str {
     pub fn size(&self) -> u64 {
         match &self.repr {
-            StrRepr::Flat(c) => STR_BASE + c.byte_size(),
-            StrRepr::Rope { .. } => STR_BASE + ROPE_NODE,
+            StrRepr::Flat(c) => STR_BASE + c.mem_size(),
+            StrRepr::Rope { .. } => STR_BASE,
         }
     }
 }
@@ -230,6 +279,20 @@ impl FinCell {
 pub struct ReData {
     pub prog: Rc<crate::regexp::Program>,
     pub source: Handle<Str>,
+    /// The program is this object's own. That of a literal belongs to the code, which counts it and lives as
+    /// long as the machine.
+    pub owned: bool,
+}
+
+/// The box of a `RegExp`, of an `ArrayBuffer`, and of an iterator of `matchAll`.
+pub const RE_BYTES: u64 = 32;
+pub const BUF_BYTES: u64 = 48;
+pub const REITER_BYTES: u64 = 48;
+
+impl ReData {
+    pub fn bytes(&self) -> u64 {
+        RE_BYTES + if self.owned { self.prog.mem_bytes() } else { 0 }
+    }
 }
 
 /// The state of an iterator made by `matchAll`.
@@ -241,16 +304,17 @@ pub struct ReIter {
     pub done: bool,
 }
 
-/// Bytes a `RegExp` iterator costs in the model.
-pub const REITER_BYTES: u64 = 48;
-
-/// Bytes one entry of a `Map` or `Set` costs in the model, and one slot of its index.
+/// The box of a `Map` or `Set` and one entry of it. Its index has `COLL_SLOT_BYTES` a place.
+pub const COLL_BASE: u64 = 96;
 pub const COLL_ENTRY_BYTES: u64 = 48;
-/// What one cell of a `FinalizationRegistry` costs, and one object on the keep-alive list of a job.
+pub const COLL_SLOT_BYTES: u64 = 4;
+/// The box of a `FinalizationRegistry`, one cell of it, and one object on the keep-alive list of a job.
+pub const FIN_REG_BYTES: u64 = 80;
 pub const FIN_CELL_BYTES: u64 = 48;
-pub const KEPT_BYTES: u64 = 24;
-/// What one reaction waiting on a promise, and one queued job, cost in the model.
-pub const REACTION_BYTES: u64 = 80;
+pub const KEPT_BYTES: u64 = 32;
+/// The box of a promise, one reaction waiting on it, and one queued job.
+pub const PROMISE_BYTES: u64 = 80;
+pub const REACTION_BYTES: u64 = 64;
 pub const JOB_BYTES: u64 = 96;
 
 /// A callback waiting on a promise, with the capability of the promise `then` returned (all three
@@ -273,7 +337,21 @@ pub struct PState {
     pub handled: bool,
 }
 
+impl FinReg {
+    pub fn bytes(&self) -> u64 {
+        FIN_REG_BYTES + list(self.cells.len(), FIN_CELL_BYTES)
+    }
+}
+
 impl PState {
+    /// Bytes of the two lists, in the cost model.
+    pub fn reaction_bytes(&self) -> u64 {
+        reactions(self.fulfill.len()) + reactions(self.reject.len())
+    }
+
+    pub fn bytes(&self) -> u64 {
+        PROMISE_BYTES + self.reaction_bytes()
+    }
     #[allow(clippy::new_without_default)]
     pub fn new() -> PState {
         PState {
@@ -285,9 +363,9 @@ impl PState {
         }
     }
 }
-pub const COLL_SLOT_BYTES: u64 = 4;
-/// A key in the ordered index of a collection.
+/// A key in the ordered index of a collection, and the box of that index.
 pub const COLL_ORDERED_BYTES: u64 = 96;
+pub const COLL_ORDERED_BASE: u64 = 48;
 /// An empty slot in a collection's index.
 pub const COLL_EMPTY: u32 = u32::MAX;
 /// An argument that no longer shares its parameter's variable.
@@ -331,7 +409,7 @@ impl CollKey {
     /// What one key costs in the ordered index.
     pub fn bytes(&self) -> u64 {
         match self {
-            CollKey::Big(_, limbs) => COLL_ORDERED_BYTES + 4 * limbs.len() as u64,
+            CollKey::Big(_, limbs) => COLL_ORDERED_BYTES + exact(limbs.len(), 4),
             _ => COLL_ORDERED_BYTES,
         }
     }
@@ -397,9 +475,12 @@ impl Coll {
 
     /// Bytes of the entries and their index, in the cost model.
     pub fn bytes(&self) -> u64 {
-        COLL_ENTRY_BYTES * self.entries.len() as u64
-            + COLL_SLOT_BYTES * self.table.len() as u64
-            + self.ordered.as_ref().map_or(0, |o| o.bytes)
+        Coll::price(self.entries.len(), self.table.len())
+            + self.ordered.as_ref().map_or(0, |o| COLL_ORDERED_BASE + o.bytes)
+    }
+    /// Bytes for so many entries and places in the index.
+    pub fn price(entries: usize, slots: usize) -> u64 {
+        COLL_BASE + list(entries, COLL_ENTRY_BYTES) + exact(slots, COLL_SLOT_BYTES)
     }
 
     /// Put position `i` into a table that is at most half full. False, with nothing changed, when
@@ -479,7 +560,7 @@ pub struct AgData {
 
 /// Bytes of an async generator's extra part, and of one queued request.
 pub const AG_BYTES: u64 = 48;
-pub const AGREQ_BYTES: u64 = 40;
+pub const AGREQ_BYTES: u64 = 32;
 
 impl GenState {
     /// The state of a generator whose body is running: its frame is on the interpreter's stacks.
@@ -499,9 +580,9 @@ impl GenState {
 }
 
 /// Bytes of a generator's fixed part in the cost model.
-pub const GEN_BYTES: u64 = 96;
+pub const GEN_BYTES: u64 = 128;
 /// Bytes of one saved `try` handler.
-pub const HANDLER_BYTES: u64 = 16;
+pub const HANDLER_BYTES: u64 = 20;
 
 pub struct Obj {
     pub shape: Handle<Shape>,
@@ -525,34 +606,49 @@ impl Class {
     /// Heap bytes of the payload, in the cost model.
     pub fn extra_size_of_gen(g: &GenState) -> u64 {
         GEN_BYTES
-            + SLOT_BYTES * g.stack.len() as u64
-            + HANDLER_BYTES * g.handlers.len() as u64
-            + g.ag
-                .as_ref()
-                .map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64)
+            + exact(g.stack.len(), SLOT_BYTES)
+            + exact(g.handlers.len(), HANDLER_BYTES)
+            + g.ag.as_ref().map_or(0, |a| AG_BYTES + list(a.queue.len(), AGREQ_BYTES))
     }
 
     pub fn extra_size(&self) -> u64 {
         match self {
-            Class::Array { elems, .. } => SLOT_BYTES * elems.len() as u64,
-            Class::Env { vars, .. } => SLOT_BYTES * vars.len() as u64,
-            Class::Bound { args, .. } => SLOT_BYTES * args.len() as u64,
+            Class::Array { elems, .. } => list(elems.len(), SLOT_BYTES),
+            Class::Env { vars, .. } => exact(vars.len(), SLOT_BYTES),
+            Class::Bound { args, .. } => exact(args.len(), SLOT_BYTES),
             Class::Generator(g) => Class::extra_size_of_gen(g),
-            Class::Arguments { map, .. } => 4 * map.len() as u64,
-            Class::ArrayBuffer(b) => b.data.len() as u64,
-            Class::RegExp(r) => r.prog.mem_bytes(),
+            Class::Arguments { map, .. } => exact(map.len(), 4),
+            Class::ArrayBuffer(b) => BUF_BYTES + exact(b.data.len(), 1),
+            Class::RegExp(r) => r.bytes(),
             Class::ReIter(_) => REITER_BYTES,
-            Class::Promise(p) => REACTION_BYTES * (p.fulfill.len() + p.reject.len()) as u64,
+            Class::Promise(p) => p.bytes(),
             Class::Collection(c) => c.bytes(),
-            Class::FinReg(f) => FIN_CELL_BYTES * f.cells.len() as u64,
+            Class::FinReg(f) => f.bytes(),
             _ => 0,
         }
     }
 }
 
 impl Obj {
+    /// How many values the collector looks at in it.
+    pub fn values(&self) -> usize {
+        self.slots.len()
+            + match &self.class {
+                Class::Array { elems, .. } => elems.len(),
+                Class::Env { vars, .. } => vars.len(),
+                Class::Bound { args, .. } => args.len(),
+                Class::Generator(g) => {
+                    6 + g.stack.len() + g.handlers.len() + g.ag.as_ref().map_or(0, |a| 2 * a.queue.len())
+                }
+                Class::Promise(p) => 5 * (p.fulfill.len() + p.reject.len()),
+                Class::Collection(c) => 3 * c.entries.len(),
+                Class::FinReg(f) => 3 * f.cells.len(),
+                _ => 0,
+            }
+    }
+
     pub fn size(&self) -> u64 {
-        OBJ_BASE + SLOT_BYTES * self.slots.len() as u64 + self.class.extra_size()
+        OBJ_BASE + list(self.slots.len(), SLOT_BYTES) + self.class.extra_size()
     }
 }
 

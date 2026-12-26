@@ -6,7 +6,7 @@
 //! reachable from the roots passed in, the persistent roots, or the realm's base
 //! shape is freed.
 
-use crate::arena::{Arena, Handle};
+use crate::arena::{move_to_room, Arena, Handle};
 use crate::atom::{Atom, AtomTable, ATOM_BASE};
 use crate::bigint::Big;
 use crate::budget::{Budget, Trap};
@@ -15,9 +15,9 @@ use crate::shape::{
     index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
 };
 use crate::value::{
-    big_size, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES, AG_BYTES,
-    BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
-    REACTION_BYTES, ROPE_NODE, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    big_size, list, list_step, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES,
+    AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
+    REACTION_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use std::hash::Hasher;
 
@@ -25,20 +25,20 @@ use std::hash::Hasher;
 /// edited in place, so building a large object is linear, not quadratic.
 pub const DICT_THRESHOLD: usize = 64;
 /// Garbage that a collection for want of room has to be worth, unless there is no other way.
-const GC_LEAST_GAIN: u64 = 512;
-/// The collector does not run below this much live heap.
-pub const GC_MIN_SOFT: u64 = 256 * 1024;
+const GC_LEAST_GAIN: u64 = 2048;
+/// The collector does not run before this much was allocated since it last ran, as long as the limit is far.
+pub const GC_LEAST_GAP: u64 = 1024 * 1024;
 /// Fuel of an unpaid collection for each slot of the arenas, which it visits, used or not.
 const GC_SLOT_FUEL: u64 = 1;
-/// Values and words of objects that it marks for one fuel.
+/// Values that it marks for one fuel.
 const GC_VALUES_PER_FUEL: u64 = 8;
 /// Roots that any collection marks for free. A deep stack or a long list of names that native code keeps
 /// has more of them, which are walked again each time.
 const GC_FREE_ROOTS: u64 = 4096;
 /// Roots beyond those that it marks for one fuel. Most were marked already, or need no mark.
 const GC_ROOTS_PER_FUEL: u64 = 16;
-/// Bytes of free slots (`free_bytes`), beyond those the allocations have paid for, that it visits for one fuel.
-const GC_FREE_BYTES_PER_FUEL: u64 = 128;
+/// Free slots, beyond those the allocations have paid for, that it visits for one fuel.
+const GC_FREE_SLOTS_PER_FUEL: u64 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootId(u32);
@@ -64,12 +64,12 @@ pub enum SetResult {
     NotExtensible,
 }
 
+/// Something marked whose references were not followed yet. Each value is marked before it gets on the list
+/// of these, so the list is never longer than the number of values, however often they are referred to. What
+/// refers to nothing else, or only to names, does not get on it.
 enum Edge {
-    Atom(Atom),
-    Str(Handle<Str>),
-    Big(Handle<Big>),
+    Rope(Handle<Str>),
     Obj(Handle<Obj>),
-    Shape(Handle<Shape>),
 }
 
 /// Rounds of the ephemeron pass that look at every entry, before `Waiting` is made.
@@ -82,18 +82,6 @@ struct WeakMet {
     colls: Vec<Handle<Obj>>,
     refs: Vec<Handle<Obj>>,
     regs: Vec<Handle<Obj>>,
-}
-
-// Called from every arm of the marking loop; a call per edge costs real time.
-#[inline(always)]
-fn push_edge(work: &mut Vec<Edge>, v: &Value) {
-    match v {
-        Value::String(s) => work.push(Edge::Str(*s)),
-        Value::BigInt(b) => work.push(Edge::Big(*b)),
-        Value::Symbol(a) => work.push(Edge::Atom(*a)),
-        Value::Object(o) => work.push(Edge::Obj(*o)),
-        _ => {}
-    }
 }
 
 /// The values of weak entries whose key was not reached yet, by the slot of the key: what an object that is
@@ -130,8 +118,8 @@ pub(crate) fn list_fuel(n: usize) -> u64 {
     (n as u64).saturating_sub(FREE_KEYS) / 4
 }
 
-/// Give storage back once a list uses less than a quarter of it. Storage is counted by the length
-/// of the list, so what an emptied one held on to would escape the memory limit. Room for as many
+/// Give storage back once a list uses less than half of it. Storage is counted by the length
+/// of the list, so what an emptied one held on to would escape the memory limit. Room for half as many
 /// items again is left, so adding and removing in turn moves a constant number of items a call. Storage of
 /// a few bytes stays: a list that is emptied and filled again and again would ask for it each time.
 #[inline]
@@ -141,9 +129,9 @@ pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
     #[cold]
     #[inline(never)]
     fn shrink<T>(list: &mut Vec<T>) {
-        list.shrink_to(2 * list.len());
+        move_to_room(list, list.len() + list.len() / 2);
     }
-    if list.capacity() * std::mem::size_of::<T>() > FEW && list.len() < list.capacity() / 4 {
+    if list.capacity() * std::mem::size_of::<T>() > FEW && list.len() < list.capacity() / 2 {
         shrink(list);
     }
 }
@@ -193,7 +181,7 @@ impl Heap {
         let base = Shape::empty();
         budget.force_reserve(base.size());
         let empty_shape = shapes.alloc(base, || 0);
-        let soft_limit = GC_MIN_SOFT.min(budget.mem_limit() / 2);
+        let soft_limit = GC_LEAST_GAP.min(budget.mem_limit() / 2);
         Heap {
             budget,
             strs: Arena::new(),
@@ -269,7 +257,7 @@ impl Heap {
         if chars.len() > MAX_STRING_LEN {
             return Err(Trap::StringTooLong);
         }
-        self.alloc_charge(STR_BASE + chars.byte_size())?;
+        self.alloc_charge(STR_BASE + chars.mem_size())?;
         let len = chars.len() as u32;
         let v = Str {
             len,
@@ -335,17 +323,16 @@ impl Heap {
         let total = self.strs.get(h).map_or(0, |s| s.len as usize);
         self.budget.charge(Budget::copy_fuel(total as u64))?;
         // A rope of a few nodes can stand for a gigabyte, so its text has to fit before it is made.
-        let grow = |bytes: u64| bytes.saturating_sub(ROPE_NODE);
-        self.budget.check_fits(grow(total as u64))?;
+        self.budget.check_fits(32 + total as u64)?;
         let flat = match self.gather_leaves::<false>(h, total)? {
             Some(c) => c,
             None => {
-                self.budget.check_fits(grow(2 * total as u64))?;
+                self.budget.check_fits(32 + 2 * total as u64)?;
                 self.gather_leaves::<true>(h, total)?
                     .expect("a wide copy takes any leaf")
             }
         };
-        self.budget.reserve(grow(flat.byte_size()))?;
+        self.budget.reserve(flat.mem_size())?;
         if let Some(s) = self.strs.get_mut(h) {
             s.repr = StrRepr::Flat(flat);
         }
@@ -412,7 +399,7 @@ impl Heap {
             let c = Chars::concat(ca, cb);
             return self.new_str(c);
         }
-        self.alloc_charge(STR_BASE + ROPE_NODE)?;
+        self.alloc_charge(STR_BASE)?;
         let v = Str {
             len: total as u32,
             repr: StrRepr::Rope { left: a, right: b },
@@ -601,8 +588,7 @@ impl Heap {
             .unwrap_or_else(|| panic!("stale object handle {h:?}"))
     }
 
-    /// Change an object's class. Only for payload-free classes: the accounting of
-    /// the old and new payload must agree.
+    /// Change an object's class to one that counts for as many bytes.
     pub fn set_class(&mut self, h: Handle<Obj>, class: Class) {
         let o = self.obj_mut(h);
         assert_eq!(
@@ -611,6 +597,14 @@ impl Heap {
             "set_class must not change the object's size"
         );
         o.class = class;
+    }
+
+    /// `set_class` to one that holds at least as much, which is charged.
+    pub fn set_class_charged(&mut self, h: Handle<Obj>, class: Class) -> Result<(), Trap> {
+        let (old, new) = (self.obj(h).class.extra_size(), class.extra_size());
+        self.alloc_charge(new - old)?;
+        self.obj_mut(h).class = class;
+        Ok(())
     }
 
     /// How many values and open handlers a suspended generator has saved.
@@ -647,8 +641,7 @@ impl Heap {
         let (old, kept) = match &self.obj(h).class {
             Class::Generator(b) => (
                 Class::extra_size_of_gen(b),
-                b.ag.as_ref()
-                    .map_or(0, |a| AG_BYTES + AGREQ_BYTES * a.queue.len() as u64),
+                b.ag.as_ref().map_or(0, |a| AG_BYTES + list(a.queue.len(), AGREQ_BYTES)),
             ),
             _ => panic!("a generator"),
         };
@@ -703,7 +696,8 @@ impl Heap {
 
     /// Queue a request, charging for it.
     pub fn ag_enqueue(&mut self, h: Handle<Obj>, r: AgReq) -> Result<(), Trap> {
-        self.alloc_charge(AGREQ_BYTES)?;
+        let n = self.ag(h).expect("an async generator").queue.len();
+        self.alloc_charge(list(n + 1, AGREQ_BYTES) - list(n, AGREQ_BYTES))?;
         self.ag_mut(h).expect("an async generator").queue.push_back(r);
         Ok(())
     }
@@ -712,12 +706,16 @@ impl Heap {
     pub fn ag_dequeue(&mut self, h: Handle<Obj>) -> Option<AgReq> {
         let queue = &mut self.ag_mut(h)?.queue;
         let r = queue.pop_front();
+        let left = queue.len();
         // As `shrink_spare` does for a list.
-        if queue.len() < queue.capacity() / 4 {
-            queue.shrink_to(2 * queue.len());
+        if left < queue.capacity() / 4 {
+            let mut small = std::collections::VecDeque::with_capacity(2 * left);
+            small.append(queue);
+            *queue = small;
         }
         if r.is_some() {
-            self.budget.release(AGREQ_BYTES);
+            self.budget
+                .release(list(left + 1, AGREQ_BYTES) - list(left, AGREQ_BYTES));
         }
         r
     }
@@ -896,8 +894,17 @@ impl Heap {
             }
             _ => Vec::new(),
         };
-        self.budget.release(SLOT_BYTES * tail.len() as u64);
+        self.budget
+            .release(list(from + tail.len(), SLOT_BYTES) - list(from, SLOT_BYTES));
         tail
+    }
+
+    /// How many elements the dense part has from `from` on, holes not counted.
+    pub fn array_dense_count(&self, h: Handle<Obj>, from: usize) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems[from.min(elems.len())..].iter().filter(|v| !v.is_empty()).count(),
+            _ => 0,
+        }
     }
 
     /// Resize the dense part to `n` elements (new ones are holes), charging the difference.
@@ -905,7 +912,7 @@ impl Heap {
     pub fn array_resize(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
         let old = self.array_len(h);
         if n > old {
-            let bytes = SLOT_BYTES * (n - old) as u64;
+            let bytes = list(n, SLOT_BYTES) - list(old, SLOT_BYTES);
             self.budget.charge(Budget::copy_fuel((n - old) as u64))?;
             self.alloc_charge(bytes)?;
         }
@@ -913,7 +920,7 @@ impl Heap {
             if n < old {
                 elems.truncate(n);
                 shrink_spare(elems);
-                self.budget.release(SLOT_BYTES * (old - n) as u64);
+                self.budget.release(list(old, SLOT_BYTES) - list(n, SLOT_BYTES));
                 return Ok(());
             }
             elems.resize(n, Value::Empty);
@@ -1093,21 +1100,24 @@ impl Heap {
         }
         if !shared {
             // Private shape: edit in place.
-            let indexed_after = nkeys + 1 > INDEX_THRESHOLD;
-            let had_index = self.shape(sid).index.is_some();
-            let mut need = SHAPE_KEY + SLOT_BYTES;
-            if indexed_after {
-                need += SHAPE_INDEX_ENTRY * if had_index { 1 } else { (nkeys + 1) as u64 };
-            }
             self.budget.charge(1)?;
-            self.budget.reserve(need)?;
             let sh = self.shapes.get_mut(sid).expect("live");
             let slots = &mut self.objs.get_mut(h).expect("live").slots;
             if sh.must_compact_to_grow() {
                 self.stats.keys_moved += sh.keys.len() as u64;
+                let before = sh.size() + list(slots.len(), SLOT_BYTES);
                 sh.compact(slots);
+                self.budget.release(before - sh.size() - list(slots.len(), SLOT_BYTES));
             }
-            let at = sh.keys.len() as u32;
+            // Deleted keys that are still there count as well.
+            let nkeys = sh.keys.len();
+            let indexed_after = nkeys + 1 > INDEX_THRESHOLD;
+            let mut need = SHAPE_KEY + list_step(nkeys, SLOT_BYTES);
+            if indexed_after {
+                need += SHAPE_INDEX_ENTRY * if sh.index.is_some() { 1 } else { (nkeys + 1) as u64 };
+            }
+            self.budget.reserve(need)?;
+            let at = nkeys as u32;
             sh.keys.push((a, flags));
             if indexed_after {
                 match sh.index.as_mut() {
@@ -1119,7 +1129,7 @@ impl Heap {
             return Ok(());
         }
         let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
-            self.budget.reserve(SLOT_BYTES)?;
+            self.budget.reserve(list_step(nkeys, SLOT_BYTES))?;
             c
         } else {
             let mut keys = Vec::with_capacity(nkeys + 1);
@@ -1128,7 +1138,7 @@ impl Heap {
             let fresh = Shape::with_keys(keys, Some(sid), true);
             let size = fresh.size();
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
-            self.alloc_charge(size + SHAPE_TRANSITION + SLOT_BYTES)?;
+            self.alloc_charge(size + SHAPE_TRANSITION + list_step(nkeys, SLOT_BYTES))?;
             let cid = self.shapes.alloc(fresh, || self.budget.room() / SHAPE_BASE);
             self.shapes.get_mut(sid).expect("live").add_transition(a, flags, cid);
             cid
@@ -1156,7 +1166,7 @@ impl Heap {
         let idx = self.shape(sid).find(a).expect("own key");
         let sh = self.shapes.get_mut(sid).expect("live");
         let slots = &mut self.objs.get_mut(h).expect("live").slots;
-        let before = sh.size() + SLOT_BYTES * slots.len() as u64;
+        let before = sh.size() + list(slots.len(), SLOT_BYTES);
         if sh.index.is_some() {
             slots[idx] = Value::Undefined;
             if sh.delete_key(idx) {
@@ -1170,7 +1180,7 @@ impl Heap {
             shrink_spare(&mut sh.keys);
             shrink_spare(slots);
         }
-        let after = sh.size() + SLOT_BYTES * slots.len() as u64;
+        let after = sh.size() + list(slots.len(), SLOT_BYTES);
         self.budget.release(before - after);
         Ok(true)
     }
@@ -1294,49 +1304,89 @@ impl Heap {
         self.budget.mem_used() >= self.soft_limit
     }
 
+    /// Mark an object that something reached refers to.
+    #[inline(always)]
+    fn reach(&self, work: &mut Vec<Edge>, h: Handle<Obj>) {
+        if self.objs.mark(h).is_some() {
+            work.push(Edge::Obj(h));
+        }
+    }
+
+    #[inline(always)]
+    fn reach_some(&self, work: &mut Vec<Edge>, h: Option<Handle<Obj>>) {
+        if let Some(h) = h {
+            self.reach(work, h);
+        }
+    }
+
+    #[inline(always)]
+    fn reach_str(&self, work: &mut Vec<Edge>, h: Handle<Str>) {
+        if let Some(Str {
+            repr: StrRepr::Rope { .. },
+            ..
+        }) = self.strs.mark(h)
+        {
+            work.push(Edge::Rope(h));
+        }
+    }
+
+    // Called from every arm of the marking loop; a call per value costs real time.
+    #[inline(always)]
+    fn reach_value(&self, work: &mut Vec<Edge>, v: &Value) {
+        match v {
+            Value::String(s) => self.reach_str(work, *s),
+            Value::BigInt(b) => {
+                self.bigs.mark(*b);
+            }
+            Value::Symbol(a) => self.atoms.mark(*a),
+            Value::Object(o) => self.reach(work, *o),
+            _ => {}
+        }
+    }
+
+    /// Mark a shape, the shapes it was made from, and their keys.
+    #[inline]
+    fn reach_shape(&self, h: Handle<Shape>) {
+        let mut next = Some(h);
+        while let Some(sh) = next.and_then(|h| self.shapes.mark(h)) {
+            for a in sh.live_keys() {
+                self.atoms.mark(a);
+            }
+            next = sh.parent;
+        }
+    }
+
     /// Mark what the edges in `work` lead to, and empty it. With `WAITS` the objects reached are listed.
     /// Compiled twice, as the test is on the path of every object. `work` is a local variable here, which
     /// keeps its parts in registers.
     #[inline(never)]
-    fn mark_from<const WAITS: bool>(
-        &mut self,
-        list: &mut Vec<Edge>,
-        weak: &mut WeakMet,
-        reached: &mut Vec<Handle<Obj>>,
-    ) {
+    fn mark_from<const WAITS: bool>(&self, list: &mut Vec<Edge>, weak: &mut WeakMet, reached: &mut Vec<Handle<Obj>>) {
         let mut work = std::mem::take(list);
         while let Some(e) = work.pop() {
             match e {
-                Edge::Atom(a) => self.atoms.mark(a),
-                Edge::Big(h) => {
-                    self.bigs.mark(h);
-                }
-                Edge::Str(h) => {
-                    if self.strs.mark(h) {
-                        if let Some(Str {
-                            repr: StrRepr::Rope { left, right },
-                            ..
-                        }) = self.strs.get(h)
-                        {
-                            work.push(Edge::Str(*left));
-                            work.push(Edge::Str(*right));
-                        }
+                Edge::Rope(h) => {
+                    if let Some(Str {
+                        repr: StrRepr::Rope { left, right },
+                        ..
+                    }) = self.strs.get(h)
+                    {
+                        self.reach_str(&mut work, *left);
+                        self.reach_str(&mut work, *right);
                     }
                 }
                 Edge::Obj(h) => {
-                    if self.objs.mark(h) {
-                        if WAITS {
-                            reached.push(h);
+                    if WAITS {
+                        reached.push(h);
+                    }
+                    if let Some(o) = self.objs.get(h) {
+                        self.reach_shape(o.shape);
+                        if let Some(p) = o.proto {
+                            self.reach(&mut work, p);
                         }
-                        if let Some(o) = self.objs.get(h) {
-                            work.push(Edge::Shape(o.shape));
-                            if let Some(p) = o.proto {
-                                work.push(Edge::Obj(p));
-                            }
-                            for v in &o.slots {
-                                push_edge(&mut work, v);
-                            }
-                            match &o.class {
+                        for v in &o.slots {
+                            self.reach_value(&mut work, v);
+                        }
+                        match &o.class {
                                 Class::Ordinary
                                 | Class::Native(_)
                                 | Class::RawJson
@@ -1344,43 +1394,43 @@ impl Heap {
                                 | Class::Namespace(_)
                                 | Class::Date(_)
                                 | Class::ArrayBuffer(_) => {}
-                                Class::Typed { buf, .. } | Class::DataView { buf, .. } => work.push(Edge::Obj(*buf)),
-                                Class::Array { elems, .. } => elems.iter().for_each(|v| push_edge(&mut work, v)),
-                                Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
-                                Class::ModRef { env, .. } => work.push(Edge::Obj(*env)),
+                                Class::Typed { buf, .. } | Class::DataView { buf, .. } => self.reach(&mut work, *buf),
+                                Class::Array { elems, .. } => elems.iter().for_each(|v| self.reach_value(&mut work, v)),
+                                Class::Function { env, .. } => self.reach_some(&mut work, *env),
+                                Class::ModRef { env, .. } => self.reach(&mut work, *env),
                                 Class::Env { parent, vars } => {
-                                    work.extend(parent.map(Edge::Obj));
-                                    vars.iter().for_each(|v| push_edge(&mut work, v));
+                                    self.reach_some(&mut work, *parent);
+                                    vars.iter().for_each(|v| self.reach_value(&mut work, v));
                                 }
                                 Class::Accessor { get, set } => {
-                                    work.extend(get.map(Edge::Obj));
-                                    work.extend(set.map(Edge::Obj));
+                                    self.reach_some(&mut work, *get);
+                                    self.reach_some(&mut work, *set);
                                 }
-                                Class::Primitive(v) => push_edge(&mut work, v),
+                                Class::Primitive(v) => self.reach_value(&mut work, v),
                                 Class::Error(trace) => {
                                     if let Some(s) = trace {
-                                        push_edge(&mut work, &Value::String(*s));
+                                        self.reach_value(&mut work, &Value::String(*s));
                                     }
                                 }
-                                Class::RegExp(r) => push_edge(&mut work, &Value::String(r.source)),
+                                Class::RegExp(r) => self.reach_value(&mut work, &Value::String(r.source)),
                                 Class::ReIter(r) => {
-                                    push_edge(&mut work, &r.matcher);
-                                    push_edge(&mut work, &r.string);
+                                    self.reach_value(&mut work, &r.matcher);
+                                    self.reach_value(&mut work, &r.string);
                                 }
                                 Class::Iter { target, .. } | Class::CollIter { target, .. } => {
-                                    push_edge(&mut work, target)
+                                    self.reach_value(&mut work, target)
                                 }
-                                Class::Arguments { env, .. } => work.extend(env.map(Edge::Obj)),
+                                Class::Arguments { env, .. } => self.reach_some(&mut work, *env),
                                 Class::Generator(g) => {
-                                    work.extend(g.env.map(Edge::Obj));
-                                    push_edge(&mut work, &g.this);
-                                    push_edge(&mut work, &g.callee);
-                                    g.stack.iter().for_each(|v| push_edge(&mut work, v));
-                                    g.handlers.iter().for_each(|h| work.extend(h.2.map(Edge::Obj)));
+                                    self.reach_some(&mut work, g.env);
+                                    self.reach_value(&mut work, &g.this);
+                                    self.reach_value(&mut work, &g.callee);
+                                    g.stack.iter().for_each(|v| self.reach_value(&mut work, v));
+                                    g.handlers.iter().for_each(|h| self.reach_some(&mut work, h.2));
                                     if let Some(a) = &g.ag {
                                         for r in &a.queue {
-                                            push_edge(&mut work, &r.value);
-                                            work.push(Edge::Obj(r.promise));
+                                            self.reach_value(&mut work, &r.value);
+                                            self.reach(&mut work, r.promise);
                                         }
                                     }
                                 }
@@ -1389,68 +1439,55 @@ impl Heap {
                                         weak.colls.push(h);
                                     } else {
                                         for e in &c.entries {
-                                            push_edge(&mut work, &e.key);
-                                            push_edge(&mut work, &e.val);
+                                            self.reach_value(&mut work, &e.key);
+                                            self.reach_value(&mut work, &e.val);
                                         }
                                     }
                                 }
                                 Class::Promise(ps) => {
-                                    push_edge(&mut work, &ps.result);
+                                    self.reach_value(&mut work, &ps.result);
                                     for r in ps.fulfill.iter().chain(ps.reject.iter()) {
-                                        push_edge(&mut work, &r.handler);
-                                        push_edge(&mut work, &r.promise);
-                                        push_edge(&mut work, &r.resolve);
-                                        push_edge(&mut work, &r.reject);
+                                        self.reach_value(&mut work, &r.handler);
+                                        self.reach_value(&mut work, &r.promise);
+                                        self.reach_value(&mut work, &r.resolve);
+                                        self.reach_value(&mut work, &r.reject);
                                     }
                                 }
                                 Class::Proxy { target, handler, .. } => {
                                     if let Some(t) = target {
-                                        work.push(Edge::Obj(*t));
+                                        self.reach(&mut work, *t);
                                     }
                                     if let Some(x) = handler {
-                                        work.push(Edge::Obj(*x));
+                                        self.reach(&mut work, *x);
                                     }
                                 }
                                 Class::Bound { target, this, args, .. } => {
-                                    work.push(Edge::Obj(*target));
-                                    push_edge(&mut work, this);
-                                    args.iter().for_each(|v| push_edge(&mut work, v));
+                                    self.reach(&mut work, *target);
+                                    self.reach_value(&mut work, this);
+                                    args.iter().for_each(|v| self.reach_value(&mut work, v));
                                 }
                                 Class::WeakRef { target } => {
                                     // An object target is not an edge. A symbol is held (like a
                                     // symbol key of a `WeakMap`), so it is never cleared.
                                     if let Value::Symbol(a) = target {
-                                        work.push(Edge::Atom(*a));
+                                        self.atoms.mark(*a);
                                     }
                                     weak.refs.push(h);
                                 }
                                 Class::FinReg(f) => {
-                                    push_edge(&mut work, &f.cleanup);
+                                    self.reach_value(&mut work, &f.cleanup);
                                     for c in &f.cells {
-                                        push_edge(&mut work, &c.held);
+                                        self.reach_value(&mut work, &c.held);
                                         // Symbols are held, as above. Objects are the weak edges.
                                         for v in [&c.target, &c.token] {
                                             if let Value::Symbol(a) = v {
-                                                work.push(Edge::Atom(*a));
+                                                self.atoms.mark(*a);
                                             }
                                         }
                                     }
                                     weak.regs.push(h);
                                 }
                             }
-                        }
-                    }
-                }
-                Edge::Shape(h) => {
-                    if self.shapes.mark(h) {
-                        if let Some(sh) = self.shapes.get(h) {
-                            for a in sh.live_keys() {
-                                self.atoms.mark(a);
-                            }
-                            if let Some(p) = sh.parent {
-                                work.push(Edge::Shape(p));
-                            }
-                        }
                     }
                 }
             }
@@ -1468,12 +1505,12 @@ impl Heap {
         }
         self.last_key = None;
         let mut work: Vec<Edge> = Vec::new();
-        work.push(Edge::Shape(self.empty_shape));
+        self.reach_shape(self.empty_shape);
         for v in roots {
-            push_edge(&mut work, v);
+            self.reach_value(&mut work, v);
         }
         for v in self.roots.iter().flatten() {
-            push_edge(&mut work, v);
+            self.reach_value(&mut work, v);
         }
         for a in atom_roots {
             self.atoms.mark(*a);
@@ -1550,7 +1587,7 @@ impl Heap {
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.price = self.price_of_collection();
-        self.soft_limit = self.live.saturating_add(self.price).max(GC_MIN_SOFT);
+        self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
         self.due_early = false;
         self.short = false;
         self.frames_out = None;
@@ -1560,14 +1597,25 @@ impl Heap {
         }
     }
 
+    fn free_slots(&self) -> [u64; 5] {
+        [
+            self.strs.free_count(),
+            self.bigs.free_count(),
+            self.objs.free_count(),
+            self.shapes.free_count(),
+            self.atoms.free_count(),
+        ]
+    }
+
     /// Bytes of the free slots of each arena, each slot for as much as the smallest value of its kind.
     fn free_bytes(&self) -> [u64; 5] {
+        let [strs, bigs, objs, shapes, atoms] = self.free_slots();
         [
-            STR_BASE * self.strs.free_count(),
-            BIG_BASE * self.bigs.free_count(),
-            OBJ_BASE * self.objs.free_count(),
-            SHAPE_BASE * self.shapes.free_count(),
-            ATOM_BASE * self.atoms.free_count(),
+            STR_BASE * strs,
+            BIG_BASE * bigs,
+            OBJ_BASE * objs,
+            SHAPE_BASE * shapes,
+            ATOM_BASE * atoms,
         ]
     }
 
@@ -1610,8 +1658,11 @@ impl Heap {
         self.budget
             .charge(roots.saturating_sub(GC_FREE_ROOTS) / GC_ROOTS_PER_FUEL)?;
         let free: u64 = self.free_bytes().iter().sum();
-        self.budget
-            .charge(free.saturating_sub(self.price) / GC_FREE_BYTES_PER_FUEL)?;
+        if free > self.price {
+            let slots = self.free_slots().iter().sum::<u64>() / GC_FREE_SLOTS_PER_FUEL;
+            self.budget
+                .charge((slots as u128 * (free - self.price) as u128 / free as u128) as u64)?;
+        }
         let missing = (self.live + self.price).saturating_sub(self.budget.mem_used());
         if missing == 0 || !self.due_early {
             return Ok(());
@@ -1623,12 +1674,7 @@ impl Heap {
             self.shapes.slot_count(),
             self.atoms.slot_count(),
         ];
-        // The bytes of a buffer are not looked at.
-        let words = |o: &Obj| match o.class {
-            Class::ArrayBuffer(_) => 0,
-            _ => o.size() / SLOT_BYTES,
-        };
-        let values: u64 = self.objs.iter().map(|(_, o)| words(o)).sum();
+        let values: u64 = self.objs.iter().map(|(_, o)| 2 + o.values() as u64).sum();
         let work = GC_SLOT_FUEL * slots.iter().sum::<u64>() + values / GC_VALUES_PER_FUEL;
         self.budget
             .charge((work as u128 * missing as u128 / self.price as u128) as u64)
@@ -1641,13 +1687,12 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn ephemeron_round(
-        &mut self,
+        &self,
         weak_colls: &[Handle<Obj>],
         mut waiting: Option<&mut Waiting>,
         work: &mut Vec<Edge>,
     ) -> bool {
-        let mut added = false;
-        let mut symbols: Vec<Atom> = Vec::new();
+        let before = work.len();
         for &wc in weak_colls {
             if let Some(Obj {
                 class: Class::Collection(c),
@@ -1661,7 +1706,7 @@ impl Heap {
                         _ => true,
                     };
                     if let (true, Value::Symbol(a)) = (alive, e.key) {
-                        symbols.push(a);
+                        self.atoms.mark(a);
                     }
                     if !alive {
                         if let (Some(w), Value::Object(k)) = (&mut waiting, e.key) {
@@ -1669,47 +1714,23 @@ impl Heap {
                         }
                         continue;
                     }
-                    match e.val {
-                        Value::Object(o) if !self.objs.is_marked(o) => {
-                            work.push(Edge::Obj(o));
-                            added = true;
-                        }
-                        Value::String(st) if !self.strs.is_marked(st) => {
-                            work.push(Edge::Str(st));
-                            added = true;
-                        }
-                        Value::BigInt(b) if !self.bigs.is_marked(b) => {
-                            work.push(Edge::Big(b));
-                            added = true;
-                        }
-                        Value::Symbol(a) => symbols.push(a),
-                        _ => {}
-                    }
+                    self.reach_value(work, &e.val);
                 }
             }
         }
-        for a in symbols {
-            self.atoms.mark(a);
-        }
-        added
+        work.len() > before
     }
 
     /// Go on with the values that waited for an object in `reached`.
     #[cold]
     #[inline(never)]
-    fn wake(&mut self, waiting: &mut Waiting, reached: &mut Vec<Handle<Obj>>, work: &mut Vec<Edge>) -> bool {
+    fn wake(&self, waiting: &mut Waiting, reached: &mut Vec<Handle<Obj>>, work: &mut Vec<Edge>) -> bool {
         let before = work.len();
         for k in reached.drain(..) {
             let mut next = waiting.last.remove(&k.index());
             while let Some(i) = next {
                 let (v, before) = waiting.values[i as usize];
-                match v {
-                    Value::Object(o) => work.push(Edge::Obj(o)),
-                    Value::String(s) => work.push(Edge::Str(s)),
-                    Value::BigInt(b) => work.push(Edge::Big(b)),
-                    Value::Symbol(a) => work.push(Edge::Atom(a)),
-                    _ => {}
-                }
+                self.reach_value(work, &v);
                 next = before;
             }
         }
@@ -1831,7 +1852,7 @@ impl Heap {
                     if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());
-                        c.entries.shrink_to_fit();
+                        move_to_room(&mut c.entries, 0);
                         c.first = 0;
                         c.epoch = c.epoch.wrapping_add(1);
                         c.table = table;
@@ -1857,8 +1878,11 @@ impl Heap {
     /// does not count them. Differs between targets, so for tests only: it must stay in proportion
     /// to what is counted.
     pub fn spare_storage(&self) -> u64 {
+        // The price of a short list has the storage of four items in it.
         fn spare<T>(v: &Vec<T>, each: u64) -> u64 {
-            each * (v.capacity() - v.len()) as u64
+            each * v
+                .capacity()
+                .saturating_sub(if v.is_empty() { 0 } else { v.len().max(4) }) as u64
         }
         let of_class = |c: &Class| match c {
             Class::Array { elems, .. } => spare(elems, SLOT_BYTES),
