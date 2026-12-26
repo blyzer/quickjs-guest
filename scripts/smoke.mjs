@@ -1034,4 +1034,66 @@ const fixed = wasm.qg_session_new(8 * 1024 * 1024);
   wasm.qg_dealloc(slot, code.length);
 }
 wasm.qg_session_free(fixed);
+// QuickJS programs have a step limit of their own, so they end even if the host never says stop.
+const limited = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const call = (src, fn = wasm.qg_eval) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    let status = fn(limited, slot, code.length - 1, 0, 0);
+    for (let i = 0; status === 0 && i < 100; i++) status = wasm.qg_poll(limited);
+    wasm.qg_dealloc(slot, code.length);
+    return `${status} ${new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(limited), wasm.qg_result_ptr(limited) + wasm.qg_result_len(limited)))}`;
+  };
+  const over = "2 instruction budget exceeded";
+  const want = (label, got, expected) => {
+    if (got !== expected) throw new Error(`step limit, ${label}: ${got}, want ${expected}`);
+  };
+  want("default", call("for (;;) {}"), over);
+  if (wasm.qg_set_step_limit(limited, 200000) !== 0) throw new Error("could not set a step limit");
+  want("next program", call("1 + 1"), "1 2");
+  for (const [label, src] of [
+    ["loop", "for (;;) {}"],
+    ["calls", "function f() { return f.length } for (;;) f()"],
+    ["not catchable", "try { for (;;) {} } catch (e) {} 1"],
+    ["after await", "async function f() { await 1; for (;;) {} } f(); 1"],
+    ["promise result", "async function g() { await 1; for (;;) {} } g()"],
+    ["regexp", "/(a+)+b/.test('a'.repeat(40))"],
+  ]) {
+    want(label, call(src), over);
+    want(`after ${label}`, call("1 + 1"), "1 2");
+  }
+  // A chain of jobs stays queued, so this one is last.
+  want("jobs that queue jobs", call("function again() { for (var i = 0; i < 100; i++) {} Promise.resolve().then(again) } again(); 1"), over);
+}
+wasm.qg_session_free(limited);
+const eased = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const run = (src, fn) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    const status = fn(eased, slot, code.length - 1, 0, 0);
+    wasm.qg_dealloc(slot, code.length);
+    return status;
+  };
+  const loop = "for (var i = 0; i < 1e6; i++) {} i";
+  wasm.qg_set_step_limit(eased, 200000);
+  if (run(loop, wasm.qg_eval_c) !== 2) throw new Error("qg_eval_c ran past the step limit");
+  wasm.qg_set_step_limit(eased, 0);
+  if (run(loop, wasm.qg_eval) !== 1) throw new Error("a removed step limit still stopped a program");
+  // Each answer from the host starts the count again.
+  wasm.qg_set_step_limit(eased, 3000000);
+  const waits = "async function h() { for (var r = 0; r < 4; r++) { for (var i = 0; i < 1e6; i++) {} await hostCall('ping') } return r } h()";
+  let status = run(waits, wasm.qg_eval);
+  for (let promise = 0; status === 0 && promise < 4; promise++) {
+    wasm.qg_settle(eased, promise, 0, 0, 0, 0, 0);
+    status = wasm.qg_poll(eased);
+  }
+  if (status !== 1) throw new Error(`settled host calls shared one step limit: ${status}`);
+}
+wasm.qg_session_free(eased);
 console.log("smoke ok");

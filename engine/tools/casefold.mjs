@@ -18,6 +18,7 @@ async function oracle(code) {
   const memory = new WebAssembly.Memory({ initial: 64, maximum: 4096 });
   const inst = await WebAssembly.instantiate(oracleModule, { env: { memory, qg_host_call() {}, qg_host_sync() { return 0; }, qg_host_print() {}, qg_should_interrupt() { return 0; }, qg_now_us() { return 0; } } });
   const w = inst.exports; const id = w.qg_session_new(512 * 1024 * 1024);
+  w.qg_set_step_limit?.(id, 0);
   const bytes = new TextEncoder().encode(code + "\0"); const slot = w.qg_alloc(bytes.length);
   new Uint8Array(memory.buffer).set(bytes, slot);
   const status = w.qg_eval_c(id, slot, bytes.length - 1, 0, 0);

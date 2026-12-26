@@ -56,6 +56,7 @@ async function quickjs() {
   });
   const w = instance.exports;
   const id = w.qg_session_new(256 * 1024 * 1024);
+  w.qg_set_step_limit?.(id, 0);
   // The `hybrid` column is the module with the Rust front end asked for.
   w.qg_set_rust_front(id, 1);
   const text = (s) => new TextEncoder().encode(s + "\0");

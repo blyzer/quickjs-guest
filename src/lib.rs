@@ -24,6 +24,11 @@ const KIND_TEXT: i32 = 2;
 const MAX_JOBS: u32 = 200_000;
 /// The fewest newly held values that make a sweep of `js_held` due.
 const HELD_SWEEP_MIN: usize = 64;
+/// QuickJS checks in once for about this many steps (`JS_INTERRUPT_COUNTER_INIT`
+/// in the vendored source).
+const STEPS_PER_POLL: u32 = 10_000;
+/// The steps a program may take unless the host sets another limit.
+const DEFAULT_STEP_LIMIT: u32 = 100_000_000;
 /// The smallest growth of the C heap that does, away from its cap.
 const HEAP_SWEEP_MIN: usize = 64 * 1024;
 const STACK_BYTES: usize = 256 * 1024;
@@ -223,6 +228,10 @@ struct Session {
     /// Whether the host interrupted QuickJS since the program began. An async
     /// function turns that into a rejection, which no job reports.
     interrupted: bool,
+    /// How often QuickJS has checked in since the host last started it, and
+    /// how often it may (`0` for any number). See `qg_set_step_limit`.
+    polls: u32,
+    poll_limit: u32,
     /// The QuickJS function that runs one operator on BigInt or Symbol
     /// operands. Zero until first needed.
     op_fn: u64,
@@ -2125,6 +2134,21 @@ unsafe fn reset_eval(session: *mut Session) {
     (*session).kind = KIND_UNDEFINED;
     (*session).result.clear();
     (*session).interrupted = false;
+    (*session).polls = 0;
+}
+
+/// Whether QuickJS has used up the steps the program was given.
+unsafe fn over_step_limit(session: *mut Session) -> bool {
+    (*session).poll_limit != 0 && (*session).polls > (*session).poll_limit
+}
+
+/// Why QuickJS was stopped from outside the program.
+unsafe fn stop_reason(session: *mut Session) -> &'static str {
+    if over_step_limit(session) {
+        "instruction budget exceeded"
+    } else {
+        "interrupted"
+    }
 }
 
 unsafe fn drain(session: *mut Session) -> bool {
@@ -2132,7 +2156,7 @@ unsafe fn drain(session: *mut Session) -> bool {
     let id = (*session).id;
     let mut steps = 0u32;
     while steps < MAX_JOBS {
-        if qg_should_interrupt(id) != 0 {
+        if over_step_limit(session) || qg_should_interrupt(id) != 0 {
             return false;
         }
         let mut ctx = std::ptr::null_mut();
@@ -2150,7 +2174,7 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
         return (*session).state;
     }
     if !drain(session) && (*session).state == STATE_PENDING {
-        set_error(session, "interrupted");
+        set_error(session, stop_reason(session));
         return (*session).state;
     }
     if (*session).state != STATE_PENDING {
@@ -2174,6 +2198,9 @@ unsafe fn poll_session(session: *mut Session) -> i32 {
         let text = describe(ctx, result);
         JS_FreeValue(ctx, result);
         set_error(session, &text);
+        if over_step_limit(session) {
+            set_error(session, stop_reason(session));
+        }
     } else if state < 0 {
         JS_FreeValue(ctx, result);
         set_error(session, "guest result was not a promise");
@@ -2200,6 +2227,10 @@ unsafe fn eval_session(session: *mut Session, source: &[u8], filename: &[u8]) ->
 /// interrupted sets the error of a program that had succeeded, and a runaway
 /// chain stops at the cap.
 unsafe fn run_queued_jobs(session: *mut Session) {
+    // The limit's own error is uncatchable and reads "interrupted".
+    if (*session).state == STATE_ERR && over_step_limit(session) {
+        set_error(session, stop_reason(session));
+    }
     let failed = if (*session).state == STATE_ERR {
         Some(((*session).kind, (*session).result.clone()))
     } else {
@@ -2212,7 +2243,7 @@ unsafe fn run_queued_jobs(session: *mut Session) {
         (*session).kind = kind;
         (*session).result = result;
     } else if (!finished || (*session).interrupted) && (*session).state == STATE_OK {
-        set_error(session, "interrupted");
+        set_error(session, stop_reason(session));
     }
 }
 
@@ -2548,7 +2579,12 @@ unsafe extern "C" fn on_interrupt(ctx: *mut JsContext, _opaque: *mut c_void) -> 
     if session.is_null() {
         return 1;
     }
-    let interrupt = qg_should_interrupt((*session).id);
+    (*session).polls = (*session).polls.saturating_add(1);
+    let interrupt = if over_step_limit(session) {
+        1
+    } else {
+        qg_should_interrupt((*session).id)
+    };
     if interrupt != 0 {
         (*session).interrupted = true;
     }
@@ -2805,6 +2841,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             rust_front: false,
             evaluated: false,
             interrupted: false,
+            polls: 0,
+            poll_limit: DEFAULT_STEP_LIMIT.div_ceil(STEPS_PER_POLL),
             op_fn: 0,
             await_fn,
         });
@@ -2936,6 +2974,9 @@ pub extern "C" fn qg_eval_c(
             let text = take_exception_text(ctx);
             JS_FreeValue(ctx, value);
             set_error(session, &text);
+            if over_step_limit(session) {
+                set_error(session, stop_reason(session));
+            }
             return (*session).state;
         }
         capture_success(session, value);
@@ -2953,6 +2994,23 @@ pub extern "C" fn qg_last_engine(id: u32) -> i32 {
         } else {
             (*session).engine
         }
+    }
+}
+
+/// Set the most steps QuickJS may take for one program, about one for each
+/// time it loops or calls; `0` removes the limit. It is counted 10,000 at a
+/// time, from each `qg_eval`, `qg_eval_c` and `qg_settle`, and a program over it
+/// fails with `instruction budget exceeded`. It bounds how often a script loops
+/// and calls, not how long it runs. The Rust front end keeps its own budget.
+#[unsafe(no_mangle)]
+pub extern "C" fn qg_set_step_limit(id: u32, steps: u32) -> i32 {
+    unsafe {
+        let session = raw_session(id);
+        if session.is_null() {
+            return -1;
+        }
+        (*session).poll_limit = steps.div_ceil(STEPS_PER_POLL);
+        0
     }
 }
 
@@ -3063,6 +3121,8 @@ pub extern "C" fn qg_settle(
         let Some(resolvers) = resolvers else {
             return 0;
         };
+        // The host answered, so what follows gets the steps of a new program.
+        (*session).polls = 0;
         let payload = bytes(ptr, len);
         match kind {
             0 => call_discard(ctx, resolvers.resolve, fg_undefined()),

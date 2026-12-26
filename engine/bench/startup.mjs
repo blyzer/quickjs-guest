@@ -29,6 +29,7 @@ const p = (await WebAssembly.instantiate(readFileSync(pPath), {})).instance.expo
 const code = new TextEncoder().encode("1\0");
 function qjs() {
   const id = q.qg_session_new(64 << 20);
+  q.qg_set_step_limit?.(id, 0);
   const slot = q.qg_alloc(code.length);
   new Uint8Array(memory.buffer).set(code, slot);
   q.qg_eval_c(id, slot, code.length - 1, 0, 0);
