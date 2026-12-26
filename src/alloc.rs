@@ -23,6 +23,11 @@ pub fn used() -> usize {
     USED.load(Ordering::Relaxed)
 }
 
+/// The heap cap, or `0` for none.
+pub fn limit() -> usize {
+    LIMIT.load(Ordering::Relaxed)
+}
+
 fn try_charge(bytes: usize) -> bool {
     let limit = LIMIT.load(Ordering::Relaxed);
     let mut current = USED.load(Ordering::Relaxed);

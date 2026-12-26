@@ -964,4 +964,20 @@ const after = wasm.qg_heap_used();
 if (after !== 0) {
   throw new Error(`heap leaked after session free: ${after} (was ${live})`);
 }
+// Values the Rust machine drops are freed by size, not only by count: a script that drops large
+// strings runs under a cap a small part of what 64 of them take.
+const small = wasm.qg_session_new(512 * 1024);
+{
+  const code = "var n = 0; function mk(i) { return { s: 'abcdefghij'.repeat(2000) + i }; } for (var i = 0; i < 300; i++) n += mk(i).s.length; n\0";
+  const slot = wasm.qg_alloc(code.length);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+  const status = wasm.qg_eval(small, slot, code.length - 1, 0, 0);
+  wasm.qg_dealloc(slot, code.length);
+  const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(small), wasm.qg_result_ptr(small) + wasm.qg_result_len(small)));
+  if (status !== 1 || body !== "6000790" || wasm.qg_last_engine(small) !== 1) {
+    throw new Error(`dropped strings under a cap: ${status} ${body} engine ${wasm.qg_last_engine(small)}`);
+  }
+}
+wasm.qg_session_free(small);
 console.log("smoke ok");
