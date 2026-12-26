@@ -45,7 +45,7 @@ function parseMeta(src) {
   if (len < 0) return m;
   const body = src.slice(start + 5, len);
   let key = "", phase = "", ty = "";
-  for (const line of body.split("\n")) {
+  for (const line of body.split(/[\n\r]/)) {
     if (!line.trim()) continue;
     const indented = /^[ \t]/.test(line);
     const t = line.trim();
@@ -179,6 +179,7 @@ async function worker() {
           if (!raw) {
             hs = read("assert.js") + "\n" + read("sta.js") + "\n" + (native ? "" : HOST_262 + "\n");
             if (meta.flags.includes("async")) hs += 'var __out = ""; function print(m) { __out += String(m) + "\\n"; }\n' + read("doneprintHandle.js") + "\n";
+            else hs += "function print() {}\n";
             for (const inc of meta.includes) hs += read(inc) + "\n";
           }
           const only = meta.flags.includes("onlyStrict");

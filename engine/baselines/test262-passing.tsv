@@ -6011,7 +6011,7 @@ pass	built-ins/Function/prototype/toString/getter-class-statement-static.js
 pass	built-ins/Function/prototype/toString/getter-class-statement.js
 pass	built-ins/Function/prototype/toString/getter-object.js
 pass	built-ins/Function/prototype/toString/line-terminator-normalisation-CR-LF.js
-fail	built-ins/Function/prototype/toString/line-terminator-normalisation-CR.js
+pass	built-ins/Function/prototype/toString/line-terminator-normalisation-CR.js
 pass	built-ins/Function/prototype/toString/line-terminator-normalisation-LF.js
 pass	built-ins/Function/prototype/toString/method-class-expression-static.js
 pass	built-ins/Function/prototype/toString/method-class-expression.js
@@ -13800,7 +13800,7 @@ pass	built-ins/RegExp/prototype/Symbol.replace/arg-1-coerce-err.js
 pass	built-ins/RegExp/prototype/Symbol.replace/arg-1-coerce.js
 pass	built-ins/RegExp/prototype/Symbol.replace/arg-2-coerce-err.js
 pass	built-ins/RegExp/prototype/Symbol.replace/arg-2-coerce.js
-fail	built-ins/RegExp/prototype/Symbol.replace/coerce-global.js
+pass	built-ins/RegExp/prototype/Symbol.replace/coerce-global.js
 pass	built-ins/RegExp/prototype/Symbol.replace/coerce-lastindex-err.js
 pass	built-ins/RegExp/prototype/Symbol.replace/coerce-lastindex.js
 pass	built-ins/RegExp/prototype/Symbol.replace/coerce-unicode.js

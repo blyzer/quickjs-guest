@@ -7,7 +7,8 @@
    test printed (its `__out`), or an error as text after `error`, or after `early` if a script does not compile. `no-wait`: Atomics.wait throws.
 
    `$262` has what both engines' own runners give it: global, detachArrayBuffer, evalScript, createRealm and
-   agent (threads). A text module's default export is a string, a bytes module's a Uint8Array that cannot change. */
+   agent (threads). Modules are loaded as those runners do it: a name without a slash is in the directory of the
+   test, JSON modules on both, and text and bytes modules on QuickJS-NG alone. */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,7 +41,11 @@ static int json_init(JSContext *ctx, JSModuleDef *m) {
 }
 
 static JSModuleDef *load(JSContext *ctx, const char *name, void *opaque, JSValueConst attributes) {
-  FILE *f = fopen(name, "rb");
+  char path[4096];
+  const char *test = opaque, *slash = strrchr(test, '/');
+  if (strchr(name, '/') || !slash) snprintf(path, sizeof path, "%s", name);
+  else snprintf(path, sizeof path, "%.*s/%s", (int)(slash - test), test, name);
+  FILE *f = fopen(path, "rb");
   if (!f) {
     JS_ThrowReferenceError(ctx, "could not load module '%s'", name);
     return NULL;
@@ -54,13 +59,16 @@ static JSModuleDef *load(JSContext *ctx, const char *name, void *opaque, JSValue
     if (s) {
       JSValue v;
       if (!strcmp(s, "json")) v = JS_ParseJSON(ctx, text, len, name);
+#ifdef QUICKJS_NG
       else if (!strcmp(s, "text")) v = JS_NewStringLen(ctx, text, len);
       else if (!strcmp(s, "bytes")) {
         const char *make = "(b) => new Uint8Array(b.transferToImmutable())";
         JSValue f = JS_Eval(ctx, make, strlen(make), "host", JS_EVAL_TYPE_GLOBAL);
         JSValue b = JS_NewArrayBufferCopy(ctx, (uint8_t *)text, len);
         v = JS_Call(ctx, f, JS_UNDEFINED, 1, (JSValueConst *)&b);
-      } else v = JS_ThrowTypeError(ctx, "unsupported module type '%s'", s);
+      }
+#endif
+      else v = JS_ThrowTypeError(ctx, "unsupported module type '%s'", s);
       if (JS_IsException(v)) return NULL;
       JSModuleDef *m = JS_NewCModule(ctx, name, json_init);
       JS_AddModuleExport(ctx, m, "default");
@@ -107,12 +115,14 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static Agent *agents;
 static Text *reports;
 
+static char *file;
+
 static JSRuntime *runtime(void) {
   JSRuntime *rt = JS_NewRuntime();
   static const JSSharedArrayBufferFunctions sab = { sab_alloc, sab_keep, sab_keep, NULL };
   JS_SetMemoryLimit(rt, 256 << 20);
   JS_SetSharedArrayBufferFunctions(rt, &sab);
-  JS_SetModuleLoaderFunc2(rt, NULL, load, NULL, NULL);
+  JS_SetModuleLoaderFunc2(rt, NULL, load, NULL, file);
   JS_SetCanBlock(rt, 1);
   return rt;
 }
@@ -253,6 +263,7 @@ static JSValue host_object(JSContext *ctx) {
 int main(int argc, char **argv) {
   if (argc < 4) return 64;
   size_t len, first = atol(argv[3]);
+  file = argv[1];
   char *text = slurp(stdin, &len);
   JSRuntime *rt = runtime();
   JS_SetCanBlock(rt, argc < 5);

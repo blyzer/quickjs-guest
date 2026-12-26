@@ -65,8 +65,8 @@ programs on:
   C assertions on);
 - **QuickJS-NG** 0.18, the copy in `vendor/quickjs`, built as its CMake release does (`-O3 -DNDEBUG`);
 - **rquickjs** 0.15.0 from crates.io: Rust bindings around a bundled QuickJS-NG 0.18, so it is not another
-  engine. What it adds to QuickJS-NG comes from how its crate builds the C code (assertions on, `-fPIC`), not
-  from the Rust layer;
+  engine. The instructions it adds come from how its crate builds the C code (assertions on, `-fPIC`), the 0.3 MB
+  of size and the 10% of memory from the Rust code of the program;
 - **fabric-engine**. It and rquickjs use fabric-engine's release profile.
 
 Every engine runs under a memory limit and an interrupt handler or a fuel limit, which no program reaches.
@@ -87,12 +87,12 @@ Every program gives the same result on all four.
 | the same, gzip | 471,550 | 604,824 | 766,566 | 1,436,105 |
 
 The original QuickJS is the fastest on the mean and the smallest. QuickJS-NG is faster than it on `async-await` and
-`promise-chain`. fabric-engine takes 2.18x and 2.13x the time of the original in the two runs. It is behind
+`promise-chain`, and fabric-engine on `async-await`. fabric-engine takes 2.18x and 2.12x the time of the original in the two runs. It is behind
 QuickJS-NG on 19 of the 20 programs, the furthest on `text-processing` (2.4x), and ahead on `json-roundtrip` (0.93x
 and 0.94x).
 
-The two runs are the first two in a row that agreed: 3 of the 80 medians differ by more than 5%. An earlier pair, in
-which 48 did, was thrown out: the virtual machine is shared, and its instruction counts had not changed.
+3 of the 80 medians differ by more than 5% between the two runs. A pair made 20 minutes earlier, in which 48 did, was
+thrown out as noise of the shared machine; it had fabric-engine at 1.62x and 1.63x of QuickJS-NG.
 
 - **Limits are not the reason for the gap.** The QuickJS engines count memory and poll for an interrupt whether
   or not a limit is set: setting both changes their instructions by less than 0.1%. What they do not have is a
@@ -106,13 +106,14 @@ which 48 did, was thrown out: the virtual machine is shared, and its instruction
 
 **Conformance.** test262 `e4a5a93`, `language` and `built-ins`, modules included. The C engines run in
 `tools/t262-native.c`, one process for each test, with what their own test262 runners give a test: a module
-loader, realms, agents (threads), shared memory. They get 30 s for a test, fabric-engine 4 billion units of fuel.
+loader, realms, agents (threads), shared memory. They get 30 s and 256 MiB for a test, fabric-engine 4 billion units
+of fuel and 64 MiB (256 MiB for the tests of every code point); no test fails for lack of memory.
 
 | tests passed | tests | QuickJS | QuickJS-NG | fabric-engine |
 |---|---|---|---|---|
-| **every feature** (`--no-default-skips`) | 47,888 | 41,845 (87.38%) | 42,606 (88.97%) | 41,401 (86.45%) |
-| without the features `t262` skips | 41,200 | 40,653 (98.67%) | 41,050 (99.64%) | 41,052 (99.64%) |
-| of these, in the directories of modules and `import()` | 1,237 | 1,228 | 1,230 | 1,236 |
+| **every feature** (`--no-default-skips`) | 47,888 | 41,842 (87.37%) | 42,609 (88.98%) | 41,403 (86.46%) |
+| without the features `t262` skips | 41,200 | 40,655 (98.68%) | 41,053 (99.64%) | 41,054 (99.65%) |
+| of these, in the directories of modules and `import()` | 1,237 | 1,228 | 1,231 | 1,236 |
 
 rquickjs's QuickJS-NG gives the same result as `vendor/quickjs` on each of the 47,888.
 
@@ -129,11 +130,12 @@ of these features that it needs:
 | Set methods (`union` and the others) | 186 | 186 | 186 | 35 |
 | more than one realm | 174 | 169 | 171 | 0 |
 | `caller` and `arguments` of functions | 23 | 23 | 23 | 0 |
-| text and bytes imports | 11 | 5 | 11 | 0 |
+| text and bytes imports | 11 | 0 | 11 | 0 |
 | all others | 623 | 247 | 247 | 246 |
 
 A test of a missing feature can pass when it expects an error. Among the tests of the second row,
 fabric-engine's runner has no `evalScript` and a clock that stands still, which fail 11 that its engine might pass.
+All three tables come from one command, `t262-compare.mjs --all --root`.
 
 ## Conformance: the same test262 revision, the same rules
 
@@ -149,8 +151,8 @@ prepended, sloppy and strict variants both run, negative tests pass on the expec
 | QuickJS-NG | | 39,332 | **99.05%** |
 
 Both pass 10,076. The engine passes 4 that QuickJS does not (`language/global-code/decl-lex-restricted-global`,
-three `for`/`continue` scope tests). The first was a fault of the runner, since fixed: QuickJS passes it. The
-others also fail in QuickJS-NG's own runner. QuickJS passes 29,256 the engine does not.
+three `for`/`continue` scope tests). The first was a fault of the runner, since fixed: the module passes it
+(the native runner of the section above also sees that QuickJS-NG throws the error too early, and fails it). The others also fail in QuickJS-NG's own runner. QuickJS passes 29,256 the engine does not.
 
 Where the gap is (tests, engine passes, QuickJS passes):
 
@@ -404,7 +406,7 @@ settle it.
 
 ## What this does not cover
 
-* Snapshots, which do not exist yet, and ES modules.
+* Snapshots, which do not exist yet, and the speed of ES modules.
 * A quiet machine. Both environments measured are shared VMs (the 2.1 GHz Xeon VM and an E2B sandbox), and
   neither is quiet enough to settle the 2x bar.
 
@@ -433,7 +435,7 @@ node engine/bench/engines/compare.mjs --original DIR --rounds 9 --reps 3     # a
 node engine/bench/engines/compare.mjs --original DIR --instructions          # needs valgrind
 node engine/tools/t262-qjs.mjs <test262-root> --native DIR --timeout 30000 --no-default-skips --save /tmp/quickjs.tsv   # and vendor/quickjs
 ./engine/target/release/t262 --no-default-skips --fuel 4000000000 --save /tmp/all.tsv <test262-root>
-node engine/tools/t262-compare.mjs --all QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/all.tsv
+node engine/tools/t262-compare.mjs --all --root <test262-root> QuickJS=/tmp/quickjs.tsv fabric-engine=/tmp/all.tsv
 
 # profiles (valgrind): the engine without the spike feature, and QuickJS built natively from the same source
 (cd engine && CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --example runfile --target-dir target-prof)
