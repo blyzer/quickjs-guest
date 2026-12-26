@@ -1,6 +1,6 @@
 # quickjs-guest
 
-An independent QuickJS redesign. The product is a WASM module: faster and leaner than the C engines it starts from, modular so pieces can be replaced, and extensively rewritten in Rust. JavaScript is the language the module runs. The implementation is Rust, with C only where a piece has not been replaced yet.
+An independent QuickJS redesign. The product is a WASM module that runs third-party JavaScript under limits its host sets, modular so pieces can be replaced, and extensively rewritten in Rust. JavaScript is the language the module runs. The implementation is Rust, with C only where a piece has not been replaced yet.
 
 Callers instantiate `fabric-guest.wasm`. They do not link QuickJS into their process, and they do not decide the engine’s shape.
 
@@ -21,7 +21,7 @@ Statements the Rust parser accepts (`src/vm/`) compile to bytecode and run on a 
 
 ## The Rust engine (in progress)
 
-`engine/` is the start of a Rust JavaScript engine meant to replace QuickJS: an arena heap with a precise collector, interned atoms, ropes, shapes, and exact deterministic fuel and memory accounting, plus a test262 runner, a differential runner against QuickJS, and benchmarks. It is a separate Cargo workspace and the module above does not use it yet. See [`engine/README.md`](engine/README.md) and [`docs/engine-plan.md`](docs/engine-plan.md).
+`engine/` is the start of a Rust JavaScript engine meant to replace QuickJS: an arena heap with a precise collector, interned atoms, ropes, shapes, and exact deterministic fuel and memory accounting, plus a test262 runner, a differential runner against QuickJS, and benchmarks. It is a separate Cargo workspace and the module above does not use it yet. It is slower and larger than QuickJS-NG today, and uses more memory: [`docs/vs-quickjs.md`](docs/vs-quickjs.md) has the measurements. What it has instead is the same result, fuel and memory use on the platforms CI checks (x86-64, arm64, wasm32 and wasm64), an exact fuel limit, and no `unsafe` code of its own. See [`engine/README.md`](engine/README.md) and [`docs/engine-plan.md`](docs/engine-plan.md).
 
 ## Build
 
