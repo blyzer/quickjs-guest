@@ -66,6 +66,10 @@ const id = wasm.qg_session_new(8 * 1024 * 1024);
 if (id === 0) {
   throw new Error("session_new failed under an 8MiB cap");
 }
+// Everything below runs with the Rust front end asked for.
+if (wasm.qg_set_rust_front(id, 1) !== 0) {
+  throw new Error("could not ask for the Rust front end");
+}
 const exprBefore = wasm.qg_expr_evals();
 const sweptBefore = wasm.qg_expr_swept();
 function run(code) {
@@ -967,6 +971,7 @@ if (after !== 0) {
 // Values the Rust machine drops are freed by size, not only by count: a script that drops large
 // strings runs under a cap a small part of what 64 of them take.
 const small = wasm.qg_session_new(512 * 1024);
+wasm.qg_set_rust_front(small, 1);
 {
   const code = "var n = 0; function mk(i) { return { s: 'abcdefghij'.repeat(2000) + i }; } for (var i = 0; i < 300; i++) n += mk(i).s.length; n\0";
   const slot = wasm.qg_alloc(code.length);
@@ -980,4 +985,53 @@ const small = wasm.qg_session_new(512 * 1024);
   }
 }
 wasm.qg_session_free(small);
+// Unless a host asks, qg_eval runs on QuickJS, and the choice is fixed by the first program.
+const plain = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const ev = (src) => {
+    const code = `${src}\0`;
+    const slot = wasm.qg_alloc(code.length);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+    let status = wasm.qg_eval(plain, slot, code.length - 1, 0, 0);
+    for (let i = 0; status === 0 && i < 100; i++) status = wasm.qg_poll(plain);
+    wasm.qg_dealloc(slot, code.length);
+    const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(plain), wasm.qg_result_ptr(plain) + wasm.qg_result_len(plain)));
+    return `${status} ${body} ${wasm.qg_last_engine(plain)}`;
+  };
+  const got = [
+    ev("var x = 2; function twice() { return x * 2 } twice()"),
+    ev("delete globalThis.x; x"),
+    ev("async function f() { return twice() + 1 } f()"),
+  ];
+  const want = ["1 4 2", "1 2 2", "1 5 2"];
+  if (got.join("|") !== want.join("|")) throw new Error(`default route: ${got.join("|")}`);
+  if (wasm.qg_set_rust_front(plain, 1) !== -1) throw new Error("the route changed after a program ran");
+  // A job the host interrupts fails the program that queued it, though the async function
+  // only rejects its own promise.
+  const before = interruptAfter;
+  interruptAfter = interruptChecks + 200;
+  const stopped = ev("async function spin() { await 1; while (true) {} } spin(); 1");
+  interruptAfter = before;
+  if (stopped !== "2 interrupted 2") throw new Error(`interrupted job: ${stopped}`);
+  if (ev("1 + 1") !== "1 2 2") throw new Error("the session did not recover from an interrupted job");
+}
+wasm.qg_session_free(plain);
+// qg_eval_c is a program too, and asking for the front end to be off leaves it off.
+const fixed = wasm.qg_session_new(8 * 1024 * 1024);
+{
+  const code = "1\0";
+  const slot = wasm.qg_alloc(code.length);
+  const bytes = new Uint8Array(memory.buffer);
+  for (let i = 0; i < code.length; i++) bytes[slot + i] = code.charCodeAt(i);
+  if (wasm.qg_set_rust_front(fixed, 0) !== 0) throw new Error("could not ask for QuickJS");
+  wasm.qg_eval(fixed, slot, code.length - 1, 0, 0);
+  if (wasm.qg_last_engine(fixed) !== 2) throw new Error("asking for QuickJS chose the Rust front end");
+  const other = wasm.qg_session_new(8 * 1024 * 1024);
+  wasm.qg_eval_c(other, slot, code.length - 1, 0, 0);
+  if (wasm.qg_set_rust_front(other, 1) !== -1) throw new Error("the route changed after qg_eval_c");
+  wasm.qg_session_free(other);
+  wasm.qg_dealloc(slot, code.length);
+}
+wasm.qg_session_free(fixed);
 console.log("smoke ok");
