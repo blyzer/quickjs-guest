@@ -520,3 +520,24 @@ fn single_charges_leave_no_gap_above_a_limit_that_works() {
         assert!(!matches!(r.outcome, Outcome::Trap(_)), "{src}: not at {memory}");
     }
 }
+
+/// Code with a text of its own that is long: the text is copied each time it is evaluated.
+#[test]
+fn long_texts_in_code_work_at_every_higher_limit() {
+    let live = "var k = []; for (let i = 0; i < 6000; i++) k.push([i]); var s; ";
+    let x = "x".repeat(40_000);
+    let texts = [
+        format!("s = '{x}'"),
+        format!("s = function {x}() {{}}"),
+        format!("s = class {x} {{}}"),
+        format!("s = /{}/", &x[..4000]),
+        "s = new Function('g', 'return g`' + 'x'.repeat(20000) + '`')(s => s.raw[0].length)".to_string(),
+        "new Function('/*' + 'x'.repeat(20000) + '*/ return z' + q)".to_string(),
+        "(0, eval)('var o = {' + 'x'.repeat(20000) + q + ': 1}')".to_string(),
+    ];
+    let programs: Vec<String> = texts
+        .iter()
+        .map(|t| format!("for (let q = 0; q < 40; q++) {{ junk(100 + q * 13); {t} }} 0"))
+        .collect();
+    works_from_there_on(live, &programs.iter().map(String::as_str).collect::<Vec<_>>());
+}

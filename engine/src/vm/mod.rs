@@ -45,6 +45,7 @@ mod sum_precise;
 mod symbol;
 mod text;
 mod typed;
+pub(crate) mod units;
 mod uri;
 mod weakref;
 mod with;
@@ -63,9 +64,10 @@ use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::ParseContext;
-use crate::value::{exact, Obj, Str, Value, BLOCK};
+use crate::value::{Obj, Str, Value, BLOCK};
 use code::Code;
 use std::rc::Rc;
+use units::{Parts, Unit};
 
 /// A script-visible exception, or a resource limit.
 #[derive(Clone, Copy, Debug)]
@@ -478,7 +480,6 @@ pub(crate) struct KeyMark {
 
 pub struct Vm {
     pub heap: Heap,
-    pub(crate) codes: Vec<Rc<Code>>,
     pub(crate) stack: Vec<Value>,
     /// How many values `stack` has room for that is counted as memory (`stack_room`).
     pub(crate) stack_counted: usize,
@@ -507,9 +508,6 @@ pub struct Vm {
     /// The last name that started like a number, and the number it spells, if any (`Vm::ta_key`). Forgotten by
     /// every collection: the atom may go.
     pub(crate) numeric_name: Option<(Atom, Option<f64>)>,
-    /// The template object of each tagged-template site that has run, by the module's base and the
-    /// site's number: one object per site, whatever is called.
-    pub(crate) template_cache: crate::chars::DetMap<(u32, u32), Handle<Obj>>,
     pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
@@ -550,11 +548,6 @@ pub struct Vm {
     pub(crate) ag_yield: bool,
     /// Slot positions of global names, valid while `heap.layout_epoch` matches.
     pub(crate) gcache: Vec<GlobalSlot>,
-    /// One inline cache per property site of every loaded function (`ic.rs`).
-    pub(crate) ics: Vec<ic::Ic>,
-    /// Register code per entry of `codes`, when the spike lowered it.
-    #[cfg(feature = "spike")]
-    pub(crate) rcodes: Vec<Option<Rc<reg::RegCode>>>,
     #[cfg(feature = "spike")]
     pub(crate) mode: reg::Mode,
     /// Instructions dispatched (stack and register), for the spike's report.
@@ -565,12 +558,8 @@ pub struct Vm {
     pub(crate) hist: crate::chars::DetMap<std::mem::Discriminant<code::Op>, (String, u64)>,
     #[cfg(feature = "spike_count")]
     pub(crate) rhist: crate::chars::DetMap<std::mem::Discriminant<reg::ir::RI>, (String, u64)>,
-    /// The place of each direct call of `eval` in the loaded code (`vm::eval`).
-    pub(crate) eval_sites: Vec<Rc<compile::eval::EvalSite>>,
     /// The host's modules, and those that were loaded (`vm::module`).
     pub(crate) modules: module::Modules,
-    /// Source texts, kept for `Function.prototype.toString`.
-    pub(crate) sources: Vec<Rc<Vec<char>>>,
 }
 
 /// Where a global name was last found: `which` 1 is the global object, 2 the
@@ -592,19 +581,12 @@ impl GlobalSlot {
     };
 }
 
-/// What compiled code and source text cost in the memory model. Constants on purpose (see
-/// `exec_module`); a test checks they are not under-estimates on the host.
+/// What compiled code and source text cost in the memory model, with the prices in `units.rs`. Constants on
+/// purpose (see `units::code_bytes`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
 pub const CODE_BASE_BYTES: u64 = 256;
-/// A string of the code beside its text, and the handle of a regular expression.
-const CODE_STR_BYTES: u64 = 24;
-const CODE_RE_BYTES: u64 = 8;
-/// A source text beside its characters.
-const SOURCE_BYTES: u64 = 112;
 /// The most places of `Vm::gcache`: programs with more names are rare, and the others are found without it.
 pub(crate) const GLOBAL_SLOTS: usize = 1 << 16;
-/// A tagged template that was run once, beside its two arrays.
-pub(crate) const TEMPLATE_BYTES: u64 = 48;
 /// The jump table of a `finally`, and one entry of it.
 pub const FIN_TABLE_BYTES: u64 = 24 + BLOCK;
 pub const FIN_ACTION_BYTES: u64 = 24;
@@ -699,11 +681,13 @@ impl Vm {
             if stress {
                 // Nothing that survived may point at something that was freed.
                 vm.heap.verify().expect("a consistent heap");
+                assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used(), "bytes miscounted");
                 // And nothing may stay a root once the script is done.
                 if !matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
                     let left = (vm.temp_roots.len(), vm.temp_atoms.len(), vm.listed_indices);
                     assert_eq!(left, (0, 0, 0), "roots left behind");
                     assert_eq!((vm.kept_bytes, vm.kept_counted), (0, 0), "keys still counted");
+                    assert!(vm.heap.units.running.is_empty(), "code still kept");
                 }
             }
             if !matches!(outcome, Outcome::Ok { .. }) {
@@ -790,81 +774,56 @@ impl Vm {
         }
     }
 
-    /// Add a compiled text's code to the table, and return the index of its first code: the text
-    /// itself, whose functions follow it. Code and text stay for the life of the machine.
-    fn load(&mut self, compiled: text::Compiled) -> R<u32> {
-        let text::Compiled { mut module, source } = compiled;
-        self.load_eval_sites(&mut module)?;
-        let base = self.codes.len() as u32;
-        let source_id = self.sources.len() as u32;
-        // Source text and compiled code live as long as the machine; count them.
-        // Fixed per-item costs, not `size_of`: struct sizes differ between wasm32 and x86-64,
-        // and the cost model must be identical on every target.
-        let block = |n: usize| if n == 0 { 0 } else { BLOCK };
-        let code_bytes: u64 = module
-            .codes
-            .iter()
-            .map(|c| {
-                c.ops.len() as u64 * CODE_OP_BYTES
-                    + block(c.strs.len())
-                    + c.strs.iter().map(|s| CODE_STR_BYTES + s.mem_size()).sum::<u64>()
-                    + block(c.regexps.len())
-                    + c.regexps.iter().map(|p| CODE_RE_BYTES + p.mem_bytes()).sum::<u64>()
-                    + exact(c.args_map.len(), 8)
-                    + block(c.fin_tables.len())
-                    + c.fin_tables
-                        .iter()
-                        .map(|t| FIN_TABLE_BYTES + t.len() as u64 * FIN_ACTION_BYTES)
-                        .sum::<u64>()
-                    + CODE_BASE_BYTES
-            })
-            .sum();
-        let sites: u64 = module.codes.iter().map(|c| ic::sites(c) as u64).sum();
-        let source_bytes = source.len() as u64 * SOURCE_CHAR_BYTES;
-        let bytes = SOURCE_BYTES + code_bytes + source_bytes + sites * ic::IC_BYTES;
-        self.make_room(bytes);
-        self.heap.reserve_external(bytes)?;
-        // What `Function` and `eval` compile belongs to the module that calls them.
-        if let Some(m) = self.running_module() {
-            self.modules.origins.insert(source_id, m);
+    /// Load a compiled text and go on with `f`, which runs it or keeps it: until `f` returns the unit stays. The
+    /// text belongs to `module`, and `outer` is the unit it was compiled inside of, if any.
+    fn with_loaded<T>(
+        &mut self,
+        compiled: text::Compiled,
+        module: Option<u32>,
+        outer: Option<Handle<Unit>>,
+        f: impl FnOnce(&mut Vm, Handle<Unit>) -> R<T>,
+    ) -> R<T> {
+        let text::Compiled { module: code, source } = compiled;
+        let parts = Parts {
+            module: code,
+            source,
+            origin: module,
+            outer,
+        };
+        let bytes = parts.bytes();
+        if self.lacks_room(bytes, true) {
+            // Nothing keeps its names yet.
+            let atoms = self.temp_atoms.len();
+            self.temp_atoms.extend_from_slice(&parts.module.names);
+            self.collect_for(bytes);
+            self.temp_atoms.truncate(atoms);
         }
-        self.sources.push(source);
-        for mut c in module.codes {
-            c.base = base;
-            ic::assign(&mut c, &mut self.ics);
+        #[cfg(feature = "spike")]
+        let mode = self.mode;
+        let unit = self.heap.add_unit(parts, |c| {
+            ic::assign(c);
             #[cfg(not(feature = "spike"))]
-            fuse::fuse(&mut c);
+            fuse::fuse(c);
             #[cfg(feature = "spike")]
-            {
-                match self.mode {
-                    reg::Mode::Fused => fuse::fuse(&mut c),
-                    reg::Mode::Reg => {
-                        let r = reg::lower_code(&c);
-                        self.rcodes.push(r);
-                    }
-                    reg::Mode::Stack => {}
-                }
-                if self.mode != reg::Mode::Reg {
-                    self.rcodes.push(None);
-                }
+            match mode {
+                reg::Mode::Fused => fuse::fuse(c),
+                reg::Mode::Reg => c.reg = reg::lower_code(c),
+                reg::Mode::Stack => {}
             }
-            c.source = source_id;
             c.rare_entry |= c.nlocals >= interp::MANY_LOCALS;
-            self.codes.push(Rc::new(c));
-        }
-        Ok(base)
+        })?;
+        let running = self.heap.units.running.len();
+        self.heap.units.running.push(unit);
+        let r = f(self, unit);
+        self.heap.units.running.truncate(running);
+        r
     }
 
-    /// Run a loaded text as a script, in the global scope.
-    fn run_loaded(&mut self, first: u32) -> R<Value> {
-        let code = self.codes[first as usize].clone();
-        self.run_code(code, None)
-    }
-
-    /// `load` and `run_loaded` together.
+    /// Load a compiled text and run it as a script, in the global scope. What `Function` and `eval` compile
+    /// belongs to the module that calls them.
     fn exec_module(&mut self, compiled: text::Compiled) -> R<Value> {
-        let first = self.load(compiled)?;
-        self.run_loaded(first)
+        let module = self.running_module();
+        self.with_loaded(compiled, module, None, |vm, unit| vm.run_unit(unit, None))
     }
 
     /// Run the collector on everything it must keep.
@@ -895,7 +854,6 @@ impl Vm {
         roots.push(Value::Object(self.global));
         roots.push(Value::Object(self.global_lex));
         self.realm.push_roots(&mut roots);
-        roots.extend(self.template_cache.values().map(|&h| Value::Object(h)));
         for j in &self.jobs {
             roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
         }
@@ -998,9 +956,9 @@ impl Vm {
     /// trying once more can end differently.
     #[cold]
     pub(crate) fn collect_for_retry(&mut self) -> bool {
-        let before = self.heap.budget.mem_used();
+        let before = self.heap.budget.room();
         self.collect_now();
-        self.heap.budget.mem_used() < before
+        self.heap.budget.room() > before
     }
 
     /// `make_room` where nothing else keeps `v`.
@@ -1257,7 +1215,10 @@ mod cost_tests {
         );
         // What the comment in `remember_global` says.
         assert!(std::mem::size_of::<GlobalSlot>() * GLOBAL_SLOTS <= 768 << 10);
-        assert!(std::mem::size_of::<Chars>() as u64 <= CODE_STR_BYTES);
+        assert!(std::mem::size_of::<Chars>() as u64 <= units::CODE_STR_BYTES);
+        // Its slot, the text's box, and what the allocator adds to four lists.
+        let unit = Arena::<Unit>::SLOT as u64 + block::<[usize; 5]>() + 4 * BLOCK;
+        assert!(unit <= units::UNIT_BASE, "a unit is {unit} bytes");
         assert!(std::mem::size_of::<ic::Ic>() as u64 <= ic::IC_BYTES);
         assert_eq!(std::mem::size_of::<char>() as u64, SOURCE_CHAR_BYTES);
     }

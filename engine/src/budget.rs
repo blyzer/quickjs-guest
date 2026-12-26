@@ -41,7 +41,7 @@ pub struct Budget {
     fuel_used: u64,
     mem_limit: u64,
     mem_used: u64,
-    /// Bytes held outside the heap (source text, compiled code). They count
+    /// Bytes held outside the heap (lists of native code, module records). They count
     /// against the limit and the peak, but not against `mem_used`, which the
     /// heap's own accounting must equal.
     ext_used: u64,
@@ -141,7 +141,7 @@ impl Budget {
         }
     }
 
-    /// Account for `bytes` kept outside the heap for the life of the machine.
+    /// Account for `bytes` kept outside the heap until `release_external`.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
         let total = self.total_used().saturating_add(bytes);
         if total > self.mem_limit {

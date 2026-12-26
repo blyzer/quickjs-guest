@@ -361,7 +361,7 @@ const LANG_GOLDEN: (u64, u64, u64) = (0x20090, 0x100036, 0xed62_14f7_d062_cd75);
 
 #[test]
 fn environments_arrays_and_accessors_are_traced_and_accounted() {
-    use fabric_engine::value::Class;
+    use fabric_engine::value::{Class, GenState};
     let mut h = heap();
     let inner = h.new_object(None).unwrap();
     let outer_env = h.new_env(None, 2).unwrap();
@@ -384,14 +384,14 @@ fn environments_arrays_and_accessors_are_traced_and_accounted() {
     let f = h
         .new_object_of(
             None,
-            Class::Function {
-                code: 0,
+            Class::Generator(Box::new(GenState {
                 env: Some(env),
-            },
+                ..GenState::running()
+            })),
         )
         .unwrap();
     check(&h);
-    // Only the function and the accessor holder are roots: the scope chain, the
+    // Only the frame of a generator and the accessor holder are roots: the scope chain, the
     // object in it, and the getter must all survive.
     h.collect(&[Value::Object(f), Value::Object(target)], &[]);
     check(&h);

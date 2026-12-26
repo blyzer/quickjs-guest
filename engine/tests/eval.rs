@@ -58,8 +58,10 @@ fn what_is_not_built_ends_the_run() {
 
 #[test]
 fn code_and_text_count_against_the_memory_limit() {
-    // Eval code lives as long as the machine, like that of `Function`.
-    let src = |n: u32| format!("for (var i = 0; i < {n}; i++) (0, eval)('i;' + ' '.repeat(1000)); i");
+    // A function keeps the code and the text of the eval that made it.
+    let src = |n: u32| {
+        format!("var k = []; for (var i = 0; i < {n}; i++) k.push((0, eval)('() => i;' + ' '.repeat(1000))); i")
+    };
     let peak = |n: u32| report(&src(n), u64::MAX, 1 << 30).mem_peak;
     let each = (peak(600) - peak(100)) / 500;
     assert!(each >= 4000, "a text of 1000 characters keeps {each} bytes");
@@ -186,7 +188,7 @@ fn direct_evals_stop_at_the_limits() {
     let r = report("(function () { for (;;) eval('') })()", 1_000_000, 1 << 30);
     assert!(matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)), "{:?}", r.outcome);
     let r = report(
-        "(function () { for (;;) eval('var x = 1; () => x') })()",
+        "(function () { for (var k = [];;) k.push(eval('var x = 1; () => x')) })()",
         u64::MAX,
         4 << 20,
     );

@@ -19,7 +19,7 @@ pub(super) enum Piece<'a> {
     Str(Handle<Str>),
 }
 
-/// Compiled code with the text it came from, not in the machine yet (see `Vm::load`).
+/// Compiled code with the text it came from, not in the machine yet (see `Vm::with_loaded`).
 pub(super) struct Compiled {
     pub module: Module,
     pub source: Rc<Vec<char>>,
@@ -64,7 +64,8 @@ impl Vm {
     /// syntax tree and everything else held on the way are counted against the memory limit while they
     /// exist and given back at the end, whatever the result.
     ///
-    /// Nothing is added to the machine: `load` does that, then `run_loaded` runs it.
+    /// Nothing is added to the machine: `with_loaded` does that. No collection may run before, as nothing keeps
+    /// the names in the code.
     pub(super) fn compile_source<T>(
         &mut self,
         source: Vec<char>,
@@ -76,7 +77,7 @@ impl Vm {
 
     /// `compile_source` with any parser. A text is not refused for want of memory because garbage was in the
     /// way: then it is compiled once more, and paid for once more, after a collection. All that the first time
-    /// left behind are names, which stay.
+    /// left behind are names, which that collection frees.
     fn compile_in_room<P, T>(
         &mut self,
         mut source: Vec<char>,

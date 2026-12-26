@@ -2,7 +2,7 @@
 //!
 //! An atom is a small id for a string; two equal strings have one atom, so key
 //! comparison is an integer compare. Atoms are collected: one that no shape,
-//! root, or permanent entry keeps alive is freed, so untrusted code cannot grow
+//! root or loaded code keeps alive, and that is not permanent, is freed, so untrusted code cannot grow
 //! the table without bound by inventing keys.
 
 use crate::arena::{grow, shrink_to_double};
@@ -10,6 +10,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Fnv};
 use crate::index::Index;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -37,6 +38,8 @@ struct Entry {
     hash: u32,
     marked: Cell<bool>,
     permanent: bool,
+    /// How many times loaded code names it (`vm::units`): it stays as long as that code does.
+    pins: u32,
     /// A symbol: unique, never in `texts`, and `chars` is its description (empty for none).
     symbol: bool,
     /// For a symbol: it was given a description (which may be empty).
@@ -149,6 +152,7 @@ impl AtomTable {
             hash,
             marked: Cell::new(false),
             permanent,
+            pins: 0,
             symbol: false,
             has_description: false,
             private: false,
@@ -198,6 +202,7 @@ impl AtomTable {
             hash: 0,
             marked: Cell::new(false),
             permanent,
+            pins: 0,
             symbol: true,
             has_description: description.is_some(),
             private: false,
@@ -215,6 +220,7 @@ impl AtomTable {
             hash: 0,
             marked: Cell::new(false),
             permanent: false,
+            pins: 0,
             symbol: true,
             has_description: true,
             private: true,
@@ -264,14 +270,44 @@ impl AtomTable {
         }
     }
 
-    /// Free every atom that is neither marked nor permanent. Returns the number
+    /// Keep `a` until as many calls of `unpin`.
+    pub(crate) fn pin(&mut self, a: Atom) {
+        self.entry_mut(a).pins += 1;
+    }
+
+    /// The atom itself stays until the next `sweep`, even if nothing else keeps it.
+    pub(crate) fn unpin(&mut self, a: Atom) {
+        self.entry_mut(a).pins -= 1;
+    }
+
+    fn entry_mut(&mut self, a: Atom) -> &mut Entry {
+        match self.entries.get_mut(a.0 as usize) {
+            Some(Place::Used(e)) => e,
+            _ => panic!("stale atom {}", a.0),
+        }
+    }
+
+    /// Check that `pins` are all there are. For tests.
+    pub(crate) fn verify_pins(&self, pins: &BTreeMap<Atom, u32>) -> Result<(), String> {
+        let used = self.entries.iter().enumerate();
+        let found = used.filter_map(|(i, p)| Some((Atom(i as u32), p.entry()?.pins)));
+        if found.filter(|(_, n)| *n != 0).eq(pins.iter().map(|(&a, &n)| (a, n))) {
+            Ok(())
+        } else {
+            Err("the names of the loaded code are miscounted".into())
+        }
+    }
+
+    /// Free every atom that is not marked, pinned or permanent. Returns the number
     /// freed and their cost-model bytes. Free places are treated as `Arena::sweep` does.
+    /// Nothing else frees one: native code relies on that where it holds an atom it did not root and nothing can
+    /// collect.
     pub fn sweep(&mut self) -> (u32, u64) {
         let (mut freed, mut bytes) = (0u32, 0u64);
         let (mut first, mut free, mut end) = (NO_PLACE, 0u32, 0usize);
         for (i, place) in self.entries.iter_mut().enumerate().rev() {
             if let Place::Used(e) = place {
-                if e.marked.get() || e.permanent {
+                if e.marked.get() || e.permanent || e.pins != 0 {
                     e.marked.set(false);
                     end = end.max(i + 1);
                     continue;

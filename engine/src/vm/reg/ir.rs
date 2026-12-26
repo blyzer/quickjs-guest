@@ -137,8 +137,6 @@ pub struct RegCode {
     /// Registers in the frame: locals, operand depths and scratch.
     pub nregs: u32,
     pub strs: Vec<crate::chars::Chars>,
-    /// `Code::base`, for `Closure`.
-    pub base: u32,
 }
 
 impl RI {

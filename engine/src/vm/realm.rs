@@ -124,7 +124,6 @@ impl Vm {
         let global_lex = heap.new_object(None)?;
         let mut vm = Vm {
             heap,
-            codes: Vec::new(),
             stack: Vec::new(),
             frames: Vec::new(),
             natives: vec![NativeEntry {
@@ -200,13 +199,11 @@ impl Vm {
             kept_bytes: 0,
             kept_counted: 0,
             numeric_name: None,
-            template_cache: Default::default(),
             symbol_registry: Default::default(),
             rng: Vm::default_rng(),
             now_ms: 0.0,
             native_depth: 0,
             native_stack: 0,
-            eval_sites: Vec::new(),
             modules: Default::default(),
             proxy_depth: 0,
             pending_nt: Value::Undefined,
@@ -224,9 +221,6 @@ impl Vm {
             gen_yielded: None,
             ag_yield: false,
             gcache: Vec::new(),
-            ics: Vec::new(),
-            #[cfg(feature = "spike")]
-            rcodes: Vec::new(),
             #[cfg(feature = "spike")]
             mode: super::reg::mode(),
             #[cfg(feature = "spike")]
@@ -235,7 +229,6 @@ impl Vm {
             hist: Default::default(),
             #[cfg(feature = "spike_count")]
             rhist: Default::default(),
-            sources: Vec::new(),
         };
         vm.heap.watch_layout(global, global_lex);
         vm.install().map_err(|e| match e {

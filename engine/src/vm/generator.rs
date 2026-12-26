@@ -77,7 +77,7 @@ impl Vm {
         let (is_async, is_gen) = match f.callee {
             Value::Object(fo) => match self.heap.class(fo) {
                 Class::Function { code, .. } => {
-                    let c = &self.codes[*code as usize];
+                    let c = self.heap.units.code(*code);
                     (c.is_async, c.is_generator)
                 }
                 _ => (false, false),
@@ -127,7 +127,7 @@ impl Vm {
         // closure, so no user code runs.
         let proto = match self.get_value(callee, Key::Atom(self.atoms.prototype))? {
             Value::Object(p) => p,
-            _ if self.codes[code as usize].is_async && self.codes[code as usize].is_generator => {
+            _ if self.heap.units.code(code).is_async && self.heap.units.code(code).is_generator => {
                 self.realm.async_generator_proto
             }
             _ => self.realm.generator_proto,
@@ -334,7 +334,7 @@ impl Vm {
             env,
         }));
         self.frames.push(Frame {
-            code: self.codes[st.code as usize].clone(),
+            code: self.heap.units.code(st.code).clone(),
             pc: st.pc as usize,
             base: f_idx + 2,
             ret_sp: f_idx,

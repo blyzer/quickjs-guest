@@ -15,7 +15,7 @@
       "engine32Ms": 68.44,
       "engineVsQuickjs": 1.67,
       "fuel": 2559567,
-      "memPeak": 3041983,
+      "memPeak": 3042315,
       "result": "9761903",
       "resultsAgree": true
     },
@@ -28,7 +28,7 @@
       "engine32Ms": 183.6,
       "engineVsQuickjs": 1.66,
       "fuel": 11023265,
-      "memPeak": 12596897,
+      "memPeak": 12597145,
       "result": "393175",
       "resultsAgree": true
     },
@@ -41,7 +41,7 @@
       "engine32Ms": 73.07,
       "engineVsQuickjs": 1.39,
       "fuel": 5895379,
-      "memPeak": 1532927,
+      "memPeak": 1533251,
       "result": "30000000",
       "resultsAgree": true
     },
@@ -54,7 +54,7 @@
       "engine32Ms": 133.9,
       "engineVsQuickjs": 1.49,
       "fuel": 14001316,
-      "memPeak": 607033,
+      "memPeak": 607117,
       "result": "1350315000",
       "resultsAgree": true
     },
@@ -67,7 +67,7 @@
       "engine32Ms": 38.42,
       "engineVsQuickjs": 1.64,
       "fuel": 3335506,
-      "memPeak": 747685,
+      "memPeak": 747977,
       "result": "532970.326",
       "resultsAgree": true
     },
@@ -80,7 +80,7 @@
       "engine32Ms": 215.51,
       "engineVsQuickjs": 1.49,
       "fuel": 31024161,
-      "memPeak": 617479,
+      "memPeak": 617579,
       "result": "342560",
       "resultsAgree": true
     },
@@ -93,7 +93,7 @@
       "engine32Ms": 108.29,
       "engineVsQuickjs": 2.07,
       "fuel": 8963039,
-      "memPeak": 4548854,
+      "memPeak": 4549174,
       "result": "9916476",
       "resultsAgree": true
     },
@@ -106,7 +106,7 @@
       "engine32Ms": 111.45,
       "engineVsQuickjs": 1.29,
       "fuel": 7490328,
-      "memPeak": 1019966,
+      "memPeak": 1020218,
       "result": "4500921",
       "resultsAgree": true
     },
@@ -119,7 +119,7 @@
       "engine32Ms": 207.46,
       "engineVsQuickjs": 1.46,
       "fuel": 14645985,
-      "memPeak": 6932596,
+      "memPeak": 6932836,
       "result": "33860",
       "resultsAgree": true
     },
@@ -132,7 +132,7 @@
       "engine32Ms": 48.32,
       "engineVsQuickjs": 1.12,
       "fuel": 1905272,
-      "memPeak": 4192904,
+      "memPeak": 4187236,
       "result": "546674",
       "resultsAgree": true
     },
@@ -145,7 +145,7 @@
       "engine32Ms": 24.4,
       "engineVsQuickjs": 1.18,
       "fuel": 1017485,
-      "memPeak": 1827551,
+      "memPeak": 1830339,
       "result": "612008",
       "resultsAgree": true
     },
@@ -158,7 +158,7 @@
       "engine32Ms": 81.73,
       "engineVsQuickjs": 2.26,
       "fuel": 74258232,
-      "memPeak": 9951436,
+      "memPeak": 9951712,
       "result": "40464998",
       "resultsAgree": true
     },
@@ -171,7 +171,7 @@
       "engine32Ms": 110.79,
       "engineVsQuickjs": 1.69,
       "fuel": 5435861,
-      "memPeak": 2927721,
+      "memPeak": 2941949,
       "result": "12006021005",
       "resultsAgree": true
     },
@@ -184,7 +184,7 @@
       "engine32Ms": 79.06,
       "engineVsQuickjs": 1.24,
       "fuel": 2700162,
-      "memPeak": 1783431,
+      "memPeak": 1783659,
       "result": "2000048",
       "resultsAgree": true
     }
