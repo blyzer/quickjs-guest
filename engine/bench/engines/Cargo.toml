@@ -1,0 +1,21 @@
+[package]
+name = "bench-engines"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Drivers that run one program on rquickjs and on fabric-engine, for bench/engines/compare.mjs"
+
+# Its own workspace, so that the engine keeps its one dependency.
+[workspace]
+
+[dependencies]
+fabric-engine = { path = "../.." }
+rquickjs = "=0.15.0"
+
+# As the engine's own.
+[profile.release]
+opt-level = 3
+debug = false
+panic = "unwind"
+lto = true
+codegen-units = 1

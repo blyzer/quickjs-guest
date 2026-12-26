@@ -10,3 +10,4 @@
 /engine/bench/.run-*.json
 /engine/bench/.ab-*.json
 /engine/target-spike-test/
+/engine/bench/engines/target/
