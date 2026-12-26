@@ -1061,6 +1061,10 @@ impl Vm {
             if i >= GLOBAL_SLOTS {
                 return;
             }
+            if i >= self.gcache.capacity() {
+                let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
+                self.gcache.reserve_exact(places - self.gcache.len());
+            }
             self.gcache.resize(i + 1, GlobalSlot::NONE);
         }
         self.gcache[i] = GlobalSlot {

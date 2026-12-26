@@ -2523,7 +2523,9 @@ A pending "collect, then run this instruction again" would need fewer edits and 
 work, natives have called script and written by the time they run out, and the fuel would have to be given back.
 
 - The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
-  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `join` and the lists of a sort, an `arguments` object every 8.
+  other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `freeze`, `seal`, `toArray` of an iterator, `join` and the lists of a sort, an `arguments` object every 8.
+- An element that gets attributes of its own makes properties of all that follow it, which asks for the room of them all (`named_elements_bytes`).
+- A collection that is due also runs between two promise jobs, as a job may run native code only (`run_jobs`).
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
   left beside what is asked for, and at least 2 KiB, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
   saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`); it moves down
@@ -2535,7 +2537,7 @@ Not covered are things of ordinary size that one native call makes in great numb
 `split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, or of a `Map` or
 `Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
 and rest copy. JSON text that does not fit is read once more after a collection, and paid for once
-more. `tests/limits_grow.rs` runs about 90 programs from the lowest limit that works and at
+more. `tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer

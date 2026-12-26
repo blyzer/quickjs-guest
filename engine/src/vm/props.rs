@@ -6,10 +6,22 @@ use super::desc::Desc;
 use super::object::{look_fuel, KeyKind};
 use super::{Ex, Key, Vm, R};
 use crate::arena::Handle;
-use crate::atom::Atom;
-use crate::heap::{list_fuel, SetResult};
-use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::atom::{Atom, ATOM_BASE};
+use crate::heap::{list_fuel, SetResult, DICT_THRESHOLD};
+use crate::shape::{PropFlags, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION};
+use crate::value::{Class, Obj, Value, SLOT_BYTES};
+
+/// What an element counts for as a property: a name, a key with its place in the index, and a slot.
+pub(super) const NAMED_ELEMENT_BYTES: u64 = ATOM_BASE + SHAPE_KEY + SHAPE_INDEX_ENTRY + SLOT_BYTES;
+
+/// What `n` elements of an array need to become properties. Up to `DICT_THRESHOLD` keys each one also makes a shape,
+/// with all the keys so far.
+fn named_elements_bytes(n: usize) -> u64 {
+    let (n, shapes) = (n as u64, n.min(DICT_THRESHOLD) as u64);
+    n * NAMED_ELEMENT_BYTES
+        + shapes * (SHAPE_BASE + SHAPE_TRANSITION)
+        + shapes * (shapes + 1) / 2 * (SHAPE_KEY + SHAPE_INDEX_ENTRY)
+}
 
 /// An own property as seen through the exotic objects.
 pub(super) struct OwnProp {
@@ -445,7 +457,15 @@ impl Vm {
         }
         let iu = i as usize;
         if iu < self.heap.array_len(h) {
-            // Everything from here on leaves the dense part: its elements become properties.
+            // Everything from here on leaves the dense part: its elements become properties, each with a name.
+            let keep = self.temp_roots.len();
+            self.temp_roots.push(Value::Object(h));
+            match slot {
+                ElemSlot::Data(v) => self.temp_roots.push(v),
+                ElemSlot::Accessor(g, s) => self.temp_roots.extend([g, s].into_iter().flatten().map(Value::Object)),
+            }
+            self.make_room(named_elements_bytes(self.heap.array_dense_count(h, iu)));
+            self.temp_roots.truncate(keep);
             let tail = self.heap.array_split_off(h, iu);
             self.heap.array_mark_sparse(h);
             for (off, v) in tail.into_iter().enumerate().skip(1) {

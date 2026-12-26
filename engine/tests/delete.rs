@@ -176,9 +176,10 @@ fn a_deleted_key_keeps_nothing_alive() {
     assert!(h.delete(o, gone).unwrap());
     h.collect(&[Value::Object(o)], &[]);
     check(&h);
+    // The deleted key itself counts until the keys are packed: 8 bytes, 16 in the index and a slot of 16.
     assert_eq!(
         (h.object_len(), h.atoms.len(), h.budget.mem_used()),
-        (objects, atoms, used)
+        (objects, atoms, used + 40)
     );
 }
 

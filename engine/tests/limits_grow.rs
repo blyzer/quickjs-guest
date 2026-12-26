@@ -495,7 +495,8 @@ fn places_that_garbage_left_do_not_take_the_room() {
 }
 
 /// What is charged in one go does not depend on the garbage: the names that are dropped but not yet swept when code is
-/// loaded, the reactions of a promise that is settled, the properties that `freeze` makes of elements.
+/// loaded, the reactions of a promise that is settled, the properties that `freeze` makes of elements. Jobs that run
+/// no script collect as well.
 #[test]
 fn single_charges_leave_no_gap_above_a_limit_that_works() {
     // With a limit each that is enough, and was not when the garbage counted.
@@ -508,6 +509,10 @@ fn single_charges_leave_no_gap_above_a_limit_that_works() {
         ("let s = 'x'.repeat(4000); junk(4000); Object.freeze(Object(s)).length", 1_500_000),
         ("let a = [], n = 0; for (let i = 0; i < 3000; i++) a.push(i); for (let i = 0; i < 24; i++) { junk(150 + i * 37); n += a.values().drop(5).take(2000).toArray().length } n", 1_900_000),
         ("let a = new Array(20000).fill(0); junk(4000); a.values().toArray().length", 3_000_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.freeze(new Proxy(a, {})).length", 1_600_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.defineProperties(a, { 0: { writable: false } }).length", 1_500_000),
+        ("let a = []; for (let i = 0; i < 3000; i++) a.push(i); junk(4000); Object.defineProperty(a, 0, { writable: false }).length", 1_500_000),
+        ("let r, p = new Promise(f => r = f); for (let i = 0; i < 2500; i++) p.finally(() => 0); r(1)", 4_900_000),
     ];
     works_from_there_on("", &programs.map(|(src, _)| src));
     for (src, memory) in programs {

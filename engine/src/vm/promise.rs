@@ -83,6 +83,10 @@ impl Vm {
         self.clear_kept();
         self.fail_cut_off()?;
         loop {
+            // A job that only runs native code gets to no other place where a collection may start.
+            if self.heap.should_collect() {
+                self.collect();
+            }
             if let Some(job) = self.jobs.pop_front() {
                 self.heap.budget.release(JOB_BYTES);
                 // Its storage is counted by its length.

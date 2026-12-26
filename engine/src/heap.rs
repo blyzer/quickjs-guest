@@ -708,8 +708,10 @@ impl Heap {
         let r = queue.pop_front();
         let left = queue.len();
         // As `shrink_spare` does for a list.
-        if queue.len() < queue.capacity() / 4 {
-            queue.shrink_to(2 * queue.len());
+        if left < queue.capacity() / 4 {
+            let mut small = std::collections::VecDeque::with_capacity(2 * left);
+            small.append(queue);
+            *queue = small;
         }
         if r.is_some() {
             self.budget
@@ -895,6 +897,14 @@ impl Heap {
         self.budget
             .release(list(from + tail.len(), SLOT_BYTES) - list(from, SLOT_BYTES));
         tail
+    }
+
+    /// How many elements the dense part has from `from` on, holes not counted.
+    pub fn array_dense_count(&self, h: Handle<Obj>, from: usize) -> usize {
+        match &self.obj(h).class {
+            Class::Array { elems, .. } => elems[from.min(elems.len())..].iter().filter(|v| !v.is_empty()).count(),
+            _ => 0,
+        }
     }
 
     /// Resize the dense part to `n` elements (new ones are holes), charging the difference.

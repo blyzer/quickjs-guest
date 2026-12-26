@@ -2,6 +2,7 @@
 
 use super::array::MADE_BYTES;
 use super::desc::Desc;
+use super::props::NAMED_ELEMENT_BYTES;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -290,10 +291,8 @@ impl Vm {
             } else {
                 self.own_key_list(o, false, KeyKind::All)?
             };
-            // The first element that changes makes properties of them all, each with a name of its own.
-            self.make_room(self.heap.array_dense_len(o) as u64 * MADE_BYTES);
             for (i, k) in keys.into_iter().enumerate() {
-                self.room_each(i, MADE_BYTES);
+                self.room_each(i, NAMED_ELEMENT_BYTES);
                 self.heap.budget.charge(look_fuel(k))?;
                 let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
