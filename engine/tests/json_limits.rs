@@ -253,13 +253,31 @@ fn one_call_counts_what_it_builds() {
             r.mem_peak
         );
         // Just too little: the run stops there, and has not allocated more.
-        let limit = r.mem_peak - 1;
-        let (r, real) = run(src, FUEL, limit);
-        assert!(is_out_of_memory(&r), "{src}: {:?}", r.outcome);
-        assert!(
-            real < limit + limit / 8 + 2 * MB,
-            "{src}: {real} under a limit of {limit}"
-        );
+        let works = |limit| {
+            let (r, real) = run(src, FUEL, limit);
+            assert!(
+                real < limit + limit / 8 + 2 * MB,
+                "{src}: {real} under a limit of {limit}"
+            );
+            if !is_out_of_memory(&r) {
+                value_of(&r, src);
+                assert!(r.mem_peak <= limit, "{src}: {} over a limit of {limit}", r.mem_peak);
+            }
+            !is_out_of_memory(&r)
+        };
+        if !works(r.mem_peak - 1) {
+            continue;
+        }
+        // It came by with less, as garbage was collected when there was no room for it. That has an end.
+        let (mut low, mut high) = (r.mem_peak / 2, r.mem_peak - 1);
+        assert!(!works(low), "{src}: works with half of what it took");
+        while high - low > r.mem_peak / 500 {
+            let middle = (low + high) / 2;
+            match works(middle) {
+                true => high = middle,
+                false => low = middle,
+            }
+        }
     }
 }
 
