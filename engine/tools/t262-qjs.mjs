@@ -14,7 +14,7 @@
 // Needs ../fabric-guest.wasm (scripts/build-wasm.sh).
 //
 // --native DIR runs the QuickJS or QuickJS-NG whose source is in DIR instead, built with gcc and one process per
-// test (t262-native.c). That host reads modules from files, so module tests run too.
+// test (t262-native.c). That host reads modules from files, so module tests run too, and it has realms and agents.
 // --no-default-skips runs the tests of every feature, as the option of t262.rs with the same name.
 
 import { readFileSync, readdirSync, writeFileSync, existsSync, mkdtempSync } from "node:fs";
@@ -72,7 +72,7 @@ function parseMeta(src) {
   return m;
 }
 
-// The part of $262 the engine's runner offers too (src/bin/t262.rs), so both see the same host.
+// The part of $262 the engine's runner offers too (src/bin/t262.rs). The native host has its own.
 const HOST_262 = "var $262 = { global: globalThis, detachArrayBuffer: function (b) { if (!b.detached) b.transfer(); } };";
 const RANK = { pass: 0, skip: 1, fail: 3 };
 const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
@@ -122,14 +122,15 @@ async function worker() {
     const m = /^([A-Za-z0-9_$]*Error)\b(?:: ?([^\n]*))?/.exec(body);
     return { ok: false, name: m ? m[1] : "", message: m ? (m[2] ?? "") : body.split("\n")[0] };
   };
-  function evaluateNative(path, harness, source) {
+  function evaluateNative(path, harness, source, flags) {
     const input = Buffer.from(harness + source);
     const mode = harness ? "module" : "script";
-    const r = spawnSync(native, [path, mode, String(Buffer.byteLength(harness))], { input, timeout: timeoutMs, maxBuffer: 1 << 28, encoding: "utf8" });
+    const r = spawnSync(native, [path, mode, String(Buffer.byteLength(harness)), ...(flags.includes("CanBlockIsFalse") ? ["no-wait"] : [])], { input, timeout: timeoutMs, maxBuffer: 1 << 28, encoding: "utf8" });
     if (r.error) return { ok: false, name: "", message: r.error.code === "ETIMEDOUT" ? "time limit" : String(r.error.code) };
     if (r.status !== 0) return { ok: false, name: "", message: `the process ended with ${r.signal ?? r.status}` };
     const cut = r.stdout.indexOf("\n"), body = r.stdout.slice(cut + 1);
-    return r.stdout.slice(0, cut) === "ok" ? { ok: true, out: body } : named(body);
+    const kind = r.stdout.slice(0, cut);
+    return kind === "ok" ? { ok: true, out: body } : { ...named(body), early: harness ? undefined : kind === "early" };
   }
   // `readOut`: an async test reports through `print`; its output is read after the jobs ran.
   function evaluate(source, readOut) {
@@ -146,7 +147,7 @@ async function worker() {
     const source = (strict ? '"use strict";\n' : "") + (hs ? hs + "\n" : "") + src;
     const isAsync = meta.flags.includes("async");
     const isModule = meta.flags.includes("module");
-    const o = isModule ? evaluateNative(path, hs || "\n", src) : native ? evaluateNative(path, "", source) : evaluate(source, isAsync);
+    const o = isModule ? evaluateNative(path, hs || "\n", src, meta.flags) : native ? evaluateNative(path, "", source, meta.flags) : evaluate(source, isAsync);
     const neg = meta.negative;
     const early = neg && ["parse", "early", "resolution"].includes(neg[0]) && neg[1] === "SyntaxError";
     if (!neg && o.ok && isAsync) {
@@ -155,9 +156,9 @@ async function worker() {
     }
     if (!neg) return o.ok ? ["pass", ""] : ["fail", `threw ${o.name}: ${o.message}`];
     if (o.ok) return ["fail", `expected ${neg[1]} at ${neg[0]}, but it ran to completion`];
-    if (early) return o.name === "SyntaxError" ? ["pass", ""] : ["fail", `expected SyntaxError, got ${o.name}: ${o.message}`];
-    if (o.name === "SyntaxError") return ["fail", `expected ${neg[1]} at ${neg[0]}, got SyntaxError: ${o.message}`];
-    return neg[0] === "runtime" && neg[1] === o.name ? ["pass", ""] : ["fail", `expected ${neg[1]} at ${neg[0]}, got ${o.name}: ${o.message}`];
+    // `o.early`: whether a script failed to compile. Not known for modules and for the wasm module.
+    if (early) return o.name === "SyntaxError" && o.early !== false ? ["pass", ""] : ["fail", `expected SyntaxError, got ${o.name}: ${o.message}`];
+    return neg[0] === "runtime" && neg[1] === o.name && !o.early ? ["pass", ""] : ["fail", `expected ${neg[1]} at ${neg[0]}, got ${o.name}: ${o.message}`];
   }
   const out = [];
   for (;;) {
@@ -176,7 +177,7 @@ async function worker() {
         else {
           let hs = "";
           if (!raw) {
-            hs = read("assert.js") + "\n" + read("sta.js") + "\n" + HOST_262 + "\n";
+            hs = read("assert.js") + "\n" + read("sta.js") + "\n" + (native ? "" : HOST_262 + "\n");
             if (meta.flags.includes("async")) hs += 'var __out = ""; function print(m) { __out += String(m) + "\\n"; }\n' + read("doneprintHandle.js") + "\n";
             for (const inc of meta.includes) hs += read(inc) + "\n";
           }

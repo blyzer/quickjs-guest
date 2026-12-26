@@ -4,6 +4,8 @@ use rquickjs::{CatchResultExt, Coerced, Context, Runtime};
 fn main() {
     bench_engines::main(|steps| {
         let runtime = Runtime::new().expect("a runtime");
+        runtime.set_memory_limit(1 << 30);
+        runtime.set_interrupt_handler(Some(Box::new(|| false)));
         let context = Context::full(&runtime).expect("a context");
         let mut last = String::new();
         for step in steps {

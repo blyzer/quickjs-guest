@@ -13,11 +13,15 @@ static double now(void) {
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
-/* From making the runtime to freeing it. A line `//@@` splits the program into steps: the jobs of each run before
+static int go_on(JSRuntime *rt, void *opaque) { return 0; }
+
+/* From making the runtime to freeing it, under limits that no program reaches. A line `//@@` splits the program into steps: the jobs of each run before
    the next one, and the result is the last one's. */
 static char *run(const char *text) {
   char *src = strdup(text), *step = src, *out = NULL;
   JSRuntime *rt = JS_NewRuntime();
+  JS_SetMemoryLimit(rt, 1 << 30);
+  JS_SetInterruptHandler(rt, go_on, NULL);
   JSContext *ctx = JS_NewContext(rt), *job;
   while (!out) {
     char *cut = strstr(step, "\n//@@\n");

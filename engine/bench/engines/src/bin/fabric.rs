@@ -1,13 +1,18 @@
-use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::budget::Budget;
+use fabric_engine::lang::Outcome;
 use fabric_engine::vm::Vm;
 
 fn main() {
-    let limits = Limits {
-        fuel: u64::MAX,
-        memory: 1 << 30,
-    };
-    bench_engines::main(|steps| match Vm::run_steps(steps, limits).outcome {
-        Outcome::Ok { value } => value.trim_matches('"').to_string(),
-        other => format!("{other:?}").replace('"', "'"),
+    bench_engines::main(|steps| {
+        // More fuel than any program uses. Not `Vm::run_steps`: its report includes a hash of the whole heap.
+        let mut vm = Vm::new(Budget::new(u64::MAX, 1 << 30)).expect("a machine");
+        let mut last = Outcome::Ok { value: String::new() };
+        for step in steps {
+            last = vm.run_source(step);
+        }
+        match last {
+            Outcome::Ok { value } => value.trim_matches('"').to_string(),
+            other => format!("{other:?}").replace('"', "'"),
+        }
     });
 }

@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // The original QuickJS, QuickJS-NG, rquickjs and fabric-engine on the same programs, natively: time, memory of
 // the process, size, and startup. Each engine is built the way its own release build is: the original with
-// -O2 -fwrapv (its Makefile), QuickJS-NG with -O3 -DNDEBUG (CMake Release), rquickjs from crates.io with cargo's
-// release profile, and fabric-engine with its own. A run makes a runtime, runs the program and frees the
-// runtime; no engine has a limit that it reaches. Limits cost the QuickJS engines nothing here, as they check
-// none: fabric-engine counts fuel and memory all the time.
+// -O2 -fwrapv (its Makefile), QuickJS-NG with -O3 -DNDEBUG (CMake Release), and rquickjs from crates.io and
+// fabric-engine with fabric-engine's release profile. A run makes a runtime, runs the program and frees the
+// runtime. Every engine has a memory limit, and an interrupt handler or a fuel limit; no program reaches one.
 //
 //   node bench/engines/compare.mjs --original DIR [--rounds N] [--reps N] [--only NAME] [--out FILE]
 //   node bench/engines/compare.mjs --original DIR --instructions [--only NAME] [--out FILE]
@@ -62,7 +61,10 @@ writeFileSync(empty, "1");
 
 const run = (bin, file, n) => JSON.parse(execFileSync(bin, [file, String(n)], { encoding: "utf8", maxBuffer: 1 << 26 }));
 const geo = (xs) => Math.exp(xs.reduce((sum, x) => sum + Math.log(x), 0) / xs.length);
-const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+const median = (xs) => {
+  const sorted = [...xs].sort((a, b) => a - b), half = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[half] : (sorted[half - 1] + sorted[half]) / 2;
+};
 
 const names = engines.map(([n]) => n);
 const line = (first, cells) => console.log(first.padEnd(18) + cells.map((c) => String(c).padStart(15)).join(""));
@@ -137,7 +139,7 @@ for (const r of rows) line(r.name, r.peakKiB.map(mib));
 line("nothing", idle.map(mib));
 const memory = ratio("all", (r, e) => r.peakKiB[e]);
 line("over QuickJS-NG", memory.map((x) => x.toFixed(3)));
-console.log("\nstartup (a runtime that runs `1`), ms, and the stripped program");
+console.log("\none more runtime that runs `1`, in a process that made some before, ms, and the stripped program");
 line("", names);
 line("startup", start.map((s) => median(s).toFixed(3)));
 const sizes = engines.map(([, bin], i) => {
