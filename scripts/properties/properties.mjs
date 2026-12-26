@@ -11,7 +11,7 @@ const decoder = new TextDecoder();
 // One module instance and session, with a host that records what it is asked and says stop on cue.
 async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 }) {
   const memory = new WebAssembly.Memory({ initial: 64, maximum: 1024 });
-  const host = { checks: 0, calls: [], stopAt, stopOnce, deadline: Infinity, late: false };
+  const host = { checks: 0, calls: [], stopAt, stopOnce, deadline: Infinity };
   const instance = await WebAssembly.instantiate(module_, {
     env: {
       memory,
@@ -22,9 +22,10 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 })
       qg_host_print() {},
       qg_should_interrupt() {
         host.checks += 1;
-        // A safety net for this test, so that a failure is reported and does not hang the run.
-        if (Date.now() > host.deadline) host.late = true;
-        return host.late || host.checks >= host.stopAt || host.checks === host.stopOnce ? 1 : 0;
+        // A safety net for this test: a program still running long after it should have ended is thrown
+        // out of the module, so that the failure is reported. The instance is not used again.
+        if (Date.now() > host.deadline) throw new Error("still running after 20 s");
+        return host.checks >= host.stopAt || host.checks === host.stopOnce ? 1 : 0;
       },
       qg_now_us: () => Date.now() * 1000,
     },
@@ -54,7 +55,6 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 })
       const promise = answers ? host.calls.shift() : undefined;
       status = promise === undefined ? wasm.qg_poll(session) : wasm.qg_settle(session, promise, 0, 0, 0, 0, 0);
     }
-    if (host.late) throw new Error(`still running after 20 s: ${source}`);
     return { status, body: body() };
   };
   const setJson = (name, value) =>
@@ -135,9 +135,11 @@ const properties = {
     g.host.calls.length = 0;
     usable(g, "after it");
   }),
-  "an endless loop anywhere is reported": fc.asyncProperty(endless, limit, async (source, steps) => {
+  "an endless loop anywhere is reported": fc.asyncProperty(endless, limit, entry, async (source, steps, fn) => {
+    // qg_eval_c leaves a promise as it is, so a result that loops only once it settles never runs there.
+    fc.pre(fn === "qg_eval" || !source.includes("await 1; return { toJSON"));
     const g = await guest({ steps });
-    const { status, body } = g.run(source);
+    const { status, body } = g.run(source, fn);
     if (status !== 2 || body !== "instruction budget exceeded") throw new Error(`${status} ${body}`);
     // The host is asked once for every 10,000 steps, once more past the limit and once for the jobs.
     if (g.host.checks < steps / 10_000 + 2) throw new Error(`asked only ${g.host.checks} times`);
@@ -164,7 +166,8 @@ const properties = {
     const got = g.run(source, "qg_eval", false);
     if (got.status !== 2 || got.body !== "interrupted") throw new Error(`${got.status} ${got.body}`);
   }),
-  "a value set by the host reads back the same": fc.asyncProperty(fc.jsonValue(), async (value) => {
+  // Any string, not only printable ASCII.
+  "a value set by the host reads back the same": fc.asyncProperty(fc.jsonValue({ stringUnit: "binary" }), async (value) => {
     const g = await guest({});
     if (g.setJson("given", value) !== 0) throw new Error("qg_set_json refused it");
     const { status, body } = g.run("JSON.stringify(given)");
