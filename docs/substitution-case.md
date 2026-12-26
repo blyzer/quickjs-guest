@@ -9,7 +9,7 @@ of the compiler) merged.
 
 **Not yet, but the reasons have changed.** The engine now runs almost as much of test262 as QuickJS
 (98.15% against 98.88%) and its speed is within the bar on the machine measured. What still stands in the
-way: it has no ES modules, its wasm module is larger than the size bar allows, it needs 2.4 to 2.8 times
+way: its ES modules, built since, are not compared with QuickJS's yet, its wasm module is larger than the size bar allows, it needs 2.4 to 2.8 times
 QuickJS's memory, snapshots are not built, and the speed bar has not been measured on a quiet machine.
 
 ## The plan's own criteria, against measurement
@@ -38,7 +38,7 @@ QuickJS's memory, snapshots are not built, and the speed bar has not been measur
 
 | Blocker | Evidence | What it takes |
 |---|---|---|
-| **ES modules** | `import()` is most of the 631 tests the engine reports as `unsupported`. Static module tests are skipped on both sides, so this comparison does not measure them at all | Build modules (in progress), then stop skipping module tests for both engines |
+| **ES modules** | Built since this comparison was made (`docs/engine-plan.md`, "Modules"). The figures here still count `import()` among the 631 tests reported as `unsupported`, and skip static module tests on both sides | Compare again, with module tests for both engines |
 | **Size** | 2.73 MB against 1.32 MB raw | Find what takes the space, or change the bar deliberately |
 | **Memory** | 2.40x total linear memory on 14 programs and 2.81x on the 6 library programs; `string-scan` 14.6x, `binary-trees` 4.1x, `text-processing` 3.4x | Ropes for string concatenation, then measure the host footprint again |
 | **Speed evidence** | QuickJS's own time for a program spans a median 17% from fastest to slowest run, 72% at most | Measure on a quiet bare-metal machine |

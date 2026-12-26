@@ -1340,11 +1340,14 @@ impl Heap {
                                 Class::Ordinary
                                 | Class::Native(_)
                                 | Class::RawJson
+                                // The table of modules is a root, with all their scopes.
+                                | Class::Namespace(_)
                                 | Class::Date(_)
                                 | Class::ArrayBuffer(_) => {}
                                 Class::Typed { buf, .. } | Class::DataView { buf, .. } => work.push(Edge::Obj(*buf)),
                                 Class::Array { elems, .. } => elems.iter().for_each(|v| push_edge(&mut work, v)),
                                 Class::Function { env, .. } => work.extend(env.map(Edge::Obj)),
+                                Class::ModRef { env, .. } => work.push(Edge::Obj(*env)),
                                 Class::Env { parent, vars } => {
                                     work.extend(parent.map(Edge::Obj));
                                     vars.iter().for_each(|v| push_edge(&mut work, v));
@@ -1933,6 +1936,9 @@ impl Heap {
             match &o.class {
                 Class::Function { env: Some(p), .. } if dead_obj(p) => {
                     return Err(format!("function {hd:?} has a dead scope"))
+                }
+                Class::ModRef { env, .. } if dead_obj(env) => {
+                    return Err(format!("import {hd:?} leads to a dead scope"))
                 }
                 Class::Env { parent: Some(p), .. } if dead_obj(p) => {
                     return Err(format!("environment {hd:?} has a dead parent"))

@@ -30,12 +30,6 @@ fn must_reject(srcs: &[&str]) {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-fn must_be_unsupported(srcs: &[&str]) {
-    for s in srcs {
-        assert_eq!(kind(s), Some(ErrKind::Unsupported), "{s:?}");
-    }
-}
-
 #[test]
 fn statements() {
     must_parse(&[
@@ -323,7 +317,8 @@ fn later_milestones_are_unsupported_not_misparsed() {
         "async (await) => 1",
         "async await => 1",
     ]);
-    must_be_unsupported(&["import('x')", "import x from 'y'", "export var a = 1"]);
+    // Module syntax is an error in a script; `import()` is not.
+    must_reject(&["import x from 'y'", "export var a = 1", "import.meta"]);
     // A private name outside a class is an error, whatever follows it.
     must_reject(&["a.#p", "#p in a", "class A { m() { return this.#p; } }"]);
 }
@@ -331,6 +326,8 @@ fn later_milestones_are_unsupported_not_misparsed() {
 #[test]
 fn iteration_and_object_syntax() {
     must_parse(&[
+        "import('x')",
+        "import('x', { with: {} }).then(f)",
         "for (var x of y) ;",
         "for (x of y) ;",
         "for (let x of y) { }",
@@ -671,8 +668,6 @@ fn class_syntax() {
         "x = { get g() { return super.x; }, set s(v) { super.x = v; }, *gen() { yield super.x; } }",
         "x = { m() { super.x = 1; super[k] += 2; super.y++; [super.z] = [1]; } }",
     ]);
-    // Import is the one construct the parser still reports as unsupported.
-    must_be_unsupported(&["import('x')"]);
     must_reject(&["x = { f: function () { return super.x; } }", "x = { m: () => super.x }"]);
 }
 

@@ -2,6 +2,7 @@
 //!
 //!   jsr -e '1 + 2'          run source from the command line
 //!   jsr file.js             run a file
+//!   jsr FILE              where lines `//@@ ...` give modules and more steps: see `vm::steps`
 //!   jsr --json ...          print one JSON object (what the differential runner reads)
 //!   jsr --fuel N --memory B set the limits
 //!   jsr --stress-gc ...     collect wherever a collection may run (finds values held without a root)
@@ -10,6 +11,7 @@
 //! unsupported, 3 for a resource trap.
 
 use fabric_engine::lang::{Limits, Outcome};
+use fabric_engine::vm::steps::Program;
 use fabric_engine::vm::Vm;
 use std::io::Read;
 
@@ -70,14 +72,21 @@ fn main() {
         eprintln!("usage: jsr [--json] [--fuel N] [--memory BYTES] (-e SOURCE | FILE | -)");
         std::process::exit(64);
     };
-    // A line `//@@` splits the program into steps run one after another on one machine.
-    let steps: Vec<&str> = source.split("\n//@@\n").collect();
-    let report = Vm::run_steps_with(&steps, limits, stress);
+    // Lines `//@@` split the program into steps run one after another on one machine.
+    let program = match Program::parse(&source) {
+        Ok(p) => p,
+        Err(line) => {
+            eprintln!("jsr: not a step: {line}");
+            std::process::exit(64);
+        }
+    };
+    let report = Vm::run_program(program, limits, stress);
     let (status, code) = match &report.outcome {
         Outcome::Ok { .. } => ("ok", 0),
         Outcome::Error { .. } | Outcome::SyntaxError { .. } => ("error", 1),
         Outcome::Unsupported { .. } => ("unsupported", 2),
         Outcome::Trap(_) => ("trap", 3),
+        Outcome::Pending => ("pending", 4),
     };
     if json {
         let detail = match &report.outcome {
@@ -88,6 +97,7 @@ fn main() {
             Outcome::SyntaxError { message } => format!("\"name\":\"SyntaxError\",\"message\":{}", json_str(message)),
             Outcome::Unsupported { what } => format!("\"what\":{}", json_str(what)),
             Outcome::Trap(t) => format!("\"trap\":{}", json_str(t.name())),
+            Outcome::Pending => "\"what\":\"await\"".to_string(),
         };
         println!(
             "{{\"status\":\"{}\",{},\"fuel\":{},\"memPeak\":{},\"collections\":{}}}",
@@ -100,6 +110,7 @@ fn main() {
             Outcome::SyntaxError { message } => println!("SyntaxError: {message}"),
             Outcome::Unsupported { what } => println!("unsupported: {what}"),
             Outcome::Trap(t) => println!("trap: {}", t.name()),
+            Outcome::Pending => println!("pending: the module still waits"),
         }
     }
     std::process::exit(code);

@@ -81,6 +81,7 @@ impl Vm {
     /// `ClearKeptObjects`, and it is why a target seen during one job can be gone in the next.
     pub fn run_jobs(&mut self) -> R<()> {
         self.clear_kept();
+        self.fail_cut_off()?;
         loop {
             if let Some(job) = self.jobs.pop_front() {
                 self.heap.budget.release(JOB_BYTES);

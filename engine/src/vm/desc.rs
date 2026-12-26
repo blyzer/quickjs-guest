@@ -164,6 +164,12 @@ impl Vm {
         if matches!(self.heap.class(h), Class::Arguments { .. }) {
             return self.arguments_define(h, key, d);
         }
+        if let Class::Namespace(m) = self.heap.class(h) {
+            let m = *m;
+            if self.ns_has(m, key) {
+                return self.ns_define(m, key, d);
+            }
+        }
         if matches!(self.heap.class(h), Class::Typed { .. }) {
             match self.ta_key(h, key)? {
                 TaKey::Ordinary => {}

@@ -171,6 +171,15 @@ pub enum Class {
         call: bool,
         ctor: bool,
     },
+    /// Inside a module's scope, never seen by a script: an imported name's variable, in the scope of
+    /// the module that exports it (`vm::module`).
+    ModRef {
+        env: Handle<Obj>,
+        slot: u16,
+    },
+    /// The namespace object of a module, by its number (`vm::module`). Its exports are not
+    /// properties of the object.
+    Namespace(u32),
     /// A `WeakRef` (`vm::weakref`): its target, an object or a symbol, which the collector clears
     /// to `Empty` once nothing else reaches it. A symbol target is never cleared (see `Heap::collect`).
     WeakRef {
