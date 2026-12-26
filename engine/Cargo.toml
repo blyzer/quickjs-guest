@@ -50,3 +50,6 @@ codegen-units = 1
 name = "vmrun"
 path = "examples/vmrun.rs"
 required-features = ["spike"]
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
