@@ -908,7 +908,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn is_worth_a_collection(&self, bytes: u64, exact: bool) -> bool {
-        self.heap.is_stressed() || !self.heap.is_short() || (exact && self.heap.budget.check_fits(bytes).is_err())
+        self.heap.is_stressed()
+            || !self.heap.is_short(if exact { bytes } else { 0 })
+            || (exact && self.heap.budget.check_fits(bytes).is_err())
     }
 
     #[cold]
@@ -921,7 +923,7 @@ impl Vm {
             .budget
             .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
             .is_err();
-        self.heap.set_short(short);
+        self.heap.set_short(short, bytes);
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that

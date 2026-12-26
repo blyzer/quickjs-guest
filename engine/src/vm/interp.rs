@@ -98,7 +98,7 @@ impl Vm {
         let nlocals = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nlocals = code.nlocals as usize;
-        self.stack_room(nlocals)?;
+        self.stack_room_beside(env.map_or(Value::Undefined, Value::Object), nlocals)?;
         self.stack.resize(base + nlocals, Value::Undefined);
         let frames_before = self.frames.len();
         self.frames.push(Frame {
@@ -409,7 +409,7 @@ impl Vm {
                     let (target, this, args) = (*target, *this, args.clone());
                     let moved = Budget::copy_fuel((argc + args.len()) as u64);
                     self.heap.budget.charge(1 + moved)?;
-                    self.stack_room(args.len())?;
+                    self.stack_room_beside(Value::Undefined, args.len())?;
                     self.stack[f_idx] = Value::Object(target);
                     if construct.is_none() {
                         self.stack[f_idx + 1] = this;
@@ -680,7 +680,9 @@ impl Vm {
         let nslots = reg.as_ref().map_or(code.nlocals, |r| r.nregs) as usize;
         #[cfg(not(feature = "spike"))]
         let nslots = code.nlocals as usize;
-        self.stack_room(nslots)?;
+        if self.stack.len() + nslots > self.stack_counted || self.is_eager() {
+            self.grow_for_frame(nslots, rest, all_args)?;
+        }
         self.stack.resize(base + nslots, Value::Undefined);
         if code.rare_entry {
             if let (Some(slot), Some(arr)) = (code.rest_slot, rest) {
@@ -905,6 +907,17 @@ impl Vm {
         self.stack_room(n)
     }
 
+    /// `stack_room_beside` for the `n` places of a frame, with what `enter_rare` made for it.
+    #[cold]
+    #[inline(never)]
+    fn grow_for_frame(&mut self, n: usize, rest: Option<Value>, all_args: Option<Value>) -> R<()> {
+        self.temp_roots.extend(rest);
+        let r = self.stack_room_beside(all_args.unwrap_or(Value::Undefined), n);
+        self.temp_roots
+            .truncate(self.temp_roots.len() - usize::from(rest.is_some()));
+        r
+    }
+
     /// The stack is about to get `n` more values. All an ordinary call pays for that is this test:
     /// the memory is counted in steps that double, and given back by `shrink_stack`. What single ops push
     /// goes without a test; the next call sees it.
@@ -978,8 +991,7 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn collect_to_resume(&mut self, g: Handle<Obj>, v: Value, n: usize, open: usize) {
-        // Some is left for the small things that are made before script goes on.
-        let mut bytes = super::ROOM_SLACK;
+        let mut bytes = 0;
         if n > self.stack_counted {
             bytes += stack_bytes(n.next_power_of_two());
         }

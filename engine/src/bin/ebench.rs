@@ -11,7 +11,7 @@ use fabric_engine::budget::Budget;
 use fabric_engine::heap::Heap;
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::value::Value;
-use fabric_engine::vm::run;
+use fabric_engine::vm::Vm;
 use std::time::Instant;
 
 struct Row {
@@ -161,6 +161,8 @@ fn programs(dir: &str, reps: usize) -> Vec<Row> {
     for p in files.into_iter().filter(|p| p.extension().is_some_and(|e| e == "js")) {
         let src = std::fs::read_to_string(&p).expect("read program");
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
+        // A line `//@@` splits a program into steps, as the other runners read it.
+        let steps: Vec<&str> = src.split("\n//@@\n").collect();
         let mut note = String::new();
         let mut ms = f64::MAX;
         let mut fuel = 0;
@@ -168,8 +170,8 @@ fn programs(dir: &str, reps: usize) -> Vec<Row> {
         let mut ran = true;
         for _ in 0..reps.max(1) {
             let t = Instant::now();
-            let r = run(
-                &src,
+            let r = Vm::run_steps(
+                &steps,
                 Limits {
                     fuel: u64::MAX,
                     memory: 512 * 1024 * 1024,
