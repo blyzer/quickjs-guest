@@ -1,0 +1,11 @@
+{
+  "name": "quickjs-guest-properties",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node properties.mjs"
+  },
+  "devDependencies": {
+    "fast-check": "5.0.1"
+  }
+}

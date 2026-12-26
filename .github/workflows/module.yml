@@ -1,0 +1,57 @@
+name: module
+
+# Property tests of the shipped wasm module. They run when the module or the tests change.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "scripts/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/module.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "vendor/**"
+      - "scripts/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/module.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  properties:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -t wasm32-unknown-unknown
+          rustup default stable
+          clang --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: module-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: The shipped module
+        run: scripts/build-wasm.sh
+      - name: Properties of the module's limits and host boundary
+        # A module that stops heeding its host would otherwise hang until the job's own limit.
+        timeout-minutes: 10
+        run: |
+          npm ci --no-audit --no-fund --prefix scripts/properties
+          node scripts/properties/properties.mjs

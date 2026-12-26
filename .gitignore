@@ -11,3 +11,4 @@
 /engine/bench/.ab-*.json
 /engine/target-spike-test/
 /engine/bench/engines/target/
+/scripts/properties/node_modules/
