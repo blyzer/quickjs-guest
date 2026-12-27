@@ -547,7 +547,19 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
         ),
         // A large key that an ordered index copies.
         (&big, "for (var i = 0; i < 300; i++) { s.add(b); s.delete(b) }"),
+        // A small one that is filled again while a native loop makes another.
+        (
+            "var s = new Set, i = 0;",
+            "new Set({ [Symbol.iterator]() { return this }, value: 1, get done() { return i++ > 1500 }, \
+             next() { s.clear(); s.add(1); return this } });",
+        ),
+        (
+            "class S extends Set { add(v) { super.add(v); super.clear() } } var i = 0;",
+            "new S({ [Symbol.iterator]() { return this }, value: 1, get done() { return i++ > 1500 }, next() { return this } });",
+        ),
     ] {
+        // Next to the lowest limit the calls of `add` collect a little more often.
+        let most = if made.starts_with("class") { 100 } else { 40 };
         let src = format!("{made} {live} {turns} 1");
         let run = |memory| run_with(&src, Limits { fuel: u64::MAX, memory });
         let works = |memory| matches!(run(memory).outcome, Outcome::Ok { .. });
@@ -559,7 +571,7 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
         for more in [0, 900, 8_000, 20_000, 30_000, 36_000, 42_000] {
             let r = run(high + more);
             assert!(matches!(r.outcome, Outcome::Ok { .. }), "{turns}: {:?}", r.outcome);
-            assert!(r.collections < 40, "{turns} {more}: {} collections", r.collections);
+            assert!(r.collections < most, "{turns} {more}: {} collections", r.collections);
         }
     }
 }

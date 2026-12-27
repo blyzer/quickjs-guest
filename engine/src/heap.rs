@@ -1297,14 +1297,18 @@ impl Heap {
     /// call makes fits.
     pub(crate) fn is_short(&self, bytes: u64) -> bool {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
-        let fresh = self.budget.mem_used().saturating_sub(self.live);
         self.short
-            && fresh
+            && self.fresh()
                 < room
                     .saturating_sub(self.live)
                     .saturating_sub(bytes)
                     .max(4 * GC_LEAST_GAIN)
                     / 4
+    }
+
+    /// The bytes that are in use beyond those that were after the last collection.
+    pub(crate) fn fresh(&self) -> u64 {
+        self.budget.mem_used().saturating_sub(self.live)
     }
 
     /// Whether `stress_gc` was called.
