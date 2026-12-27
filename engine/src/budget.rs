@@ -42,6 +42,8 @@ pub(crate) const TIGHT: u64 = 4096;
 pub struct Budget {
     fuel_limit: u64,
     fuel_used: u64,
+    /// What `step` compares with: the fuel limit, or 0 when it has to look closer (`step_due`).
+    stop: u64,
     mem_limit: u64,
     mem_used: u64,
     /// The least `mem_used` was since `start_taking`.
@@ -54,6 +56,8 @@ pub struct Budget {
     /// `is_tight` from more than so many bytes in use, and what it leaves free below the limit.
     tight_from: u64,
     margin: u64,
+    /// Bytes in use at which the next collection is due.
+    soft_limit: u64,
 }
 
 impl Budget {
@@ -61,6 +65,7 @@ impl Budget {
         Budget {
             fuel_limit,
             fuel_used: 0,
+            stop: 0,
             mem_limit,
             mem_used: 0,
             mem_low: 0,
@@ -68,6 +73,7 @@ impl Budget {
             mem_peak: 0,
             tight_from: mem_limit.saturating_sub(TIGHT),
             margin: TIGHT,
+            soft_limit: u64::MAX,
         }
     }
 
@@ -110,6 +116,63 @@ impl Budget {
         } else {
             Ok(())
         }
+    }
+
+    /// Spend `n` fuel if that much is left. The caller that is told no goes the slow way, which charges the same and fails.
+    #[inline(always)]
+    pub(crate) fn spend(&mut self, n: u64) -> bool {
+        let used = self.fuel_used.wrapping_add(n);
+        let fits = used <= self.fuel_limit;
+        if fits {
+            self.fuel_used = used;
+        }
+        fits
+    }
+
+    /// The dispatch loop's charge for every instruction, `charge_one` with the question whether a collection is due in the
+    /// same comparison. On `true` the caller asks `step_due`: `stop` is 0 from the moment one of them can be so.
+    #[inline(always)]
+    pub(crate) fn step(&mut self) -> bool {
+        self.fuel_used = self.fuel_used.wrapping_add(1);
+        self.fuel_used > self.stop
+    }
+
+    /// `step` for `n` more units at once, if none of them ends the run and no collection is due: for an op that also does
+    /// what the next ones would. False, with nothing charged, otherwise.
+    #[inline(always)]
+    pub(crate) fn step_ahead(&mut self, n: u64) -> bool {
+        let used = self.fuel_used.wrapping_add(n);
+        let fits = used <= self.stop;
+        if fits {
+            self.fuel_used = used;
+        }
+        fits
+    }
+
+    /// After a `step` that said so: out of fuel, or whether to collect now.
+    pub(crate) fn step_due(&mut self) -> Result<bool, Trap> {
+        if self.fuel_used > self.fuel_limit {
+            return Err(Trap::OutOfFuel);
+        }
+        let due = self.collection_due();
+        if !due {
+            self.stop = self.fuel_limit;
+        }
+        Ok(due)
+    }
+
+    #[inline]
+    pub(crate) fn collection_due(&self) -> bool {
+        self.mem_used >= self.soft_limit
+    }
+
+    pub(crate) fn soft_limit(&self) -> u64 {
+        self.soft_limit
+    }
+
+    pub(crate) fn set_soft_limit(&mut self, bytes: u64) {
+        self.soft_limit = bytes;
+        self.stop = 0;
     }
 
     /// Fuel for allocating `bytes`.
@@ -164,6 +227,9 @@ impl Budget {
             return Err(Trap::OutOfMemory);
         }
         self.mem_used = next;
+        if next >= self.soft_limit {
+            self.stop = 0;
+        }
         if total > self.mem_peak {
             self.mem_peak = total;
         }
@@ -260,6 +326,7 @@ impl Budget {
     /// own base objects). Never fails.
     pub(crate) fn force_reserve(&mut self, bytes: u64) {
         self.mem_used = self.mem_used.saturating_add(bytes);
+        self.stop = 0;
         if self.mem_used > self.mem_peak {
             self.mem_peak = self.mem_used;
         }

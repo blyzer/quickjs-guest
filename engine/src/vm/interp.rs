@@ -2,7 +2,6 @@
 //! continues in the same loop, so call depth is a counter, not native stack.
 
 use super::array::MADE_BYTES;
-use super::bigint::NumOp;
 use super::binops::cmp_num;
 use super::code::*;
 use super::desc::Desc;
@@ -87,6 +86,34 @@ fn fin_action(code: &Code, table: u32, kind: u32) -> FinAction {
             goto: GOTO_RETURN,
             keep: false,
         },
+    }
+}
+
+/// The end of a run whose code is wrong. Apart, so that nothing is made ready for its text before each `pop`.
+#[cold]
+#[inline(never)]
+fn no_operand() -> ! {
+    panic!("the operand stack is not empty")
+}
+
+/// Both operands of a binary operator, if they are numbers.
+#[inline(always)]
+fn two_numbers(stack: &[Value]) -> Option<(f64, f64)> {
+    match stack {
+        [.., Value::Number(x), Value::Number(y)] => Some((*x, *y)),
+        _ => None,
+    }
+}
+
+/// `x op y` for a specialised arithmetic operator.
+#[inline(always)]
+fn arith(bk: Bk, x: f64, y: f64) -> f64 {
+    match bk {
+        Bk::Add => x + y,
+        Bk::Sub => x - y,
+        Bk::Mul => x * y,
+        Bk::Div => x / y,
+        _ => js_rem(x, y),
     }
 }
 
@@ -589,6 +616,14 @@ impl Vm {
     fn class_call_error(&mut self, name: Option<Atom>) -> Ex {
         let n = name.map(|a| self.atom_text(a)).unwrap_or_default();
         self.type_error(&format!("Class constructor {n} cannot be invoked without 'new'"))
+    }
+
+    /// The ReferenceError for a variable read or set in its temporal dead zone.
+    #[cold]
+    #[inline(never)]
+    fn not_initialized(&mut self, a: Atom) -> Ex {
+        let n = self.atom_text(a);
+        self.reference_error(&format!("{n} is not initialized"))
     }
 
     /// The ReferenceError for `this` read in a derived constructor before `super(...)` ran.
@@ -1326,7 +1361,10 @@ impl Vm {
     pub(super) fn run_loop(&mut self, entry: usize) -> R<Value> {
         macro_rules! pop {
             () => {
-                self.stack.pop().expect("the operand stack is not empty")
+                match self.stack.pop() {
+                    Some(v) => v,
+                    None => no_operand(),
+                }
             };
         }
         // Replace the top of the operand stack: a unary or binary op writes its result over its
@@ -1342,6 +1380,15 @@ impl Vm {
                 *self.stack.last_mut().expect("the operand stack is not empty") = v;
             }};
         }
+        // The result of a binary op in the place of both operands.
+        macro_rules! set_top2 {
+            ($v:expr) => {{
+                let v = $v;
+                let n = self.stack.len() - 1;
+                self.stack.truncate(n);
+                self.stack[n - 1] = v;
+            }};
+        }
         'frames: loop {
             #[cfg(feature = "spike")]
             if self.frames.last().expect("a frame is running").reg.is_some() {
@@ -1354,22 +1401,8 @@ impl Vm {
                 let f = self.frames.last().expect("a frame is running");
                 (f.code.clone(), f.pc, f.base)
             };
-            let ops: &[Op] = &code.ops;
-            let ics: &[std::cell::Cell<super::ic::Ic>] = &code.ics;
-            macro_rules! tri {
-                ($e:expr) => {
-                    match $e {
-                        Ok(v) => v,
-                        Err(ex) => {
-                            self.frames.last_mut().expect("a frame").pc = pc;
-                            match self.unwind(ex, entry) {
-                                Ok(()) => continue 'frames,
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                };
-            }
+            // One reference for the instructions, the caches and the rest: more would not stay in registers.
+            let this_code: &Code = &code;
             // The bodies of `Call` and `New`, shared with their spread forms without a branch on
             // the plain ones' path.
             macro_rules! do_call {
@@ -1386,12 +1419,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, false) {
-                            match self.unwind(e, entry) {
-                                Ok(()) => continue 'frames,
-                                Err(e) => return Err(e),
-                            }
-                        }
+                        tri!(self.push_frame(f_idx, argc as usize, ci, env, false));
                         continue 'frames;
                     }
                     let r = tri!(self.call_at(f_idx, argc as usize, None));
@@ -1415,12 +1443,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, true) {
-                            match self.unwind(e, entry) {
-                                Ok(()) => continue 'frames,
-                                Err(e) => return Err(e),
-                            }
-                        }
+                        tri!(self.push_frame(f_idx, argc as usize, ci, env, true));
                         continue 'frames;
                     }
                     let r = tri!(self.call_at(f_idx, argc as usize, Some(this)));
@@ -1456,17 +1479,25 @@ impl Vm {
                     }
                 }};
             }
-            loop {
-                tri!(self.heap.budget.charge_one().map_err(Ex::from));
-                if self.heap.should_collect() {
+            // Everything that throws leaves this loop with the exception.
+            let ex: Ex = 'run: loop {
+                macro_rules! tri {
+                    ($e:expr) => {
+                        match $e {
+                            Ok(v) => v,
+                            Err(ex) => break 'run ex,
+                        }
+                    };
+                }
+                if self.heap.budget.step() && tri!(self.heap.budget.step_due().map_err(Ex::from)) {
                     self.frames.last_mut().expect("a frame").pc = pc;
                     self.collect();
                 }
-                let op = ops[pc];
+                let op = &this_code.ops[pc];
                 #[cfg(feature = "spike_count")]
                 {
                     self.dispatched += 1;
-                    let e = self.hist.entry(std::mem::discriminant(&op)).or_insert_with(|| {
+                    let e = self.hist.entry(std::mem::discriminant(op)).or_insert_with(|| {
                         let n = format!("{op:?}");
                         (
                             n.split(|c: char| !c.is_alphanumeric()).next().unwrap_or("").to_string(),
@@ -1476,14 +1507,14 @@ impl Vm {
                     e.1 += 1;
                 }
                 pc += 1;
-                match op {
+                match *op {
                     Op::Undef => self.stack.push(Value::Undefined),
                     Op::Null => self.stack.push(Value::Null),
                     Op::True => self.stack.push(Value::Bool(true)),
                     Op::False => self.stack.push(Value::Bool(false)),
                     Op::Num(n) => self.stack.push(Value::Number(n)),
                     Op::Str(i) => {
-                        let c: Chars = code.strs[i as usize].clone();
+                        let c: Chars = this_code.strs[i as usize].clone();
                         if c.len() > LONG_TEXT {
                             self.make_room(STR_BASE + c.mem_size());
                         }
@@ -1547,9 +1578,7 @@ impl Vm {
                     Op::GetLocalChk(s, a) => {
                         let v = self.stack[base + s as usize];
                         if v.is_empty() {
-                            let n = self.atom_text(a);
-                            let e = self.reference_error(&format!("{n} is not initialized"));
-                            tri!(Err::<(), Ex>(e));
+                            tri!(Err::<(), Ex>(self.not_initialized(a)));
                         }
                         self.stack.push(v);
                     }
@@ -1559,9 +1588,7 @@ impl Vm {
                     }
                     Op::SetLocalChk(s, a) => {
                         if self.stack[base + s as usize].is_empty() {
-                            let n = self.atom_text(a);
-                            let e = self.reference_error(&format!("{n} is not initialized"));
-                            tri!(Err::<(), Ex>(e));
+                            tri!(Err::<(), Ex>(self.not_initialized(a)));
                         }
                         let v = *self.stack.last().expect("a value");
                         self.stack[base + s as usize] = v;
@@ -1580,9 +1607,7 @@ impl Vm {
                         let env = self.env_at(self.frames.last().expect("a frame").env, h);
                         let v = self.heap.env_get(env, i as usize);
                         if v.is_empty() {
-                            let n = self.atom_text(a);
-                            let e = self.reference_error(&format!("{n} is not initialized"));
-                            tri!(Err::<(), Ex>(e));
+                            tri!(Err::<(), Ex>(self.not_initialized(a)));
                         }
                         self.stack.push(v);
                     }
@@ -1594,9 +1619,7 @@ impl Vm {
                     Op::SetEnvChk(h, i, a) => {
                         let env = self.env_at(self.frames.last().expect("a frame").env, h);
                         if self.heap.env_get(env, i as usize).is_empty() {
-                            let n = self.atom_text(a);
-                            let e = self.reference_error(&format!("{n} is not initialized"));
-                            tri!(Err::<(), Ex>(e));
+                            tri!(Err::<(), Ex>(self.not_initialized(a)));
                         }
                         let v = *self.stack.last().expect("a value");
                         self.heap.env_set(env, i as usize, v);
@@ -1638,27 +1661,54 @@ impl Vm {
                     }
                     // ---- properties
                     Op::GetProp(a, ic) => {
-                        let base = top!();
-                        let v = tri!(self.get_prop_ic(base, a, &ics[ic as usize]));
+                        let ic = &this_code.ics[ic as usize];
+                        let n = self.stack.len() - 1;
+                        let (mut v, visited) = self.heap.prop_hit(&self.stack[n], ic);
+                        if v.is_empty() || !self.heap.budget.spend(visited) {
+                            v = tri!(self.get_prop_ic(top!(), a, ic));
+                        }
                         set_top!(v);
                     }
                     Op::SetProp(a, ic) => {
+                        if let [.., base, v] = self.stack.as_mut_slice() {
+                            if self.heap.prop_store(base, v, &this_code.ics[ic as usize]) {
+                                *base = *v;
+                                self.stack.pop();
+                                continue;
+                            }
+                        }
                         let v = pop!();
                         let base = pop!();
-                        tri!(self.put_prop_ic(base, a, v, &ics[ic as usize], code.strict));
+                        tri!(self.put_prop_ic(base, a, v, &this_code.ics[ic as usize], this_code.strict));
                         self.stack.push(v);
                     }
                     Op::GetElem => {
+                        if let [.., base, k] = self.stack.as_mut_slice() {
+                            let v = self.heap.elem_hit(base, k);
+                            if !v.is_empty() && self.heap.budget.spend(1) {
+                                *base = v;
+                                self.stack.pop();
+                                continue;
+                            }
+                        }
                         let k = pop!();
                         let base = top!();
-                        let v = tri!(self.elem_read(base, k));
+                        let v = tri!(self.elem_read_slow(base, k));
                         set_top!(v);
                     }
                     Op::SetElem => {
+                        if let [.., base, k, v] = self.stack.as_mut_slice() {
+                            if self.heap.elem_store(base, k, v) {
+                                *base = *v;
+                                let n = self.stack.len();
+                                self.stack.truncate(n - 2);
+                                continue;
+                            }
+                        }
                         let v = pop!();
                         let k = pop!();
                         let base = pop!();
-                        tri!(self.elem_write(base, k, v, code.strict));
+                        tri!(self.elem_write_slow(base, k, v, this_code.strict));
                         self.stack.push(v);
                     }
                     Op::NewObject => {
@@ -1739,6 +1789,8 @@ impl Vm {
                     | Op::Dispose(_)
                     | Op::NewTarget
                     | Op::SetFnName(_)
+                    | Op::InitGetter(_)
+                    | Op::InitSetter(_)
                     | Op::InitGetterElem
                     | Op::InitSetterElem
                     | Op::RequireCoercible
@@ -1771,26 +1823,9 @@ impl Vm {
                     | Op::ForInPrep => {
                         // Out of line: these are rare, and a big arm here costs the hot ops
                         // registers and code layout.
-                        if let Some(t) = tri!(self.rare_op(op)) {
+                        if let Some(t) = tri!(self.rare_op(*op)) {
                             pc = t as usize;
                         }
-                    }
-                    Op::InitGetter(a) | Op::InitSetter(a) => {
-                        let f = pop!();
-                        let Some(Value::Object(o)) = self.stack.last().copied() else {
-                            unreachable!("an object")
-                        };
-                        let Value::Object(fo) = f else {
-                            unreachable!("a function")
-                        };
-                        let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
-                        if matches!(op, Op::InitGetter(_)) {
-                            get = Some(fo);
-                        } else {
-                            set = Some(fo);
-                        }
-                        let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
-                        tri!(self.heap.define_accessor(o, a, get, set, flags).map_err(Ex::from));
                     }
                     Op::Closure(i) => {
                         let env = self.frames.last().expect("a frame").env;
@@ -1879,68 +1914,62 @@ impl Vm {
 
                     // ---- operators
                     Op::Add => {
+                        if let Some((x, y)) = two_numbers(&self.stack) {
+                            set_top2!(Value::Number(x + y));
+                            continue;
+                        }
                         let b = pop!();
-                        let a = top!();
-                        let r = match (a, b) {
-                            (Value::Number(x), Value::Number(y)) => Value::Number(x + y),
-                            _ => tri!(self.slow_add(a, b)),
-                        };
+                        let r = tri!(self.slow_add(top!(), b));
                         set_top!(r);
                     }
-                    Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::Exp => {
-                        let b = pop!();
-                        let a = top!();
-                        let r = match (a, b) {
-                            (Value::Number(x), Value::Number(y)) => Value::Number(match op {
-                                Op::Sub => x - y,
-                                Op::Mul => x * y,
-                                Op::Div => x / y,
-                                Op::Rem => js_rem(x, y),
-                                _ => js_pow(x, y),
-                            }),
-                            _ => tri!(self.slow_numeric(NumOp::from_op(op), a, b)),
-                        };
-                        set_top!(r);
-                    }
+                    Op::Sub => match two_numbers(&self.stack) {
+                        Some((x, y)) => set_top2!(Value::Number(x - y)),
+                        None => tri!(self.numeric_apart(*op)),
+                    },
+                    Op::Mul => match two_numbers(&self.stack) {
+                        Some((x, y)) => set_top2!(Value::Number(x * y)),
+                        None => tri!(self.numeric_apart(*op)),
+                    },
+                    Op::Div => match two_numbers(&self.stack) {
+                        Some((x, y)) => set_top2!(Value::Number(x / y)),
+                        None => tri!(self.numeric_apart(*op)),
+                    },
+                    Op::Rem | Op::Exp => match two_numbers(&self.stack) {
+                        Some((x, y)) => set_top2!(Value::Number(if matches!(op, Op::Rem) {
+                            js_rem(x, y)
+                        } else {
+                            js_pow(x, y)
+                        })),
+                        None => tri!(self.numeric_apart(*op)),
+                    },
                     Op::Shl | Op::Shr | Op::UShr | Op::BitAnd | Op::BitOr | Op::BitXor => {
-                        let b = pop!();
-                        let a = top!();
-                        let r = match (a, b) {
-                            (Value::Number(x), Value::Number(y)) => {
-                                let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
-                                Value::Number(match op {
-                                    Op::Shl => (xi << yu) as f64,
-                                    Op::Shr => (xi >> yu) as f64,
-                                    Op::UShr => (to_uint32(x) >> yu) as f64,
-                                    Op::BitAnd => (xi & to_int32(y)) as f64,
-                                    Op::BitOr => (xi | to_int32(y)) as f64,
-                                    _ => (xi ^ to_int32(y)) as f64,
-                                })
-                            }
-                            _ => tri!(self.slow_numeric(NumOp::from_op(op), a, b)),
-                        };
-                        set_top!(r);
+                        if let Some((x, y)) = two_numbers(&self.stack) {
+                            let (xi, yu) = (to_int32(x), to_uint32(y) & 31);
+                            set_top2!(Value::Number(match *op {
+                                Op::Shl => (xi << yu) as f64,
+                                Op::Shr => (xi >> yu) as f64,
+                                Op::UShr => (to_uint32(x) >> yu) as f64,
+                                Op::BitAnd => (xi & to_int32(y)) as f64,
+                                Op::BitOr => (xi | to_int32(y)) as f64,
+                                _ => (xi ^ to_int32(y)) as f64,
+                            }));
+                            continue;
+                        }
+                        tri!(self.numeric_apart(*op));
                     }
                     Op::Lt | Op::Gt | Op::Le | Op::Ge => {
-                        let b = pop!();
-                        let a = top!();
-                        let r = match (a, b) {
-                            (Value::Number(x), Value::Number(y)) => match op {
-                                Op::Lt => x < y,
-                                Op::Gt => x > y,
-                                Op::Le => x <= y,
-                                _ => x >= y,
-                            },
-                            _ => {
-                                let bk = match op {
-                                    Op::Lt => Bk::Lt,
-                                    Op::Gt => Bk::Gt,
-                                    Op::Le => Bk::Le,
-                                    _ => Bk::Ge,
-                                };
-                                tri!(self.slow_relational(bk, a, b))
-                            }
+                        let bk = match *op {
+                            Op::Lt => Bk::Lt,
+                            Op::Gt => Bk::Gt,
+                            Op::Le => Bk::Le,
+                            _ => Bk::Ge,
                         };
+                        if let Some((x, y)) = two_numbers(&self.stack) {
+                            set_top2!(Value::Bool(cmp_num(bk, x, y)));
+                            continue;
+                        }
+                        let b = pop!();
+                        let r = tri!(self.slow_relational(bk, top!(), b));
                         set_top!(Value::Bool(r));
                     }
                     Op::Eq | Op::Ne => {
@@ -2122,14 +2151,26 @@ impl Vm {
                     }
                     // ---- fused ops (see fuse.rs)
                     Op::BinK(bk, c) => {
-                        let a = top!();
-                        let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
-                        set_top!(r);
                         pc += 1;
+                        if let Some(v @ Value::Number(_)) = self.stack.last_mut() {
+                            if let Value::Number(x) = *v {
+                                *v = match bk {
+                                    Bk::Add | Bk::Sub | Bk::Mul | Bk::Div | Bk::Rem => Value::Number(arith(bk, x, c)),
+                                    _ => Value::Bool(cmp_num(bk, x, c)),
+                                };
+                            }
+                            continue;
+                        }
+                        let a = top!();
+                        let r = tri!(self.bin_apart(bk, a, Value::Number(c)));
+                        set_top!(r);
                     }
                     Op::JNotK(bk, c, t) => {
-                        let a = pop!();
-                        if !tri!(self.cmp_bk(bk, a, Value::Number(c))) {
+                        let ok = match pop!() {
+                            Value::Number(x) => cmp_num(bk, x, c),
+                            a => tri!(self.cmp_apart(bk, a, Value::Number(c))),
+                        };
+                        if !ok {
                             pc = t as usize;
                         } else {
                             pc += 2;
@@ -2141,7 +2182,7 @@ impl Vm {
                         let ok = match (a, b) {
                             (Value::Number(x), Value::Number(y)) => cmp_num(bk, x, y),
                             // Strict (in)equality runs no user code; the relational operators may.
-                            _ if matches!(bk, Bk::StrictEq | Bk::StrictNe) => tri!(self.cmp_bk(bk, a, b)),
+                            _ if matches!(bk, Bk::StrictEq | Bk::StrictNe) => tri!(self.cmp_apart(bk, a, b)),
                             _ => tri!(self.cmp_rooted(bk, a, b)),
                         };
                         if !ok {
@@ -2151,8 +2192,10 @@ impl Vm {
                         }
                     }
                     Op::LocalBinK(bk, s, c) => {
-                        let a = self.stack[base + s as usize];
-                        let r = tri!(self.bin_bk(bk, a, Value::Number(c)));
+                        let r = match self.stack[base + s as usize] {
+                            Value::Number(x) => Value::Number(arith(bk, x, c)),
+                            a => tri!(self.bin_apart(bk, a, Value::Number(c))),
+                        };
                         self.stack.push(r);
                         pc += 2;
                     }
@@ -2167,41 +2210,56 @@ impl Vm {
                         pc += 1;
                     }
                     Op::SetPropPop(a, ic) => {
+                        pc += 1;
+                        let ic = &this_code.ics[ic as usize];
+                        if let [.., o, v] = self.stack.as_slice() {
+                            if self.heap.prop_store(o, v, ic) {
+                                let n = self.stack.len();
+                                self.stack.truncate(n - 2);
+                                continue;
+                            }
+                        }
                         let v = pop!();
                         let o = pop!();
-                        tri!(self.put_prop_ic(o, a, v, &ics[ic as usize], code.strict));
-                        pc += 1;
+                        tri!(self.put_prop_ic(o, a, v, ic, this_code.strict));
                     }
                     Op::GetGlobalProp(g, a, ic) => {
                         let o = tri!(self.global_get(g));
-                        let v = tri!(self.get_prop_ic(o, a, &ics[ic as usize]));
+                        let ic = &this_code.ics[ic as usize];
+                        let (mut v, visited) = self.heap.prop_hit(&o, ic);
+                        if v.is_empty() || !self.heap.budget.spend(visited) {
+                            v = tri!(self.get_prop_ic(o, a, ic));
+                        }
                         self.stack.push(v);
                         pc += 1;
                     }
                     Op::GetLocalProp(s, a, ic) => {
-                        let o = self.stack[base + s as usize];
-                        let v = tri!(self.get_prop_ic(o, a, &ics[ic as usize]));
+                        let ic = &this_code.ics[ic as usize];
+                        let (mut v, visited) = self.heap.prop_hit(&self.stack[base + s as usize], ic);
+                        if v.is_empty() || !self.heap.budget.spend(visited) {
+                            v = tri!(self.get_prop_ic(self.stack[base + s as usize], a, ic));
+                        }
                         self.stack.push(v);
                         pc += 1;
                     }
-                    Op::StepLocal(s, up) => {
+                    Op::StepLocal(s, up, rest) => {
                         let i = base + s as usize;
-                        let a = self.stack[i];
-                        let r = match a {
-                            Value::Number(n) => Value::Number(if up { n + 1.0 } else { n - 1.0 }),
-                            _ => tri!(self.numeric_step(a, up)),
-                        };
-                        self.stack[i] = r;
-                        // The postfix pattern (`ToNumeric` follows) is seven ops long, the prefix one four.
-                        pc += if matches!(ops[pc], Op::ToNumeric) { 6 } else { 3 };
+                        match &mut self.stack[i] {
+                            Value::Number(n) => *n += if up { 1.0 } else { -1.0 },
+                            a => {
+                                let a = *a;
+                                self.stack[i] = tri!(self.numeric_step(a, up));
+                            }
+                        }
+                        pc += rest as usize;
                     }
                     Op::JNotLL(bk, a, b, t) => {
-                        let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
+                        let (x, y) = (&self.stack[base + a as usize], &self.stack[base + b as usize]);
                         let ok = match (x, y) {
-                            (Value::Number(x), Value::Number(y)) => cmp_num(bk, x, y),
+                            (Value::Number(x), Value::Number(y)) => cmp_num(bk, *x, *y),
                             // Both operands stay in their local slots, so a collection that user
                             // code triggers keeps them.
-                            _ => tri!(self.cmp_bk(bk, x, y)),
+                            _ => tri!(self.cmp_apart(bk, *x, *y)),
                         };
                         if !ok {
                             pc = t as usize;
@@ -2210,53 +2268,222 @@ impl Vm {
                         }
                     }
                     Op::LocalBinL(bk, a, b) => {
-                        let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
-                        let r = tri!(self.bin_bk(bk, x, y));
+                        let (x, y) = (&self.stack[base + a as usize], &self.stack[base + b as usize]);
+                        let r = match (x, y) {
+                            (Value::Number(x), Value::Number(y)) => Value::Number(arith(bk, *x, *y)),
+                            _ => tri!(self.bin_apart(bk, *x, *y)),
+                        };
                         self.stack.push(r);
                         pc += 2;
                     }
                     Op::GetLocal2(a, b) => {
                         let (x, y) = (self.stack[base + a as usize], self.stack[base + b as usize]);
-                        self.stack.push(x);
-                        self.stack.push(y);
+                        self.stack.extend_from_slice(&[x, y]);
                         pc += 1;
                     }
                     Op::LocalElemL(a, i) => {
-                        let (o, k) = (self.stack[base + a as usize], self.stack[base + i as usize]);
-                        let v = tri!(self.elem_read(o, k));
+                        let (o, k) = (&self.stack[base + a as usize], &self.stack[base + i as usize]);
+                        let mut v = self.heap.elem_hit(o, k);
+                        if v.is_empty() || !self.heap.budget.spend(1) {
+                            v = tri!(self.elem_read_slow(*o, *k));
+                        }
                         self.stack.push(v);
                         pc += 2;
                     }
                     Op::ElemL(i) => {
-                        let k = self.stack[base + i as usize];
-                        let o = top!();
-                        let v = tri!(self.elem_read(o, k));
+                        let n = self.stack.len() - 1;
+                        let (o, k) = (&self.stack[n], &self.stack[base + i as usize]);
+                        let mut v = self.heap.elem_hit(o, k);
+                        if v.is_empty() || !self.heap.budget.spend(1) {
+                            v = tri!(self.elem_read_slow(*o, *k));
+                        }
                         set_top!(v);
                         pc += 1;
                     }
                     Op::SetElemPop => {
+                        pc += 1;
+                        if let [.., o, k, v] = self.stack.as_slice() {
+                            if self.heap.elem_store(o, k, v) {
+                                let n = self.stack.len();
+                                self.stack.truncate(n - 3);
+                                continue;
+                            }
+                        }
                         let v = pop!();
                         let k = pop!();
                         let o = pop!();
-                        tri!(self.elem_write(o, k, v, code.strict));
-                        pc += 1;
+                        tri!(self.elem_write_slow(o, k, v, this_code.strict));
                     }
                     Op::BinSetLocal(bk, s) => {
+                        pc += 2;
+                        if let Some((x, y)) = two_numbers(&self.stack) {
+                            let n = self.stack.len();
+                            self.stack.truncate(n - 2);
+                            self.stack[base + s as usize] = Value::Number(arith(bk, x, y));
+                            continue;
+                        }
                         let y = pop!();
                         let x = pop!();
+                        self.stack[base + s as usize] = tri!(self.slow_bin_rooted(bk, x, y));
+                    }
+                    // ---- pairs (see `fuse::pair`): `step_ahead` before anything of the second part
+                    Op::StepLocalJump(s, up, rest, t) => {
+                        let i = base + s as usize;
+                        match &mut self.stack[i] {
+                            Value::Number(n) => *n += if up { 1.0 } else { -1.0 },
+                            a => {
+                                let a = *a;
+                                self.stack[i] = tri!(self.numeric_step(a, up));
+                            }
+                        }
+                        if self.heap.budget.step_ahead(1) {
+                            pc = t as usize;
+                        } else {
+                            pc += rest as usize;
+                        }
+                    }
+                    Op::PopJump(t) => {
+                        pop!();
+                        if self.heap.budget.step_ahead(1) {
+                            pc = t as usize;
+                        }
+                    }
+                    Op::DupProp(_, ic) => {
+                        let o = top!();
+                        let (v, visited) = self.heap.prop_hit(&o, &this_code.ics[ic as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(1 + visited) {
+                            self.stack.push(v);
+                            pc += 1;
+                        } else {
+                            self.stack.push(o);
+                        }
+                    }
+                    Op::Method(_, ic) => {
+                        let o = top!();
+                        let (v, visited) = self.heap.prop_hit(&o, &this_code.ics[ic as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(2 + visited) {
+                            set_top!(v);
+                            pc += 2;
+                        }
+                        self.stack.push(o);
+                    }
+                    Op::LocalDupProp(s, _, ic) => {
+                        let o = self.stack[base + s as usize];
+                        let (v, visited) = self.heap.prop_hit(&o, &this_code.ics[ic as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(2 + visited) {
+                            self.stack.extend_from_slice(&[o, v]);
+                            pc += 2;
+                        } else {
+                            self.stack.push(o);
+                        }
+                    }
+                    Op::LocalMethod(s, _, ic) => {
+                        let o = self.stack[base + s as usize];
+                        let (v, visited) = self.heap.prop_hit(&o, &this_code.ics[ic as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(3 + visited) {
+                            self.stack.extend_from_slice(&[v, o]);
+                            pc += 3;
+                        } else {
+                            self.stack.push(o);
+                        }
+                    }
+                    Op::BinL(bk, s) => {
+                        let b = self.stack[base + s as usize];
+                        if let (Some(Value::Number(x)), Value::Number(y)) = (self.stack.last_mut(), b) {
+                            if self.heap.budget.step_ahead(1) {
+                                *x = arith(bk, *x, y);
+                                pc += 1;
+                                continue;
+                            }
+                        }
+                        self.stack.push(b);
+                    }
+                    Op::JNotL(bk, s, t) => {
+                        let b = self.stack[base + s as usize];
+                        if let (Some(Value::Number(x)), Value::Number(y)) = (self.stack.last(), b) {
+                            let ok = cmp_num(bk, *x, y);
+                            if self.heap.budget.step_ahead(1) {
+                                pop!();
+                                pc = if ok { pc + 2 } else { t as usize };
+                                continue;
+                            }
+                        }
+                        self.stack.push(b);
+                    }
+                    Op::LocalBinLSet(bk, a, b, d) => {
+                        let (x, y) = (&self.stack[base + a as usize], &self.stack[base + b as usize]);
                         let r = match (x, y) {
-                            (Value::Number(x), Value::Number(y)) => Value::Number(match bk {
-                                Bk::Add => x + y,
-                                Bk::Sub => x - y,
-                                Bk::Mul => x * y,
-                                Bk::Div => x / y,
-                                _ => js_rem(x, y),
-                            }),
-                            _ => tri!(self.slow_bin_rooted(bk, x, y)),
+                            (Value::Number(x), Value::Number(y)) => Value::Number(arith(bk, *x, *y)),
+                            _ => tri!(self.bin_apart(bk, *x, *y)),
                         };
-                        self.stack[base + s as usize] = r;
+                        if self.heap.budget.step_ahead(1) {
+                            self.stack[base + d as usize] = r;
+                            pc += 4;
+                        } else {
+                            self.stack.push(r);
+                            pc += 2;
+                        }
+                    }
+                    Op::ElemL2(i, j) => {
+                        let n = self.stack.len() - 1;
+                        let (o, k) = (&self.stack[n], &self.stack[base + i as usize]);
+                        let inner = self.heap.elem_hit(o, k);
+                        let v = self.heap.elem_hit(&inner, &self.stack[base + j as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(3) {
+                            set_top!(v);
+                            pc += 3;
+                            continue;
+                        }
+                        let v = if !inner.is_empty() && self.heap.budget.spend(1) {
+                            inner
+                        } else {
+                            tri!(self.elem_read_slow(*o, *k))
+                        };
+                        set_top!(v);
+                        pc += 1;
+                    }
+                    Op::LocalElemL2(a, i, j) => {
+                        let (o, k) = (&self.stack[base + a as usize], &self.stack[base + i as usize]);
+                        let inner = self.heap.elem_hit(o, k);
+                        let v = self.heap.elem_hit(&inner, &self.stack[base + j as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(3) {
+                            self.stack.push(v);
+                            pc += 4;
+                            continue;
+                        }
+                        let v = if !inner.is_empty() && self.heap.budget.spend(1) {
+                            inner
+                        } else {
+                            tri!(self.elem_read_slow(*o, *k))
+                        };
+                        self.stack.push(v);
                         pc += 2;
                     }
+                    Op::JStrictEq(t) => {
+                        if let Some((x, y)) = two_numbers(&self.stack) {
+                            if self.heap.budget.step_ahead(1) {
+                                let n = self.stack.len();
+                                self.stack.truncate(n - 2);
+                                pc = if x == y { t as usize } else { pc + 1 };
+                                continue;
+                            }
+                        }
+                        let b = pop!();
+                        let r = tri!(self.strict_equals(top!(), b));
+                        set_top!(Value::Bool(r));
+                    }
+                    Op::PostStep(up) => match top!() {
+                        Value::Number(x) => {
+                            if self.heap.budget.step_ahead(2) {
+                                self.stack.push(Value::Number(if up { x + 1.0 } else { x - 1.0 }));
+                                pc += 2;
+                            }
+                        }
+                        a => {
+                            let r = tri!(self.to_numeric(a));
+                            set_top!(r);
+                        }
+                    },
                     Op::ForInNext(t) => {
                         let Some(Value::Object(it)) = self.stack.last().copied() else {
                             unreachable!("an iterator")
@@ -2267,7 +2494,9 @@ impl Vm {
                         }
                     }
                 }
-            }
+            };
+            self.frames.last_mut().expect("a frame").pc = pc;
+            self.unwind(ex, entry)?;
         }
     }
 
@@ -2320,23 +2549,9 @@ impl Vm {
         Ok(Value::Object(template))
     }
 
-    /// `base[k]`. A present element of a dense array is an own plain data property: it is read
-    /// without a key, a shape or the prototype chain, and charged the one object `get_obj` would
-    /// visit. The operands must stay rooted (on the stack or in a local slot) while this runs.
-    #[inline(always)]
-    fn elem_read(&mut self, base: Value, k: Value) -> R<Value> {
-        if let (Value::Object(h), Value::Number(n)) = (base, k) {
-            if super::ops::number_index(n).is_some() {
-                let hit = self.heap.array_dense_get(h, n as usize);
-                if !hit.is_empty() {
-                    self.heap.budget.charge(1).map_err(Ex::from)?;
-                    return Ok(hit);
-                }
-            }
-        }
-        self.elem_read_slow(base, k)
-    }
-
+    /// `base[k]` when `Heap::elem_hit` has no answer. A present element of a dense array is an own plain data
+    /// property, so that one reads it without a key, a shape or the prototype chain. The operands must stay rooted
+    /// (on the stack or in a local slot) while this runs.
     #[inline(never)]
     fn elem_read_slow(&mut self, base: Value, k: Value) -> R<Value> {
         match (base, k) {
@@ -2354,20 +2569,7 @@ impl Vm {
         }
     }
 
-    /// `base[k] = v`. An existing element of a dense array is a plain writable data property:
-    /// it is stored without building a key or walking the prototype chain.
-    #[inline(always)]
-    fn elem_write(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
-        if let (Value::Object(h), Value::Number(n)) = (base, k) {
-            if super::ops::number_index(n).is_some()
-                && self.heap.array_replace_present(h, n as usize, v).map_err(Ex::from)?
-            {
-                return Ok(());
-            }
-        }
-        self.elem_write_slow(base, k, v, strict)
-    }
-
+    /// `base[k] = v` when `Heap::elem_store` has not done it.
     #[inline(never)]
     fn elem_write_slow(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
         let key = match (base, k) {
@@ -2620,6 +2822,23 @@ impl Vm {
                 if let Value::Object(fo) = f {
                     self.name_function(fo, key, prefix)?;
                 }
+            }
+            Op::InitGetter(a) | Op::InitSetter(a) => {
+                let f = self.stack.pop().expect("a value");
+                let Some(Value::Object(o)) = self.stack.last().copied() else {
+                    unreachable!("an object")
+                };
+                let Value::Object(fo) = f else {
+                    unreachable!("a function")
+                };
+                let (mut get, mut set) = self.heap.accessor_of(o, a).unwrap_or((None, None));
+                if matches!(op, Op::InitGetter(_)) {
+                    get = Some(fo);
+                } else {
+                    set = Some(fo);
+                }
+                let flags = PropFlags(PropFlags::ENUMERABLE | PropFlags::CONFIGURABLE);
+                self.heap.define_accessor(o, a, get, set, flags)?;
             }
             Op::InitGetterElem | Op::InitSetterElem => {
                 let f = self.stack.pop().expect("a value");

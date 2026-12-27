@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
+#[repr(u64)]
 pub enum Value {
     Undefined,
     Null,

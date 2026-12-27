@@ -32,7 +32,8 @@ impl<T> Default for Handle<T> {
 }
 impl<T> PartialEq for Handle<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.index == other.index && self.gen == other.gen
+        // Both halves at once.
+        self.bits() == other.bits()
     }
 }
 impl<T> Eq for Handle<T> {}
@@ -55,6 +56,11 @@ impl<T> Handle<T> {
         gen: 0,
         _marker: PhantomData,
     };
+
+    #[inline(always)]
+    fn bits(self) -> u64 {
+        u64::from(self.index) | u64::from(self.gen) << 32
+    }
 
     /// Slot index; stable for the life of the object and used for identity
     /// ordering in the deterministic fingerprint.

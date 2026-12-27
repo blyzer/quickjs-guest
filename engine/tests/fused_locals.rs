@@ -279,11 +279,14 @@ fn no_fused_op_leaves_a_value_on_the_operand_stack() {
         "s = s + i; s = i + s;",
         "x[i % 2][0] = i;",
         "var j = i; j++; --j; j--;",
+        "x[i % 2][a[0]]; s = i + a[1]; s *= i; if (a[0] < i) s = 1;",
+        "o.k += o.m(); o.k++; this.z = o.k--;",
+        "switch (i % 3) { case 0: s = 1; break; case s: s = 2; }",
     ];
     for body in bodies {
         let program = |n: u32| {
             format!(
-                "function g() {{ return 1; }} function* gen() {{ var a = [0, 1], x = [[0], [0]], s = 5; \
+                "function g() {{ return 1; }} function* gen() {{ var a = [0, 1], x = [[0], [0]], s = 5, o = {{k: 1, m: g}}; \
                  for (var i = 0; i < {n}; i++) {{ {body} }} yield 1; }} gen().next().value"
             )
         };
@@ -292,5 +295,38 @@ fn no_fused_op_leaves_a_value_on_the_operand_stack() {
             long < short + 64,
             "`{body}` grows the operand stack: peak memory {short} after 10 iterations, {long} after 4000"
         );
+    }
+}
+
+/// An op that does the work of the next ones (`fuse::pair`) stops where they would: under any limit the run ends one
+/// unit past it, and what it costs is what the single ops cost.
+#[test]
+fn a_pair_of_ops_ends_a_run_one_unit_past_the_limit() {
+    let bodies = [
+        "a[i % 2]; s = s + i;",
+        "s = r[i % 2][i % 2];",
+        "s = r[k][k]; s = (0, r)[k][k];",
+        "o.x -= s * i; o.x += i;",
+        "o.m(i); s += o.x * k;",
+        "if (o.x < i) s = 1; else s = 2;",
+        "switch (i) { case 1: s = 3; break; case s: s = 4; }",
+        "t[k] = o.x++; g(t[k]--);",
+    ];
+    for body in bodies {
+        let src = format!(
+            "function P() {{ this.x = 1; }} P.prototype.m = function (v) {{ return v; }}; \
+             (function () {{ function g(v) {{ return v; }} var a = [1, 2], r = [a, a], t = [5], o = new P(), s = 1, k = 0; \
+             for (var i = 0; i < 12; i++) {{ {body} }} return s; }})()"
+        );
+        let all = fuel_of(&src);
+        // Before the loop there are allocations, which cost several units at once.
+        for fuel in all - 140..all {
+            let r = run(&src, Limits { fuel, memory: BIG });
+            assert!(
+                matches!(r.outcome, Outcome::Trap(_)),
+                "`{body}` ran on past {fuel} of {all}"
+            );
+            assert_eq!(r.fuel_used, fuel + 1, "`{body}` with {fuel} of {all}");
+        }
     }
 }
