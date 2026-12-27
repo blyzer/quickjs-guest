@@ -229,10 +229,5 @@ fn long_names_of_zip_keyed() {
     let src = "const kept=[];for(let i=0;i<700;i++)kept.push({i}); \
                const o={};for(let i=0;i<10;i++)o['k'+i+'w'.repeat(2500)]=[1,2,3]; \
                for(let j=0;j<16;j++)Iterator.zipKeyed(o);0";
-    let low = lowest(src);
-    let failing: Vec<u64> = (0..=48)
-        .map(|i| i * 750)
-        .filter(|&more| !works(src, low + more))
-        .collect();
-    assert!(failing.is_empty(), "{low}: {failing:?} fail");
+    check(src);
 }
