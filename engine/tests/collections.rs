@@ -620,9 +620,16 @@ fn an_index_that_just_fits_leaves_room_for_the_next_value() {
             let mid = (low + high) / 2;
             *(if works(mid) { &mut high } else { &mut low }) = mid;
         }
-        for memory in (high..high + 40_000).step_by(200) {
-            assert!(works(memory), "{end}: {memory}, and {high} is enough");
+        // The search may have ended above such a limit.
+        let mut enough = None;
+        for memory in (high - 16_000..high + 16_000).step_by(200) {
+            if works(memory) {
+                enough = enough.or(Some(memory));
+            } else if let Some(less) = enough {
+                panic!("{end}: {memory} is too little, and {less} is enough");
+            }
         }
+        assert!(enough.is_some(), "{end}");
     }
 }
 
