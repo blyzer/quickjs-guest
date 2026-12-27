@@ -30,6 +30,12 @@ struct Keys {
     direct: Option<Handle<Obj>>,
 }
 
+/// Add `v` to a new set.
+fn add(vm: &mut Vm, set: Handle<Obj>, v: Value) -> R<()> {
+    vm.heap.budget.charge(1)?;
+    vm.coll_put(set, v, Value::Undefined)
+}
+
 impl Vm {
     pub(super) fn install_set_methods(&mut self, proto: Handle<Obj>) -> R<()> {
         for (name, f) in [
@@ -193,7 +199,7 @@ fn union(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.set_method(this, args, "Set.prototype.union", |vm, own, other| {
         let keys = vm.keys_of(&other)?;
         let out = vm.set_copy(own)?;
-        vm.each_key(&keys, |vm, v| vm.set_add_in_room(out, v).map(|()| true))?;
+        vm.each_key(&keys, |vm, v| add(vm, out, v).map(|()| true))?;
         Ok(Value::Object(out))
     })
 }
@@ -208,7 +214,7 @@ fn intersection(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 // `has` can take the value out of the receiver, which then holds it no more.
                 vm.with_root(v, |vm| {
                     if vm.other_has(&other, v)? {
-                        vm.set_add_in_room(out, v)?;
+                        add(vm, out, v)?;
                     }
                     Ok(())
                 })?;
@@ -217,7 +223,7 @@ fn intersection(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             let keys = vm.keys_of(&other)?;
             vm.each_key(&keys, |vm, v| {
                 if vm.coll_get(own, v)?.is_some() {
-                    vm.set_add_in_room(out, v)?;
+                    add(vm, out, v)?;
                 }
                 Ok(true)
             })?;
@@ -256,7 +262,7 @@ fn symmetric_difference(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Valu
             if vm.coll_get(own, v)?.is_some() {
                 vm.coll_delete(out, v)?;
             } else {
-                vm.set_add_in_room(out, v)?;
+                add(vm, out, v)?;
             }
             Ok(true)
         })?;

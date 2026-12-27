@@ -448,6 +448,12 @@ fn a_limit_that_works_for_a_set_method_works_when_raised() {
         colliding(1000),
         garbage(3000)
     );
+    // Large values that go into an ordered index, which holds a copy of each.
+    let bigs = format!(
+        "{} var a = new Set(keys), b = new Set; for (var i = 0; i < 300; i++) b.add((1n << 32000n) + BigInt(i)); {}",
+        colliding(140),
+        garbage(3000)
+    );
     for (made, end) in [
         (&two(3000), "a.union(b).size"),
         (
@@ -460,7 +466,14 @@ fn a_limit_that_works_for_a_set_method_works_when_raised() {
         (&with_garbage, &format!("a.isSubsetOf({makes})")),
         (&with_garbage, &format!("a.difference({makes}).size")),
         (&with_garbage, &format!("a.intersection({makes}).size")),
+        (&with_garbage, "new Set(a).size"),
+        (&with_garbage, "new Map(a.entries()).size"),
+        (
+            &format!("{} {}", two(4096), garbage(400)),
+            "a.add(-1); new Map([[1, a]]).size",
+        ),
         (&collide, "a.union(new Set).size"),
+        (&bigs, "a.union(b).size"),
         (&collide, "a.intersection(a).size"),
     ] {
         let works = |memory: u64| {

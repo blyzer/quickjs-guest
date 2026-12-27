@@ -18,7 +18,7 @@
 use super::array::same_value_zero;
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
-use super::{Argv, Key, NativeFn, Vm, R};
+use super::{Argv, Key, NativeFn, Vm, R, ROOM_SLACK, ROOM_TURNS};
 use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
@@ -121,7 +121,7 @@ impl Vm {
             if probe > REACH {
                 return Ok(None);
             }
-            // Only chosen keys lie this far from home.
+            // Hardly any key lies this far from home, unless it was chosen to.
             if probe.is_multiple_of(8) {
                 self.heap.budget.charge(1)?;
             }
@@ -212,22 +212,16 @@ impl Vm {
         Ok(())
     }
 
-    /// Room for the ordered index that `h` is about to get. (Its keys can be texts that are put together in room of
-    /// their own, so a collection here is nothing new to the callers.)
+    /// Room for the ordered index that `h` is about to get. Its newest entry may be all that holds its key.
     fn coll_order_room(&mut self, h: Handle<Obj>) {
         let Class::Collection(c) = self.heap.class(h) else {
             return;
         };
-        // A collection takes entries out of a weak one, which has to have its index by then.
-        if c.weak {
+        let Some(&CollEntry { key, val, .. }) = c.entries.last() else {
             return;
-        }
-        let bytes = |e: &CollEntry| match e.key {
-            Value::BigInt(b) => COLL_ORDERED_BYTES + exact(self.heap.big(b).limbs(), 4),
-            _ => COLL_ORDERED_BYTES,
         };
-        let bytes = c.entries.iter().map(bytes).sum();
-        self.room_beside(Value::Object(h), bytes);
+        let bytes = c.entries.iter().map(|e| self.ordered_bytes(e.key)).sum();
+        self.coll_make_room([Value::Object(h), key, val], bytes);
     }
 
     /// Add a new entry (the key is known to be absent), making room first.
@@ -325,30 +319,45 @@ impl Vm {
             }
             return Ok(());
         }
+        self.coll_room(h, key, val);
         self.coll_insert(h, key, val, hash)
     }
 
-    /// `coll_put` of a set, which asks for room if the index has to grow for a value that is not there yet. The
-    /// caller holds roots of all it goes on with, and asks for the room of the entries (`room_each`).
-    pub(super) fn set_add_in_room(&mut self, h: Handle<Obj>, v: Value) -> R<()> {
-        self.heap.budget.charge(3)?;
-        let v = Vm::coll_key(v);
-        let hash = self.hash_key(v)?;
-        if self.coll_find(h, v, hash)?.is_some() {
-            return Ok(());
-        }
-        self.coll_room(h);
-        self.coll_insert(h, v, Value::Undefined, hash)
-    }
-
-    /// Room for one more entry in `h`, if its index is about to grow.
-    fn coll_room(&mut self, h: Handle<Obj>) {
+    /// Room for a new entry in `h`, if it takes much at once: the index has to grow, or the key goes into an ordered
+    /// one. (A key can be a text that is put together in room of its own, so a collection here is nothing new
+    /// to the callers.)
+    fn coll_room(&mut self, h: Handle<Obj>, key: Value, val: Value) {
         let Class::Collection(c) = self.heap.class(h) else {
             return;
         };
-        if c.ordered.is_none() && (c.entries.len() + 1) * 2 > c.table.len() {
-            let grown = Coll::price(c.live as usize + 1, Coll::grown_table(c.live as usize));
-            self.make_room(grown.saturating_sub(c.bytes()));
+        let (entries, live) = (c.entries.len(), c.live as usize);
+        let bytes = if c.ordered.is_some() && entries < 2 * live + 8 {
+            Coll::price(entries + 1, 0) - Coll::price(entries, 0) + self.ordered_bytes(key)
+        } else if (entries + 1) * 2 > c.table.len() {
+            Coll::price(live + 1, Coll::grown_table(live)).saturating_sub(c.bytes())
+        } else {
+            return;
+        };
+        self.coll_make_room([Value::Object(h), key, val], bytes);
+    }
+
+    fn coll_make_room(&mut self, held: [Value; 3], bytes: u64) {
+        // A loop over many values has asked for the room of the next few (`room_each`), which a large request is not
+        // to take away.
+        let lacks = |more, exact| self.lacks_room(bytes + more, exact);
+        if lacks(0, true) || (bytes > ROOM_SLACK && lacks(u64::from(ROOM_TURNS) * ITEM_BYTES, false)) {
+            let keep = self.temp_roots.len();
+            self.temp_roots.extend(held);
+            self.collect_for(bytes);
+            self.temp_roots.truncate(keep);
+        }
+    }
+
+    /// What `key` will cost in an ordered index: `CollKey::bytes`.
+    fn ordered_bytes(&self, key: Value) -> u64 {
+        match key {
+            Value::BigInt(b) => COLL_ORDERED_BYTES + exact(self.heap.big(b).limbs(), 4),
+            _ => COLL_ORDERED_BYTES,
         }
     }
 
@@ -677,6 +686,9 @@ fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 
 /// `new Map(iterable)` / `new Set(iterable)`: adopt the object `new` made, then feed the
 /// iterable through the (possibly overridden) `set` / `add`.
+/// About what one item of a list takes on its way into a new collection: a result of `next`, a pair, an entry.
+const ITEM_BYTES: u64 = 512;
+
 fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, weak: bool) -> R<Value> {
     let name = match (weak, map) {
         (false, true) => "Map",
@@ -701,7 +713,10 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
     }
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(adder);
+    let mut i = 0;
     let r = vm.iterate(iterable, |vm, item| {
+        vm.room_each(i, ITEM_BYTES);
+        i += 1;
         if !map {
             vm.call_value(adder, this, &[item])?;
             return Ok(());

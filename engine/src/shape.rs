@@ -90,8 +90,8 @@ fn transition_hash(k: &(Atom, PropFlags)) -> u32 {
 /// The index of a shape with many transitions.
 struct Wide {
     index: Index<(Atom, PropFlags)>,
-    /// The transition that was found last. Most often it is the next one too, and then it does not matter how
-    /// far from its home the index has it, which any new name in the realm can change.
+    /// The transition that was last found away from its home in the index. Most often it is the next such one too,
+    /// and then it does not matter how far away it is, which any new name in the realm can change.
     last: Cell<u32>,
 }
 
@@ -154,14 +154,8 @@ impl Shape {
     pub fn find_transition(&self, atom: Atom, flags: PropFlags) -> Option<Handle<Shape>> {
         let key = (atom, flags);
         if let Some(wide) = &self.wide {
-            let (k, child) = &self.transitions[wide.last.get() as usize];
-            if *k == key {
-                return Some(*child);
-            }
-            let at = wide
-                .index
-                .find(transition_hash(&key), &key, transition_of(&self.transitions))?;
-            wide.last.set(at);
+            let item = transition_of(&self.transitions);
+            let at = wide.index.find_or_last(transition_hash(&key), &key, &wide.last, item)?;
             return Some(self.transitions[at as usize].1);
         }
         self.transitions.iter().find(|(k, _)| *k == key).map(|(_, h)| *h)

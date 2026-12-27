@@ -5,6 +5,7 @@
 //! that would put an item more than `REACH` places from home turns into an ordered map, which no
 //! choice of keys slows down, and `REACH` is further than chance ever pushes one.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 /// How far from its home place an item may be. At a load of at most one half, linear probing
@@ -66,6 +67,35 @@ impl<K: Ord + Clone> Index<K> {
             }
         }
         None
+    }
+
+    /// `find` that looks at the home place first and then at item `last`, the one that was last found further away.
+    /// No item may have lost its key.
+    #[inline]
+    pub fn find_or_last<'a>(
+        &self,
+        hash: u32,
+        key: &K,
+        last: &Cell<u32>,
+        item: impl Fn(u32) -> (u32, &'a K),
+    ) -> Option<u32>
+    where
+        K: 'a,
+    {
+        if !self.places.is_empty() {
+            let n = self.places[hash as usize & (self.places.len() - 1)];
+            if n == 0 {
+                return None;
+            }
+            for n in [n - 1, last.get()] {
+                if item(n).1 == key {
+                    return Some(n);
+                }
+            }
+        }
+        let found = self.find(hash, key, item);
+        last.set(found.unwrap_or(last.get()));
+        found
     }
 
     /// Add item `n`, whose key is not there. When the table `is_full`, every item still has the key
@@ -155,6 +185,15 @@ mod tests {
         let mut at_once = Index::new();
         at_once.rebuild(0..items.len() as u32, 0, item);
         for index in [&one_by_one, &at_once] {
+            // Whatever item was found last, in reach or in the ordered map.
+            let last = Cell::new(0);
+            for n in (0..items.len() as u32).flat_map(|n| [n, n / 2, n]) {
+                assert_eq!(index.find_or_last(item(n).0, item(n).1, &last, item), Some(n));
+                assert_eq!(
+                    index.find_or_last(item(n).0, &(*item(n).1 + 1_000_000), &last, item),
+                    None
+                );
+            }
             assert_eq!(index.len(), items.len());
             assert_eq!(index.ordered.is_some(), ordered);
             for n in 0..items.len() as u32 {

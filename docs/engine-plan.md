@@ -2562,8 +2562,8 @@ work, natives have called script and written by the time they run out, and the f
   arguments) a program can still fail, and that with 12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
-`split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, or of a `Map` or
-`Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
+`split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, those that
+`forEach(set.add, set)` makes, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
 and rest copy. JSON text that does not fit is read once more after a collection, and paid for once
 more. `tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
 35 above it.
@@ -2986,7 +2986,8 @@ program ends with, gives to `JSON.stringify` or uses as a name asks for all the 
   each value, which nothing can observe.
 - **Memory.** The interpreter collects between instructions, and a method can go through many values within one. So every loop asks
   for room on the way, for the objects that `next` and `has` make and for the entries of the new set; the index asks when it
-  grows, which only a value that is not there yet can cause, and so does the ordered index that takes over from it when keys collide. A set
+  grows, which only a value that is not there yet can cause, and so does the ordered index that takes over from it when keys collide.
+  Both do it for `add` and `set` of every collection, and a `Map` or `Set` made from a list asks like the methods. A set
   that most values were taken out of is copied once more, without their places.
 - **Where the receiver is changed by `has` or `keys`**, the specification says what happens, and V8 and QuickJS do something else in a
   few cases: `union` and `symmetricDifference` copy the receiver after `keys` was called, and `difference` asks `has` about every value
@@ -2996,9 +2997,9 @@ program ends with, gives to `JSON.stringify` or uses as a name asks for all the 
 
 Three things in older code came up on the way:
 
-- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home. Ordinary
-  keys lie nearer than that; chosen ones went 128 places for nothing, up to 360 ns per fuel, and now 45.
+- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home. Hardly
+  any ordinary key lies that far; chosen ones went 128 places for nothing, up to 360 ns per fuel, and now 45.
 - **Deleted entries.** A walk passes over 8 of them for one fuel, no longer 32.
-- **Transitions.** A shape with many transitions remembers the one that was found last. Seven new names had moved the key of an object
-  literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions; it now runs 1% fewer
-  than before, whatever names there are.
+- **Transitions.** A shape with many transitions remembers the one that it last found away from its home in the index. Seven new names had moved the key of an object
+  literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions. It is back where
+  it was, whatever names there are.
