@@ -764,8 +764,8 @@ emptied (value and key both, so no stale handle remains), and compaction release
 A key can be an object or a symbol outside the global registry; a symbol key is held strongly, which nothing in
 the language can observe.
 
-**Not built.** `Set.prototype.union` and the other set methods (the test262 runner skips `set-methods` on
-purpose), and `Map`/`Set` fast paths for array arguments. (`WeakRef` and `FinalizationRegistry` came later; see
+**Not built.** `Map`/`Set` fast paths for array arguments. (The set methods, `union` and the others, came later; see the
+section of that name.) (`WeakRef` and `FinalizationRegistry` came later; see
 the section of that name.)
 
 **Verification.** `corpus/collections.js` has 125 cases against QuickJS (SameValueZero keys, ordering,
@@ -2556,14 +2556,21 @@ work, natives have called script and written by the time they run out, and the f
 - A collection that is due also runs between two promise jobs, as a job may run native code only (`run_jobs`).
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
   left beside what is asked for, and at least 2 KiB, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
-  saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`); it moves down
+  saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take_frame`); it moves down
   and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
-  arguments) a program can still fail, and that with 12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
+  arguments) a program can still fail, or that it needs up to about 15 KB more or fails up to about 35 KB above that limit when something large dies right after such a request, and that with
+  12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
+- What the index of a `Map` or `Set` takes when it grows is known to the byte and taken at once, so it is a reason to collect only if it
+  does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. A native loop that was promised room for its next
+  64 values asks again right after such a growth (`room_after_growth`), before it makes anything else.
+  That request counts what was taken since the point after the last collection where the least was in use: a quarter of the room is
+  worth a collection, and each time that one gives little the next takes twice as much, and half as much when it gives enough, so those that give little are not many more than the others (`Heap::is_worth_after_growth`).
+  Within a few KB of the lowest limit a loop that makes garbage collects up to about three times as often for it.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
-`split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, or of a `Map` or
-`Set` made from a list, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
+`split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, those that
+`forEach(set.add, set)` makes, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
 and rest copy. JSON text that does not fit is read once more after a collection, and paid for once
 more. `tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
 35 above it.
@@ -2975,3 +2982,33 @@ calls `compile`; the text of a built-in function leaves a name out that no funct
 program ends with, gives to `JSON.stringify` or uses as a name asks for all the room it takes, escapes included.
 
 `corpus/annexb-globals.js` compares what QuickJS has with it; `tests/annexb_legacy.rs` has the rest.
+
+## Set methods
+
+`union`, `intersection`, `difference`, `symmetricDifference`, `isSubsetOf`, `isSupersetOf` and `isDisjointFrom` are in
+`vm/set_methods.rs`. test262's 186 tests of them, which were skipped, are run now and pass.
+
+- **The other side** can be any object with a `size`, a `has` and a `keys`. A copy of the receiver is made at once and not
+  value by value. The own iterator of a `Set` or a `Map` is walked without its `next` being called, so without an object for
+  each value, which nothing can observe.
+- **Memory.** The interpreter collects between instructions, and a method can go through many values within one. So every loop asks
+  for room on the way, for the objects that `next` and `has` make and for the entries of the new set; the index asks when it
+  grows, which only a value that is not there yet can cause, and so does the ordered index that takes over from it when keys collide.
+  Both do it for `add` and `set` of every collection, and a `Map` or `Set` made from a list asks like the methods. A set
+  that most values were taken out of is copied once more, without their places.
+- **Where the receiver is changed by `has` or `keys`**, the specification says what happens, and V8 and QuickJS do something else in a
+  few cases: `union` and `symmetricDifference` copy the receiver after `keys` was called, and `difference` asks `has` about every value
+  of its copy. QuickJS also rejects a size between -1 and 0.
+
+`corpus/set-methods.js` and `corpus/set-methods-random.js` have what QuickJS agrees with, and `tests/collections.rs` the rest and the limits.
+
+Three things in older code came up on the way:
+
+- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home, and a
+  place whose key has the same hash counts for 3, as the keys are compared. Hardly any ordinary key lies that far, except one that is
+  deleted and added again and again, whose old places stay until the index is made anew: a cache that does it with every read
+  pays about a sixth more. Chosen keys went 128 places for nothing, up to 360 ns per fuel, and now about 30.
+- **Deleted entries.** A walk passes over 8 of them for one fuel, no longer 32.
+- **Transitions.** A shape with many transitions remembers the one that it last found away from its home in the index. Seven new names had moved the key of an object
+  literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions. It is back where
+  it was, whatever names there are.

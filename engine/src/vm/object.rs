@@ -1,6 +1,7 @@
 //! `Object` statics and the rest of `Object.prototype`.
 
 use super::array::MADE_BYTES;
+use super::collection::ITEM_BYTES;
 use super::desc::Desc;
 use super::props::NAMED_ELEMENT_BYTES;
 use super::{Argv, Key, KeyMark, Vm, R};
@@ -667,6 +668,7 @@ fn group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     vm.with_root(Value::Object(out), |vm| {
         let mut k = 0f64;
         vm.iterate(items, |vm, item| {
+            vm.room_each(k as usize, ITEM_BYTES);
             let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
             k += 1.0;
             // No script runs until the key is a name of `out`, which keeps it.

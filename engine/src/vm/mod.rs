@@ -40,6 +40,7 @@ mod proxy;
 mod reflect;
 mod regexp;
 mod regexp_statics;
+mod set_methods;
 pub mod steps;
 mod string;
 mod sum_precise;
@@ -218,6 +219,8 @@ pub struct Realm {
     /// %ThrowTypeError% and %Array.prototype.values%, which every arguments object points at.
     pub thrower: Value,
     pub array_values: Value,
+    /// The `next` of `Set` and of `Map` iterators, which needs no call where a `Set` method takes a set's keys.
+    pub coll_iter_next: [Value; 2],
     /// The intrinsic `eval`: a call of it by that name is a direct one.
     pub eval: Value,
     pub object_proto: Handle<Obj>,
@@ -298,6 +301,7 @@ impl Realm {
             default_has_instance,
             thrower,
             array_values,
+            coll_iter_next,
             eval,
             object_proto,
             function_proto,
@@ -413,6 +417,7 @@ impl Realm {
             fin_reg_proto,
         ]);
         roots.extend(typed_ctors);
+        roots.extend(coll_iter_next);
         roots.extend(promise_fns);
     }
 }
@@ -499,6 +504,8 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// `room_to_take` gave away room since the last `room_after_growth`.
+    pub(crate) room_taken: bool,
     /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
     /// no atom, but its place in a list takes memory too.
     pub(crate) listed_indices: usize,
@@ -937,6 +944,28 @@ impl Vm {
         }
     }
 
+    /// Collect if exactly `bytes`, which are taken next, do not fit. Nothing else may keep the values `held`. If they fit
+    /// there is no reason to: the interpreter collects before its next instruction if little is left then, and a loop
+    /// that was promised room asks again (`room_after_growth`). So what grows again and again with nothing dying
+    /// is not a reason to collect again and again. As the bytes are taken, they are no reason for another collection.
+    #[inline]
+    pub(crate) fn room_to_take(&mut self, held: &[Value], bytes: u64) {
+        self.room_taken |= bytes > 0;
+        if self.heap.budget.check_fits(bytes).is_err() || self.heap.is_stressed() {
+            self.collect_to_take(held, bytes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_to_take(&mut self, held: &[Value], bytes: u64) {
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(held);
+        self.collect_now();
+        self.temp_roots.truncate(keep);
+        self.heap.will_take(bytes);
+    }
+
     /// Whether a loop asks for room before it makes its value number `i`, for `ROOM_TURNS` at once. A stress run of a
     /// debug build asks every time, as few tests have long loops.
     #[inline(always)]
@@ -955,6 +984,26 @@ impl Vm {
     pub(crate) fn room_each(&mut self, i: usize, each: u64) {
         if self.is_room_turn(i) {
             self.expect_room(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    /// In a loop that asks with `room_each` and adds to a collection, right after it added: the index may have grown and
+    /// taken the room that was promised, all of it if it just fitted. Nothing is to be made before this.
+    #[inline]
+    pub(crate) fn room_after_growth(&mut self, each: u64) {
+        if std::mem::take(&mut self.room_taken) {
+            self.promise_again(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promise_again(&mut self, bytes: u64) {
+        let lacks = self.heap.budget.check_fits(bytes + ROOM_SLACK).is_err() || self.heap.is_stressed();
+        if lacks && self.heap.is_worth_after_growth(LEAST_SLACK) {
+            let before = self.heap.budget.mem_used();
+            self.collect_for(bytes);
+            self.heap.collected_after_growth(before);
         }
     }
 

@@ -30,7 +30,7 @@ const wasmPath = join(dirname(dirname(here)), "fabric-guest.wasm");
 
 const SKIP_FEATURES = new Set([
   "Atomics", "SharedArrayBuffer", "ShadowRealm", "Temporal", "IsHTMLDDA", "cross-realm", "Intl",
-  "host-gc-required", "set-methods", "decorators",
+  "host-gc-required", "decorators",
   "source-phase-imports", "import-defer", "import-text", "import-bytes", "tail-call-optimization", "explicit-resource-management", "caller",
 ]);
 

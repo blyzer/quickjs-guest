@@ -23,10 +23,19 @@ use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
 use crate::shape::PropFlags;
-use crate::value::{Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY};
+use crate::value::{exact, Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ORDERED_BYTES};
 
 /// How many deleted entries an iterator passes over for one fuel.
-const SKIP: usize = 32;
+const SKIP: usize = 8;
+
+/// Where a walk over a collection is, which goes on whatever happens to the collection meanwhile. It begins with
+/// `default()`: no entry is older than 0, so a wrong hint or epoch does no harm.
+#[derive(Default)]
+pub(super) struct Walk {
+    next_seq: u64,
+    hint: u32,
+    epoch: u32,
+}
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -88,7 +97,7 @@ impl Vm {
 
     /// The position in `entries` of the live entry whose key is `key`.
     fn coll_find(&mut self, h: Handle<Obj>, key: Value, hash: u32) -> R<Option<usize>> {
-        let mut probe = 0usize;
+        let (mut probe, mut work) = (0usize, 0u32);
         loop {
             let (slot, ek, eh) = {
                 let Class::Collection(c) = self.heap.class(h) else {
@@ -111,6 +120,13 @@ impl Vm {
             probe += 1;
             if probe > REACH {
                 return Ok(None);
+            }
+            // Hardly any key lies far from home, unless it was chosen to or was deleted and added again and again. If the
+            // hashes are equal, which is as rare, the keys themselves were compared, which takes longer.
+            work += if eh == hash && !ek.is_empty() { 3 } else { 1 };
+            if work >= 8 {
+                work -= 8;
+                self.heap.budget.charge(1)?;
             }
         }
     }
@@ -186,6 +202,7 @@ impl Vm {
         let entries = c.entries.len();
         self.heap.budget.release(before);
         self.heap.budget.reserve(after)?;
+        self.coll_order_room(h);
         for i in 0..entries {
             let key = match self.heap.class(h) {
                 Class::Collection(c) => c.entries[i].key,
@@ -196,6 +213,18 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Room for the ordered index that `h` is about to get. Its newest entry may be all that holds its key.
+    fn coll_order_room(&mut self, h: Handle<Obj>) {
+        let Class::Collection(c) = self.heap.class(h) else {
+            return;
+        };
+        let Some(&CollEntry { key, val, .. }) = c.entries.last() else {
+            return;
+        };
+        let bytes = c.entries.iter().map(|e| self.ordered_bytes(e.key)).sum();
+        self.room_to_take(&[Value::Object(h), key, val], bytes);
     }
 
     /// Add a new entry (the key is known to be absent), making room first.
@@ -213,7 +242,7 @@ impl Vm {
         };
         let rebuild = (elen + 1) * 2 > tlen;
         let (new_elen, new_tlen) = if rebuild {
-            (live, (4 * (live + 1)).max(8).next_power_of_two())
+            (live, Coll::grown_table(live))
         } else {
             (elen, tlen)
         };
@@ -293,10 +322,83 @@ impl Vm {
             }
             return Ok(());
         }
+        self.coll_room(h, key, val);
         self.coll_insert(h, key, val, hash)
     }
 
-    fn coll_get(&mut self, h: Handle<Obj>, key: Value) -> R<Option<Value>> {
+    /// Room for a new entry in `h`, if it takes much at once: the index has to grow, or the key goes into an ordered
+    /// one. (A key can be a text that is put together in room of its own, so a collection here is nothing new
+    /// to the callers.)
+    fn coll_room(&mut self, h: Handle<Obj>, key: Value, val: Value) {
+        let Class::Collection(c) = self.heap.class(h) else {
+            return;
+        };
+        let (entries, live) = (c.entries.len(), c.live as usize);
+        let bytes = if c.ordered.is_some() && entries < 2 * live + 8 {
+            Coll::price(entries + 1, 0) - Coll::price(entries, 0) + self.ordered_bytes(key)
+        } else if (entries + 1) * 2 > c.table.len() {
+            Coll::price(live + 1, Coll::grown_table(live)).saturating_sub(c.bytes())
+        } else {
+            return;
+        };
+        self.room_to_take(&[Value::Object(h), key, val], bytes);
+    }
+
+    /// What `key` will cost in an ordered index: `CollKey::bytes`.
+    fn ordered_bytes(&self, key: Value) -> u64 {
+        match key {
+            Value::BigInt(b) => COLL_ORDERED_BYTES + exact(self.heap.big(b).limbs(), 4),
+            _ => COLL_ORDERED_BYTES,
+        }
+    }
+
+    /// A new `Set` with the entries of the set `from`. The caller holds a root of `from`; the new one gets one in
+    /// `temp_roots`.
+    pub(super) fn set_copy(&mut self, from: Handle<Obj>) -> R<Handle<Obj>> {
+        let (entries, live) = match self.heap.class(from) {
+            Class::Collection(c) => (c.entries.len(), c.live as usize),
+            _ => (0, 0),
+        };
+        let table = if live == 0 {
+            0
+        } else {
+            (2 * live).max(8).next_power_of_two()
+        };
+        // Each entry is looked at, copied and put into the index.
+        self.heap.budget.charge(entries as u64)?;
+        let bytes = Coll::price(live, table);
+        self.make_room(bytes);
+        let proto = self.realm.set_proto;
+        let to = self
+            .heap
+            .new_object_of(Some(proto), Class::Collection(Box::new(Coll::new(false))))?;
+        self.temp_roots.push(Value::Object(to));
+        if live == 0 {
+            return Ok(to);
+        }
+        self.heap.alloc_charge(bytes - Coll::price(0, 0))?;
+        // Room for the entries that the index takes, as `coll_insert` leaves it.
+        let mut copy = Vec::with_capacity(table / 2);
+        if let Class::Collection(c) = self.heap.class(from) {
+            let kept = c.entries.iter().filter(|e| !e.key.is_empty());
+            copy.extend(kept.zip(0..).map(|(e, seq)| CollEntry { seq, ..*e }));
+        }
+        let index = Coll::table_for(copy.iter().map(|e| e.hash), table);
+        let fits = index.is_some();
+        if let Class::Collection(c) = self.heap.class_mut(to) {
+            c.live = copy.len() as u32;
+            c.next_seq = copy.len() as u64;
+            c.entries = copy;
+            // Of the size that is counted, until `coll_order` drops it.
+            c.table = index.unwrap_or_else(|| vec![COLL_EMPTY; table]);
+        }
+        if !fits {
+            self.coll_order(to)?;
+        }
+        Ok(to)
+    }
+
+    pub(super) fn coll_get(&mut self, h: Handle<Obj>, key: Value) -> R<Option<Value>> {
         self.heap.budget.charge(2)?;
         let key = Vm::coll_key(key);
         let hash = self.hash_key(key)?;
@@ -309,7 +411,7 @@ impl Vm {
         Ok(Some(c.entries[i].val))
     }
 
-    fn coll_delete(&mut self, h: Handle<Obj>, key: Value) -> R<bool> {
+    pub(super) fn coll_delete(&mut self, h: Handle<Obj>, key: Value) -> R<bool> {
         self.heap.budget.charge(2)?;
         let key = Vm::coll_key(key);
         let hash = self.hash_key(key)?;
@@ -405,6 +507,20 @@ impl Vm {
         }
     }
 
+    /// The next entry of a walk over the live ones: its key and value.
+    pub(super) fn coll_walk(&mut self, h: Handle<Obj>, at: &mut Walk) -> R<Option<(Value, Value)>> {
+        self.heap.budget.charge(1)?;
+        let Some((i, k, v, seq)) = self.coll_next(h, at.next_seq, at.hint, at.epoch)? else {
+            return Ok(None);
+        };
+        *at = Walk {
+            next_seq: seq + 1,
+            hint: i as u32 + 1,
+            epoch: self.coll_epoch(h),
+        };
+        Ok(Some((k, v)))
+    }
+
     fn coll_epoch(&self, h: Handle<Obj>) -> u32 {
         match self.heap.class(h) {
             Class::Collection(c) => c.epoch,
@@ -412,7 +528,7 @@ impl Vm {
         }
     }
 
-    fn this_coll(&mut self, this: Value, map: bool, method: &str) -> R<Handle<Obj>> {
+    pub(super) fn this_coll(&mut self, this: Value, map: bool, method: &str) -> R<Handle<Obj>> {
         self.this_coll_of(this, map, false, method)
     }
 
@@ -494,6 +610,7 @@ impl Vm {
         ] {
             self.method(sp, name, len, f)?;
         }
+        self.install_set_methods(sp)?;
         let values = self.method(sp, "values", 0, set_values)?;
         let keys = self.heap.intern_permanent("keys")?;
         self.heap.define(sp, keys, Value::Object(values), HIDDEN)?;
@@ -532,11 +649,17 @@ impl Vm {
         self.heap.define(wsp, tag, t, CONFIG)?;
 
         // ---- the iterators -----------------------------------------------------
-        for (proto, name, f) in [
-            (self.realm.map_iter_proto, "Map Iterator", map_iter_next as NativeFn),
-            (self.realm.set_iter_proto, "Set Iterator", set_iter_next),
+        for (map, proto, name, f) in [
+            (
+                false,
+                self.realm.set_iter_proto,
+                "Set Iterator",
+                set_iter_next as NativeFn,
+            ),
+            (true, self.realm.map_iter_proto, "Map Iterator", map_iter_next),
         ] {
-            self.method(proto, "next", 0, f)?;
+            let next = self.method(proto, "next", 0, f)?;
+            self.realm.coll_iter_next[usize::from(map)] = Value::Object(next);
             let t = self.new_str(name)?;
             self.heap.define(proto, tag, t, CONFIG)?;
         }
@@ -551,6 +674,9 @@ impl Vm {
 fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     Ok(this)
 }
+
+/// About what one item of a list takes on its way into a new collection: a result of `next`, a pair, an entry.
+pub(super) const ITEM_BYTES: u64 = 512;
 
 /// `new Map(iterable)` / `new Set(iterable)`: adopt the object `new` made, then feed the
 /// iterable through the (possibly overridden) `set` / `add`.
@@ -578,9 +704,13 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
     }
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(adder);
+    let mut i = 0;
     let r = vm.iterate(iterable, |vm, item| {
+        vm.room_each(i, ITEM_BYTES);
+        i += 1;
         if !map {
             vm.call_value(adder, this, &[item])?;
+            vm.room_after_growth(ITEM_BYTES);
             return Ok(());
         }
         let Value::Object(io) = item else {
@@ -597,7 +727,9 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
         vm.temp_roots.push(v);
         let r = vm.call_value(adder, this, &[k, v]);
         vm.temp_roots.truncate(mark);
-        r.map(|_| ())
+        r?;
+        vm.room_after_growth(ITEM_BYTES);
+        Ok(())
     });
     vm.temp_roots.truncate(keep);
     r?;
@@ -632,6 +764,7 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     vm.temp_roots.push(Value::Object(m));
     let mut k = 0f64;
     let r = vm.iterate(items, |vm, item| {
+        vm.room_each(k as usize, ITEM_BYTES);
         let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
         k += 1.0;
         let mark = vm.temp_roots.len();
@@ -642,6 +775,7 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 let g = vm.new_array(Vec::new())?;
                 vm.temp_roots.push(Value::Object(g));
                 vm.coll_put(m, key, Value::Object(g))?;
+                vm.room_after_growth(ITEM_BYTES);
                 g
             }
         };
@@ -740,15 +874,11 @@ fn coll_for_each(vm: &mut Vm, this: Value, args: Argv, map: bool, name: &str) ->
         return Err(vm.type_error(&format!("{what} is not a function")));
     }
     let this_arg = vm.arg(args, 1);
-    let (mut next_seq, mut hint, mut epoch) = (0u64, 0u32, vm.coll_epoch(h));
+    let mut at = Walk::default();
     loop {
-        vm.heap.budget.charge(1)?;
-        let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch)? else {
+        let Some((k, v)) = vm.coll_walk(h, &mut at)? else {
             return Ok(Value::Undefined);
         };
-        epoch = vm.coll_epoch(h);
-        next_seq = seq + 1;
-        hint = i as u32 + 1;
         let (a, b) = if map { (v, k) } else { (k, k) };
         let mark = vm.temp_roots.len();
         vm.temp_roots.push(a);
@@ -838,26 +968,33 @@ fn coll_iter_next(vm: &mut Vm, this: Value, map: bool) -> R<Value> {
             "next method called on an incompatible receiver (not a {which} Iterator)"
         )));
     };
+    let at = Walk { next_seq, hint, epoch };
+    match coll_iter_step(vm, it, target, at, kind, map)? {
+        Some(out) => vm.with_root(out, |vm| vm.iter_result(out, false)),
+        None => vm.iter_result(Value::Undefined, true),
+    }
+}
+
+/// The next value of the iterator `it`, whose state the other arguments are.
+fn coll_iter_step(vm: &mut Vm, it: Handle<Obj>, target: Value, mut at: Walk, kind: u8, map: bool) -> R<Option<Value>> {
     let Value::Object(h) = target else {
-        return vm.iter_result(Value::Undefined, true);
+        return Ok(None);
     };
-    vm.heap.budget.charge(1)?;
-    let Some((i, k, v, seq)) = vm.coll_next(h, next_seq, hint, epoch)? else {
+    let Some((k, v)) = vm.coll_walk(h, &mut at)? else {
         if let Class::CollIter { target, .. } = vm.heap.class_mut(it) {
             *target = Value::Undefined;
         }
-        return vm.iter_result(Value::Undefined, true);
+        return Ok(None);
     };
-    let new_epoch = vm.coll_epoch(h);
     if let Class::CollIter {
         next_seq, hint, epoch, ..
     } = vm.heap.class_mut(it)
     {
-        *next_seq = seq + 1;
-        *hint = i as u32 + 1;
-        *epoch = new_epoch;
+        *next_seq = at.next_seq;
+        *hint = at.hint;
+        *epoch = at.epoch;
     }
-    let out = match (kind, map) {
+    Ok(Some(match (kind, map) {
         (KEYS, _) => k,
         (VALUES, true) => v,
         (VALUES, false) => k,
@@ -865,8 +1002,30 @@ fn coll_iter_next(vm: &mut Vm, this: Value, map: bool) -> R<Value> {
             vm.with_root(v, |vm| Ok(Value::Object(vm.new_array(vec![k, v])?)))
         })?,
         (_, false) => vm.with_root(k, |vm| Ok(Value::Object(vm.new_array(vec![k, k])?)))?,
+    }))
+}
+
+/// `IteratorStepValue` of the `Map` or `Set` iterator `it` with its own `next`, without the object that `next`
+/// would make for each value.
+pub(super) fn coll_iter_value(vm: &mut Vm, it: Handle<Obj>) -> R<Option<Value>> {
+    let Class::CollIter {
+        target,
+        next_seq,
+        hint,
+        epoch,
+        kind,
+        map,
+    } = vm.heap.class(it)
+    else {
+        return Ok(None);
     };
-    vm.with_root(out, |vm| vm.iter_result(out, false))
+    let (target, kind, map) = (*target, *kind, *map);
+    let at = Walk {
+        next_seq: *next_seq,
+        hint: *hint,
+        epoch: *epoch,
+    };
+    coll_iter_step(vm, it, target, at, kind, map)
 }
 
 fn map_iter_next(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {

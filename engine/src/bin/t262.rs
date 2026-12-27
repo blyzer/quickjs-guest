@@ -47,7 +47,6 @@ const DEFAULT_SKIP_FEATURES: &[&str] = &[
     "cross-realm",
     "Intl",
     "host-gc-required",
-    "set-methods",
     "decorators",
     "source-phase-imports",
     "import-defer",
