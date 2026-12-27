@@ -211,7 +211,7 @@ impl Vm {
         self.charge_limbs(bigint::print_ops(limbs, radix))?;
         // A digit for every bit at most.
         if limbs >= LONG_LIMBS {
-            let bits = self.heap.big(h).bit_len() as u64;
+            let bits = self.heap.big(h).bit_len();
             self.room_beside(Value::BigInt(h), STR_BASE + bits / u64::from(radix.ilog2()) + 1);
         }
         let text = self.heap.big(h).to_string_radix(radix);
