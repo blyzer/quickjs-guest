@@ -41,6 +41,8 @@ pub struct Budget {
     fuel_used: u64,
     mem_limit: u64,
     mem_used: u64,
+    /// The least `mem_used` was since `start_taking`.
+    mem_low: u64,
     /// Bytes held outside the heap (lists of native code, module records). They count
     /// against the limit and the peak, but not against `mem_used`, which the
     /// heap's own accounting must equal.
@@ -55,6 +57,7 @@ impl Budget {
             fuel_used: 0,
             mem_limit,
             mem_used: 0,
+            mem_low: 0,
             ext_used: 0,
             mem_peak: 0,
         }
@@ -224,6 +227,18 @@ impl Budget {
     #[inline]
     pub fn release(&mut self, bytes: u64) {
         self.mem_used = self.mem_used.saturating_sub(bytes);
+        self.mem_low = self.mem_low.min(self.mem_used);
+    }
+
+    /// Count `taken` from here.
+    pub(crate) fn start_taking(&mut self) {
+        self.mem_low = self.mem_used;
+    }
+
+    /// The heap bytes that were taken since `start_taking`, or since the point after it where the fewest were in use:
+    /// what was given back and taken again counts as taken.
+    pub(crate) fn taken(&self) -> u64 {
+        self.mem_used - self.mem_low
     }
 
     pub fn fuel_used(&self) -> u64 {

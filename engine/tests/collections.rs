@@ -622,6 +622,13 @@ fn an_index_that_just_fits_leaves_room_for_the_next_value() {
         "new Map(a.entries()).size",
         "Map.groupBy(a, Number).size",
         "new Set(['x']).union(a).size",
+        // Garbage fills the place of a large set that was cleared, so no more is in use than after the last collection.
+        "a = null; var q = [], q2 = [], t = new Set; for (var i = 0; i < 1028; i++) q.push([Math.max(0, i - 8), i]); \
+         for (var i = 1020; i < 1044; i++) q2.push([i, i]); \
+         var small = new Map; for (var i = 0; i < 200; i++) small.set(i, i); \
+         function* parts() { yield q; for (var i = 0; i < 1000; i++) t.add(i); for (var i = 0; i < 3000; i++) g = [i, i, i]; \
+           t.clear(); for (var i = 0; i < 130; i++) g = [i, i, i]; yield q2; yield small.entries() } \
+         new Map(parts().flatMap(x => x)).size",
     ] {
         let works = |memory: u64| {
             let r = run_with(&format!("{made} {end}"), Limits { fuel: u64::MAX, memory });

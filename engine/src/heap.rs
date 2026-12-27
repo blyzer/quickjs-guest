@@ -22,6 +22,9 @@ use crate::value::{
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
 
+/// The least that has to be taken for a collection after an index grew (`Heap::is_worth_after_growth`).
+const LEAST_WORTH: u64 = 512;
+
 /// A shape with this many keys moves to a private "dictionary" shape that is
 /// edited in place, so building a large object is linear, not quadratic.
 pub const DICT_THRESHOLD: usize = 64;
@@ -169,6 +172,9 @@ pub struct Heap {
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
+    /// How much has to be taken after a collection for another one after an index grew (`is_worth_after_growth`): more each
+    /// time that one of them gave little.
+    worth: u64,
     /// Since `will_take_frame`: the bytes of the frames that were given back and are not saved again yet.
     frames_out: Option<u64>,
     /// Collect at every point where a collection may run (`stress_gc`).
@@ -206,6 +212,7 @@ impl Heap {
             price: 0,
             due_early: false,
             short: false,
+            worth: LEAST_WORTH,
             frames_out: None,
             stress: false,
             last_key: None,
@@ -1297,8 +1304,9 @@ impl Heap {
     /// call makes fits.
     pub(crate) fn is_short(&self, bytes: u64) -> bool {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
+        let fresh = self.budget.mem_used().saturating_sub(self.live);
         self.short
-            && self.fresh()
+            && fresh
                 < room
                     .saturating_sub(self.live)
                     .saturating_sub(bytes)
@@ -1306,9 +1314,21 @@ impl Heap {
                     / 4
     }
 
-    /// The bytes that are in use beyond those that were after the last collection.
-    pub(crate) fn fresh(&self) -> u64 {
-        self.budget.mem_used().saturating_sub(self.live)
+    /// Whether to collect for want of room after an index grew, where native code goes on and nothing else can collect.
+    /// It takes little to make it worth it, but it takes something: a quarter of the room, unless next to nothing is
+    /// left. A cleared collection that is filled again looks like garbage here, so each time that less than that was
+    /// found it takes twice as much, until a collection finds as much as it takes.
+    pub(crate) fn is_worth_after_growth(&self, least_room: u64) -> bool {
+        let (taken, room) = (self.budget.taken(), self.budget.room());
+        self.stress || (taken >= self.worth && (room < least_room || taken >= room / 4))
+    }
+
+    /// The collection that `is_worth_after_growth` was asked about was made, with `before` bytes in use.
+    pub(crate) fn collected_after_growth(&mut self, before: u64) {
+        let gave = before.saturating_sub(self.budget.mem_used());
+        if gave < LEAST_WORTH.max(self.budget.room() / 4) {
+            self.worth = self.worth.saturating_mul(2);
+        }
     }
 
     /// Whether `stress_gc` was called.
@@ -1643,6 +1663,10 @@ impl Heap {
         self.stats.freed_units += fu as u64;
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
+        self.budget.start_taking();
+        if freed >= self.worth {
+            self.worth = LEAST_WORTH;
+        }
         self.price = self.price_of_collection();
         self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
         self.due_early = false;

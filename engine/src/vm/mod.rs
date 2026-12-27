@@ -999,11 +999,11 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn promise_again(&mut self, bytes: u64) {
-        // It takes little to make another collection worth it, but it takes something. A small collection that is
-        // filled again and again takes nothing, and the interpreter may have collected just before.
-        let taken = self.heap.fresh() >= LEAST_SLACK / 2 || self.heap.is_stressed();
-        if taken && (self.lacks_room(bytes, false) || self.heap.budget.check_fits(LEAST_SLACK).is_err()) {
+        let lacks = self.heap.budget.check_fits(bytes + ROOM_SLACK).is_err() || self.heap.is_stressed();
+        if lacks && self.heap.is_worth_after_growth(LEAST_SLACK) {
+            let before = self.heap.budget.mem_used();
             self.collect_for(bytes);
+            self.heap.collected_after_growth(before);
         }
     }
 
