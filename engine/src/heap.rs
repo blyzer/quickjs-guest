@@ -1317,7 +1317,7 @@ impl Heap {
     /// Whether to collect for want of room after an index grew, where native code goes on and nothing else can collect.
     /// It takes little to make it worth it, but it takes something: a quarter of the room, unless next to nothing is
     /// left. A cleared collection that is filled again looks like garbage here, so each time that less than that was
-    /// found it takes twice as much, until a collection finds as much as it takes.
+    /// found it takes twice as much, and half as much each time that a collection finds what it takes.
     pub(crate) fn is_worth_after_growth(&self, least_room: u64) -> bool {
         let (taken, room) = (self.budget.taken(), self.budget.room());
         self.stress || (taken >= self.worth && (room < least_room || taken >= room / 4))
@@ -1664,9 +1664,10 @@ impl Heap {
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.budget.start_taking();
-        // The same measure as in `collected_after_growth`, or what one does the other would undo.
+        // The same measure as in `collected_after_growth`, or what one does the other would undo. Only half of it at a time,
+        // so that the collections that give little are not many more than those that give enough.
         if freed >= self.worth.max(self.budget.room() / 4) {
-            self.worth = LEAST_WORTH;
+            self.worth = (self.worth / 2).max(LEAST_WORTH);
         }
         self.price = self.price_of_collection();
         self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));

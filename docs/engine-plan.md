@@ -2565,7 +2565,7 @@ work, natives have called script and written by the time they run out, and the f
   does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. A native loop that was promised room for its next
   64 values asks again right after such a growth (`room_after_growth`), before it makes anything else.
   That request counts what was taken since the point after the last collection where the least was in use: a quarter of the room is
-  worth a collection, and each time that one gives little the next takes twice as much (`Heap::is_worth_after_growth`).
+  worth a collection, and each time that one gives little the next takes twice as much, and half as much when it gives enough, so those that give little are not many more than the others (`Heap::is_worth_after_growth`).
   Within a few KB of the lowest limit a loop that makes garbage collects up to about three times as often for it.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of

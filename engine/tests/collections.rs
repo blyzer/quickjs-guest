@@ -613,24 +613,28 @@ fn a_key_that_is_deleted_and_added_again_costs_what_is_walked() {
 
 #[test]
 fn a_loop_whose_collections_give_little_makes_fewer_of_them() {
-    // Every turn fills a set again, which looks like garbage, and leaves 1 KB that is garbage.
-    let src = "var live = []; for (var i = 0; i < 6000; i++) live.push({i}); var s = new Set, x; \
-               class Log extends Set { add(v) { s.clear(); x = new Uint8Array(100); for (var i = 0; i < 350; i++) s.add(i) } } \
-               new Log(new Array(300).fill(1)); 1";
-    let run = |memory| run_with(src, Limits { fuel: u64::MAX, memory });
-    let (mut low, mut high) = (0, 8 << 20);
-    while high - low > 64 {
-        let mid = (low + high) / 2;
-        *(if matches!(run(mid).outcome, Outcome::Ok { .. }) {
-            &mut high
-        } else {
-            &mut low
-        }) = mid;
-    }
-    for more in [16_000, 24_000, 36_000, 44_000] {
-        let r = run(high + more);
-        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{more}: {:?}", r.outcome);
-        assert!(r.collections < 100, "{more}: {} collections", r.collections);
+    // Every turn fills a set again, which looks like garbage.
+    let live = "var live = []; for (var i = 0; i < 6000; i++) live.push({i}); var s = new Set, x = new Uint8Array(12000), k = 0;";
+    let fill = "s.clear(); for (var i = 0; i < 350; i++) s.add(i);";
+    for turns in [
+        // 1 KB on every turn is garbage.
+        format!("class Log extends Set {{ add(v) {{ x = new Uint8Array(100); {fill} }} }} new Log(new Array(300).fill(1));"),
+        // Much is garbage on every fifth turn.
+        format!(
+            "function* turns() {{ while (++k <= 300) {{ {fill} if (k % 5 == 0) x = new Uint8Array(12000); yield k }} }} new Set(turns());"
+        ),
+    ] {
+        let run = |memory| run_with(&format!("{live} {turns} 1"), Limits { fuel: u64::MAX, memory });
+        let (mut low, mut high) = (0, 8 << 20);
+        while high - low > 64 {
+            let mid = (low + high) / 2;
+            *(if matches!(run(mid).outcome, Outcome::Ok { .. }) { &mut high } else { &mut low }) = mid;
+        }
+        for more in [10_000, 16_000, 24_000, 36_000, 44_000] {
+            let r = run(high + more);
+            assert!(matches!(r.outcome, Outcome::Ok { .. }), "{turns} {more}: {:?}", r.outcome);
+            assert!(r.collections < 120, "{turns} {more}: {} collections", r.collections);
+        }
     }
 }
 
