@@ -3239,6 +3239,12 @@ impl Parser {
                 // a one-element sequence says so to `cover_pattern` and evaluates the same.
                 Ok(match e {
                     Expr::Array(_) | Expr::Object(_) => Expr::Seq(vec![e]),
+                    // `(a = 1)` at the end of an element is no target with a default either.
+                    Expr::Assign { .. } | Expr::AssignPattern(..)
+                        if matches!(self.cur.tok, Tok::Punct("," | "]" | "}")) =>
+                    {
+                        Expr::Seq(vec![e])
+                    }
                     e => e,
                 })
             }

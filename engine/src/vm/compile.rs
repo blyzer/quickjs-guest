@@ -918,8 +918,9 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// `proto this key` for `super.name` or `super[expr]`, the target of a store.
-    fn super_triple(&mut self, e: &Expr) -> CR<()> {
+    /// `proto this key` for `super.name` or `super[expr]`, the target of a store. `now`: the key is used more than
+    /// once, so it becomes a property key before the rest. A plain store does that after its value is known.
+    fn super_triple(&mut self, e: &Expr, now: bool) -> CR<()> {
         self.super_base()?;
         self.emit_this()?;
         match e {
@@ -929,7 +930,9 @@ impl Compiler<'_> {
             }
             Expr::SuperIndex(k) => {
                 self.expr(k)?;
-                self.emit(Op::ToKey);
+                if now {
+                    self.emit(Op::ToKey);
+                }
             }
             _ => unreachable!("a super property"),
         }
@@ -1321,7 +1324,7 @@ impl Compiler<'_> {
                     })
                 }
                 e @ (Expr::SuperMember(_) | Expr::SuperIndex(_)) => {
-                    self.super_triple(e)?;
+                    self.super_triple(e, false)?;
                     Ok(Prepared::Super)
                 }
                 _ => syntax("Invalid destructuring assignment target".into()),
@@ -1683,11 +1686,7 @@ impl Compiler<'_> {
         let own = self.free.free_of(func, is_expr);
         let mut block_fns = Vec::new();
         if blocks && !func.strict {
-            let found = body_block_functions(func, &lex, vars.contains(&arguments_name), &self.meter)?;
-            if found.late_arguments && own.contains(&arguments_name) {
-                return unsupported("a function named arguments in a block of an arrow function");
-            }
-            block_fns = found.list;
+            block_fns = body_block_functions(func, &lex, &self.meter)?;
             block_fns.iter().for_each(|g| vars.add(decl_name(g), &self.meter));
         }
         let reads = self.free.param_reads(func, &bound);
@@ -2297,7 +2296,9 @@ impl Compiler<'_> {
     fn find_target(&mut self, label: Option<&Name>, is_continue: bool) -> CR<(usize, Label)> {
         let f = self.stack.last().expect("a function is being compiled");
         for (i, c) in f.ctl.iter().enumerate().rev() {
-            self.meter.step((i & 7 == 0) as u64)?;
+            if i & 7 == 0 {
+                self.meter.step(1)?;
+            }
             match (c, label) {
                 (Ctl::Loop { brk, cont, labels }, l) => {
                     self.meter.step(labels.len() as u64 >> 3)?;
@@ -2355,7 +2356,9 @@ impl Compiler<'_> {
         let keep = is_return && self.f().super_cell;
         let f = self.stack.last().expect("a function is being compiled");
         for (at, c) in f.ctl[lo..].iter().enumerate().rev() {
-            self.meter.step(u64::from(at % 4 == 3))?;
+            if at % 4 == 3 {
+                self.meter.step(1)?;
+            }
             if keep && at == 0 {
                 break;
             }
@@ -2576,6 +2579,8 @@ impl Compiler<'_> {
             Some(ForInit::Var(k, ds)) if k.is_lexical() => Some((*k, ds)),
             _ => None,
         };
+        // Whether a function in the declaration keeps a variable. It stays with the first copy of them.
+        let mut seen_early = false;
         if let Some((k, ds)) = lexical {
             let mut names = NameList::default();
             // A repeated name stays repeated: `open_scope` refuses it.
@@ -2588,9 +2593,16 @@ impl Compiler<'_> {
             let mut walk = self.free.used_among(names.iter());
             walk.stmt(whole);
             let captured = walk.used();
-            names.free(&self.meter);
             self.open_scope(&decls, &captured)?;
             captured.free(&self.meter);
+            if self.scopes.last().is_some_and(|s| s.has_env) {
+                let mut walk = self.free.used_among(names.iter());
+                walk.decls(ds);
+                let early = walk.used();
+                seen_early = early.evals.any || !early.names.is_empty();
+                early.free(&self.meter);
+            }
+            names.free(&self.meter);
         }
         let using = lexical.map(|(k, _)| k).filter(|k| k.is_using());
         let disposal = self.begin_disposal(using, false)?;
@@ -2603,6 +2615,9 @@ impl Compiler<'_> {
             None => {}
         }
         let per_iteration = lexical.is_some() && self.scopes.last().is_some_and(|s| s.has_env);
+        if seen_early {
+            self.emit(Op::CloneEnv);
+        }
         let (head, cont, end) = (self.label(), self.label(), self.label());
         self.bind(head);
         if let Some(t) = test {
@@ -2813,7 +2828,7 @@ impl Compiler<'_> {
             }
             Expr::SuperMember(_) | Expr::SuperIndex(_) => {
                 // value -> value proto this key
-                self.super_triple(target)?;
+                self.super_triple(target, false)?;
                 let strict = self.strict() as u8;
                 self.emit(Op::SuperSet(strict | 2));
             }
@@ -3867,7 +3882,7 @@ impl Compiler<'_> {
                 }
             }
             Expr::SuperMember(_) | Expr::SuperIndex(_) => {
-                self.super_triple(target)?;
+                self.super_triple(target, true)?;
                 let strict = self.strict() as u8;
                 self.emit(Op::SuperGetKeep);
                 if prefix {
@@ -4005,7 +4020,7 @@ impl Compiler<'_> {
                 }
             }
             Expr::SuperMember(_) | Expr::SuperIndex(_) => {
-                self.super_triple(target)?;
+                self.super_triple(target, op != AssignOp::Assign)?;
                 let strict = self.strict() as u8;
                 match op {
                     AssignOp::Assign => {

@@ -2112,7 +2112,21 @@ Four constructs that used to answer `Unsupported`.
 The scope of its own that the body needs then, and the form this check has now, came with
 "Scopes: `super()` in arrows, `let` without checks, parameters".
 
-Checks: `corpus/language-gaps.js` (30 cases against QuickJS, in the native-vs-wasm32 check) and
+Found by later reviews and built since:
+
+- **`for (let ...)` copies its variables once after the declaration too**, so a function made there keeps the first
+  copy. The copy (`Op::CloneEnv`) is only made if a function in the declaration uses one of them.
+- **`[(a = 1)] = []` is a SyntaxError.** The parser puts a parenthesized assignment that ends an element in a sequence
+  of its own, as it does with a parenthesized literal.
+- **`super[key] = value`** makes the key a property key after the value is known, as `o[key] = value` does.
+- **Elements past index 2^32 - 2 of an array-like** are properties with a name, up to 2^53 - 2. A loop over them makes
+  a name on every turn and asks for the room, so the names do not pile up (`name_of_index`).
+- **`arguments` as a function in a block of an arrow function** is a variable of the arrow function.
+
+Left as it is: a strict assignment to a variable that its right side adds or deletes (`x = (globalThis.x = 5)`) does not
+throw. QuickJS does the same for globals.
+
+Checks: `corpus/language-gaps.js` (43 cases against QuickJS, in the native-vs-wasm32 check) and
 `tests/language_gaps.rs` (an endless iterator stops on memory, an endless repeat on fuel, entries
 survive a collection, a throwing default leaves no growth). test262: 92 more tests pass, none lost.
 Two existing tests changed because what they pinned as `Unsupported` is built now:
@@ -2833,8 +2847,7 @@ a function compiles to the same ops: of 5,049 programs 61 changed, and every one
 new function instead of copying the block's value, sets the variable for only one branch of an `if`, and throws where the
 specification skips a name that is taken when the code is an `eval`. If `eval` code deletes the variable first, setting it makes it
 again in the calling function, where QuickJS and V8 make a global. Two functions of one name in one block set the variable to the last, as browsers
-do. A function named `arguments` in a block of an arrow function that does not declare that name itself stays in the block, and the
-arrow function is `Unsupported` if it reads `arguments` outside that block or calls `eval`.
+do. In an arrow function `arguments` is a name like any other here, as in QuickJS and V8.
 
 test262 `annexB/language`: 189 of 819 passed before this branch and 789 now, none lost. The other 30 were not about functions in blocks and pass now (see "Annex B in test262").
 

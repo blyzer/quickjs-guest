@@ -71,3 +71,19 @@ var r = []; for (var t of ['"use strict"; { function a() {} function a() {} } 1'
 var of = 3; [(function* () { yield of; })().next().value, (function* () { yield `${yield of}`; })().next().value, (function* () { for (var x of yield of); })().next().value].join()
 //// a name declared twice in the head of a loop
 var r = []; for (var t of ['for (let a = 1, b, a = 2; ;) break', 'for (const a = 1, a = 2; ;) break', 'for (let [a] = [1], { a } = {}; ;) break', 'for (var a = 1, a = 2; ;) break', 'for (let a = 1, b = 2; ;) break', '() => { for (let a, a; ;); }']) try { (0, eval)(t); r.push('ok'); } catch (e) { r.push(e.name); } r.join()
+//// for: a function in the declaration keeps the first copy of the variables
+var f = [], r = []; for (let i = 0, g = () => i++; i < 3; i++) { r.push(g()); f.push(g, () => i); } r.join() + ';' + f.map(h => h()).join()
+//// for: the same with eval, a pattern and const
+var f, r = []; for (let i = 0, s = eval('f = () => i'); i < 3; i++); r.push(f()); for (let { a, b = f = () => a } = { a: 1 }; a < 4; a++); r.push(f()); for (const a = 7, g = f = () => a; ;) break; r.push(f()); r.join()
+//// for: a function in the declaration, left by continue and break
+var r = [], f; o: for (let a = 0; a < 2; a++) for (let i = 0, g = f = () => i; i < 5; i++) { if (i == 1) continue; if (i == 3) continue o; r.push(g(), i); } r.join() + f()
+//// a parenthesized assignment is no pattern element
+var a, b, r = []; for (var t of ['[(a = 1)] = []', '({ x: (a = 1) } = {})', '[([a] = 1)] = [1]', '[[(a = 1)]] = [[]]', 'for ([(a = 1)] of []);', '[(a = 1), b] = []', '({ x: (a = 1), } = {})', '[...(a = 1)] = []', '[((a = 1))] = []', '([(a = 1)]) => 1', '[(a) = 1] = []; a', '[a = (1)] = []; a', '[(a) = (2)] = []; a', '[b = (a = 3)] = []; a + b', '({ x: (a) = (b = 4) } = {}); a + b', '[(a = 5), 2].join()', '({ x: (a = 6) }).x', '((a = 7), 1) + a', 'String([(a = 8)])']) try { r.push((0, eval)(t)); } catch (e) { r.push(e.name); } r.join()
+//// super[key] = value: the key is converted after the value is known
+var log = []; class A { set x(v) { log.push(v); } get x() { return 1; } } class B extends A { m() { var k = { toString() { log.push('key'); return 'x'; } }; super[k] = (log.push('value'), 5); [super[k]] = [(log.push('list'), 7)]; for (super[k] of [8]); super[k] += (log.push('add'), 1); super[k]++; super[k] ??= 4; } } new B().m(); log.join()
+//// a function named arguments in a block of an arrow function
+function f() { return [(() => { var t = typeof arguments; { function arguments() {} } return t + typeof arguments; })(), (() => { var g = () => typeof arguments, t = g(); { function arguments() {} } return t + g(); })(), (() => { { function arguments() {} } return typeof eval('arguments'); })(), ((arguments) => { { function arguments() {} } return typeof arguments; })(1), typeof arguments].join(); } f()
+//// array-likes: elements past the last index
+var o = { length: 2 ** 53 - 1, 9007199254740990: 'z', 9007199254740988: 'p' }, r = []; r.push([].lastIndexOf.call(o, 'z'), [].at.call(o, -1), [].includes.call(o, 'z', -2), [].indexOf.call(o, 'p', -4), [].slice.call(o, -3).join(), [].findLastIndex.call(o, x => x == 'p')); [].copyWithin.call(o, -4, -3, -1); r.push(o[9007199254740987]); [].fill.call(o, 7, -1); r.push(o[9007199254740990], [].pop.call(o), o.length); r.join()
+//// array-likes: push, unshift and splice around the limits
+var r = []; var o = { length: 2 ** 32 - 1 }; r.push([].push.call(o, 1, 2, 3), Object.keys(o)); var a = []; a.length = 2 ** 32 - 1; try { a.push(1, 2); } catch (e) { r.push(e.name, a.length, a[4294967295], a[4294967296]); } for (var m of ['push', 'unshift']) try { [][m].call({ length: 2 ** 53 - 1 }, 1); } catch (e) { r.push(e.name); } o = { length: 2 ** 53 - 1, 9007199254740989: 'x' }; r.push([].splice.call(o, 2 ** 53 - 3, 2), Object.keys(o)); r.join()
