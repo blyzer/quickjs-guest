@@ -1,8 +1,9 @@
 # Replacing QuickJS with the engine: what the evidence supports
 
 For the owner of omp-fabric, who has to decide whether `engine/` should replace QuickJS-NG in
-`fabric-guest.wasm`. Every number is in `docs/vs-quickjs.md` ("Current measurements") with the commands
-that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed. QuickJS here means QuickJS-NG.
+`fabric-guest.wasm`. omp-fabric does not load that module today: see "What omp-fabric runs today".
+Unless a section says otherwise, every number is in `docs/vs-quickjs.md` ("Current measurements") with
+the commands that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed. QuickJS here means QuickJS-NG.
 
 ## The answer today
 
@@ -10,6 +11,45 @@ that produced it. Measured on 27 December 2026, after PR #62; size measured agai
 not built for it, so it cannot take QuickJS's place in the module at all. Beyond that, its wasm module is
 larger than the size bar allows, it needs 2.2 to 2.6 times QuickJS's memory, it lacks features QuickJS has,
 snapshots are not built, and the speed bar has not been measured on a quiet machine.
+
+## What omp-fabric runs today
+
+`blyzer/omp-fabric` (read at `2ed0d47`) runs its programs on `quickjs-emscripten` 0.32, which builds the
+original QuickJS (2025-09-13), not QuickJS-NG and not this repository's module. So the baseline that
+matters to it is that build.
+
+Measured by replaying what six of its test files send to the sandbox: the 82 programs that complete,
+each with its 55 KB setup script and the host's replies, on a new context each time. All three engines are
+wasm32 in one Node 22 process, best of 7, three runs on the shared VM.
+
+| | `quickjs-emscripten` | `fabric-guest.wasm` | `engine/` |
+|---|---|---|---|
+| Median time per program | 6.2 to 6.7 ms | 4.5 to 4.6 ms | 7.4 to 7.6 ms |
+| Geometric mean of time against `quickjs-emscripten` | 1.00 | 0.71 to 0.72 | 1.18 to 1.19 |
+| Context and setup script, no program | 6.6 to 9.6 ms | 4.2 to 5.7 ms | 6.9 to 9.3 ms |
+| Empty context | 0.2 ms | 0.2 ms | 0.3 to 0.4 ms |
+| Wasm size | 503 KB | 1,099 KB | 3,077 KB |
+
+* 81 programs give the same result on all three, and the recorded one. The other measures how deep
+  recursion goes, where the three differ.
+* Most of a call is loading the setup script, not running the program. Doing that once (a snapshot, or
+  precompiled bytecode) would likely matter more than the choice of engine. Neither has been tried.
+* Against this baseline the engine is slower and 6.1 times the size.
+
+Limits: these are test programs (median 7 lines), not sessions from use. The host is a JavaScript
+stand-in inside each engine, so the cost of real host calls is left out.
+
+To reproduce, with a built module and probe (see `docs/vs-quickjs.md`):
+
+```sh
+cp -r <omp-fabric> /tmp/omp && (cd /tmp/omp && npm install --ignore-scripts --legacy-peer-deps)
+node engine/bench/omp-fabric/record.mjs /tmp/omp
+(cd /tmp/omp && OMP_RECORD=/tmp/records.jsonl npx vitest run tests/quickjs-runtime.test.ts \
+  tests/omp-shorthand.test.ts tests/judge-helpers.test.ts tests/guest-proxy-enumeration.test.ts \
+  tests/guest-web-globals.test.ts tests/guest-globals.test.ts)
+node engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.wasm \
+  engine/probe/target/wasm32-unknown-unknown/release/fabric_engine_probe.wasm
+```
 
 ## The plan's own criteria, against measurement
 
@@ -63,6 +103,8 @@ snapshots are not built, and the speed bar has not been measured on a quiet mach
 ## Decision for the owner
 
 * **Switch now:** not supported by the evidence.
+* **First, whatever is decided about the engine:** try loading omp-fabric's setup script once instead of on
+  every call.
 * **Keep QuickJS in production and finish the engine behind the gates above:** supported. The language
   work is mostly done; the host interface, size and memory are not.
 * **Stop:** supported only if determinism, metering and `unsafe`-free code are not worth the remaining
@@ -71,4 +113,4 @@ snapshots are not built, and the speed bar has not been measured on a quiet mach
 ## What this does not establish
 
 One shared 2.1 GHz Xeon VM, Node 22. No quiet machine. The speed of ES modules is not measured. Snapshots are
-unmeasured because they do not exist. I did not count vulnerabilities in either engine.
+unmeasured because they do not exist. omp-fabric's workload is its test programs, not recorded use. I did not count vulnerabilities in either engine.
