@@ -929,11 +929,31 @@ impl Vm {
     /// A closure over `env` for the code at `place` (`Units::code`). `env` is rooted, as this makes room for a
     /// long name.
     pub(super) fn make_closure(&mut self, place: u32, env: Option<Handle<Obj>>) -> R<Value> {
+        let c = self.heap.units.code(place);
+        let common = !c.is_generator && !c.is_async && !c.long_name && c.class_kind == 0;
+        if common {
+            let name = c
+                .name
+                .map_or_else(crate::chars::Chars::empty, |a| self.heap.atom_chars(a).clone());
+            let (length, constructor) = (Value::Number(c.length as f64), !c.is_method);
+            let protos = (
+                self.realm.function_proto,
+                constructor.then_some(self.realm.object_proto),
+            );
+            let class = Class::Function { code: place, env };
+            if let Some(f) = self.heap.new_function(protos, class, length, name) {
+                return Ok(Value::Object(f));
+            }
+        }
         let code = self.heap.units.code(place).clone();
         if code.long_name {
             self.room_for_name(&code);
         }
-        self.closure_of(&code, place, env)
+        let f = self.closure_of(&code, place, env)?;
+        if let (true, Value::Object(h)) = (common, f) {
+            self.heap.remember_function(h, self.atoms.prototype);
+        }
+        Ok(f)
     }
 
     /// Make room for the name of a function of `code`.

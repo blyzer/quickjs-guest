@@ -378,6 +378,13 @@ impl Vm {
         )
     }
 
+    /// Whether a typed array has to see if the name `a` is a number, which it answers itself.
+    pub(super) fn may_be_numeric(&self, a: Atom) -> bool {
+        // As in `canonical_numeric`.
+        let starts = |u: u16| matches!(u, 0x30..=0x39 | 0x2d | 0x49 | 0x4e);
+        self.heap.atom_chars(a).units().next().is_some_and(starts)
+    }
+
     /// `CanonicalNumericIndexString`: the number a name spells, if it round-trips exactly.
     fn canonical_numeric(&mut self, a: Atom) -> R<Option<f64>> {
         let c = self.heap.atom_chars(a);

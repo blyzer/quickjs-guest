@@ -506,6 +506,8 @@ pub struct Vm {
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
+    /// The same as a value: the `this` of a plain call.
+    pub(crate) global_this: Value,
     /// Top-level `let` and `const`, as properties of a hidden object.
     pub(crate) global_lex: Handle<Obj>,
     pub realm: Realm,

@@ -170,6 +170,16 @@ impl Budget {
         Ok(())
     }
 
+    /// Spend `fuel` and account `bytes` at once for several steps that do so one after the other. False, and nothing
+    /// done, if one of them would fail.
+    #[inline]
+    pub(crate) fn take(&mut self, fuel: u64, bytes: u64) -> bool {
+        self.fuel_limit.saturating_sub(self.fuel_used) >= fuel && self.reserve(bytes).is_ok() && {
+            self.fuel_used += fuel;
+            true
+        }
+    }
+
     /// Whether `bytes` more would fit, without accounting for them. Used before building a
     /// large temporary in Rust memory, so a too-large request fails before it allocates.
     #[inline]
