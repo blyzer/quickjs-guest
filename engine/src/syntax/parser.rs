@@ -3487,6 +3487,9 @@ impl Parser {
                     (&key_tok.tok, self.is_punct(",") || self.is_punct("}"))
                 {
                     // `{ a }` is `{ a: a }`, and `a` must be a valid reference here.
+                    if self.ctx.in_field && name == "arguments" {
+                        return Err(self.err("'arguments' is not allowed in a class field initializer"));
+                    }
                     if self.reserved(name) {
                         return Err(self.err(if *escaped {
                             format!("'{name}' is reserved and cannot be written with an escape")

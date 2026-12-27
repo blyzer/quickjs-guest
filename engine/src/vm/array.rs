@@ -62,21 +62,43 @@ fn name_of_index(vm: &mut Vm, i: f64, v: Value) -> R<Key> {
     vm.to_key_once(Value::Number(i))
 }
 
+/// What finding an element takes more where it is a property: the text of its index is made and hashed.
+const BY_TEXT_FUEL: u64 = 2;
+
+/// Whether `o` keeps its elements as properties. (A sparse array does too, for the price of the others.)
+#[inline]
+fn is_by_text(vm: &Vm, o: Handle<Obj>) -> bool {
+    !matches!(
+        vm.heap.class(o),
+        Class::Array { .. } | Class::Typed { .. } | Class::Primitive(_) | Class::Proxy { .. } | Class::Namespace(_)
+    )
+}
+
+#[inline]
 pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
+    if i < INDEX_END {
+        let v = vm.heap.array_dense_get(o, i as usize);
+        if !matches!(v, Value::Empty) {
+            vm.heap.budget.charge(2)?;
+            return Ok(v);
+        }
+    }
+    get_slow(vm, o, i)
+}
+
+#[inline(never)]
+fn get_slow(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
     if vm.heap.budget.is_tight() {
         room_to_read(vm, o);
     }
-    vm.heap.budget.charge(1)?;
-    if i < INDEX_END {
-        return vm.get_obj(o, Key::Index(i as u32), Value::Object(o));
-    }
-    get_named(vm, o, i)
-}
-
-#[cold]
-#[inline(never)]
-fn get_named(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
-    let k = name_of_index(vm, i, Value::Undefined)?;
+    let k = if i < INDEX_END {
+        let more = if is_by_text(vm, o) { BY_TEXT_FUEL } else { 0 };
+        vm.heap.budget.charge(1 + more)?;
+        Key::Index(i as u32)
+    } else {
+        vm.heap.budget.charge(1)?;
+        name_of_index(vm, i, Value::Undefined)?
+    };
     vm.get_obj(o, k, Value::Object(o))
 }
 
@@ -113,7 +135,32 @@ fn at_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
 
 #[inline(never)]
 fn find_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
-    Ok(if has_i(vm, o, i)? { Some(get_i(vm, o, i)?) } else { None })
+    let one_look = !matches!(
+        vm.heap.class(o),
+        Class::Proxy { .. } | Class::Typed { .. } | Class::Primitive(_) | Class::Namespace(_)
+    );
+    let found = if one_look && i < INDEX_END {
+        // The same steps, but what the object has itself is looked up once. One that is no array finds it by the text
+        // of the index, which is made and hashed.
+        let k = Key::Index(i as u32);
+        vm.heap
+            .budget
+            .charge(1 + if is_by_text(vm, o) { BY_TEXT_FUEL } else { 0 })?;
+        match vm.own_prop_ordinary(o, k)? {
+            Some(p) if !p.accessor => {
+                vm.heap.budget.charge(2)?;
+                return Ok(Some(p.value));
+            }
+            Some(_) => true,
+            None => match vm.heap.proto_of(o) {
+                Some(p) => vm.has_property(p, k)?,
+                None => false,
+            },
+        }
+    } else {
+        has_i(vm, o, i)?
+    };
+    Ok(if found { Some(get_i(vm, o, i)?) } else { None })
 }
 
 #[cold]
@@ -135,7 +182,7 @@ fn set_key(vm: &mut Vm, o: Handle<Obj>, k: Key, v: Value) -> R<()> {
 #[inline]
 fn set_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     room_for_element(vm, o, i, v);
-    vm.heap.budget.charge(1)?;
+    vm.heap.budget.charge(1 + u64::from(is_by_text(vm, o)))?;
     if i < INDEX_END {
         return set_key(vm, o, Key::Index(i as u32), v);
     }

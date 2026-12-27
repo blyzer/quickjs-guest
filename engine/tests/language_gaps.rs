@@ -195,3 +195,33 @@ fn loops_past_the_last_index_need_little_memory() {
         );
     }
 }
+
+/// `arguments` is no name to read in a field or a static block of a class, a shorthand property included.
+#[test]
+fn a_shorthand_arguments_is_an_error_in_a_class_field() {
+    for src in [
+        "class C { x = {arguments} }",
+        "class C { static { ({arguments}) } }",
+        "class C { x = () => ({arguments}) }",
+        "class C { x = {a: 1, arguments, b: 2} }",
+        "class C { x = eval('({arguments})') } new C",
+        "class C { static x = {arguments} }",
+    ] {
+        let r = run_with(
+            &format!("try {{ (0, eval)({src:?}); 'ran' }} catch (e) {{ e.name }}"),
+            Limits::default(),
+        );
+        assert!(
+            matches!(&r.outcome, Outcome::Ok { value } if value == "\"SyntaxError\""),
+            "{src}: {:?}",
+            r.outcome
+        );
+    }
+    let src = "class C { x = function () { return {arguments}.arguments.length } } new C().x(1, 2)";
+    let r = run_with(src, Limits::default());
+    assert!(
+        matches!(&r.outcome, Outcome::Ok { value } if value == "2"),
+        "{:?}",
+        r.outcome
+    );
+}

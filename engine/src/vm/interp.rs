@@ -1209,11 +1209,16 @@ impl Vm {
 
     /// `super[k] = v`: a refused assignment is an error in strict code.
     fn super_set(&mut self, proto: Value, this: Value, k: Value, v: Value, strict: bool) -> R<()> {
-        let key = self.to_key(k)?;
         let Value::Object(p) = proto else {
+            // An object as the key is not asked for its text: there is nothing to look it up in.
+            if let Value::Object(_) = k {
+                return Err(self.type_error("Cannot set properties of null"));
+            }
+            let key = self.to_key(k)?;
             let t = self.key_text(key);
             return Err(self.type_error(&format!("Cannot set properties of null (setting '{t}')")));
         };
+        let key = self.to_key(k)?;
         if !self.set_with_receiver(p, key, v, this)? && strict {
             let t = self.key_text(key);
             return Err(self.type_error(&format!("Cannot assign to read only property '{t}' of object")));
