@@ -2,8 +2,9 @@
 //! compares the answers with QuickJS; this file pins what the ops cost, that they leave nothing behind, and
 //! what happens past the last place of the cache.
 
+use fabric_engine::budget::Budget;
 use fabric_engine::lang::{Limits, Outcome, Report};
-use fabric_engine::vm::run;
+use fabric_engine::vm::{run, Vm};
 
 fn run_with(src: &str, fuel: u64) -> Report {
     let memory = 1 << 30;
@@ -101,4 +102,69 @@ fn more_names_than_the_cache_has_places() {
         var r = [f(), v5, v32999]; globalThis.v32999 = 'x'; v32998 = 'y';
         [r, Function('return v32999 + globalThis.v32998 + v5')()].join()";
     assert_eq!(value_of(src), "\"99027,8,33002,xy8\"");
+}
+
+/// A getter's frame begins above what `o.m()` leaves on the operand stack, also where one op does the read of `o` and the
+/// call's look-up: the stack grows, which counts, at the same depth.
+#[test]
+fn a_getter_of_a_method_has_the_same_stack_below_it() {
+    let peak = |object: &str, vars: usize| {
+        let list = (0..vars).map(|i| format!("v{i}")).collect::<Vec<_>>().join(",");
+        let src = format!(
+            "var n = 0, G = {{get m() {{ var {list}; n++; if (n < 118) {object}.m(); return function () {{ }}; }}}}; {object}.m(); n"
+        );
+        // An unoptimized build has large native frames.
+        let run = move || run_with(&src, u64::MAX);
+        let big = std::thread::Builder::new().stack_size(64 << 20);
+        let r = big.spawn(run).expect("spawn").join().expect("no panic");
+        assert!(matches!(&r.outcome, Outcome::Ok { value } if value == "118"));
+        r.mem_peak
+    };
+    for vars in 130..145 {
+        let (one_op, apart) = (peak("G", vars), peak("[G][0]", vars));
+        assert!(
+            // A larger stack is half a megabyte or more.
+            one_op.abs_diff(apart) < 100_000,
+            "{vars} variables: {one_op} and {apart} bytes"
+        );
+    }
+}
+
+/// Caches of what a prototype has are good for one epoch, and nothing ends the last one.
+#[test]
+fn the_last_epoch_of_prototype_chains_caches_none() {
+    let cases = [
+        (
+            "Boolean.prototype.a = 1; Boolean.prototype.q = 2; function f(v) { return v.q; } var r = [f(true), f(true), f(true)]; \
+             delete Boolean.prototype.q; r.push(f(true)); r.join()",
+            "\"2,2,2,\"",
+        ),
+        (
+            "Number.prototype.q = 1; function f(v) { return v.q; } var r = [f(1), f(1), f(1)]; \
+             Object.defineProperty(Number.prototype, 'q', {get() { return 'got'; }}); r.push(f(1)); r.join()",
+            "\"1,1,1,got\"",
+        ),
+        (
+            "class A { m() { return 1; } } class B extends A {} var o = new B(); function f(v) { return v.m(); } \
+             var r = [f(o), f(o), f(o)]; B.prototype.m = () => 2; r.push(f(o)); delete A.prototype.m; delete B.prototype.m; \
+             try { f(o); } catch (e) { r.push(e.name); } r.join()",
+            "\"1,1,1,2,TypeError\"",
+        ),
+        (
+            "function f(o) { o.w = 1; return Object.keys(o).length; } var P = {}, r = [1, 2, 3].map(() => f(Object.create(P))); \
+             Object.defineProperty(P, 'w', {set() {}}); r.push(f(Object.create(P))); r.join()",
+            "\"1,1,1,0\"",
+        ),
+    ];
+    for (src, want) in cases {
+        for epoch in [1, u32::MAX - 1, u32::MAX] {
+            let mut vm = Vm::new(Budget::new(u64::MAX, 1 << 30)).unwrap();
+            vm.heap.chain_epoch = vm.heap.chain_epoch.max(epoch);
+            let got = vm.run_source(src);
+            assert!(
+                matches!(&got, Outcome::Ok { value } if value == want),
+                "{src}\nfrom epoch {epoch}: {got:?}"
+            );
+        }
+    }
 }

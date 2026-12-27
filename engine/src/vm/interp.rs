@@ -2324,13 +2324,14 @@ impl Vm {
                         self.stack.push(o);
                         if self.heap.budget.step_ahead(2) {
                             pc += 2;
+                            // Twice, as `Dup` leaves it: a getter's frame begins above both, and that counts.
+                            self.stack.push(o);
                             let v = tri!(self.get_prop_ic(o, a, ic));
+                            set_top!(v);
                             if self.heap.budget.step_ahead(1) {
-                                set_top!(v);
-                                self.stack.push(o);
+                                let n = self.stack.len();
+                                self.stack.swap(n - 2, n - 1);
                                 pc += 1;
-                            } else {
-                                self.stack.push(v);
                             }
                         }
                     }

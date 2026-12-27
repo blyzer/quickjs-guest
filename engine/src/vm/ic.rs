@@ -234,7 +234,13 @@ impl Vm {
         let mut e = ic.get();
         e.start_fill(self.heap.chain_epoch);
         let shape = self.heap.shape_of(h);
-        if a != self.atoms.length && (primitive || self.heap.shape(shape).shared) {
+        // The place on a prototype is good for one epoch, and the last one does not end.
+        let known = if primitive {
+            self.heap.chain_epoch != u32::MAX
+        } else {
+            self.heap.shape(shape).shared
+        };
+        if a != self.atoms.length && known {
             if let Some((visits, Some((holder, slot, flags)))) = self.look(h, a) {
                 if !flags.accessor() {
                     let proto = if primitive {
