@@ -304,12 +304,10 @@ Not built, because they need other stages: `entries`/`keys`/`values` and `Array.
 iterables (iterators), `Array.fromAsync`. (`Symbol.species` and `Symbol.isConcatSpreadable`
 arrived with Stage 3c.)
 `Array.from` on a string with surrogates is `Unsupported`, because iterating by code point
-needs the iterator protocol. A generic method that must index past 2^32 - 2 is
-`Unsupported`, since keys stop there. A `join` over a cyclic array overflows to a
+needs the iterator protocol. A `join` over a cyclic array overflows to a
 `RangeError`, where QuickJS returns an empty string. `flat` follows nesting only 100 deep
-(it recurses natively) and then throws a `RangeError`; QuickJS goes deeper. `push` onto a
-length of 2^32 - 1 is `Unsupported`, where the specification makes a plain property and
-throws a `RangeError`.
+(it recurses natively) and then throws a `RangeError`; QuickJS goes deeper. (Elements
+past index 2^32 - 2 were `Unsupported` at first and work since the language gaps below.)
 
 **Register bytecode spike (measured, not adopted).** `docs/reg-spike.md`: a register interpreter lowered from
 this bytecode, against the stack machine with the cheap fixes applied. On the benchmark set it is 3% faster

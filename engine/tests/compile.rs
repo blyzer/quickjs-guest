@@ -64,11 +64,12 @@ fn redeclarations_are_syntax_errors() {
 }
 
 #[test]
-fn unfinished_features_are_reported() {
-    match compile("() => { { function arguments() {} } return arguments; }") {
-        Err(CompileError::Unsupported(what)) if what.contains("arguments") => {}
-        other => panic!("it should be unsupported, got {other:?}"),
-    }
+fn a_function_named_arguments_in_a_block_of_an_arrow_function_is_a_variable_of_it() {
+    let m = compile("() => { { function arguments() {} } return arguments; }").unwrap();
+    assert!(m.codes[1].args_slot.is_none(), "the arrow function keeps no arguments");
+    // Without that function the name means the arguments of the function around.
+    let m = compile("function f() { return () => { { let arguments; } return arguments; }; }").unwrap();
+    assert!(m.codes[1].args_slot.is_some());
 }
 
 #[test]
