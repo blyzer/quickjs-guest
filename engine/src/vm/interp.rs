@@ -189,7 +189,18 @@ impl Vm {
         }
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
-        let r = self.call_nested(f_idx, argc, construct);
+        // What `call_at` does with a script function, which most callbacks are.
+        let script = match self.stack[f_idx] {
+            Value::Object(h) => match self.heap.class(h) {
+                Class::Function { code, env } => Some((*code, *env)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let r = match script {
+            Some((code, env)) => self.run_function(f_idx, argc, code, env, construct.is_some()),
+            None => self.call_nested(f_idx, argc, construct),
+        };
         self.native_depth -= 1;
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
@@ -399,7 +410,11 @@ impl Vm {
         construct: bool,
     ) -> R<Value> {
         let frames_before = self.frames.len();
-        self.push_frame(f_idx, argc, code, env, construct)?;
+        if construct {
+            self.push_frame_full(f_idx, argc, code, env, true)?;
+        } else {
+            self.push_frame(f_idx, argc, code, env)?;
+        }
         let entry = self.frames.len();
         let r = self.run_loop(entry);
         if r.is_err() {
@@ -709,8 +724,49 @@ impl Vm {
         Ok((rest, all_args))
     }
 
-    /// Push the frame for a call whose callee, `this` and arguments are on the stack.
-    fn push_frame(
+    /// Push the frame for a call whose callee, `this` and arguments are on the stack. What most calls need is here.
+    #[inline(never)]
+    fn push_frame(&mut self, f_idx: usize, argc: usize, code_idx: u32, env: Option<Handle<Obj>>) -> R<()> {
+        let code = self.heap.units.code(code_idx);
+        let (np, nslots) = (code.nparams as usize, code.nlocals as usize);
+        let values = &self.stack[f_idx..];
+        let this = match values[1] {
+            Value::Undefined if !code.strict => &self.global_this,
+            _ => &values[1],
+        };
+        let plain = !code.rare_entry && (code.strict || matches!(this, Value::Object(_)));
+        if cfg!(feature = "spike")
+            || !plain
+            || self.frames.len() >= MAX_FRAMES
+            || self.stack.len() + nslots > self.stack_counted
+            || self.is_eager()
+        {
+            return self.push_frame_full(f_idx, argc, code_idx, env, false);
+        }
+        self.frames.push(Frame {
+            code: code.clone(),
+            pc: 0,
+            base: f_idx + 2,
+            ret_sp: f_idx,
+            env,
+            this: *this,
+            callee: values[0],
+            handlers: self.handlers.len(),
+            kind: 0,
+            #[cfg(feature = "spike")]
+            reg: None,
+        });
+        if argc != np || np != nslots {
+            self.stack.truncate(f_idx + 2 + np);
+            self.stack.resize(f_idx + 2 + nslots, Value::Undefined);
+        }
+        Ok(())
+    }
+
+    /// `push_frame` for every call: a constructor, a function with `rare_entry`, a primitive `this`, and where a list has
+    /// to grow.
+    #[inline(never)]
+    fn push_frame_full(
         &mut self,
         f_idx: usize,
         argc: usize,
@@ -889,7 +945,7 @@ impl Vm {
                     unreachable!("a script function")
                 };
                 let (code, env) = (*code, *env);
-                self.push_frame(f_idx, argc, code, env, construct)
+                self.push_frame_full(f_idx, argc, code, env, construct)
             }
             Switch::Resume { g, mode, v, sp } => self.gen_resume_inline(g, mode, v, sp),
             Switch::StarYield(r) => {
@@ -1419,7 +1475,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        tri!(self.push_frame(f_idx, argc as usize, ci, env, false));
+                        tri!(self.push_frame(f_idx, argc as usize, ci, env));
                         continue 'frames;
                     }
                     let r = tri!(self.call_at(f_idx, argc as usize, None));
@@ -1443,7 +1499,7 @@ impl Vm {
                     };
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
-                        tri!(self.push_frame(f_idx, argc as usize, ci, env, true));
+                        tri!(self.push_frame_full(f_idx, argc as usize, ci, env, true));
                         continue 'frames;
                     }
                     let r = tri!(self.call_at(f_idx, argc as usize, Some(this)));
@@ -1732,8 +1788,7 @@ impl Vm {
                         let Some(Value::Object(o)) = self.stack.last().copied() else {
                             unreachable!("an object")
                         };
-                        let key = self.key_of_atom(a);
-                        tri!(self.define_data(o, key, v, PropFlags::DEFAULT));
+                        tri!(self.init_prop(o, a, v));
                     }
                     Op::InitElem => {
                         // Both stay on the stack until the name is made, which can collect.
@@ -1846,6 +1901,17 @@ impl Vm {
                     }
                     Op::Return => {
                         let v = pop!();
+                        let n = self.frames.len();
+                        let f = &self.frames[n - 1];
+                        if f.kind == 0 && n > entry && !cfg!(feature = "spike") {
+                            // What follows, for a call from a script.
+                            let ret_sp = f.ret_sp;
+                            self.handlers.truncate(f.handlers);
+                            self.frames.truncate(n - 1);
+                            self.stack.truncate(ret_sp);
+                            self.stack.push(v);
+                            continue 'frames;
+                        }
                         let f = self.frames.pop().expect("a frame");
                         self.handlers.truncate(f.handlers);
                         let v = construct_ret!(&f, v);

@@ -674,6 +674,8 @@ pub struct Obj {
     pub slots: Vec<Value>,
     pub proto: Option<Handle<Obj>>,
     pub extensible: bool,
+    /// Which caches a change of its layout ends (`Heap::touch_layout`).
+    pub watch: u8,
     pub class: Class,
 }
 

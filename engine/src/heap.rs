@@ -16,8 +16,8 @@ use crate::shape::{
 };
 use crate::value::{
     big_size, list, list_step, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES,
-    AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
-    REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    AG_BYTES, BIG_BASE, BLOCK, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN,
+    OBJ_BASE, REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
@@ -144,6 +144,34 @@ pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
     }
 }
 
+/// `Obj::watch`: the object holds global names, or was found on a prototype chain.
+const WATCH_GLOBAL: u8 = 1;
+const WATCH_CHAIN: u8 = 2;
+
+/// Places of `Heap::added`: 5 KB in all, which do not count as memory.
+const ADDED: usize = 256;
+
+/// The transition `key`, with `PropFlags::DEFAULT`, of the shape `from` leads to `to`.
+#[derive(Clone, Copy)]
+struct Added {
+    from: Handle<Shape>,
+    key: Atom,
+    to: Handle<Shape>,
+}
+
+impl Added {
+    const NONE: Added = Added {
+        from: Handle::NONE,
+        key: Atom::NONE,
+        to: Handle::NONE,
+    };
+
+    #[inline(always)]
+    fn place(from: Handle<Shape>, key: Atom) -> usize {
+        (from.index().wrapping_mul(31) ^ key.id()) as usize % ADDED
+    }
+}
+
 /// The getter and setter of an accessor property.
 pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
 
@@ -159,7 +187,14 @@ pub struct Heap {
     /// Bumped whenever the property layout (keys, order or flags) of a watched
     /// object changes, so a cache of slot positions can tell it is stale.
     pub layout_epoch: u32,
-    watched: [Option<Handle<Obj>>; 2],
+    /// The same for the objects that property caches found on a prototype chain (`watch_chain`), and for the
+    /// chain itself. It stops at the last number, with which nothing is cached.
+    pub chain_epoch: u32,
+    /// Shapes that a plain property was lately added to, and what they became (`next_shape`).
+    added: Box<[Added; ADDED]>,
+    /// The shapes of a new function without a `prototype` and with one, and of that object, if they are known
+    /// (`new_function`). Forgotten by every collection.
+    fn_shapes: [Handle<Shape>; 3],
     roots: Vec<Option<Value>>,
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
@@ -213,7 +248,9 @@ impl Heap {
             atoms: AtomTable::new(),
             units: Units::default(),
             layout_epoch: 1,
-            watched: [None, None],
+            chain_epoch: 1,
+            added: Box::new([Added::NONE; ADDED]),
+            fn_shapes: [Handle::NONE; 3],
             roots: Vec::new(),
             free_roots: Vec::new(),
             empty_shape,
@@ -232,15 +269,30 @@ impl Heap {
     /// Track layout changes of these two objects (the global object and the
     /// global lexical table) in `layout_epoch`.
     pub fn watch_layout(&mut self, a: Handle<Obj>, b: Handle<Obj>) {
-        self.watched = [Some(a), Some(b)];
+        for h in [a, b] {
+            self.obj_mut(h).watch |= WATCH_GLOBAL;
+        }
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    /// Track changes of the layout and the prototype of `h` in `chain_epoch`.
+    pub(crate) fn watch_chain(&mut self, h: Handle<Obj>) {
+        self.obj_mut(h).watch |= WATCH_CHAIN;
     }
 
     #[inline]
     fn touch_layout(&mut self, h: Handle<Obj>) {
-        if self.watched[0] == Some(h) || self.watched[1] == Some(h) {
-            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        let watch = self.obj(h).watch;
+        if watch != 0 {
+            self.layout_changed(watch);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layout_changed(&mut self, watch: u8) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(u32::from(watch & WATCH_GLOBAL != 0));
+        self.chain_epoch = self.chain_epoch.saturating_add(u32::from(watch & WATCH_CHAIN != 0));
     }
 
     pub(crate) fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
@@ -579,12 +631,80 @@ impl Heap {
             slots: Vec::new(),
             proto,
             extensible: true,
+            watch: 0,
             class,
         };
         Ok(self.objs.alloc(v, || self.budget.room() / OBJ_BASE))
     }
 
-    fn obj(&self, h: Handle<Obj>) -> &Obj {
+    /// What `Vm::closure_of` makes of a function that is no generator, in one step: the function, its name and, for a
+    /// constructor (`protos.1`), its `prototype`. `None`, and nothing done, if a shape is not known or a limit is near.
+    #[inline]
+    pub(crate) fn new_function(
+        &mut self,
+        protos: (Handle<Obj>, Option<Handle<Obj>>),
+        class: Class,
+        length: Value,
+        name: Chars,
+    ) -> Option<Handle<Obj>> {
+        let [method, function, prototype] = self.fn_shapes;
+        let shape = if protos.1.is_some() { function } else { method };
+        if shape == Handle::NONE {
+            return None;
+        }
+        // An object, its first property and one more, and the name.
+        const OBJECT: u64 = OBJ_BASE + BLOCK + 4 * SLOT_BYTES;
+        let name_bytes = STR_BASE + name.mem_size();
+        let mut fuel = Budget::alloc_fuel(OBJ_BASE) + 2 + Budget::alloc_fuel(name_bytes);
+        let mut bytes = OBJECT + name_bytes;
+        if protos.1.is_some() {
+            fuel += Budget::alloc_fuel(OBJ_BASE) + 2;
+            bytes += OBJECT;
+        }
+        if !self.budget.take(fuel, bytes) {
+            return None;
+        }
+        let object = |shape, proto, class| Obj {
+            shape,
+            slots: Vec::with_capacity(4),
+            proto: Some(proto),
+            extensible: true,
+            watch: 0,
+            class,
+        };
+        let f = object(shape, protos.0, class);
+        let f = self.objs.alloc(f, || self.budget.room() / OBJ_BASE);
+        let name = Str {
+            len: name.len() as u32,
+            repr: StrRepr::Flat(name),
+        };
+        let name = self.strs.alloc(name, || self.budget.room() / STR_BASE);
+        self.obj_mut(f).slots.extend_from_slice(&[length, Value::String(name)]);
+        if let Some(parent) = protos.1 {
+            let mut p = object(prototype, parent, Class::Ordinary);
+            p.slots.push(Value::Object(f));
+            let p = self.objs.alloc(p, || self.budget.room() / OBJ_BASE);
+            self.obj_mut(f).slots.push(Value::Object(p));
+        }
+        Some(f)
+    }
+
+    /// Remember the shapes of `f`, which `Vm::closure_of` has just made for a function that is no generator.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn remember_function(&mut self, f: Handle<Obj>, prototype: Atom) {
+        let shape = self.obj(f).shape;
+        match self.get_own(f, prototype) {
+            Some((Value::Object(p), _)) => {
+                self.fn_shapes[1] = shape;
+                self.fn_shapes[2] = self.obj(p).shape;
+            }
+            _ => self.fn_shapes[0] = shape,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn obj(&self, h: Handle<Obj>) -> &Obj {
         self.objs.get(h).unwrap_or_else(|| panic!("stale object handle {h:?}"))
     }
 
@@ -745,6 +865,7 @@ impl Heap {
     }
 
     pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
+        self.touch_layout(h);
         self.obj_mut(h).proto = proto;
     }
 
@@ -1055,6 +1176,48 @@ impl Heap {
     #[inline]
     pub fn set_slot(&mut self, h: Handle<Obj>, idx: usize, v: Value) {
         self.objs.get_mut(h).expect("live").slots[idx] = v;
+    }
+
+    /// The shape that adding the plain property `a` gives an object of the shape `from`, if that is known. An entry is
+    /// a transition of `from`, a shared shape without `a`. Transitions only go in a collection, which forgets them all.
+    #[inline(always)]
+    pub(crate) fn next_shape(&self, from: Handle<Shape>, a: Atom) -> Option<Handle<Shape>> {
+        let e = &self.added[Added::place(from, a)];
+        (e.from == from && e.key == a).then_some(e.to)
+    }
+
+    /// `define` has just added the plain property `a`, by this atom, to an object that had the shape `from`.
+    pub(crate) fn remember_added(&mut self, from: Handle<Shape>, a: Atom, h: Handle<Obj>) {
+        let to = self.obj(h).shape;
+        let known = |s: &Shape| s.shared && s.find_transition(a, PropFlags::DEFAULT) == Some(to);
+        // The name of an index is not the key it is given as.
+        let is_index = self.atoms.chars(a).array_index().is_some();
+        if self.shapes.get(from).is_some_and(known) && !is_index {
+            self.added[Added::place(from, a)] = Added { from, key: a, to };
+        }
+    }
+
+    /// What `add_property` does with a known shape.
+    #[inline(always)]
+    pub(crate) fn add_known(&mut self, h: Handle<Obj>, to: Handle<Shape>, v: Value) -> Result<(), Trap> {
+        let o = self
+            .objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
+        let step = list_step(o.slots.len(), SLOT_BYTES);
+        if step != 0 {
+            self.budget.reserve(step)?;
+        }
+        if o.slots.capacity() == 0 {
+            o.slots = Vec::with_capacity(4);
+        }
+        o.shape = to;
+        o.slots.push(v);
+        let watch = o.watch;
+        if watch != 0 {
+            self.layout_changed(watch);
+        }
+        Ok(())
     }
 
     /// True when the object has no own properties at all.
@@ -1623,6 +1786,8 @@ impl Heap {
             return;
         }
         self.last_key = None;
+        *self.added = [Added::NONE; ADDED];
+        self.fn_shapes = [Handle::NONE; 3];
         let mut work: Vec<Edge> = Vec::new();
         self.reach_shape(self.empty_shape);
         for &u in self.units.running.iter().chain(&self.units.kept) {

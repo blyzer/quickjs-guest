@@ -136,6 +136,7 @@ impl Vm {
                 ctor: false,
             }],
             global,
+            global_this: Value::Object(global),
             global_lex,
             realm: Realm {
                 sym,
