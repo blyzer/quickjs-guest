@@ -805,7 +805,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
                 Ok(p) => p,
                 Err(e) => return zip_fail_with(vm, ents, None, e),
             };
-            let kv = vm.key_value(key)?;
+            let kv = vm.with_root(it, |vm| vm.key_value_beside(key, next))?;
             push(vm, it, next, kv)?;
         }
     } else {
