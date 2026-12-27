@@ -236,7 +236,64 @@ pub enum Class {
     },
     /// A `FinalizationRegistry` (`vm::weakref`).
     FinReg(Box<FinReg>),
+    /// A `DisposableStack` or `AsyncDisposableStack`, or what a scope with a `using` has to dispose, which a
+    /// script never sees (`vm::dispose`).
+    Disposables(Box<Disposables>),
 }
+
+/// One thing to dispose: a method (`undefined` for the nothing of an `await using`) and the `this` it is called
+/// with.
+pub struct Resource {
+    pub value: Value,
+    pub method: Value,
+    pub is_async: bool,
+}
+
+pub struct Disposables {
+    /// Disposed from the end.
+    pub items: Vec<Resource>,
+    /// Which constructor made it, or that it is a scope's (`vm::dispose`).
+    pub kind: u8,
+    /// The stack is disposed, or its resources are moved to another.
+    pub disposed: bool,
+    /// The next scope that uses it takes it over for its own.
+    pub handed: bool,
+    /// The state of `DisposeResources`: something async was nothing, and something has been waited for.
+    pub needs_await: bool,
+    pub has_awaited: bool,
+    /// What the method called last returned is to be waited for, and whether that counts for `has_awaited`.
+    pub awaits: bool,
+    pub counts: bool,
+    /// How many calls of `use` read the method of a resource for this stack. If it is moved meanwhile, `moved_to`
+    /// is the stack that gets the resource. That one counts the calls too, as it can be moved on.
+    pub in_use: u32,
+    pub moved_to: Option<Handle<Obj>>,
+}
+
+impl Disposables {
+    pub fn new(kind: u8) -> Disposables {
+        Disposables {
+            items: Vec::new(),
+            kind,
+            disposed: false,
+            handed: false,
+            needs_await: false,
+            has_awaited: false,
+            awaits: false,
+            counts: false,
+            in_use: 0,
+            moved_to: None,
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        DISPOSABLES_BYTES + list(self.items.len(), RESOURCE_BYTES)
+    }
+}
+
+/// The box of a `Disposables`, and one resource in it.
+pub const DISPOSABLES_BYTES: u64 = 64;
+pub const RESOURCE_BYTES: u64 = 48;
 
 /// One thing registered with a `FinalizationRegistry`. `target` and `token` are weak: the
 /// collector sets `target` to `Empty` when the target is gone (the cell is then due for cleanup),
@@ -651,6 +708,7 @@ impl Class {
             Class::Promise(p) => p.bytes(),
             Class::Collection(c) => c.bytes(),
             Class::FinReg(f) => f.bytes(),
+            Class::Disposables(d) => d.bytes(),
             _ => 0,
         }
     }
@@ -670,6 +728,7 @@ impl Obj {
                 Class::Promise(p) => 5 * (p.fulfill.len() + p.reject.len()),
                 Class::Collection(c) => 3 * c.entries.len(),
                 Class::FinReg(f) => 3 * f.cells.len(),
+                Class::Disposables(d) => 2 * d.items.len(),
                 _ => 0,
             }
     }

@@ -231,3 +231,38 @@ fn long_names_of_zip_keyed() {
                for(let j=0;j<16;j++)Iterator.zipKeyed(o);0";
     check(src);
 }
+
+#[test]
+fn disposal() {
+    works_above_the_lowest(&[
+        (
+            "let s=new DisposableStack; for (let i = 0; i < 400; i++) s.defer(Object)",
+            "s.dispose()",
+        ),
+        (
+            "let s=new DisposableStack, f=Object.bind(null,1); for (let i = 0; i < 400; i++) s.defer(f)",
+            "s.dispose()",
+        ),
+        (
+            "let s=new DisposableStack, f=() => { throw 1 }; for (let i = 0; i < 400; i++) s.defer(f)",
+            "try { s.dispose() } catch {}",
+        ),
+        (
+            "let s=new DisposableStack",
+            "for (let i = 0; i < 700; i++) s.adopt(i,Object)",
+        ),
+        ("let f=null", "for (let i = 0; i < 700; i++) { using x = f, y = f; }"),
+        (
+            "let r={[Symbol.dispose]() {}}",
+            "for (let i = 0; i < 300; i++) { using x = r, y = r; }",
+        ),
+        (
+            "let s=new AsyncDisposableStack; for (let i = 0; i < 300; i++) s.defer(Object)",
+            "s.disposeAsync()",
+        ),
+        (
+            "let r={[Symbol.dispose]() {}}",
+            "(async () => { for (let i = 0; i < 200; i++) { await using x = r, y = null; } })()",
+        ),
+    ]);
+}

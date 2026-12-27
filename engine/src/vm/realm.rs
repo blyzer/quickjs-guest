@@ -77,6 +77,8 @@ impl Vm {
             to_primitive: well_known(&mut heap, "toPrimitive")?,
             to_string_tag: well_known(&mut heap, "toStringTag")?,
             unscopables: well_known(&mut heap, "unscopables")?,
+            dispose: well_known(&mut heap, "dispose")?,
+            async_dispose: well_known(&mut heap, "asyncDispose")?,
         };
         let object_proto = heap.new_object(None)?;
         let proto = |heap: &mut Heap, parent: Handle<Obj>| heap.new_object(Some(parent));
@@ -118,6 +120,8 @@ impl Vm {
         let eval_error_proto = proto(&mut heap, error_proto)?;
         let uri_error_proto = proto(&mut heap, error_proto)?;
         let aggregate_error_proto = proto(&mut heap, error_proto)?;
+        let suppressed_error_proto = proto(&mut heap, error_proto)?;
+        let disposable_protos = [proto(&mut heap, object_proto)?, proto(&mut heap, object_proto)?];
         let async_function_proto = proto(&mut heap, function_proto)?;
         let promise_proto = proto(&mut heap, object_proto)?;
         let global = heap.new_object(Some(object_proto))?;
@@ -188,10 +192,12 @@ impl Vm {
                 eval_error_proto,
                 uri_error_proto,
                 aggregate_error_proto,
+                suppressed_error_proto,
+                disposable_protos,
                 async_function_proto,
                 promise_proto,
                 promise_ctor: Value::Undefined,
-                promise_fns: [Value::Undefined; 26],
+                promise_fns: [Value::Undefined; 28],
             },
             atoms,
             temp_roots: Vec::new(),
@@ -415,7 +421,7 @@ impl Vm {
         if let Value::Object(c) = self.get_obj(g, Key::Atom(agg), Value::Undefined)? {
             self.heap.set_proto(c, Some(error));
         }
-        Ok(())
+        self.install_dispose()
     }
 }
 

@@ -52,6 +52,8 @@ impl Vm {
             ("toPrimitive", w.to_primitive),
             ("toStringTag", w.to_string_tag),
             ("unscopables", w.unscopables),
+            ("dispose", w.dispose),
+            ("asyncDispose", w.async_dispose),
         ] {
             let a = self.heap.intern_permanent(name)?;
             self.heap

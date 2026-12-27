@@ -1674,8 +1674,7 @@ were regenerated.
 
 **Not built, and the 243 `built-ins/Iterator` failures that remain are all of these (none is an ES2025 helper):** `Iterator.concat`
 (37), `Iterator.zip` and `Iterator.zipKeyed` (77), `Iterator.prototype.includes` (40), `chunks` and `windows` (73), `join` (16). They
-are later proposals, outside the stage. `Iterator.prototype[Symbol.dispose]` needs explicit resource management, which the runner
-skips.
+are later proposals, outside the stage. `Iterator.prototype[Symbol.dispose]` came with explicit resource management (see the section of that name).
 
 ## Optional chaining and tagged templates
 
@@ -3020,3 +3019,24 @@ Three things in older code came up on the way:
 - **Transitions.** A shape with many transitions remembers the one that it last found away from its home in the index. Seven new names had moved the key of an object
   literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions. It is back where
   it was, whatever names there are.
+
+## Explicit resource management
+
+`using`, `await using`, `DisposableStack`, `AsyncDisposableStack`, `SuppressedError`, `Symbol.dispose` and `Symbol.asyncDispose`, and
+the methods of those names on the iterator prototypes. test262's tests of them, which were skipped, are run now: 423 pass and
+the other 7 need a second realm.
+
+- **A scope with a `using`** is compiled like the block of a `try` with a `finally` (`vm/compile_dispose.rs`), so every way out of it
+  works as it does there: the end, `break`, `return`, an exception, and `return()` of a generator. What there is to dispose is
+  in an object that no script sees, in a frame slot of its own. It is made with the first resource, so `using x = null` costs
+  no object. A scope without a `using` is compiled as before.
+- **The disposal** is a loop of ordinary instructions: `Op::Dispose` gives the next method, `Op::Call` calls it, and `await using`
+  awaits what it returned. So a disposal can be suspended, traced and metered like any other code.
+- **`DisposableStack.prototype.dispose`** is a native loop over the same list. `disposeAsync` has to wait between two calls, so
+  it is an async function in script, compiled when it is first called, whose one `await using` takes over the list of the stack.
+- **Parsing.** `using` and `await using` start a declaration when a name follows on the same line. `using` is not allowed at the top level
+  of a script, directly in a clause of a `switch`, or in the head of a `for-in`, and it takes names only, no patterns.
+
+`corpus/using.js` has what QuickJS agrees with, and `tests/using.rs` the rest. QuickJS waits one turn of the job queue more than the
+specification after an `await using` of `null` alone, and its `Iterator.prototype[Symbol.dispose]` returns what `return` returned, not
+`undefined`.

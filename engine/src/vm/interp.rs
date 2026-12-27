@@ -1731,6 +1731,7 @@ impl Vm {
                     | Op::BodyDone
                     | Op::DirectEval(..)
                     | Op::With(..)
+                    | Op::Dispose(_)
                     | Op::NewTarget
                     | Op::SetFnName(_)
                     | Op::InitGetterElem
@@ -2427,6 +2428,7 @@ impl Vm {
                 self.stack.push(r);
             }
             Op::With(name, kind) => self.with_step(name, kind)?,
+            Op::Dispose(step) => self.dispose_step(step)?,
             Op::DirectEval(argc, site) => {
                 let done = self.direct_eval(argc, site)?;
                 self.stack.push(Value::Bool(done));

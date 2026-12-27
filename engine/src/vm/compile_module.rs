@@ -156,7 +156,7 @@ impl Compiler<'_> {
         }
         self.open_scope(&own, &Reads::default())?;
         drop(own);
-        self.stmts(body)?;
+        self.stmts_disposing(body)?;
         self.emit(Op::Undef);
         self.emit_return();
         let mut c = self.finish(None, 0, (0, 0));

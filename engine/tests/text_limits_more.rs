@@ -422,10 +422,15 @@ fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
             assert_eq!(value(&src, limit * 50_000).0, want, "{limit}: {src}");
         }
     }
-    // Where no script runs, the room is there from the start: no more than the text and a little.
-    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_500_000).0, "300003");
+    // Where no script runs, the room is there from the start: no more than the text and a little, on top of what an
+    // empty program takes, which grows with every built-in.
+    let empty = value("0", 256 * MB).1.mem_peak;
     assert_eq!(
-        value("'\\u0131'.repeat(300000).toUpperCase().length", 1_800_000).0,
+        value("RegExp.escape('a'.repeat(300000)).length", empty + 943_500).0,
+        "300003"
+    );
+    assert_eq!(
+        value("'\\u0131'.repeat(300000).toUpperCase().length", empty + 1_243_500).0,
         "300000"
     );
 }
