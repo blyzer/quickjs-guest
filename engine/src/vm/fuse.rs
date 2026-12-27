@@ -3,7 +3,8 @@
 //! A fused op replaces the first instruction of its pattern and skips the rest, so
 //! the code keeps its length and every jump target stays valid. A pattern is
 //! only fused when nothing jumps into its middle. Each fused op costs one unit of
-//! fuel, like any instruction, so fuel is lower than for the unfused code.
+//! fuel, like any instruction, so fuel is lower than for the unfused code. `pair` then lets an op do the
+//! work of the ones after it as well, for the fuel they cost.
 
 use super::code::{Bk, Code, Op, GOTO_RETURN};
 
@@ -57,8 +58,11 @@ pub fn fuse(code: &mut Code) {
     }
     let free = |i: usize| i < n && !target[i];
     let ops = &mut code.ops;
+    // Where the instructions start that are left.
+    let mut starts = Vec::with_capacity(n);
     let mut pc = 0;
     while pc < n {
+        starts.push(pc);
         // A pattern only looks forward, so what is behind can be written over at once.
         let at = |i: usize| -> Option<Op> { ops.get(i).copied() };
         let op = ops[pc];
@@ -71,12 +75,12 @@ pub fn fuse(code: &mut Code) {
                     && at(pc + 5) == Some(Op::Pop)
                     && at(pc + 6) == Some(Op::Pop) =>
             {
-                (Some(Op::StepLocal(s, at(pc + 3) == Some(Op::Inc))), 6)
+                (Some(Op::StepLocal(s, at(pc + 3) == Some(Op::Inc), 6)), 6)
             }
             (Op::GetLocal(s), Some(step @ (Op::Inc | Op::Dec)), Some(Op::SetLocal(s2)))
                 if s == s2 && (1..=3).all(|d| free(pc + d)) && at(pc + 3) == Some(Op::Pop) =>
             {
-                (Some(Op::StepLocal(s, step == Op::Inc)), 3)
+                (Some(Op::StepLocal(s, step == Op::Inc, 3)), 3)
             }
             (Op::GetLocal(a), Some(Op::GetLocal(b)), Some(m))
                 if free(pc + 1)
@@ -134,5 +138,35 @@ pub fn fuse(code: &mut Code) {
             }
             None => pc += 1,
         }
+    }
+    pair(ops, &starts);
+}
+
+/// Let an instruction do what the ones after it would do as well. Nothing after it changes, so a jump to there is
+/// no obstacle, and it can always leave the rest to them. `starts` are the places of the instructions.
+fn pair(ops: &mut [Op], starts: &[usize]) {
+    for (i, &pc) in starts.iter().enumerate() {
+        let at = |d: usize| starts.get(i + d).map(|&p| ops[p]);
+        ops[pc] = match (ops[pc], at(1), at(2)) {
+            (Op::StepLocal(s, up, rest), Some(Op::Jump(t)), _) => Op::StepLocalJump(s, up, rest, t),
+            (Op::Pop, Some(Op::Jump(t)), _) => Op::PopJump(t),
+            (Op::Dup, Some(Op::GetProp(a, ic)), Some(Op::Swap)) => Op::Method(a, ic),
+            (Op::Dup, Some(Op::GetProp(a, ic)), _) => Op::DupProp(a, ic),
+            (Op::GetLocal(s), Some(Op::Dup), Some(Op::GetProp(a, ic))) => {
+                if at(3) == Some(Op::Swap) {
+                    Op::LocalMethod(s, a, ic)
+                } else {
+                    Op::LocalDupProp(s, a, ic)
+                }
+            }
+            (Op::GetLocal(s), Some(Op::JNot(bk, t)), _) => Op::JNotL(bk, s, t),
+            (Op::GetLocal(s), Some(m), _) if bk_of(m).is_some_and(|k| !is_cmp(k)) => Op::BinL(bk_of(m).unwrap(), s),
+            (Op::LocalBinL(bk, a, b), Some(Op::SetLocalPop(d)), _) => Op::LocalBinLSet(bk, a, b, d),
+            (Op::ElemL(i), Some(Op::ElemL(j)), _) => Op::ElemL2(i, j),
+            (Op::LocalElemL(a, i), Some(Op::ElemL(j)), _) => Op::LocalElemL2(a, i, j),
+            (Op::StrictEq, Some(Op::JumpIfTrue(t)), _) => Op::JStrictEq(t),
+            (Op::ToNumeric, Some(Op::Dup), Some(step @ (Op::Inc | Op::Dec))) => Op::PostStep(step == Op::Inc),
+            (op, ..) => op,
+        };
     }
 }

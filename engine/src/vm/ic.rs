@@ -25,6 +25,7 @@
 use super::{Key, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
+use crate::heap::Heap;
 use crate::shape::Shape;
 use crate::value::{Obj, Value};
 use crate::vm::code::{Code, Op};
@@ -38,18 +39,22 @@ const GIVE_UP: u8 = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ic {
-    shape: Option<Handle<Shape>>,
+    shape: Handle<Shape>,
     slot: u32,
     /// For a read answered by the prototype: that object and its shape.
-    holder: Option<(Handle<Obj>, Handle<Shape>)>,
+    inherited: bool,
+    holder: Handle<Obj>,
+    holder_shape: Handle<Shape>,
     misses: u8,
 }
 
 impl Ic {
     pub const NONE: Ic = Ic {
-        shape: None,
+        shape: Handle::NONE,
         slot: 0,
-        holder: None,
+        inherited: false,
+        holder: Handle::NONE,
+        holder_shape: Handle::NONE,
         misses: 0,
     };
 }
@@ -74,33 +79,59 @@ pub fn assign(code: &mut Code) {
     code.ics = vec![Cell::new(Ic::NONE); n as usize].into();
 }
 
-impl Vm {
-    /// `base.a` at cache site `ic`.
+impl Heap {
+    /// The value of the property that the cache names and how many objects were visited, which the caller charges.
+    /// `Empty` where the slow way has to look.
     #[inline(always)]
+    pub(super) fn prop_hit(&self, base: &Value, ic: &Cell<Ic>) -> (Value, u64) {
+        const MISS: (Value, u64) = (Value::Empty, 0);
+        let Value::Object(h) = *base else {
+            return MISS;
+        };
+        let e = ic.get();
+        let Some(o) = self.live(h) else {
+            return MISS;
+        };
+        if o.shape != e.shape {
+            return MISS;
+        }
+        if !e.inherited {
+            return match o.slots.get(e.slot as usize) {
+                Some(v) => (*v, 1),
+                None => MISS,
+            };
+        }
+        match self.live(e.holder) {
+            Some(p) if o.proto == Some(e.holder) && p.shape == e.holder_shape => match p.slots.get(e.slot as usize) {
+                Some(v) => (*v, 2),
+                None => MISS,
+            },
+            _ => MISS,
+        }
+    }
+
+    /// Store in the own writable data property that the cache names. False, with nothing charged or written, where the
+    /// slow way has to look.
+    #[inline(always)]
+    pub(super) fn prop_store(&mut self, base: &Value, v: &Value, ic: &Cell<Ic>) -> bool {
+        let Value::Object(h) = *base else {
+            return false;
+        };
+        let e = ic.get();
+        self.slot_store(h, e.shape, e.slot, v)
+    }
+}
+
+impl Vm {
+    /// `base.a` at cache site `ic`, after `prop_hit` if `base` is an object.
+    #[inline(never)]
     pub(super) fn get_prop_ic(&mut self, base: Value, a: Atom, ic: &Cell<Ic>) -> R<Value> {
         if let Value::Object(h) = base {
-            let e = ic.get();
-            if e.shape == Some(self.heap.shape_of(h)) {
-                match e.holder {
-                    None => {
-                        self.heap.budget.charge(1)?;
-                        return Ok(self.heap.slot(h, e.slot as usize));
-                    }
-                    Some((p, ps)) => {
-                        if self.heap.proto_of(h) == Some(p) && self.heap.shape_of(p) == ps {
-                            self.heap.budget.charge(1)?;
-                            self.heap.budget.charge(1)?;
-                            return Ok(self.heap.slot(p, e.slot as usize));
-                        }
-                    }
-                }
-            }
             return self.get_prop_miss(h, base, a, ic);
         }
         self.get_value(base, Key::Atom(a))
     }
 
-    #[inline(never)]
     fn get_prop_miss(&mut self, h: Handle<Obj>, base: Value, a: Atom, ic: &Cell<Ic>) -> R<Value> {
         let mut e = ic.get();
         if e.misses < GIVE_UP && a != self.atoms.length {
@@ -109,18 +140,20 @@ impl Vm {
             if self.heap.shape(sh).shared {
                 if let Some((idx, fl)) = self.heap.find_own(h, a) {
                     if !fl.accessor() {
-                        e.shape = Some(sh);
+                        e.shape = sh;
                         e.slot = idx as u32;
-                        e.holder = None;
+                        e.inherited = false;
                     }
                 } else if let Some(p) = self.heap.proto_of(h) {
                     let ps = self.heap.shape_of(p);
                     if self.heap.shape(ps).shared {
                         if let Some((idx, fl)) = self.heap.find_own(p, a) {
                             if !fl.accessor() {
-                                e.shape = Some(sh);
+                                e.shape = sh;
                                 e.slot = idx as u32;
-                                e.holder = Some((p, ps));
+                                e.inherited = true;
+                                e.holder = p;
+                                e.holder_shape = ps;
                             }
                         }
                     }
@@ -131,25 +164,15 @@ impl Vm {
         self.get_obj(h, Key::Atom(a), base)
     }
 
-    /// `base.a = v` at cache site `ic`.
-    #[inline(always)]
+    /// `base.a = v` at cache site `ic`, after `prop_store` if `base` is an object.
+    #[inline(never)]
     pub(super) fn put_prop_ic(&mut self, base: Value, a: Atom, v: Value, ic: &Cell<Ic>, strict: bool) -> R<()> {
         if let Value::Object(h) = base {
-            let e = ic.get();
-            if e.shape == Some(self.heap.shape_of(h)) {
-                // An own writable data property: one unit for the object visited and one for the
-                // store, as `set_obj` and `heap.set` charge.
-                self.heap.budget.charge(1)?;
-                self.heap.budget.charge(1)?;
-                self.heap.set_slot(h, e.slot as usize, v);
-                return Ok(());
-            }
             return self.put_prop_miss(h, base, a, v, ic, strict);
         }
         self.put_value(base, Key::Atom(a), v, strict)
     }
 
-    #[inline(never)]
     fn put_prop_miss(&mut self, h: Handle<Obj>, base: Value, a: Atom, v: Value, ic: &Cell<Ic>, strict: bool) -> R<()> {
         let mut e = ic.get();
         if e.misses < GIVE_UP && a != self.atoms.length {
@@ -158,9 +181,9 @@ impl Vm {
             if self.heap.shape(sh).shared {
                 if let Some((idx, fl)) = self.heap.find_own(h, a) {
                     if !fl.accessor() && fl.writable() {
-                        e.shape = Some(sh);
+                        e.shape = sh;
                         e.slot = idx as u32;
-                        e.holder = None;
+                        e.inherited = false;
                     }
                 }
             }

@@ -164,8 +164,6 @@ pub struct Heap {
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
-    /// Bytes in use at which the next collection is due.
-    soft_limit: u64,
     /// Bytes in use when the last collection ended.
     live: u64,
     /// Bytes to allocate until the next collection has paid for itself (`price_of_collection`).
@@ -185,13 +183,27 @@ pub struct Heap {
     dead_registries: Vec<Handle<Obj>>,
 }
 
+/// The index that `n` names, if it is below `len`. Adding 2^52 leaves an integer from 0 to 2^52 in the low bits, and
+/// anything else is not below `len` or not the same number when it is taken off again.
+#[inline(always)]
+fn index_below(n: f64, len: usize) -> Option<usize> {
+    const TWO_52: f64 = 4_503_599_627_370_496.0;
+    let sum = n + TWO_52;
+    let i = sum.to_bits() ^ TWO_52.to_bits();
+    if i < len as u64 && sum - TWO_52 == n {
+        Some(i as usize)
+    } else {
+        None
+    }
+}
+
 impl Heap {
     pub fn new(mut budget: Budget) -> Heap {
         let mut shapes = Arena::new();
         let base = Shape::empty();
         budget.force_reserve(base.size());
         let empty_shape = shapes.alloc(base, || 0);
-        let soft_limit = GC_LEAST_GAP.min(budget.mem_limit() / 2);
+        budget.set_soft_limit(GC_LEAST_GAP.min(budget.mem_limit() / 2));
         Heap {
             budget,
             strs: Arena::new(),
@@ -206,7 +218,6 @@ impl Heap {
             free_roots: Vec::new(),
             empty_shape,
             stats: GcStats::default(),
-            soft_limit,
             live: 0,
             price: 0,
             due_early: false,
@@ -636,7 +647,8 @@ impl Heap {
         self.budget.release(old - new);
         if let Some(out) = &mut self.frames_out {
             *out += old - new;
-            self.soft_limit = self.soft_limit.saturating_sub(old - new);
+            let limit = self.budget.soft_limit().saturating_sub(old - new);
+            self.budget.set_soft_limit(limit);
         }
         st
     }
@@ -657,7 +669,7 @@ impl Heap {
             if let Some(out) = &mut self.frames_out {
                 let back = (new - old).min(*out);
                 *out -= back;
-                self.soft_limit += back;
+                self.budget.set_soft_limit(self.budget.soft_limit() + back);
             }
         }
         let Class::Generator(b) = &mut self.obj_mut(h).class else {
@@ -860,26 +872,65 @@ impl Heap {
         }
     }
 
-    /// Overwrite the dense element `i` of an array when it is present (not a hole): one lookup
-    /// of the object. Charges the one object visited (as `get_obj` would) before the write, so a
-    /// run that runs out of fuel there has not changed the element. False, with nothing charged
-    /// or written, for anything else.
-    #[inline]
-    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<bool, Trap> {
-        let o = self
-            .objs
-            .get_mut(h)
-            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
-        if let Class::Array { elems, .. } = &mut o.class {
-            if let Some(slot) = elems.get_mut(i) {
-                if !slot.is_empty() {
-                    self.budget.charge(1)?;
-                    *slot = v;
-                    return Ok(true);
+    /// The dense element of an array that `k` names, or `Empty` where the slow way has to look: a hole, any other
+    /// index or object. The caller charges for the one object visited, as `get_obj` would.
+    #[inline(always)]
+    pub(crate) fn elem_hit(&self, base: &Value, k: &Value) -> Value {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if let Some(Obj {
+                class: Class::Array { elems, .. },
+                ..
+            }) = self.objs.get(*h)
+            {
+                if let Some(v) = index_below(*n, elems.len()).and_then(|i| elems.get(i)) {
+                    return *v;
                 }
             }
         }
-        Ok(false)
+        Value::Empty
+    }
+
+    /// Store `v` in the dense element that `k` names when it is present, for the same charge. False, with nothing
+    /// charged or written, where the slow way has to look.
+    #[inline(always)]
+    pub(crate) fn elem_store(&mut self, base: &Value, k: &Value, v: &Value) -> bool {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if let Some(Obj {
+                class: Class::Array { elems, .. },
+                ..
+            }) = self.objs.get_mut(*h)
+            {
+                if let Some(slot) = index_below(*n, elems.len()).and_then(|i| elems.get_mut(i)) {
+                    if !slot.is_empty() && self.budget.spend(1) {
+                        *slot = *v;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The object of `h`, if there is one: a stale handle is for the slow way to complain about.
+    #[inline(always)]
+    pub(crate) fn live(&self, h: Handle<Obj>) -> Option<&Obj> {
+        self.objs.get(h)
+    }
+
+    /// Store `v` in slot `slot` of an object of shape `sh`, for one unit for the object and one for the store. False,
+    /// with nothing charged or written, for any other object and without the fuel.
+    #[inline(always)]
+    pub(crate) fn slot_store(&mut self, h: Handle<Obj>, sh: Handle<Shape>, slot: u32, v: &Value) -> bool {
+        match self.objs.get_mut(h) {
+            Some(o) if o.shape == sh => match o.slots.get_mut(slot as usize) {
+                Some(s) if self.budget.spend(2) => {
+                    *s = *v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
@@ -1254,7 +1305,7 @@ impl Heap {
     pub fn stress_gc(&mut self) {
         self.stress = true;
         self.budget.always_tight();
-        self.soft_limit = 0;
+        self.budget.set_soft_limit(0);
         self.atoms.never_reuse();
         self.units.never_reuse();
     }
@@ -1284,7 +1335,7 @@ impl Heap {
         if bytes <= room && !self.stress {
             let spare = room - bytes;
             let due = used + bytes + (spare / 2).max(GC_LEAST_GAIN).min(spare);
-            self.soft_limit = self.soft_limit.max(due);
+            self.budget.set_soft_limit(self.budget.soft_limit().max(due));
         }
     }
 
@@ -1332,7 +1383,7 @@ impl Heap {
 
     /// Whether to collect now: a test for every instruction.
     pub fn should_collect(&self) -> bool {
-        self.budget.mem_used() >= self.soft_limit
+        self.budget.collection_due()
     }
 
     /// Mark an object that something reached refers to.
@@ -1662,13 +1713,14 @@ impl Heap {
         self.live = self.budget.mem_used();
         self.budget.start_taking();
         self.price = self.price_of_collection();
-        self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
+        self.budget
+            .set_soft_limit(self.live.saturating_add(self.price.max(GC_LEAST_GAP)));
         self.due_early = false;
         self.short = false;
         self.frames_out = None;
         self.keep_soft_limit_below_room();
         if self.stress {
-            self.soft_limit = 0;
+            self.budget.set_soft_limit(0);
         }
     }
 
@@ -1713,8 +1765,8 @@ impl Heap {
     fn keep_soft_limit_below_room(&mut self) {
         let (used, room) = (self.budget.mem_used(), self.budget.room());
         let half_way = used + room.div_ceil(2);
-        if room > 0 && half_way < self.soft_limit {
-            self.soft_limit = half_way;
+        if room > 0 && half_way < self.budget.soft_limit() {
+            self.budget.set_soft_limit(half_way);
             self.due_early = true;
         }
     }

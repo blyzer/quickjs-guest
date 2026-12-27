@@ -3,7 +3,7 @@
 
 use crate::value::Value;
 use crate::vm::bigint::NumOp;
-use crate::vm::code::Bk;
+use crate::vm::code::{Bk, Op};
 use crate::vm::ops::js_rem;
 use crate::vm::{Vm, R};
 
@@ -42,6 +42,17 @@ impl Vm {
         }
     }
 
+    /// `bin_bk` and `cmp_bk` where the loop has dealt with two numbers.
+    #[inline(never)]
+    pub(in crate::vm) fn bin_apart(&mut self, bk: Bk, a: Value, b: Value) -> R<Value> {
+        self.bin_bk(bk, a, b)
+    }
+
+    #[inline(never)]
+    pub(in crate::vm) fn cmp_apart(&mut self, bk: Bk, a: Value, b: Value) -> R<bool> {
+        self.cmp_bk(bk, a, b)
+    }
+
     /// `cmp_bk` for operands the caller already took off the stack: they go back on it while user
     /// code may run, so a collection keeps them.
     #[inline(never)]
@@ -74,6 +85,16 @@ impl Vm {
         let r = self.numeric_op(op, a, b);
         self.stack.pop();
         r
+    }
+
+    /// The same with both operands on the stack: the result takes their place.
+    #[inline(never)]
+    pub(in crate::vm) fn numeric_apart(&mut self, op: Op) -> R<()> {
+        let n = self.stack.len();
+        let (a, b) = (self.stack[n - 2], self.stack[n - 1]);
+        self.stack.truncate(n - 1);
+        self.stack[n - 2] = self.slow_numeric(NumOp::from_op(op), a, b)?;
+        Ok(())
     }
 
     /// `<`, `>`, `<=` or `>=` when not both Numbers.
