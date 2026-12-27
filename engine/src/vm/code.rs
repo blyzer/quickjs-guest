@@ -392,7 +392,26 @@ pub enum Op {
     SetElemPop,
     /// `op; SetLocal(s); Pop` for an arithmetic `op`: `a b ->`, storing `a op b` in the local.
     BinSetLocal(Bk, u32),
+    // Those below cost what the ops they stand for cost one by one, and do the first alone when the others cannot
+    // follow at once (`Heap::take_ops`).
+    /// `g++`, `g--`, `++g` or `--g` as a statement, on a global: like `StepLocal`. The last is how many places
+    /// follow the first one: a `Pop` in `SetGlobalPop` among them, so there is an op less. With `STEP_KEEPS` the
+    /// old value stays on the stack (`GetGlobal; ToNumeric; Dup; Inc; SetGlobalPop`).
+    StepGlobal(Atom, bool, u8),
+    /// `GetGlobal(a); GetGlobal(b)`.
+    GetGlobal2(Atom, Atom),
+    /// `GetGlobal(f); Undef`: a function to call, and its `this`.
+    GetGlobalUndef(Atom),
+    /// `GetGlobal(a); ElemL(i)`.
+    GetGlobalElemL(Atom, u32),
+    /// `GetGlobal(g); Dup; GetProp(a); Swap`: a method to call, and its `this`.
+    GetGlobalMethod(Atom, Atom, u32),
+    /// `GetGlobal(a); GetGlobal(b); JNot(t)`.
+    JNotGG(Bk, Atom, Atom, Label),
 }
+
+/// The places after a `StepGlobal` that leaves the old value.
+pub const STEP_KEEPS: u8 = 5;
 
 /// The binary operators the fused stack ops (and the spike's register ops) specialize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

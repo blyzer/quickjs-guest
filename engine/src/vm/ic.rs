@@ -17,6 +17,8 @@
 //! * A read may be an own data property, or a data property of the receiver's *direct*
 //!   prototype. The prototype case also checks the receiver's `proto` link (not part of its
 //!   shape) and the prototype's own shape.
+//! * The values of the global object have copies. A write site for a shape of that object has its slot with
+//!   `GLOBAL_SHAPE`, which no object has: the write then ends in `Heap::set_slot_and_copy`.
 //! * Accessors, `length` (an array and a string wrapper answer it outside their shapes) and
 //!   anything on a private shape take the slow path.
 //! * A site that keeps missing (an object of a new shape each time) gives up caching, so a
@@ -32,6 +34,9 @@ use std::cell::Cell;
 
 /// Bytes charged per site in the memory model (a constant, like the code's own costs).
 pub const IC_BYTES: u64 = 64;
+
+/// What a write site adds to the slot when its shape is one of the global object's.
+const GLOBAL_SHAPE: u32 = 1 << 31;
 
 /// A site that missed this many times is left uncached.
 const GIVE_UP: u8 = 8;
@@ -141,7 +146,9 @@ impl Vm {
                 // store, as `set_obj` and `heap.set` charge.
                 self.heap.budget.charge(1)?;
                 self.heap.budget.charge(1)?;
-                self.heap.set_slot(h, e.slot as usize, v);
+                if !self.heap.replace_slot(h, e.slot as usize, v) {
+                    self.heap.set_slot_and_copy(h, a, (e.slot & !GLOBAL_SHAPE) as usize, v);
+                }
                 return Ok(());
             }
             return self.put_prop_miss(h, base, a, v, ic, strict);
@@ -159,7 +166,7 @@ impl Vm {
                 if let Some((idx, fl)) = self.heap.find_own(h, a) {
                     if !fl.accessor() && fl.writable() {
                         e.shape = Some(sh);
-                        e.slot = idx as u32;
+                        e.slot = idx as u32 | if self.heap.shape(sh).global { GLOBAL_SHAPE } else { 0 };
                         e.holder = None;
                     }
                 }

@@ -112,6 +112,16 @@ impl Budget {
         }
     }
 
+    /// Spend one fuel for each of `n` instructions, or nothing if there is not enough for all.
+    #[inline(always)]
+    pub fn charge_all(&mut self, n: u64) -> bool {
+        let enough = self.fuel_limit.saturating_sub(self.fuel_used) >= n;
+        if enough {
+            self.fuel_used += n;
+        }
+        enough
+    }
+
     /// Fuel for allocating `bytes`.
     #[inline]
     pub fn alloc_fuel(bytes: u64) -> u64 {

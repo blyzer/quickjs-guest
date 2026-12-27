@@ -2504,8 +2504,8 @@ up to 1.44 times the limit they needed before.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
 frees one of theirs, and those of large objects when more keys are deleted than left. Until
-then the deleted keys count. The cache of globals does not count: it has 12 bytes for each
-place in the table of atoms up to the last global that was used, for 65,536 places (768 KB) at most.
+then the deleted keys count. The cache of globals does not count: it has 24 bytes for each
+place in the table of atoms up to the last global that was used, for 32,768 places (768 KB) at most.
 
 ## What native code holds
 

@@ -398,8 +398,9 @@ fn the_time_a_text_takes_is_in_proportion_to_its_price() {
     )]);
     for (what, text) in texts.into_iter().chain(programs) {
         // Next to what a plain loop takes for a thousand fuel. In turns, and the least of each, since the
-        // machine may do other work, which only makes them longer.
-        let turns = (0..5).map(|_| (time("for (var i = 0; i < 300000; i++); 0"), time(&text)));
+        // machine may do other work, which only makes them longer. The loop is over a `let`: a step of a global is
+        // one op for several, and takes less than half the time of the others for its fuel.
+        let turns = (0..5).map(|_| (time("for (let i = 0; i < 300000; i++); 0"), time(&text)));
         let least = |a: (Duration, Duration), b: (Duration, Duration)| (a.0.min(b.0), a.1.min(b.1));
         let (plain, took) = turns.reduce(least).unwrap();
         assert!(
