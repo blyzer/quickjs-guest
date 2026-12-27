@@ -176,6 +176,24 @@ impl Added {
 /// The getter and setter of an accessor property.
 pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
 
+/// The most places of `Heap::global_cache`: programs with more names are rare, and the others are found without it.
+pub(crate) const GLOBAL_SLOTS: usize = 1 << 15;
+
+/// What `Heap::global_cache` knows of the global that an atom names: a copy of its value, and where the value itself is.
+/// It holds while `epoch` is `Heap::layout_epoch`: a key that is added, deleted or gets other flags changes that, and
+/// every other write to a slot of the two objects writes the copy as well (`Heap::note_global`).
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalSlot {
+    value: Value,
+    epoch: u32,
+    /// The slot times four, and `GLOBAL_LEXICAL` and `GLOBAL_WRITABLE`.
+    place: u32,
+}
+
+/// The binding is in the global lexical table.
+const GLOBAL_LEXICAL: u32 = 1;
+const GLOBAL_WRITABLE: u32 = 2;
+
 pub struct Heap {
     pub budget: Budget,
     strs: Arena<Str>,
@@ -187,7 +205,7 @@ pub struct Heap {
     pub units: Units,
     /// Bumped whenever the property layout (keys, order or flags) of a watched
     /// object changes, so a cache of slot positions can tell it is stale.
-    pub layout_epoch: u32,
+    layout_epoch: u32,
     /// The same for the objects that property caches found on a prototype chain (`watch_chain`), and for the
     /// chain itself. It stops at the last number, with which nothing is cached.
     pub chain_epoch: u32,
@@ -196,6 +214,12 @@ pub struct Heap {
     /// The shapes of a new function without a `prototype` and with one, and of that object, if they are known
     /// (`new_function`). Forgotten by every collection.
     fn_shapes: [Handle<Shape>; 3],
+    /// The globals that were used last, by the number of their atom.
+    global_cache: Vec<GlobalSlot>,
+    /// The global object took a shape that other objects had before it, so a cached write may not know that the
+    /// shape is the global object's: no global has a copy any more.
+    no_copies: bool,
+    watched: [Handle<Obj>; 2],
     roots: Vec<Option<Value>>,
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
@@ -252,6 +276,9 @@ impl Heap {
             chain_epoch: 1,
             added: Box::new([Added::NONE; ADDED]),
             fn_shapes: [Handle::NONE; 3],
+            global_cache: Vec::new(),
+            no_copies: false,
+            watched: [Handle::NONE; 2],
             roots: Vec::new(),
             free_roots: Vec::new(),
             empty_shape,
@@ -273,7 +300,8 @@ impl Heap {
         for h in [a, b] {
             self.obj_mut(h).watch |= WATCH_GLOBAL;
         }
-        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        self.watched = [a, b];
+        self.touch_layout(a);
     }
 
     /// Track changes of the layout and the prototype of `h` in `chain_epoch`.
@@ -289,10 +317,92 @@ impl Heap {
         }
     }
 
+    /// The value of the global `a`, if the cache knows it.
+    #[inline(always)]
+    pub(crate) fn cached_global(&self, a: Atom) -> Option<&Value> {
+        match self.global_cache.get(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch => Some(&e.value),
+            _ => None,
+        }
+    }
+
+    /// Write the global `a`. False when the cache does not know it, or knows that it is read-only.
+    #[inline(always)]
+    pub(crate) fn set_cached_global(&mut self, a: Atom, v: Value) -> bool {
+        match self.global_cache.get_mut(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch && e.place & GLOBAL_WRITABLE != 0 => {
+                let h = self.watched[(e.place & GLOBAL_LEXICAL) as usize];
+                self.objs.get_mut(h).expect("live").slots[(e.place >> 2) as usize] = v;
+                e.value = v;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `cached_global(a)` when it is a number that can be written.
+    #[inline(always)]
+    pub(crate) fn cached_number(&self, a: Atom) -> Option<f64> {
+        match self.global_cache.get(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch && e.place & GLOBAL_WRITABLE != 0 => match e.value {
+                Value::Number(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Remember the global `a`: the data property at `idx` of a watched object, and not in its temporal dead zone.
+    pub(crate) fn remember_global(&mut self, a: Atom, lexical: bool, idx: usize, writable: bool) {
+        let i = a.id() as usize;
+        // The cache does not count as memory: how far it reaches depends on the free places in the table of names, and
+        // so on the limit. It has 24 bytes for a place of the table, 768 KB at most.
+        if i >= GLOBAL_SLOTS || self.no_copies || idx > (u32::MAX >> 2) as usize {
+            return;
+        }
+        if i >= self.global_cache.len() {
+            if i >= self.global_cache.capacity() {
+                let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
+                self.global_cache.reserve_exact(places - self.global_cache.len());
+            }
+            let none = GlobalSlot {
+                value: Value::Empty,
+                epoch: 0,
+                place: 0,
+            };
+            self.global_cache.resize(i + 1, none);
+        }
+        let h = self.watched[lexical as usize];
+        let place =
+            (idx as u32) << 2 | if lexical { GLOBAL_LEXICAL } else { 0 } | if writable { GLOBAL_WRITABLE } else { 0 };
+        self.global_cache[i] = GlobalSlot {
+            value: self.slot(h, idx),
+            epoch: self.layout_epoch,
+            place,
+        };
+    }
+
+    /// `v` was written over the property `a` of `h`: when that is a global, the cache may have a copy.
+    #[inline]
+    fn note_global(&mut self, h: Handle<Obj>, a: Atom, v: Value) {
+        if h == self.watched[0] || h == self.watched[1] {
+            if let Some(e) = self.global_cache.get_mut(a.id() as usize) {
+                if self.watched[(e.place & GLOBAL_LEXICAL) as usize] == h {
+                    e.value = v;
+                }
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn layout_changed(&mut self, watch: u8) {
-        self.layout_epoch = self.layout_epoch.wrapping_add(u32::from(watch & WATCH_GLOBAL != 0));
+        if watch & WATCH_GLOBAL != 0 {
+            self.layout_epoch = self.layout_epoch.checked_add(1).unwrap_or_else(|| {
+                self.global_cache.clear();
+                1
+            });
+        }
         self.chain_epoch = self.chain_epoch.saturating_add(u32::from(watch & WATCH_CHAIN != 0));
     }
 
@@ -1276,6 +1386,7 @@ impl Heap {
         self.obj(h).slots[idx]
     }
 
+    /// The property is no global, or `remember_global` follows: a copy of the value stays as it is.
     #[inline]
     pub fn set_slot(&mut self, h: Handle<Obj>, idx: usize, v: Value) {
         self.objs.get_mut(h).expect("live").slots[idx] = v;
@@ -1323,6 +1434,13 @@ impl Heap {
         Ok(())
     }
 
+    /// `set_slot` for the property `a` of an object that may be the global object.
+    #[inline(never)]
+    pub(crate) fn set_slot_and_copy(&mut self, h: Handle<Obj>, a: Atom, idx: usize, v: Value) {
+        self.set_slot(h, idx, v);
+        self.note_global(h, a, v);
+    }
+
     /// True when the object has no own properties at all.
     #[inline]
     pub fn has_no_own(&self, h: Handle<Obj>) -> bool {
@@ -1355,6 +1473,7 @@ impl Heap {
                 return Ok(SetResult::ReadOnly);
             }
             self.set_slot(h, idx, v);
+            self.note_global(h, a, v);
             return Ok(SetResult::Done);
         }
         let mut cur = self.obj(h).proto;
@@ -1381,6 +1500,7 @@ impl Heap {
             if old == flags {
                 let idx = self.shape(self.obj(h).shape).find(a).expect("own key");
                 self.objs.get_mut(h).expect("live").slots[idx] = v;
+                self.note_global(h, a, v);
                 return Ok(());
             }
             // Changing flags: give the object a private shape and edit it.
@@ -1450,14 +1570,19 @@ impl Heap {
             slots.push(v);
             return Ok(());
         }
+        let global = h == self.watched[0];
         let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
             self.budget.reserve(list_step(nkeys, SLOT_BYTES))?;
+            if global && !self.shape(c).global {
+                self.no_copies = true;
+            }
             c
         } else {
             let mut keys = Vec::with_capacity(nkeys + 1);
             keys.extend_from_slice(&self.shape(sid).keys);
             keys.push((a, flags));
-            let fresh = Shape::with_keys(keys, Some(sid), true);
+            let mut fresh = Shape::with_keys(keys, Some(sid), true);
+            fresh.global = global;
             let size = fresh.size();
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
             self.alloc_charge(size + SHAPE_TRANSITION + list_step(nkeys, SLOT_BYTES))?;
@@ -2414,6 +2539,17 @@ impl Heap {
             }
             if o.slots.len() != self.shape(o.shape).keys.len() {
                 return Err(format!("object {hd:?} slots and shape disagree"));
+            }
+        }
+        for (i, e) in self.global_cache.iter().enumerate() {
+            if e.epoch == self.layout_epoch {
+                let v = self.slot(
+                    self.watched[(e.place & GLOBAL_LEXICAL) as usize],
+                    (e.place >> 2) as usize,
+                );
+                if v.is_empty() || format!("{v:?}") != format!("{:?}", e.value) {
+                    return Err(format!("the global of atom {i} is {v:?}, and its copy {:?}", e.value));
+                }
             }
         }
         for (hd, sh) in self.shapes.iter() {

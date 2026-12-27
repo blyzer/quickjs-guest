@@ -20,6 +20,8 @@
 //!   *watched* (`Heap::watch_chain`): whatever changes the keys, the flags or the prototype of one of
 //!   them moves `Heap::chain_epoch`, and an entry of an older epoch is not used.
 //! * A primitive receiver has no shape: the entry is known by the prototype of its type.
+//! * The values of the global object have copies. A write site for a shape of that object has its slot with
+//!   `GLOBAL_SHAPE`, which no object has: the write then ends in `Heap::set_slot_and_copy`.
 //! * Accessors, `length` (an array and a string wrapper answer it outside their shapes), and chains
 //!   with an object that answers names outside its shape (`Vm::look`) take the slow path.
 //! * A site that keeps missing (an object of a new shape each time) gives up caching, so a
@@ -36,6 +38,9 @@ use std::cell::Cell;
 
 /// Bytes charged per site in the memory model (a constant, like the code's own costs).
 pub const IC_BYTES: u64 = 64;
+
+/// What a write site adds to the slot when its shape is one of the global object's.
+const GLOBAL_SHAPE: u32 = 1 << 31;
 
 /// A site that missed this many times is left uncached.
 const GIVE_UP: u8 = 8;
@@ -162,7 +167,7 @@ impl Heap {
         let Value::Object(h) = *base else {
             return false;
         };
-        // No object has the slot `ADDS`.
+        // No object has the slot `ADDS`, or one with `GLOBAL_SHAPE`.
         let w = ic.get().ways[0];
         self.slot_store(h, w.shape, w.slot, v)
     }
@@ -315,6 +320,12 @@ impl Vm {
         if self.heap.slot_store(h, w.shape, w.slot, &v) {
             return Ok(());
         }
+        for w in e.ways {
+            if w.shape == shape && w.slot != ADDS && w.slot & GLOBAL_SHAPE != 0 && self.heap.budget.spend(2) {
+                self.heap.set_slot_and_copy(h, a, (w.slot & !GLOBAL_SHAPE) as usize, v);
+                return Ok(());
+            }
+        }
         if !adds && e.misses < GIVE_UP {
             adds = self.fill_write(h, a, ic);
         }
@@ -331,13 +342,14 @@ impl Vm {
         e.start_fill(self.heap.chain_epoch);
         let mut adds = false;
         let shape = self.heap.shape_of(h);
+        let global = self.heap.shape(shape).global;
         if a != self.atoms.length && self.heap.shape(shape).shared {
             match self.look(h, a) {
                 Some((visits, Some((holder, slot, flags)))) if holder == h => {
                     if !flags.accessor() && flags.writable() {
                         let way = Way {
                             shape,
-                            slot: slot as u32,
+                            slot: slot as u32 | if global { GLOBAL_SHAPE } else { 0 },
                             ..Way::NONE
                         };
                         e.add(way, visits);
@@ -345,7 +357,7 @@ impl Vm {
                 }
                 Some((visits, found)) if found.is_none_or(|(_, _, f)| !f.accessor() && f.writable()) => {
                     let o = self.heap.obj(h);
-                    if o.extensible && matches!(o.class, Class::Ordinary) {
+                    if o.extensible && matches!(o.class, Class::Ordinary) && !global {
                         let proto = o.proto;
                         let holder = found.map_or(Handle::NONE, |f| f.0);
                         self.watch(proto, holder);

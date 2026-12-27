@@ -113,6 +113,9 @@ pub struct Shape {
     /// False for the private shape of an object that deleted a property
     /// ("dictionary mode"): it is not reachable from any transition table.
     pub shared: bool,
+    /// The global object has or had this shape. Its values have copies (`Heap::note_global`), which a cached write
+    /// to a slot of an object of this shape has to look after.
+    pub global: bool,
 }
 
 impl Shape {
@@ -125,6 +128,7 @@ impl Shape {
             wide: None,
             index: None,
             shared: true,
+            global: false,
         }
     }
 
@@ -138,6 +142,7 @@ impl Shape {
             wide: None,
             index,
             shared,
+            global: false,
         }
     }
 

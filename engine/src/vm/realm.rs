@@ -231,7 +231,6 @@ impl Vm {
             cleanup_queue: std::collections::VecDeque::new(),
             gen_yielded: None,
             ag_yield: false,
-            gcache: Vec::new(),
             #[cfg(feature = "spike")]
             mode: super::reg::mode(),
             #[cfg(feature = "spike")]

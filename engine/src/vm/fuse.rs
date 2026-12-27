@@ -3,10 +3,10 @@
 //! A fused op replaces the first instruction of its pattern and skips the rest, so
 //! the code keeps its length and every jump target stays valid. A pattern is
 //! only fused when nothing jumps into its middle. Each fused op costs one unit of
-//! fuel, like any instruction, so fuel is lower than for the unfused code. `pair` then lets an op do the
-//! work of the ones after it as well, for the fuel they cost.
+//! fuel, like any instruction, so fuel is lower than for the unfused code. `fuse_globals` and
+//! `pair` then let an op do the work of the ones after it as well, for the fuel they cost.
 
-use super::code::{Bk, Code, Op, GOTO_RETURN};
+use super::code::{Bk, Code, Op, GOTO_RETURN, STEP_KEEPS};
 
 /// The specialised operator an op stands for, if it is one.
 pub(super) fn bk_of(op: Op) -> Option<Bk> {
@@ -139,6 +139,7 @@ pub fn fuse(code: &mut Code) {
             None => pc += 1,
         }
     }
+    fuse_globals(ops);
     pair(ops, &starts);
 }
 
@@ -167,6 +168,29 @@ fn pair(ops: &mut [Op], starts: &[usize]) {
             (Op::StrictEq, Some(Op::JumpIfTrue(t)), _) => Op::JStrictEq(t),
             (Op::ToNumeric, Some(Op::Dup), Some(step @ (Op::Inc | Op::Dec))) => Op::PostStep(step == Op::Inc),
             (op, ..) => op,
+        };
+    }
+}
+
+/// Pairs that begin with the read of a global. They leave the second op as it is and in its place, and go on with it
+/// if they did not do it, so it does not matter whether something jumps there.
+fn fuse_globals(ops: &mut [Op]) {
+    for pc in 0..ops.len() {
+        let Op::GetGlobal(a) = ops[pc] else { continue };
+        ops[pc] = match ops[pc + 1..] {
+            [Op::ToNumeric, Op::Dup, step @ (Op::Inc | Op::Dec), Op::SetGlobalPop(b, _), _, Op::Pop, ..] if a == b => {
+                Op::StepGlobal(a, step == Op::Inc, 6)
+            }
+            [Op::ToNumeric, Op::Dup, step @ (Op::Inc | Op::Dec), Op::SetGlobalPop(b, _), ..] if a == b => {
+                Op::StepGlobal(a, step == Op::Inc, STEP_KEEPS)
+            }
+            [step @ (Op::Inc | Op::Dec), Op::SetGlobalPop(b, _), ..] if a == b => Op::StepGlobal(a, step == Op::Inc, 3),
+            [Op::GetGlobal(b), Op::JNot(bk, t), ..] => Op::JNotGG(bk, a, b, t),
+            [Op::GetGlobal(b), ..] => Op::GetGlobal2(a, b),
+            [Op::Undef, ..] => Op::GetGlobalUndef(a),
+            [Op::ElemL(i), ..] => Op::GetGlobalElemL(a, i),
+            [Op::Dup, Op::GetProp(p, ic), Op::Swap, ..] => Op::GetGlobalMethod(a, p, ic),
+            _ => continue,
         };
     }
 }

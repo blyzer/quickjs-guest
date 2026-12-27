@@ -8,8 +8,7 @@ use super::desc::Desc;
 use super::ops::{js_pow, js_rem, to_int32, to_uint32, Hint};
 use super::units::{Unit, LONG_TEXT, TEMPLATE_BYTES};
 use super::{
-    fk_construct, Argv, Ex, Frame, GlobalSlot, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW,
-    GLOBAL_SLOTS, MAX_FRAMES, R,
+    fk_construct, Argv, Ex, Frame, Handler, Key, Switch, Vm, FK_ASYNC_BIT, FK_GEN_BIT, FK_INLINE, FK_NEW, MAX_FRAMES, R,
 };
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -1183,48 +1182,9 @@ impl Vm {
 
     // ---- globals ----------------------------------------------------------------------
 
-    /// Remember where `a` lives so the next access skips the hash lookup.
-    #[inline]
-    fn remember_global(&mut self, a: Atom, which: u8, idx: usize, writable: bool) {
-        let i = a.id() as usize;
-        // The cache does not count as memory: how far it reaches depends on the free places in the table of names, and
-        // so on the limit. It has 12 bytes for a place of the table, 768 KB at most.
-        if i >= self.gcache.len() {
-            if i >= GLOBAL_SLOTS {
-                return;
-            }
-            if i >= self.gcache.capacity() {
-                let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
-                self.gcache.reserve_exact(places - self.gcache.len());
-            }
-            self.gcache.resize(i + 1, GlobalSlot::NONE);
-        }
-        self.gcache[i] = GlobalSlot {
-            epoch: self.heap.layout_epoch,
-            idx: idx as u32,
-            which,
-            writable,
-        };
-    }
-
     /// The value of a global binding, or a `ReferenceError` when there is none.
     #[inline(never)]
     fn global_get(&mut self, a: Atom) -> R<Value> {
-        if let Some(e) = self.gcache.get(a.id() as usize) {
-            if e.epoch == self.heap.layout_epoch {
-                let obj = if e.which == 2 { self.global_lex } else { self.global };
-                let v = self.heap.slot(obj, e.idx as usize);
-                if !v.is_empty() {
-                    return Ok(v);
-                }
-            }
-        }
-        self.global_get_slow(a)
-    }
-
-    /// `global_get` when the cache has no answer. Apart, so the common path has no registers to save.
-    #[inline(never)]
-    fn global_get_slow(&mut self, a: Atom) -> R<Value> {
         match self.global_find(a)? {
             Some(v) => Ok(v),
             None => {
@@ -1243,14 +1203,14 @@ impl Vm {
                     let n = self.atom_text(a);
                     return Err(self.reference_error(&format!("{n} is not initialized")));
                 }
-                self.remember_global(a, 2, idx, flags.writable());
+                self.heap.remember_global(a, true, idx, flags.writable());
                 return Ok(Some(v));
             }
         }
         // The common case: a data property of the global object itself.
         if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
             if !flags.accessor() {
-                self.remember_global(a, 1, idx, flags.writable());
+                self.heap.remember_global(a, false, idx, flags.writable());
                 return Ok(Some(self.heap.slot(self.global, idx)));
             }
         }
@@ -1262,17 +1222,10 @@ impl Vm {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn global_set(&mut self, a: Atom, v: Value, strict: bool) -> R<()> {
-        if let Some(e) = self.gcache.get(a.id() as usize) {
-            if e.epoch == self.heap.layout_epoch && e.writable {
-                let obj = if e.which == 2 { self.global_lex } else { self.global };
-                // A lexical binding still in its temporal dead zone takes the slow path.
-                if e.which != 2 || !self.heap.slot(obj, e.idx as usize).is_empty() {
-                    self.heap.set_slot(obj, e.idx as usize, v);
-                    return Ok(());
-                }
-            }
+        if self.heap.set_cached_global(a, v) {
+            return Ok(());
         }
         self.global_set_slow(a, v, strict)
     }
@@ -1288,16 +1241,16 @@ impl Vm {
                 if !flags.writable() {
                     return Err(self.type_error("Assignment to constant variable."));
                 }
-                self.remember_global(a, 2, idx, true);
                 self.heap.set_slot(self.global_lex, idx, v);
+                self.heap.remember_global(a, true, idx, true);
                 return Ok(());
             }
         }
         // The common case: overwrite a writable data property of the global object.
         if let Some((idx, flags)) = self.heap.find_own(self.global, a) {
             if flags.writable() && !flags.accessor() {
-                self.remember_global(a, 1, idx, true);
                 self.heap.set_slot(self.global, idx, v);
+                self.heap.remember_global(a, false, idx, true);
                 return Ok(());
             }
         }
@@ -1479,6 +1432,15 @@ impl Vm {
             };
             // One reference for the instructions, the caches and the rest: more would not stay in registers.
             let this_code: &Code = &code;
+            // The value of a global binding.
+            macro_rules! global {
+                ($a:expr) => {
+                    match self.heap.cached_global($a) {
+                        Some(&v) => v,
+                        None => tri!(self.global_get($a)),
+                    }
+                };
+            }
             // The bodies of `Call` and `New`, shared with their spread forms without a branch on
             // the plain ones' path.
             macro_rules! do_call {
@@ -1728,7 +1690,7 @@ impl Vm {
                         self.frames.last_mut().expect("a frame").env = Some(c);
                     }
                     Op::GetGlobal(a) => {
-                        let v = tri!(self.global_get(a));
+                        let v = global!(a);
                         self.stack.push(v);
                     }
                     Op::SetGlobal(a, strict) => {
@@ -2308,8 +2270,81 @@ impl Vm {
                         let o = pop!();
                         tri!(self.put_prop_ic(o, a, v, ic, this_code.strict));
                     }
+                    Op::GetGlobal2(a, b) => {
+                        let v = global!(a);
+                        self.stack.push(v);
+                        if let Some(&w) = self.heap.cached_global(b) {
+                            if self.heap.budget.step_ahead(1) {
+                                self.stack.push(w);
+                                pc += 1;
+                            }
+                        }
+                    }
+                    Op::GetGlobalUndef(a) => {
+                        let v = global!(a);
+                        self.stack.push(v);
+                        if self.heap.budget.step_ahead(1) {
+                            self.stack.push(Value::Undefined);
+                            pc += 1;
+                        }
+                    }
+                    Op::GetGlobalElemL(a, i) => {
+                        let o = global!(a);
+                        let v = self.heap.elem_hit(&o, &self.stack[base + i as usize]);
+                        if !v.is_empty() && self.heap.budget.step_ahead(2) {
+                            self.stack.push(v);
+                            pc += 2;
+                        } else {
+                            self.stack.push(o);
+                        }
+                    }
+                    Op::StepGlobal(a, up, more) => match self.heap.cached_number(a) {
+                        Some(n) if self.heap.budget.step_ahead(u64::from(more) - 1) => {
+                            let v = Value::Number(if up { n + 1.0 } else { n - 1.0 });
+                            self.heap.set_cached_global(a, v);
+                            if more == STEP_KEEPS {
+                                self.stack.push(Value::Number(n));
+                            }
+                            pc += more as usize;
+                        }
+                        _ => {
+                            let v = global!(a);
+                            self.stack.push(v);
+                        }
+                    },
+                    Op::GetGlobalMethod(g, a, ic) => {
+                        let o = global!(g);
+                        let ic = &this_code.ics[ic as usize];
+                        let (v, visited) = self.heap.prop_hit(&o, ic);
+                        if !v.is_empty() && self.heap.budget.step_ahead(3 + visited) {
+                            self.stack.extend_from_slice(&[v, o]);
+                            pc += 3;
+                            continue;
+                        }
+                        self.stack.push(o);
+                        if self.heap.budget.step_ahead(2) {
+                            pc += 2;
+                            let v = tri!(self.get_prop_ic(o, a, ic));
+                            if self.heap.budget.step_ahead(1) {
+                                set_top!(v);
+                                self.stack.push(o);
+                                pc += 1;
+                            } else {
+                                self.stack.push(v);
+                            }
+                        }
+                    }
+                    Op::JNotGG(bk, a, b, t) => {
+                        let v = global!(a);
+                        match (v, self.heap.cached_global(b).copied()) {
+                            (Value::Number(x), Some(Value::Number(y))) if self.heap.budget.step_ahead(2) => {
+                                pc = if cmp_num(bk, x, y) { pc + 3 } else { t as usize };
+                            }
+                            _ => self.stack.push(v),
+                        }
+                    }
                     Op::GetGlobalProp(g, a, ic) => {
-                        let o = tri!(self.global_get(g));
+                        let o = global!(g);
                         let ic = &this_code.ics[ic as usize];
                         let (mut v, visited) = self.heap.prop_hit(&o, ic);
                         if v.is_empty() || !self.heap.budget.spend(visited) {
