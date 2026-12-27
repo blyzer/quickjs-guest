@@ -561,6 +561,41 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
 }
 
 #[test]
+fn a_set_that_grew_in_little_room_does_not_put_off_later_collections() {
+    // `b` is alive when the index of `s` grows, so a collection finds little; it is gone when the entries are made.
+    let program = |grow: &str| {
+        format!(
+            "var a = []; for (var i = 0; i < 3000; i++) a.push({{i}}); var o = {{}}; for (var i = 0; i < 63; i++) o['p' + i] = 0; \
+             var b = [], s = new Set, x, k = 0; for (var i = 0; i < 6000; i++) b.push(i); for (var i = 0; i < 65; i++) {grow}; \
+             b.length = 0; for (var i = 0; i < 200; i++) {{ x = [i]; k += Object.entries(o).length }} k"
+        )
+    };
+    let lowest = |src: &str| {
+        let (mut low, mut high) = (0, 8 << 20);
+        while high - low > 64 {
+            let memory = (low + high) / 2;
+            let r = run_with(src, Limits { fuel: u64::MAX, memory });
+            let works = matches!(r.outcome, Outcome::Ok { .. });
+            *(if works { &mut high } else { &mut low }) = memory;
+        }
+        high
+    };
+    let (with, without) = (lowest(&program("s.add(i)")), lowest(&program("s.has(i)")));
+    // The set itself is 65 * 48 bytes and its index.
+    assert!(with < without + 8_000, "{with} and {without}");
+}
+
+#[test]
+fn a_key_that_is_deleted_and_added_again_costs_what_is_walked() {
+    let made = "var s = new Set; for (var i = 0; i < 100; i++) s.add(i);";
+    let turns =
+        |key: &str| format!("(() => {{ for (var i = 0; i < 10000; i++) {{ s.add({key}); s.delete({key}) }} }})()");
+    // The old places of the same key are in the way, but no keys are compared there.
+    let (same, new) = (cost(made, &turns("-1")), cost(made, &turns("-1 - i")));
+    assert!(new > 10_000 && same < 2 * new, "{same} and {new}");
+}
+
+#[test]
 fn set_methods_charge_for_every_value() {
     // The sides are sets, so no script runs that would pay for itself.
     for method in SET_METHODS {

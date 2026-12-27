@@ -913,14 +913,16 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn collect_for(&mut self, bytes: u64) {
+        let (_, to_take) = self.heap.short();
+        let short = self.is_short_after_collection(bytes);
+        self.heap.set_short(short, short && to_take);
+    }
+
+    fn is_short_after_collection(&mut self, bytes: u64) -> bool {
         self.collect_now();
         // Barely enough is too little as well: the next request would find it gone.
-        let short = self
-            .heap
-            .budget
-            .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
-            .is_err();
-        self.heap.set_short(short);
+        let twice = bytes.saturating_add(ROOM_SLACK).saturating_mul(2);
+        self.heap.budget.check_fits(twice).is_err()
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
@@ -959,12 +961,14 @@ impl Vm {
     #[inline(never)]
     fn collect_to_take(&mut self, held: &[Value], bytes: u64, all: u64) {
         let fits = self.heap.budget.check_fits(bytes).is_ok();
-        if fits && self.heap.is_short(all) && !self.heap.is_stressed() {
+        if fits && self.heap.is_short_to_take(all) && !self.heap.is_stressed() {
             return;
         }
         let keep = self.temp_roots.len();
         self.temp_roots.extend_from_slice(held);
-        self.collect_for(all);
+        let (before, _) = self.heap.short();
+        let short = self.is_short_after_collection(all);
+        self.heap.set_short(short && before, short);
         self.temp_roots.truncate(keep);
         self.heap.will_take(bytes);
     }

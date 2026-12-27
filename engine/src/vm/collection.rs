@@ -121,9 +121,9 @@ impl Vm {
             if probe > REACH {
                 return Ok(None);
             }
-            // Hardly any key lies far from home or has the hash of another, unless it was chosen to. The keys themselves are
-            // compared if the hashes are equal, which takes longer.
-            work += if eh == hash { 3 } else { 1 };
+            // Hardly any key lies far from home, unless it was chosen to or was deleted and added again and again. If the
+            // hashes are equal, which is as rare, the keys themselves were compared, which takes longer.
+            work += if eh == hash && !ek.is_empty() { 3 } else { 1 };
             if work >= 8 {
                 work -= 8;
                 self.heap.budget.charge(1)?;
