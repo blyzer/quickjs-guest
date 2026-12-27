@@ -221,6 +221,8 @@ struct Session {
     /// While a program runs on QuickJS: each mirrored binding with the value
     /// both sides last agreed on. Empty otherwise.
     tracked: Vec<(String, u64)>,
+    /// How many times the tracked `let`s have been written back to QuickJS.
+    write_backs: u32,
     /// Whether any program has run on QuickJS, so it may declare globals.
     qjs_ran: bool,
     /// Whether `qg_eval` offers a program to the Rust machine before QuickJS.
@@ -2368,6 +2370,16 @@ unsafe fn quickjs_global_lexical(session: *mut Session, name: &str) -> bool {
     found
 }
 
+/// Replace the value remembered for a tracked `let`, and drop the one that is
+/// there now. A script reached while the two sides are being synced, through a
+/// getter or a setter, can call a Rust function and sync them again, so a value
+/// read before then may already have been dropped.
+unsafe fn retrack(session: *mut Session, index: usize, value: u64) {
+    let tracked = &mut (*session).tracked;
+    let old = std::mem::replace(&mut tracked[index].1, value);
+    JS_FreeValue((*session).ctx, old);
+}
+
 /// Before a Rust function runs for QuickJS: take in each tracked `let` that
 /// QuickJS changed since both sides last agreed.
 unsafe fn sync_lexicals_to_rust(session: *mut Session) {
@@ -2391,11 +2403,7 @@ unsafe fn sync_lexicals_to_rust(session: *mut Session) {
             JS_FreeValue(ctx, now);
             continue;
         }
-        {
-            let tracked = &mut (*session).tracked;
-            tracked[index].1 = JS_DupValue(ctx, now);
-        }
-        JS_FreeValue(ctx, before);
+        retrack(session, index, JS_DupValue(ctx, now));
         if let Ok(value) = adopt_result(session, now) {
             let _ = (*session).machine.store_lexical(&name, value);
         }
@@ -2411,6 +2419,8 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
         machine.lexical_values()
     };
     let global = JS_GetGlobalObject(ctx);
+    (*session).write_backs = (*session).write_backs.wrapping_add(1);
+    let this_one = (*session).write_backs;
     for index in 0..(*session).tracked.len() {
         let _grace = Grace::new(session);
         let (name, before) = {
@@ -2431,12 +2441,14 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
         }
         let keep = JS_DupValue(ctx, js);
         JS_SetPropertyStr(ctx, global, c"__qg_lex".as_ptr(), js);
+        // A setter may have called a Rust function, which wrote back all that
+        // was left to write, with values newer than the ones held here.
+        if (*session).write_backs != this_one {
+            JS_FreeValue(ctx, keep);
+            break;
+        }
         if run_global(session, &format!("{name} = globalThis.__qg_lex;")) {
-            {
-                let tracked = &mut (*session).tracked;
-                tracked[index].1 = keep;
-            }
-            JS_FreeValue(ctx, before);
+            retrack(session, index, keep);
         } else {
             JS_FreeValue(ctx, keep);
         }
@@ -2881,6 +2893,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
             host_call: 0,
             mirrored: Vec::new(),
             tracked: Vec::new(),
+            write_backs: 0,
             qjs_ran: false,
             rust_front: false,
             evaluated: false,
