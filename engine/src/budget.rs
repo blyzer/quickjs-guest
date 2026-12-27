@@ -99,6 +99,22 @@ impl Budget {
         Ok(())
     }
 
+    /// Spend `fuel` and account `bytes` of new heap if both limits allow it, and do nothing otherwise: the caller then
+    /// takes the way that charges step by step and stops where that way stops.
+    #[inline(always)]
+    pub(crate) fn take(&mut self, fuel: u64, bytes: u64) -> bool {
+        let used = self.fuel_used.saturating_add(fuel);
+        let next = self.mem_used.saturating_add(bytes);
+        let total = next.saturating_add(self.ext_used);
+        if used > self.fuel_limit || total > self.mem_limit {
+            return false;
+        }
+        self.fuel_used = used;
+        self.mem_used = next;
+        self.mem_peak = self.mem_peak.max(total);
+        true
+    }
+
     /// Spend one fuel: the dispatch loop's charge for every instruction. The counter cannot
     /// overflow in any run that could finish (2^64 instructions), so it adds without the
     /// saturation `charge` needs for the large charges.

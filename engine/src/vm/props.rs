@@ -321,6 +321,16 @@ impl Vm {
         true
     }
 
+    /// `protos_inert_for_index` for an array with the prototypes it was made with, `Array.prototype` and
+    /// `Object.prototype`, whose own prototype never changes. False for any other.
+    #[inline(always)]
+    pub(super) fn has_plain_array_protos(&self, h: Handle<Obj>) -> bool {
+        let ap = self.realm.array_proto;
+        self.heap.proto_of(h) == Some(ap)
+            && self.heap.is_bare_array_under(ap, self.realm.object_proto)
+            && !self.heap.atoms.has_index_atoms()
+    }
+
     // ---- get ----------------------------------------------------------------
 
     /// `[[Get]]` on an object, with `receiver` as `this` for getters.
@@ -423,6 +433,9 @@ impl Vm {
     /// `array_store`; with `REDEFINE`, an element that has attributes of its own gets the plain ones.
     fn array_store_as<const REDEFINE: bool>(&mut self, h: Handle<Obj>, i: u32, v: Value) -> R<()> {
         let iu = i as usize;
+        if self.heap.array_put(h, iu, v, 0) {
+            return Ok(());
+        }
         let dense = self.heap.array_len(h);
         if iu < dense {
             self.heap.array_set(h, iu, v)?;

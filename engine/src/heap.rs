@@ -19,6 +19,7 @@ use crate::value::{
     AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
     REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
+use crate::vm::props::MAX_DENSE_LEN;
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
 
@@ -826,6 +827,13 @@ impl Heap {
         matches!(&self.obj(h).class, Class::Array { sparse: true, .. })
     }
 
+    /// Whether `h` is an array without a single element, and `proto` its prototype: one lookup.
+    #[inline(always)]
+    pub(crate) fn is_bare_array_under(&self, h: Handle<Obj>, proto: Handle<Obj>) -> bool {
+        let o = self.obj(h);
+        matches!(&o.class, Class::Array { elems, sparse: false, .. } if elems.is_empty()) && o.proto == Some(proto)
+    }
+
     pub fn array_len_ro(&self, h: Handle<Obj>) -> bool {
         matches!(&self.obj(h).class, Class::Array { len_ro: true, .. })
     }
@@ -932,6 +940,101 @@ impl Heap {
             if n > *len as usize {
                 *len = n as u32;
             }
+        }
+        Ok(())
+    }
+
+    /// Store element `i` of an array that is not sparse and may take any element, over a hole or an element or right
+    /// after the last one, for `fuel` and what the growth costs. False, with nothing done, for any other array or
+    /// index, and at a limit.
+    #[inline]
+    pub(crate) fn array_put(&mut self, h: Handle<Obj>, i: usize, v: Value, fuel: u64) -> bool {
+        let Some(o) = self.objs.get_mut(h) else { return false };
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return false;
+        };
+        if !o.extensible || i > elems.len() || i >= MAX_DENSE_LEN {
+            return false;
+        }
+        if i < elems.len() {
+            if !self.budget.take(fuel, 0) {
+                return false;
+            }
+            elems[i] = v;
+            return true;
+        }
+        let step = list_step(i, SLOT_BYTES);
+        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+            return false;
+        }
+        elems.push(v);
+        *len = (*len).max(i as u32 + 1);
+        true
+    }
+
+    /// `array_put` at the `length`, when every element before it is in the dense part. Gives the new length.
+    #[inline]
+    pub(crate) fn array_append(&mut self, h: Handle<Obj>, v: Value, fuel: u64) -> Option<u32> {
+        let o = self.objs.get_mut(h)?;
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return None;
+        };
+        let n = elems.len();
+        if !o.extensible || n != *len as usize || n >= MAX_DENSE_LEN {
+            return None;
+        }
+        let step = list_step(n, SLOT_BYTES);
+        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+            return None;
+        }
+        elems.push(v);
+        *len += 1;
+        Some(*len)
+    }
+
+    /// Take the last element off an array whose elements are all in the dense part, for `fuel`. `None`, with nothing
+    /// done, for any other array, an empty one, a hole at the end, and at the limit.
+    #[inline]
+    pub(crate) fn array_take_last(&mut self, h: Handle<Obj>, fuel: u64) -> Option<Value> {
+        let o = self.objs.get_mut(h)?;
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return None;
+        };
+        let v = *elems.last()?;
+        if !o.extensible || elems.len() != *len as usize || v.is_empty() || !self.budget.take(fuel, 0) {
+            return None;
+        }
+        elems.pop();
+        *len -= 1;
+        shrink_spare(elems);
+        self.budget.release(list_step(elems.len(), SLOT_BYTES));
+        Some(v)
+    }
+
+    /// `array_set` of the element after the last one.
+    #[inline(never)]
+    pub(crate) fn array_push(&mut self, h: Handle<Obj>, v: Value) -> Result<(), Trap> {
+        if self.array_append(h, v, 0).is_none() {
+            let n = self.array_len(h);
+            self.array_set(h, n, v)?;
         }
         Ok(())
     }
