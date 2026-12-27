@@ -1,8 +1,7 @@
 //! WASM edge of the QuickJS redesign.
 //!
-//! Programs the Rust parser accepts run on a bytecode interpreter in this
-//! crate. Everything else still goes through QuickJS-NG. This crate also owns
-//! the heap, the session table, the promise bridge, and the `qg_*` exports.
+//! Programs run on QuickJS-NG. This crate owns the heap, the session table,
+//! the promise bridge, and the `qg_*` exports.
 
 mod alloc;
 mod libc;

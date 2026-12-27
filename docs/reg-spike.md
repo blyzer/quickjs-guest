@@ -330,7 +330,7 @@ valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out ./target/release/exam
 
 ## Main's own VM (`src/vm/`), with and without the fused ops
 
-The spike above measured `engine/`. Main ships a different, much simpler stack VM at `src/vm/` (about 5,100
+The spike above measured `engine/`. When this was written, main shipped a different, much simpler stack VM at `src/vm/` (about 5,100
 lines) in front of QuickJS. This section applies the same control, fused ops, to that VM and measures it.
 Nothing under `src/` on this branch changed: the patch lives at `engine/bench/main-vm/fused-ops.patch` and was
 built in a scratch worktree of `origin/main` (`4f1f4c3`).
@@ -399,7 +399,7 @@ estimates; fused-op equivalence was checked only by the identical results of the
 `fib`, not by main's own smoke tests (`scripts/smoke.mjs` was not run on the fused build). The `-c` builds also
 carry one relaxed atomic add per dispatch for the counter, in base and fused alike.
 
-Reproduce: `git worktree add /tmp/main-wt origin/main`, `git -C /tmp/main-wt apply
+Reproduce: `git worktree add /tmp/main-wt 4f1f4c3`, `git -C /tmp/main-wt apply
 engine/bench/main-vm/fused-ops.patch`, then `cargo build --target wasm32-unknown-unknown --release` (base) and
 with `--features fused` (fused) or `--features fused,sweep64`. Copy the wasm files out between builds. Then
 `node engine/bench/main-vm/bench.mjs <wasm> 2 engine/bench/programs-main engine/bench/programs-main-fn`, and

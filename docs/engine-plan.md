@@ -12,8 +12,8 @@ Status: **M0 is built and measured** (see "M0 result"); **M1 is in progress** (s
 
 ## What the hybrid taught us
 
-The Rust machine in `src/vm/` runs a subset and falls through to QuickJS for the
-rest. Most bugs found in review (PRs #6 to #11) were seams between the two
+The module had a Rust machine in `src/vm/`, removed on 27 December 2026, that ran a
+subset and fell through to QuickJS for the rest. Most bugs found in review (PRs #6 to #11) were seams between the two
 engines: `let` mirroring, closure identity, replay after a host effect, reading
 QuickJS's private refcount header, and a native-stack limit shared by both.
 Everything left on QuickJS is the large part: the object model, prototypes,
@@ -68,8 +68,8 @@ These are acceptance criteria, not slogans.
 - **Parser and compiler:** AST first, then bytecode. Slower than QuickJS's
   single pass, and easier to get right. Arena-allocated so its memory is bounded.
 - **Numbers:** exact `Number::toString` and `parseFloat` (shortest round trip,
-  JavaScript's exponent thresholds). `src/unicode.rs` and `src/regexp.rs` start
-  as seeds, with tables generated from the Unicode data.
+  JavaScript's exponent thresholds). `src/unicode.rs` and `src/regexp.rs`, since
+  removed from the module, were to be seeds, with tables generated from the Unicode data.
 - **Host boundary:** the current `qg_*` exports stay. `hostCall` and `hostSync`
   become journaled effects, which is what makes replay and determinism cheap.
 - **Oracles:** test262 for conformance, and differential runs against QuickJS,
@@ -78,8 +78,8 @@ These are acceptance criteria, not slogans.
 
 ## Milestones
 
-Each one ships behind the current fall-through, so nothing regresses while it
-grows. Progress is the test262 pass rate and the fall-through rate.
+Each one was to ship behind the module's fall-through to QuickJS, removed with
+`src/vm/`. Progress is the test262 pass rate.
 
 1. **M0, foundation:** arena heap and collector, values, atoms, strings, shapes,
    fuel and memory accounting, a test262 runner, a differential runner, and a

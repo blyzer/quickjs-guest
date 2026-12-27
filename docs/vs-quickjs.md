@@ -256,9 +256,10 @@ Before the array fast paths the same set gave 2.25x (sieve 3.58x, interpreter 3.
 The seven micro programs in `bench/programs` give 1.77x, so the "within 2x" bar holds on loops and
 fails on realistic programs: 9 of 14 are over 2x and the geomean is 2.10x, above the bar.
 
-The `hybrid` column of `bench.mjs` is the shipped module with the Rust VM from `src/vm/` in front of
-QuickJS. The module no longer has it: the Rust VM and the `hybrid` column were removed on 27 December 2026. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
-98 ms, about 44x slower. The other thirteen fall through to QuickJS and match it.
+`bench.mjs` used to have a `hybrid` column: the shipped module with the Rust VM from `src/vm/` in front of
+QuickJS. `binary-trees` was the one workload that VM ran itself, at about 4.2 s against QuickJS's
+98 ms, about 44x slower; the other thirteen fell through to QuickJS and matched it. The VM and the column
+were removed on 27 December 2026.
 
 ## Where the time goes: profiles of sieve, interpreter and nbody
 
@@ -352,7 +353,7 @@ against 2.16x on x86-64, and the per-program ratios track each other (`sieve` 3.
 
 Not a like-for-like win. The engine still has no `Number`, `Math`, `Date`, `JSON`, `RegExp`, typed
 arrays or `Promise`, so its realm is smaller to build and its module smaller to ship. Both numbers rose when `String` landed upstream while I was measuring (startup 0.11 to 0.29 ms, size 0.60x to 0.71x raw), and will keep rising. The plan's bar is "within 1.5x of QuickJS's wasm size", and the right time to judge it is
-once the builtins exist. The QuickJS module also includes the Rust front end.
+once the builtins exist. The QuickJS module in this table also included the Rust front end, which has since been removed.
 
 ## Memory (`node bench/memory.mjs`)
 
