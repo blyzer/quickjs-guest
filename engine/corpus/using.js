@@ -206,3 +206,9 @@ R
 //// using divided
 (function () { var using = 12, g = 2, x = 3; return [using /x/g, using
 /x/g].join(); })()
+//// look-ahead past the name async
+var f = (a = () => { for (using async of /[(]/.x) ; }) => 1, g = (a = async () => { for await (using async of /['(]/.x) ; }) => 2; f() + g()
+//// look-ahead past using of
+var using, r = []; var f = (a = () => { for (using of /[(]/.x || [1, 2]) r.push(using); }) => a(); f(); r.join()
+//// look-ahead past using of with a value
+var f = (a = () => { for (using of = /[(]/ && null; ;) break; return 3; }) => a(); f()

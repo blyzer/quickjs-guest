@@ -1534,6 +1534,9 @@ impl Heap {
                                     weak.refs.push(h);
                                 }
                                 Class::Disposables(d) => {
+                                    if let Some(to) = d.moved_to {
+                                        self.reach_value(&mut work, &Value::Object(to));
+                                    }
                                     for r in &d.items {
                                         self.reach_value(&mut work, &r.value);
                                         self.reach_value(&mut work, &r.method);

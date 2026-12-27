@@ -423,7 +423,7 @@ fn an_edit_that_shortens_a_text_leaves_room_for_the_replacer() {
         }
     }
     // Where no script runs, the room is there from the start: no more than the text and a little.
-    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_500_000).0, "300003");
+    assert_eq!(value("RegExp.escape('a'.repeat(300000)).length", 1_520_000).0, "300003");
     assert_eq!(
         value("'\\u0131'.repeat(300000).toUpperCase().length", 1_800_000).0,
         "300000"

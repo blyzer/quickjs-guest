@@ -194,3 +194,60 @@ fn disposal_costs_fuel() {
     let (a, b) = (fuel(1000) - grow(1000), fuel(2000) - grow(2000));
     assert!(b - a >= 2000, "{a} {b}");
 }
+
+/// A getter of the dispose method can move the stack while `use` runs: the resource goes along. If it disposed the
+/// stack, the resource is behind what is being disposed. QuickJS loses it in the first case.
+#[test]
+fn a_getter_moves_the_stack() {
+    for (stack, name) in [("DisposableStack", "dispose"), ("AsyncDisposableStack", "asyncDispose")] {
+        let resource = |n: &str, get: &str| {
+            format!("{{ get [Symbol.{name}]() {{ {get}; return () => {{ log.push('{n}'); }}; }} }}")
+        };
+        let end = if name == "dispose" {
+            "dispose()"
+        } else {
+            "disposeAsync()"
+        };
+        for (get, last, want) in [
+            ("t = s.move()", "t", "a"),
+            ("t = s.move().move().move()", "t", "a"),
+            ("t = s.move(); junk()", "t", "a"),
+            ("t = s.move(); t.use(b); t = t.move()", "t", "a,b"),
+            (&format!("s.{end}"), "s", ""),
+            (&format!("t = s.move(); t.{end}"), "t", ""),
+        ] {
+            let src = format!(
+                "var junk = () => {{ for (var i = 0; i < 50; i++) [i]; }}; var log = [], s = new {stack}, t; \
+                 var b = {}; s.use({}); {last}.{end}; s.{end}; 0",
+                resource("b", "s = s"),
+                resource("a", get),
+            );
+            is(&[&src, "log.join()"], &format!("\"{want}\""));
+        }
+    }
+    // Used by several at once, moved in the innermost, with one that throws.
+    is(
+        &["var log = [], s = new DisposableStack, t; \
+             function R(n, f) { return { get [Symbol.dispose]() { f && f(); return () => { log.push(n); }; } }; } \
+             s.use(R(1, () => { s.use(R(2, () => { t = s.move(); })); t.use(R(3, () => { t = t.move(); })); \
+               try { t.use(R(4, () => { t = t.move(); throw 0; })); } catch (e) { log.push('t'); } })); \
+             t.use(R(5)); s.dispose(); t.dispose(); log.join()"],
+        "\"t,5,1,3,2\"",
+    );
+}
+
+/// Starting an async function reads nothing of it, also from native code. A script that saw the function that
+/// `disposeAsync` runs could call it.
+#[test]
+fn the_start_of_an_async_function_is_not_seen() {
+    let trap = "var log = []; Object.defineProperty(Function.prototype, 'prototype', { get() { log.push('get'); throw 'boom'; } });";
+    for (body, want) in [
+        ("var s = new AsyncDisposableStack; s.defer(() => { log.push('d'); }); s.disposeAsync().then(() => log.push('end'));", "d,end"),
+        ("[1].map(async () => { log.push('ran'); });", "ran"),
+        ("Array.fromAsync([1]).then(a => log.push(a.length));", "1"),
+        ("(async () => { log.push('direct'); })();", "direct"),
+        ("new Promise(async r => { await 0; r(1); }).then(v => log.push(v));", "1"),
+    ] {
+        is(&[&format!("{trap} {body} 0"), "log.join()"], &format!("\"{want}\""));
+    }
+}

@@ -264,6 +264,10 @@ pub struct Disposables {
     /// What the method called last returned is to be waited for, and whether that counts for `has_awaited`.
     pub awaits: bool,
     pub counts: bool,
+    /// How many calls of `use` read the method of a resource for this stack. If it is moved meanwhile, `moved_to`
+    /// is the stack that gets the resource. That one counts the calls too, as it can be moved on.
+    pub in_use: u32,
+    pub moved_to: Option<Handle<Obj>>,
 }
 
 impl Disposables {
@@ -277,6 +281,8 @@ impl Disposables {
             has_awaited: false,
             awaits: false,
             counts: false,
+            in_use: 0,
+            moved_to: None,
         }
     }
 

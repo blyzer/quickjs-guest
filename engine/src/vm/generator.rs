@@ -123,13 +123,20 @@ impl Vm {
             unreachable!("a closure")
         };
         let code = *code;
-        // The prototype is read before anything is saved: it is an own data property of the
-        // closure, so no user code runs.
-        let proto = match self.get_value(callee, Key::Atom(self.atoms.prototype))? {
+        // The prototype is read before anything is saved. For a generator it is an own data property of the
+        // closure, so no user code runs. An async function has none, and what is made for it is never seen.
+        let (is_async, is_gen) = {
+            let c = self.heap.units.code(code);
+            (c.is_async, c.is_generator)
+        };
+        let proto = if is_gen {
+            self.get_value(callee, Key::Atom(self.atoms.prototype))?
+        } else {
+            Value::Undefined
+        };
+        let proto = match proto {
             Value::Object(p) => p,
-            _ if self.heap.units.code(code).is_async && self.heap.units.code(code).is_generator => {
-                self.realm.async_generator_proto
-            }
+            _ if is_async && is_gen => self.realm.async_generator_proto,
             _ => self.realm.generator_proto,
         };
         self.heap

@@ -119,6 +119,8 @@ enum Last {
     ForParen(bool),
     /// `await` at the start of the head of a `for`: `using` after it declares.
     ForAwait,
+    /// `using` there: `async` after it is the name that it declares.
+    ForUsing,
     /// `return`, `break`, `continue`, `debugger` or `yield`, which end at a line break, and whether a name
     /// after it is a label.
     Jump {
@@ -365,14 +367,15 @@ impl Ahead {
                             self.last = Last::ForAwait;
                         }
                     }
-                    // The name after it can be `of`. Elsewhere it makes no difference that it declares.
+                    // The name after `await using` can be `of`. Elsewhere it makes no difference that it declares.
                     "using" if last == Last::ForAwait => self.last = Last::Declare { next_line: false },
+                    "using" if matches!(last, Last::ForParen(_)) => self.last = Last::ForUsing,
                     // Its operand has to start on the same line.
                     "yield" if words & YIELD != 0 => {
                         self.last = Last::Jump { label: false };
                         self.end = End::Nothing;
                     }
-                    "async" if !after_async => {
+                    "async" if !after_async && last != Last::ForUsing => {
                         let target = last == Last::ForParen(true);
                         self.last = Last::Async { statement, target };
                     }

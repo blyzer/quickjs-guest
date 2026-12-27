@@ -292,6 +292,23 @@ impl Vm {
         Ok(h)
     }
 
+    /// The end of a `use` that began with `h`: the stack that has the resources now, if it was moved meanwhile.
+    fn end_use(&mut self, mut h: Handle<Obj>) -> R<Handle<Obj>> {
+        loop {
+            self.heap.budget.charge(1)?;
+            let d = self.disposables_mut(h);
+            d.in_use -= 1;
+            let to = d.moved_to;
+            if d.in_use == 0 {
+                d.moved_to = None;
+            }
+            match to {
+                Some(to) => h = to,
+                None => return Ok(h),
+            }
+        }
+    }
+
     fn callable(&mut self, f: Value) -> R<()> {
         if !self.is_callable(f) {
             let what = self.describe(f);
@@ -366,9 +383,17 @@ fn stack_disposed<const K: u8>(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<
 fn stack_use<const K: u8>(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let h = vm.open_stack::<K>(this)?;
     let v = vm.arg(args, 0);
-    if K == ASYNC || !matches!(v, Value::Undefined | Value::Null) {
-        let method = vm.dispose_method(v, K == ASYNC)?;
-        vm.add_disposable(h, v, method, K == ASYNC)?;
+    if K == SYNC && matches!(v, Value::Undefined | Value::Null) {
+        return Ok(v);
+    }
+    vm.disposables_mut(h).in_use += 1;
+    let method = vm.dispose_method(v, K == ASYNC);
+    // A getter of the method can have moved the stack, more than once, and its resources are now another's.
+    let to = vm.end_use(h)?;
+    let method = method?;
+    // If it disposed the stack, that is over, or past the end of the list, where this would go.
+    if !vm.disposables_mut(to).disposed {
+        vm.add_disposable(to, v, method, K == ASYNC)?;
     }
     Ok(v)
 }
@@ -408,9 +433,14 @@ fn stack_move<const K: u8>(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Valu
         .new_object_of(Some(proto), Class::Disposables(Box::new(Disposables::new(K))))?;
     let d = vm.disposables_mut(h);
     d.disposed = true;
+    let in_use = d.in_use;
+    if in_use > 0 {
+        d.moved_to = Some(to);
+    }
     // What it counts for goes along.
     let items = std::mem::take(&mut d.items);
-    vm.disposables_mut(to).items = items;
+    let d = vm.disposables_mut(to);
+    (d.items, d.in_use) = (items, in_use);
     Ok(Value::Object(to))
 }
 
