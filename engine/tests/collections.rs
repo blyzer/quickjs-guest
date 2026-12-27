@@ -600,6 +600,33 @@ fn a_key_that_is_deleted_and_added_again_costs_what_is_walked() {
 }
 
 #[test]
+fn an_index_that_just_fits_leaves_room_for_the_next_value() {
+    // The index grows for value 1025. Where it takes the last bytes, a native loop has to collect before it goes on, so the
+    // limits are looked at in small steps.
+    let made =
+        "var a = new Set; for (var i = 0; i < 1100; i++) a.add(i); var g; for (var i = 0; i < 300; i++) g = [i, i, i];";
+    for end in [
+        "var q = [...a]; a = null; new Set(q).size",
+        "new Map(a.entries()).size",
+        "Map.groupBy(a, Number).size",
+        "new Set(['x']).union(a).size",
+    ] {
+        let works = |memory: u64| {
+            let r = run_with(&format!("{made} {end}"), Limits { fuel: u64::MAX, memory });
+            matches!(r.outcome, Outcome::Ok { .. })
+        };
+        let (mut low, mut high) = (0, 4 << 20);
+        while high - low > 32 {
+            let mid = (low + high) / 2;
+            *(if works(mid) { &mut high } else { &mut low }) = mid;
+        }
+        for memory in (high..high + 40_000).step_by(200) {
+            assert!(works(memory), "{end}: {memory}, and {high} is enough");
+        }
+    }
+}
+
+#[test]
 fn what_a_list_gives_is_collected_while_it_is_grouped() {
     // A callback that is no script, so only the native loop can see to it.
     for f in [

@@ -504,7 +504,7 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
-    /// `room_to_take` gave away much since the last `room_each_added`.
+    /// `room_to_take` gave away room since the last `room_after_growth`.
     pub(crate) room_taken: bool,
     /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
     /// no atom, but its place in a list takes memory too.
@@ -946,11 +946,11 @@ impl Vm {
 
     /// Collect if exactly `bytes`, which are taken next, do not fit. Nothing else may keep the values `held`. If they fit
     /// there is no reason to: the interpreter collects before its next instruction if little is left then, and a loop
-    /// that was promised room asks again (`room_each_added`). So what grows again and again with nothing dying
+    /// that was promised room asks again (`room_after_growth`). So what grows again and again with nothing dying
     /// is not a reason to collect again and again. As the bytes are taken, they are no reason for another collection.
     #[inline]
     pub(crate) fn room_to_take(&mut self, held: &[Value], bytes: u64) {
-        self.room_taken |= bytes > LEAST_SLACK;
+        self.room_taken |= bytes > 0;
         if self.heap.budget.check_fits(bytes).is_err() || self.heap.is_stressed() {
             self.collect_to_take(held, bytes);
         }
@@ -987,11 +987,20 @@ impl Vm {
         }
     }
 
-    /// `room_each` in a loop that adds to a collection, whose index takes much of that room when it grows.
+    /// In a loop that asks with `room_each` and adds to a collection, right after it added: the index may have grown and
+    /// taken the room that was promised, all of it if it just fitted. Nothing is to be made before this.
     #[inline]
-    pub(crate) fn room_each_added(&mut self, i: usize, each: u64) {
-        if std::mem::take(&mut self.room_taken) || self.is_room_turn(i) {
-            self.expect_room(u64::from(ROOM_TURNS) * each);
+    pub(crate) fn room_after_growth(&mut self, each: u64) {
+        if std::mem::take(&mut self.room_taken) {
+            self.promise_again(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promise_again(&mut self, bytes: u64) {
+        if self.lacks_room(bytes, false) || self.heap.budget.check_fits(LEAST_SLACK).is_err() {
+            self.collect_for(bytes);
         }
     }
 

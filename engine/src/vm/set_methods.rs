@@ -135,7 +135,8 @@ impl Vm {
     fn each_key(&mut self, keys: &Keys, mut f: impl FnMut(&mut Vm, Value) -> R<bool>) -> R<bool> {
         let keep = self.temp_roots.len();
         for i in 0.. {
-            self.room_each_added(i, EACH_BYTES);
+            self.room_after_growth(EACH_BYTES);
+            self.room_each(i, EACH_BYTES);
             let v = match keys.direct {
                 Some(it) => coll_iter_value(self, it)?,
                 None => self.iterator_step(keys.it, keys.next)?,
@@ -166,7 +167,8 @@ impl Vm {
     /// The value of turn `i` of a walk over `set`, with room for what the turn makes. The value of the turn
     /// before is no longer needed.
     fn next_in(&mut self, set: Handle<Obj>, at: &mut Walk, i: usize) -> R<Option<Value>> {
-        self.room_each_added(i, EACH_BYTES);
+        self.room_after_growth(EACH_BYTES);
+        self.room_each(i, EACH_BYTES);
         Ok(self.coll_walk(set, at)?.map(|(v, _)| v))
     }
 

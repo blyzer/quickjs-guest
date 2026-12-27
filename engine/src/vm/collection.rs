@@ -706,10 +706,11 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
     vm.temp_roots.push(adder);
     let mut i = 0;
     let r = vm.iterate(iterable, |vm, item| {
-        vm.room_each_added(i, ITEM_BYTES);
+        vm.room_each(i, ITEM_BYTES);
         i += 1;
         if !map {
             vm.call_value(adder, this, &[item])?;
+            vm.room_after_growth(ITEM_BYTES);
             return Ok(());
         }
         let Value::Object(io) = item else {
@@ -726,7 +727,9 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
         vm.temp_roots.push(v);
         let r = vm.call_value(adder, this, &[k, v]);
         vm.temp_roots.truncate(mark);
-        r.map(|_| ())
+        r?;
+        vm.room_after_growth(ITEM_BYTES);
+        Ok(())
     });
     vm.temp_roots.truncate(keep);
     r?;
@@ -761,7 +764,7 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     vm.temp_roots.push(Value::Object(m));
     let mut k = 0f64;
     let r = vm.iterate(items, |vm, item| {
-        vm.room_each_added(k as usize, ITEM_BYTES);
+        vm.room_each(k as usize, ITEM_BYTES);
         let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
         k += 1.0;
         let mark = vm.temp_roots.len();
@@ -772,6 +775,7 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 let g = vm.new_array(Vec::new())?;
                 vm.temp_roots.push(Value::Object(g));
                 vm.coll_put(m, key, Value::Object(g))?;
+                vm.room_after_growth(ITEM_BYTES);
                 g
             }
         };

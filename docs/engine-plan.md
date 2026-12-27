@@ -2563,7 +2563,7 @@ work, natives have called script and written by the time they run out, and the f
   12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 - What the index of a `Map` or `Set` takes when it grows is known to the byte and taken at once, so it is a reason to collect only if it
   does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. A native loop that was promised room for its next
-  64 values asks again after such a growth (`room_each_added`).
+  64 values asks again right after such a growth (`room_after_growth`), before it makes anything else.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
 `split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, those that
