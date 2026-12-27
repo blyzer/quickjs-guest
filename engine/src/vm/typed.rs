@@ -10,7 +10,7 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Str, Value, LEN_AUTO};
+use crate::value::{Class, Obj, Str, Value, BIG_BASE, LEN_AUTO, SLOT_BYTES};
 
 /// Run `f`, then drop whatever it rooted, on success and on error alike.
 fn scoped<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -275,6 +275,7 @@ fn typed_from_object(vm: &mut Vm, args: Argv, kind: u8, src: Handle<Obj>, proto:
             vm.temp_roots.push(Value::Object(t.obj));
             for k in 0..len as u32 {
                 let v = get_i(vm, src, f64::from(k))?;
+                room_to_store(vm, v);
                 vm.ta_set_element(t.obj, Key::Index(k), v)?;
             }
             return Ok(Value::Object(t.obj));
@@ -287,10 +288,19 @@ fn typed_from_object(vm: &mut Vm, args: Argv, kind: u8, src: Handle<Obj>, proto:
         for i in 0..n {
             vm.heap.budget.charge(1)?;
             let v = vm.heap.array_get(values, i);
+            room_to_store(vm, v);
             vm.ta_set_element(t.obj, Key::Index(i as u32), v)?;
         }
         Ok(Value::Object(t.obj))
     })
+}
+
+/// Before a loop stores `v`: a boolean or a text becomes a BigInt first in an array of those.
+#[inline]
+fn room_to_store(vm: &mut Vm, v: Value) {
+    if !matches!(v, Value::Number(_) | Value::BigInt(_)) {
+        vm.last_room_beside(v, BIG_BASE + SLOT_BYTES);
+    }
 }
 
 /// `IteratorToList`. The iterator, its `next` and the values stay rooted until the caller's `scoped` ends.
@@ -394,6 +404,7 @@ fn typed_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 kv
             };
             vm.temp_roots.push(mapped);
+            room_to_store(vm, mapped);
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), mapped, true)?;
             vm.temp_roots.truncate(roots);
         }
@@ -410,6 +421,7 @@ fn typed_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let target = create_from(vm, this, &[Value::Number(items.len() as f64)], Access::Write)?;
         vm.temp_roots.push(Value::Object(target.obj));
         for (k, v) in items.into_iter().enumerate() {
+            room_to_store(vm, v);
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), v, true)?;
         }
         Ok(Value::Object(target.obj))
@@ -899,6 +911,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         for k in 0..len as usize {
             let v = get_i(vm, src, k as f64)?;
+            room_to_store(vm, v);
             vm.ta_set_element(target.obj, Key::Index((offset as usize + k) as u32), v)?;
         }
         Ok(Value::Undefined)

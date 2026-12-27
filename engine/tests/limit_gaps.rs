@@ -41,7 +41,7 @@ fn check(src: &str) {
     let high = lowest(src);
     let works = |memory| works(src, memory);
     // The search can end above limits that fail, with some that work below them.
-    let limits = (0..48).map(|i| (high + i * 1500).saturating_sub(36_000));
+    let limits = (0..=48).map(|i| (high + i * 1500).saturating_sub(36_000));
     let failing: Vec<u64> = limits.skip_while(|&m| !works(m)).filter(|&m| !works(m)).collect();
     assert!(failing.is_empty(), "{src}\n{high}: {failing:?} fail");
 }
@@ -67,6 +67,14 @@ fn typed_arrays() {
         ),
         ("let s=new Float64Array(1000).fill(1.5)", "s.join()"),
         ("let s=new BigInt64Array(1000).fill(7n)", "s.indexOf(8n)"),
+        (
+            "let s=new Array(1000).fill(true), b=new BigInt64Array(1000); for (let i = 0; i < 2000; i++) [i]",
+            "b.set(s)",
+        ),
+        (
+            "let s=new Array(1000).fill(true); for (let i = 0; i < 2000; i++) [i]",
+            "BigInt64Array.from(s)",
+        ),
         ("let s=new BigInt64Array(64).fill(7n)", "s.sort(Object.is)"),
         (
             "let s=new Array(1000).fill(1); for (let i = 0; i < 600; i++) [i]",
@@ -186,4 +194,32 @@ fn a_match_with_names_does_not_collect_every_time() {
     )
     .collections;
     assert!(collections < 500, "{collections}");
+}
+
+#[test]
+fn matches_of_many_groups() {
+    // The pairs of the `d` flag, the names, and the arguments of a replacement function: each takes many KB.
+    let limits = |src: &str, up: u64, step: usize| {
+        let low = lowest(src);
+        let failing: Vec<u64> = (0..up).step_by(step).filter(|&more| !works(src, low + more)).collect();
+        assert!(failing.is_empty(), "{src}\n{low}: {failing:?} fail");
+    };
+    limits(
+        "var r=new RegExp('^'+'(?=(.*))'.repeat(500),'d'),t='\\u4e00'.repeat(100),c=0;for(var i=0;i<12;i++){c+=r.exec(t).length}c",
+        90_000,
+        2000,
+    );
+    limits(
+        "var s='';for(var i=0;i<600;i++)s+='(?<n'+i+'>b)?';var r=new RegExp(s,'d');s=null;var B=new ArrayBuffer(1000000), \
+         t='b'.repeat(600),c=0;for(var i=0;i<12;i++)c+=r.exec(t).length;c",
+        80_000,
+        1000,
+    );
+    limits(
+        "var s='';for(var i=0;i<500;i++)s+='(?<n'+i+'>b)?';var r=new RegExp(s+'c','g');s=null; \
+         var B=new ArrayBuffer(1000000),t=('b'.repeat(500)+'c').repeat(4),c=0; \
+         for(var i=0;i<12;i++)c+=t.replace(r,function(a){return arguments.length+'q'}).length;c",
+        70_000,
+        1000,
+    );
 }

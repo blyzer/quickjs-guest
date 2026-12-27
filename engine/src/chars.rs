@@ -383,6 +383,15 @@ impl Chars {
         }
     }
 
+    /// The most that `mem_size` can be for `units` units out of a text that `is_wide` or not.
+    pub fn most_mem_size(units: usize, is_wide: bool) -> u64 {
+        if units <= INLINE && !is_wide {
+            0
+        } else {
+            TEXT_BLOCK + ((units as u64) << u32::from(is_wide))
+        }
+    }
+
     /// Bytes of the text itself.
     pub fn byte_size(&self) -> u64 {
         match &self.0 {

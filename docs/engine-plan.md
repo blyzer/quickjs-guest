@@ -2568,7 +2568,8 @@ work, natives have called script and written by the time they run out, and the f
   would collect. So every call that native code makes asks for the room of a turn (`room_to_call`), and so does reading an
   element that is made for it, of a string or a `BigInt64Array` (`get_i`). Script could run at both, so the caller has rooted all it needs. What
   makes more in a turn asks for that itself: a property with its shape (`PROP_BYTES`), an element of `Promise.all`, the text of a long BigInt, the
-  groups of a match.
+  groups of a match and their names, a value that is stored as a BigInt.
+- Most of these ask before every small thing, so where there is much room it is one comparison (`Budget::is_tight`).
 - What the index of a `Map` or `Set` takes when it grows is known to the byte and taken at once, so it is a reason to collect only if it
   does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. It may take the room of the
   turn that follows, so a native loop asks for that again right after such a growth (`room_after_growth`), before it makes anything else.

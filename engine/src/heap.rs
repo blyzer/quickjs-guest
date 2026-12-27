@@ -1253,6 +1253,7 @@ impl Heap {
     /// `Vm::make_room` look at the setting, so a normal run pays nothing.
     pub fn stress_gc(&mut self) {
         self.stress = true;
+        self.budget.always_tight();
         self.soft_limit = 0;
         self.atoms.never_reuse();
         self.units.never_reuse();

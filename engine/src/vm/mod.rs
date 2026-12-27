@@ -61,7 +61,7 @@ mod render;
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::{Budget, Trap};
+use crate::budget::{Budget, Trap, TIGHT};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
@@ -1009,7 +1009,10 @@ impl Vm {
 
     #[inline(always)]
     pub(crate) fn lacks_last_room(&self, bytes: u64) -> bool {
-        self.heap.budget.check_fits(bytes + LEAST_SLACK).is_err() && self.heap.has_taken_since(bytes)
+        // Decided when this is compiled for most callers, which leaves one comparison where there is much room.
+        (bytes + LEAST_SLACK > TIGHT || self.heap.budget.is_tight())
+            && self.heap.budget.check_fits(bytes + LEAST_SLACK).is_err()
+            && self.heap.has_taken_since(bytes)
     }
 
     /// In a loop that asks with `room_each` and adds to a collection, right after it added: the index may have grown and

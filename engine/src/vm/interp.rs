@@ -157,7 +157,7 @@ impl Vm {
     /// `call_value` and its like, with the callee, `this` and the arguments on the stack from `f_idx`.
     #[inline(always)]
     fn call_pushed(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
-        if self.lacks_last_room(MADE_BYTES) || self.heap.is_stressed() {
+        if self.heap.budget.is_tight() {
             self.room_to_call(f_idx);
         }
         self.native_depth += 1;
@@ -174,6 +174,9 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn room_to_call(&mut self, f_idx: usize) {
+        if !self.lacks_last_room(MADE_BYTES) && !self.heap.is_stressed() {
+            return;
+        }
         let is_script =
             matches!(self.stack[f_idx], Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. }));
         if !is_script {

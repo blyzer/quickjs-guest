@@ -18,11 +18,13 @@
 use super::array::MADE_BYTES;
 use super::desc::Desc;
 use super::iter::{HELPER, WRAP};
+use super::object::KEPT_STEP;
 use super::props::PROP_BYTES;
 use super::realm::HIDDEN;
 use super::string::Text;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::atom::ATOM_BASE;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
@@ -830,6 +832,7 @@ fn zip_build(vm: &mut Vm, iterables: Value, options: Value, keyed: bool, name: &
     if mode == LONGEST && !matches!(padding_opt, Value::Undefined) {
         if keyed {
             for i in 0..n {
+                vm.last_room(ATOM_BASE + KEPT_STEP);
                 let kv = vm.heap.array_get(ents, i * ZE + 3);
                 let key = vm.to_key(kv)?;
                 match vm.get_value(padding_opt, key) {
@@ -960,7 +963,7 @@ fn zip_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             for i in 0..n {
                 vm.last_room(PROP_BYTES);
                 let kv = vm.heap.array_get(ents, i * ZE + 3);
-                let key = vm.to_key(kv)?;
+                let key = vm.to_key_once(kv)?;
                 let v = vm.heap.array_get(res, i);
                 vm.define_or_throw(obj, key, &Desc::data(v, PropFlags::DEFAULT))?;
             }

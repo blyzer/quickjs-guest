@@ -58,7 +58,7 @@ fn idx_key(vm: &mut Vm, i: f64) -> R<Key> {
 }
 
 pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
-    if vm.lacks_last_room(MADE_BYTES) || vm.is_eager() {
+    if vm.heap.budget.is_tight() {
         room_to_read(vm, o);
     }
     vm.heap.budget.charge(1)?;
@@ -71,7 +71,7 @@ pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
 #[cold]
 #[inline(never)]
 fn room_to_read(vm: &mut Vm, o: Handle<Obj>) {
-    if !matches!(vm.heap.class(o), Class::Array { .. }) {
+    if (vm.lacks_last_room(MADE_BYTES) || vm.is_eager()) && !matches!(vm.heap.class(o), Class::Array { .. }) {
         vm.collect_for(MADE_BYTES);
     }
 }
@@ -149,7 +149,16 @@ fn room_for_next(vm: &mut Vm, o: Handle<Obj>, i: usize, v: Value) {
     vm.room_each_beside(v, i, each);
 }
 
+#[inline(never)]
+fn room_for_made(vm: &mut Vm, o: Handle<Obj>, i: usize, v: Value) {
+    vm.room_each_beside(v, i, MADE_BYTES);
+    if vm.lacks_last_room(PROP_BYTES) {
+        room_for_next(vm, o, i, v);
+    }
+}
+
 /// `create_i` in a loop over all the elements.
+#[inline(always)]
 fn add_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     room_for_element(vm, o, i, v);
     create_i(vm, o, i, v)
@@ -158,9 +167,8 @@ fn add_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
 /// `add_i` where native code makes the values.
 #[inline(always)]
 fn add_made_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
-    vm.room_each_beside(v, i as u32 as usize, MADE_BYTES);
-    if vm.lacks_last_room(PROP_BYTES) {
-        room_for_next(vm, o, i as usize, v);
+    if vm.is_room_turn(i as u32 as usize) || vm.heap.budget.is_tight() {
+        room_for_made(vm, o, i as usize, v);
     }
     create_i(vm, o, i, v)
 }
@@ -1216,34 +1224,43 @@ fn merge_sort<T: Copy>(vm: &mut Vm, items: &mut Vec<T>, mut first: impl FnMut(&m
         while i < n {
             let mid = (i + width).min(n);
             let hi = (i + 2 * width).min(n);
-            let (mut l, mut r, mut o) = (i, mid, i);
-            while l < mid && r < hi {
+            let (left, right, out) = (&items[i..mid], &items[mid..hi], &mut buf[i..hi]);
+            let (mut l, mut r) = (0, 0);
+            while l < left.len() && r < right.len() {
                 vm.heap.budget.charge(1)?;
-                if first(vm, items[r], items[l])? {
-                    buf[o] = items[r];
+                let (a, b) = (left[l], right[r]);
+                let to = l + r;
+                out[to] = if first(vm, b, a)? {
                     r += 1;
+                    b
                 } else {
-                    buf[o] = items[l];
                     l += 1;
-                }
-                o += 1;
+                    a
+                };
             }
-            while l < mid {
-                buf[o] = items[l];
-                l += 1;
-                o += 1;
-            }
-            while r < hi {
-                buf[o] = items[r];
-                r += 1;
-                o += 1;
-            }
+            // One of the two is used up.
+            let (rest_l, rest_r) = out[l + r..].split_at_mut(left.len() - l);
+            rest_l.copy_from_slice(&left[l..]);
+            rest_r.copy_from_slice(&right[r..]);
             i += 2 * width;
         }
         std::mem::swap(items, &mut buf);
         width *= 2;
     }
     Ok(())
+}
+
+/// Sort the values of `list` with a script's comparator.
+fn sort_with(vm: &mut Vm, list: Handle<Obj>, cmp: Value) -> R<()> {
+    let n = vm.heap.array_len(list);
+    vm.make_room(2 * SORT_ITEM_BYTES * n as u64);
+    // Copies to sort and to merge into: the comparator is called from a tight loop over plain values.
+    with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
+        let mut items: Vec<Value> = (0..n).map(|i| vm.heap.array_get(list, i)).collect();
+        merge_sort(vm, &mut items, |vm, b, a| comes_first(vm, cmp, b, a))?;
+        replace_list(vm, list, &items);
+        Ok(())
+    })
 }
 
 /// Collect the defined values (skipping holes when asked) and sort them. Returns their list, which stays
@@ -1271,14 +1288,7 @@ fn sorted_values(vm: &mut Vm, o: Handle<Obj>, len: f64, cmp: Value, skip_holes: 
         return Ok((list, undefined));
     }
     if !cmp.is_undefined() {
-        vm.make_room(2 * SORT_ITEM_BYTES * n as u64);
-        // Copies to sort and to merge into: the comparator is called from a tight loop over plain values.
-        with_external(vm, 2 * SORT_ITEM_BYTES * n as u64, |vm| {
-            let mut items: Vec<Value> = (0..n).map(|i| vm.heap.array_get(list, i)).collect();
-            merge_sort(vm, &mut items, |vm, b, a| comes_first(vm, cmp, b, a))?;
-            replace_list(vm, list, &items);
-            Ok(())
-        })?;
+        sort_with(vm, list, cmp)?;
         return Ok((list, undefined));
     }
     let mut keys = list;

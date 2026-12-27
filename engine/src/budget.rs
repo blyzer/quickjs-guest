@@ -34,6 +34,9 @@ impl Trap {
     }
 }
 
+/// See `Budget::is_tight`.
+pub(crate) const TIGHT: u64 = 4096;
+
 /// Fuel and heap limits plus the counters that enforce them.
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -48,6 +51,9 @@ pub struct Budget {
     /// heap's own accounting must equal.
     ext_used: u64,
     mem_peak: u64,
+    /// `is_tight` from more than so many bytes in use, and what it leaves free below the limit.
+    tight_from: u64,
+    margin: u64,
 }
 
 impl Budget {
@@ -60,6 +66,8 @@ impl Budget {
             mem_low: 0,
             ext_used: 0,
             mem_peak: 0,
+            tight_from: mem_limit.saturating_sub(TIGHT),
+            margin: TIGHT,
         }
     }
 
@@ -114,6 +122,24 @@ impl Budget {
     /// Give back what `reserve_external` counted.
     pub fn release_external(&mut self, bytes: u64) {
         self.ext_used -= bytes;
+        self.set_tight();
+    }
+
+    /// Whether `TIGHT` bytes more might not fit. One comparison, for what is asked before every small thing.
+    #[inline(always)]
+    pub(crate) fn is_tight(&self) -> bool {
+        self.mem_used > self.tight_from
+    }
+
+    /// `is_tight` from now on whatever is in use, for a stress run.
+    pub(crate) fn always_tight(&mut self) {
+        self.margin = u64::MAX;
+        self.set_tight();
+    }
+
+    /// After every change of `ext_used`.
+    fn set_tight(&mut self) {
+        self.tight_from = self.mem_limit.saturating_sub(self.ext_used.saturating_add(self.margin));
     }
 
     /// Account `bytes` of new heap. Fails without changing anything when the
@@ -151,6 +177,7 @@ impl Budget {
             return Err(Trap::OutOfMemory);
         }
         self.ext_used += bytes;
+        self.set_tight();
         if total > self.mem_peak {
             self.mem_peak = total;
         }
@@ -177,6 +204,7 @@ impl Budget {
         let base = self.mem_used.saturating_add(self.ext_used - s.settled.get());
         self.mem_peak = self.mem_peak.max(base.saturating_add(s.peak.get()).min(self.mem_limit));
         self.ext_used = self.ext_used - s.settled.get() + s.held.get();
+        self.set_tight();
         s.settled.set(s.held.get());
         s.peak.set(s.held.get());
         s.room.set(self.mem_limit.saturating_sub(base));
@@ -195,6 +223,7 @@ impl Budget {
     pub fn close_meter(&mut self, m: &Meter) -> Result<(), Trap> {
         let r = self.settle(m);
         self.ext_used -= m.0.settled.replace(0);
+        self.set_tight();
         m.0.held.set(0);
         m.0.peak.set(0);
         r
