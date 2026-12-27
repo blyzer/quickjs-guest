@@ -166,7 +166,7 @@ impl Vm {
         let bytes = OBJ_BASE + GEN_BYTES + exact(values, SLOT_BYTES) + exact(open, HANDLER_BYTES);
         if self.lacks_room(bytes, true) {
             self.collect_beside(v, bytes);
-            self.heap.will_take(bytes);
+            self.heap.will_take_frame(bytes);
         }
     }
 

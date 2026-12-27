@@ -169,7 +169,7 @@ pub struct Heap {
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
-    /// Since `will_take`: the bytes of the frames that were given back and are not saved again yet.
+    /// Since `will_take_frame`: the bytes of the frames that were given back and are not saved again yet.
     frames_out: Option<u64>,
     /// Collect at every point where a collection may run (`stress_gc`).
     stress: bool,
@@ -1271,16 +1271,22 @@ impl Heap {
     }
 
     /// All of the `bytes` that a collection was made for are about to be taken. That is no reason for the next
-    /// one, which is due half way from there to the limit. Only for the frame of a generator, which is really taken:
-    /// garbage could fill the place of anything else, and leave little for what does not ask. For the same reason
-    /// the limit goes down when a frame is given back (`gen_take`) and up again when it is saved, until the next
-    /// collection.
+    /// one, which is due half way from there to the limit. Only for what is really taken, and at once: garbage could
+    /// fill the place of anything else, and leave little for what does not ask.
     pub(crate) fn will_take(&mut self, bytes: u64) {
         let (used, room) = (self.budget.mem_used(), self.budget.room());
         if bytes <= room && !self.stress {
             let spare = room - bytes;
             let due = used + bytes + (spare / 2).max(GC_LEAST_GAIN).min(spare);
             self.soft_limit = self.soft_limit.max(due);
+        }
+    }
+
+    /// `will_take` for the frame of a generator: from now to the next collection the limit goes down when a frame is
+    /// given back (`gen_take`) and up again when it is saved.
+    pub(crate) fn will_take_frame(&mut self, bytes: u64) {
+        self.will_take(bytes);
+        if bytes <= self.budget.room() && !self.stress {
             self.frames_out = Some(0);
         }
     }

@@ -33,8 +33,9 @@ if (process.argv[2] === "--all") {
   if (root) {
     const list = /DEFAULT_SKIP_FEATURES[^=]*= &\[(.*?)\];/s.exec(readFileSync(new URL("../src/bin/t262.rs", import.meta.url), "utf8"))[1];
     // A test that needs several of them counts under the first in this order.
-    const first = ["Temporal", "explicit-resource-management", "Atomics", "SharedArrayBuffer", "set-methods", "cross-realm"];
-    const skipped = [...new Set([...first, ...[...list.matchAll(/^\s*"([^"]+)"/gm)].map((m) => m[1])])];
+    const first = ["Temporal", "explicit-resource-management", "Atomics", "SharedArrayBuffer", "cross-realm"];
+    const names = [...list.matchAll(/^\s*"([^"]+)"/gm)].map((m) => m[1]);
+    const skipped = [...new Set([...first.filter((f) => names.includes(f)), ...names])];
     const needs = new Map(shared.map((p) => {
       const meta = /\/\*---(.*?)---\*\//s.exec(readFileSync(`${root}/test/${p}`, "utf8"))?.[1] ?? "";
       const m = /^features:[ \t]*(?:\[(.*?)\]|((?:[\r\n]+[ \t]+-.*)+))/ms.exec(meta), names = (m?.[1] ?? m?.[2] ?? "").match(/[\w.-]*\w/g) ?? [];

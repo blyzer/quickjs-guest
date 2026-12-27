@@ -942,6 +942,33 @@ impl Vm {
         }
     }
 
+    /// `make_room` for exactly `bytes`, which are taken next and nothing else with them, if the room for `beside` more
+    /// is left then. Nothing else may keep the values `held`. As the bytes are taken, they are no reason for another
+    /// collection.
+    #[inline]
+    pub(crate) fn room_to_take(&mut self, held: &[Value], bytes: u64, beside: u64) {
+        let all = bytes.saturating_add(beside);
+        if self.heap.is_stressed()
+            || (bytes > 0 && self.heap.budget.check_fits(all.saturating_add(ROOM_SLACK)).is_err())
+        {
+            self.collect_to_take(held, bytes, all);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_to_take(&mut self, held: &[Value], bytes: u64, all: u64) {
+        let fits = self.heap.budget.check_fits(bytes).is_ok();
+        if fits && self.heap.is_short(all) && !self.heap.is_stressed() {
+            return;
+        }
+        let keep = self.temp_roots.len();
+        self.temp_roots.extend_from_slice(held);
+        self.collect_for(all);
+        self.temp_roots.truncate(keep);
+        self.heap.will_take(bytes);
+    }
+
     /// Whether a loop asks for room before it makes its value number `i`, for `ROOM_TURNS` at once. A stress run of a
     /// debug build asks every time, as few tests have long loops.
     #[inline(always)]

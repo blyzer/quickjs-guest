@@ -395,10 +395,19 @@ fn set_methods_that_call_themselves_end_in_a_range_error() {
 #[test]
 fn what_set_methods_leave_behind_is_collected_while_they_run() {
     // Each value comes in an object of its own; together they take many times the limit.
-    let like = "{size: 0, has() {}, keys: () => many.values().map(x => x)}";
+    let keys = "{size: 0, has() {}, keys: () => many.values().map(x => x)}";
     for method in SET_METHODS {
+        // The two that end at the first value that is not there have to find them all.
+        let (a, like) = match method {
+            "isSupersetOf" => ("many", keys),
+            "isSubsetOf" => (
+                "Array(8000).keys()",
+                "{size: 1 / 0, has: v => [{v}, {v}, {v}], keys() {}}",
+            ),
+            _ => ("[-1]", keys),
+        };
         let src = format!(
-            "var many = [], a = new Set([-1]); for (var i = 0; i < 60000; i++) many.push(i % 50); \
+            "var many = []; for (var i = 0; i < 60000; i++) many.push(i % 50); var a = new Set({a}); \
              var r = a.{method}({like}); r.size ?? r"
         );
         let r = run_with(
@@ -409,6 +418,7 @@ fn what_set_methods_leave_behind_is_collected_while_they_run() {
             },
         );
         assert!(matches!(r.outcome, Outcome::Ok { .. }), "{method}: {:?}", r.outcome);
+        assert!(r.collections > 5, "{method}: {} collections", r.collections);
     }
     // A set that most values were taken out of does not keep their places.
     let kept = |n: u32| {
@@ -485,29 +495,88 @@ fn a_limit_that_works_for_a_set_method_works_when_raised() {
             let mid = (low + high) / 2;
             *(if works(mid) { &mut high } else { &mut low }) = mid;
         }
-        for memory in (high..2 * high).step_by(high as usize / 60) {
-            assert!(works(memory), "{end}: {memory}, and {high} is enough");
+        // The search ends above a gap as well as below one, so look at less than what it found, too.
+        let mut enough = None;
+        for memory in (high / 2..2 * high).step_by(high as usize / 120) {
+            if works(memory) {
+                enough = enough.or(Some(memory));
+            } else if let Some(less) = enough {
+                panic!("{end}: {memory} is too little, and {less} is enough");
+            }
         }
+        assert!(enough.is_some(), "{end}");
     }
 }
 
 #[test]
 fn a_value_that_is_there_already_asks_for_no_room() {
     // The index of the copy is full, and there is no room for the next size. No value needs it.
-    let src = "var a = new Set; for (var i = 0; i < 4096; i++) a.add(i); a.METHOD.size";
-    for method in [
-        "union(a)",
-        "symmetricDifference({size: 9, has() {}, keys: () => Array(4096).fill(-1).values()})",
+    let src = "var a = new Set; for (var i = 0; i < 4096; i++) a.add(i); a.union(a).size";
+    let run = |memory| run_with(src, Limits { fuel: u64::MAX, memory });
+    let free = run(1 << 30);
+    for more in [0, 20_000, 60_000, 120_000] {
+        let r = run(free.mem_peak + more);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        assert!(r.collections < 40, "{} collections", r.collections);
+    }
+}
+
+#[test]
+fn values_that_come_and_go_do_not_collect_again_and_again() {
+    // Nothing but the values of `live` and one small collection, so a collection of the heap finds nothing.
+    let live = "var live = []; for (var i = 0; i < 6000; i++) live.push({i});";
+    let big = format!("{} var s = new Set(keys), b = (1n << 100000n) + 1n;", colliding(200));
+    for (made, turns) in [
+        // An index that grows by more than there is room for beside it.
+        (
+            "var s = new Set;",
+            "for (var r = 0; r < 60; r++) { s.clear(); for (var i = 0; i < 1030; i++) s.add(i) }",
+        ),
+        // One that is made anew in its place.
+        (
+            "var s = new Set;",
+            "for (var i = 0; i < 6000; i++) { s.add(i); s.delete(i) }",
+        ),
+        (
+            "var s = new WeakSet;",
+            "for (var i = 0; i < 6000; i++) { s.add(live[i]); s.delete(live[i]) }",
+        ),
+        // A large key that an ordered index copies.
+        (&big, "for (var i = 0; i < 300; i++) { s.add(b); s.delete(b) }"),
     ] {
-        let src = src.replace("METHOD", method);
+        let src = format!("{made} {live} {turns} 1");
         let run = |memory| run_with(&src, Limits { fuel: u64::MAX, memory });
-        let free = run(1 << 30);
-        for more in [0, 20_000, 60_000, 120_000] {
-            let r = run(free.mem_peak + more);
-            assert!(matches!(r.outcome, Outcome::Ok { .. }), "{method}: {:?}", r.outcome);
-            assert!(r.collections < 40, "{method}: {} collections", r.collections);
+        let works = |memory| matches!(run(memory).outcome, Outcome::Ok { .. });
+        let (mut low, mut high) = (0, 8 << 20);
+        while high - low > 64 {
+            let mid = (low + high) / 2;
+            *(if works(mid) { &mut high } else { &mut low }) = mid;
+        }
+        for more in [0, 900, 8_000, 20_000, 30_000, 36_000, 42_000] {
+            let r = run(high + more);
+            assert!(matches!(r.outcome, Outcome::Ok { .. }), "{turns}: {:?}", r.outcome);
+            assert!(r.collections < 40, "{turns} {more}: {} collections", r.collections);
         }
     }
+}
+
+#[test]
+fn set_methods_charge_for_every_value() {
+    // The sides are sets, so no script runs that would pay for itself.
+    for method in SET_METHODS {
+        let cost_of = |n: u32| {
+            let made = format!("var a = new Set, b; for (var i = 0; i < {n}; i++) a.add(i); b = new Set(a);");
+            cost(&made, &format!("a.{method}(b)"))
+        };
+        let more = cost_of(2000) - cost_of(1000);
+        // `isDisjointFrom` finds the first value of the one in the other.
+        assert!(more >= 2000 || method == "isDisjointFrom", "{method}: {more}");
+    }
+    let apart = |n: u32| {
+        let made = format!("var a = new Set, b = new Set; for (var i = 0; i < {n}; i++) {{ a.add(i); b.add(-1 - i) }}");
+        cost(&made, "a.isDisjointFrom(b)")
+    };
+    assert!(apart(2000) - apart(1000) >= 2000);
 }
 
 #[test]
@@ -515,5 +584,6 @@ fn a_long_search_among_colliding_keys_is_paid_for() {
     // They all have one home, and the last is 99 places from it.
     let made = format!("{} var a = new Set(keys);", colliding(100));
     let (near, far) = (cost(&made, "a.has(keys[0])"), cost(&made, "a.has(keys[99])"));
-    assert_eq!(far - near, 99 / 8);
+    // One for 8 places, and a place where the hash is the same counts for 3.
+    assert_eq!(far - near, 3 * 99 / 8);
 }

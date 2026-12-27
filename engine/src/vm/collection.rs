@@ -97,7 +97,7 @@ impl Vm {
 
     /// The position in `entries` of the live entry whose key is `key`.
     fn coll_find(&mut self, h: Handle<Obj>, key: Value, hash: u32) -> R<Option<usize>> {
-        let mut probe = 0usize;
+        let (mut probe, mut work) = (0usize, 0u32);
         loop {
             let (slot, ek, eh) = {
                 let Class::Collection(c) = self.heap.class(h) else {
@@ -121,8 +121,11 @@ impl Vm {
             if probe > REACH {
                 return Ok(None);
             }
-            // Hardly any key lies this far from home, unless it was chosen to.
-            if probe.is_multiple_of(8) {
+            // Hardly any key lies far from home or has the hash of another, unless it was chosen to. The keys themselves are
+            // compared if the hashes are equal, which takes longer.
+            work += if eh == hash { 3 } else { 1 };
+            if work >= 8 {
+                work -= 8;
                 self.heap.budget.charge(1)?;
             }
         }
@@ -344,13 +347,12 @@ impl Vm {
     fn coll_make_room(&mut self, held: [Value; 3], bytes: u64) {
         // A loop over many values has asked for the room of the next few (`room_each`), which a large request is not
         // to take away.
-        let lacks = |more, exact| self.lacks_room(bytes + more, exact);
-        if lacks(0, true) || (bytes > ROOM_SLACK && lacks(u64::from(ROOM_TURNS) * ITEM_BYTES, false)) {
-            let keep = self.temp_roots.len();
-            self.temp_roots.extend(held);
-            self.collect_for(bytes);
-            self.temp_roots.truncate(keep);
-        }
+        let beside = if bytes > ROOM_SLACK {
+            u64::from(ROOM_TURNS) * ITEM_BYTES
+        } else {
+            0
+        };
+        self.room_to_take(&held, bytes, beside);
     }
 
     /// What `key` will cost in an ordered index: `CollKey::bytes`.
@@ -684,11 +686,11 @@ fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     Ok(this)
 }
 
-/// `new Map(iterable)` / `new Set(iterable)`: adopt the object `new` made, then feed the
-/// iterable through the (possibly overridden) `set` / `add`.
 /// About what one item of a list takes on its way into a new collection: a result of `next`, a pair, an entry.
 const ITEM_BYTES: u64 = 512;
 
+/// `new Map(iterable)` / `new Set(iterable)`: adopt the object `new` made, then feed the
+/// iterable through the (possibly overridden) `set` / `add`.
 fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, weak: bool) -> R<Value> {
     let name = match (weak, map) {
         (false, true) => "Map",

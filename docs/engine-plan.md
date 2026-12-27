@@ -2556,8 +2556,8 @@ work, natives have called script and written by the time they run out, and the f
 - A collection that is due also runs between two promise jobs, as a job may run native code only (`run_jobs`).
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
   left beside what is asked for, and at least 2 KiB, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
-  saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take`); it moves down
-  and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
+  saved really takes what was asked for, and so does the index of a `Map` or `Set` that grows (`room_to_take`), so the next collection
+  is not due before that (`Heap::will_take`); it moves down and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
   arguments) a program can still fail, and that with 12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
 
@@ -2997,8 +2997,9 @@ program ends with, gives to `JSON.stringify` or uses as a name asks for all the 
 
 Three things in older code came up on the way:
 
-- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home. Hardly
-  any ordinary key lies that far; chosen ones went 128 places for nothing, up to 360 ns per fuel, and now 45.
+- **Colliding keys.** A search in the index of a `Map` or `Set` costs one fuel more for every 8 places that it goes from home, and a
+  place whose key has the same hash counts for 3, as the keys are compared. Hardly any ordinary key lies that far; chosen ones went
+  128 places for nothing, up to 360 ns per fuel, and now about 30.
 - **Deleted entries.** A walk passes over 8 of them for one fuel, no longer 32.
 - **Transitions.** A shape with many transitions remembers the one that it last found away from its home in the index. Seven new names had moved the key of an object
   literal a few places from its home in the index of the empty shape, and `binary-trees` ran 3.3% more instructions. It is back where
