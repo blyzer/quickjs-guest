@@ -9,7 +9,7 @@
 
 use super::array::{list_push, new_list, to_integer, to_length};
 use super::regexp::Match;
-use super::{Argv, Ex, Key, NativeFn, Vm, R};
+use super::{Argv, Ex, Key, NativeFn, QuickFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
@@ -83,7 +83,8 @@ impl Vm {
             ("sub", 0, html_sub),
             ("sup", 0, html_sup),
         ] {
-            self.method(sp, name, len, f)?;
+            let quick = (name == "charCodeAt").then_some(quick_char_code_at as QuickFn);
+            self.quick_method(sp, name, len, f, quick)?;
         }
         // trimStart/trimEnd, and trimLeft/trimRight as the very same function objects.
         let start = self.method(sp, "trimStart", 0, trim_start)?;
@@ -545,6 +546,20 @@ fn char_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let k = pos as usize;
         substring_value(vm, &c, k, k + 1)
     })
+}
+
+/// `charCodeAt` of a flat string and an index in it.
+fn quick_char_code_at(vm: &mut Vm, argc: usize) -> Option<Value> {
+    let [.., Value::String(h), Value::Number(n)] = vm.stack[..] else {
+        return None;
+    };
+    // A stress run of a debug build collects on the long way.
+    if argc != 1 || vm.is_eager() {
+        return None;
+    }
+    let i = n as u32;
+    let c = vm.heap.flat_chars(h)?;
+    (f64::from(i) == n && (i as usize) < c.len()).then(|| Value::Number(f64::from(c.unit(i as usize))))
 }
 
 fn char_code_at(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {

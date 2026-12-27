@@ -437,24 +437,8 @@ impl Vm {
                 self.run_function(f_idx, argc, code, env, construct.is_some())
             }
             Class::Native(i) => {
-                let f = self.natives[*i as usize].f;
-                let this = self.stack[f_idx + 1];
-                if construct.is_some() {
-                    self.pending_nt = Value::Undefined;
-                }
-                // The keys the native made are roots until it is done, whichever way it ends.
-                let keys = self.key_mark();
-                let r = f(
-                    self,
-                    this,
-                    Argv {
-                        base: f_idx + 2,
-                        len: argc,
-                    },
-                    construct.is_some(),
-                );
-                self.unroot_atoms(keys);
-                let r = r?;
+                let i = *i;
+                let r = self.call_native(i, f_idx, argc, construct.is_some())?;
                 match (construct, r) {
                     (Some(_), Value::Object(_)) => Ok(r),
                     (Some(t), _) => Ok(t),
@@ -498,6 +482,42 @@ impl Vm {
             // more arm slows every call down.
             _ => self.call_proxy(h, callee, f_idx, argc, construct),
         }
+    }
+
+    /// Call built-in number `i`, which is at `f_idx` with `argc` arguments.
+    #[inline(always)]
+    fn call_native(&mut self, i: u32, f_idx: usize, argc: usize, construct: bool) -> R<Value> {
+        let f = self.natives[i as usize].f;
+        let this = self.stack[f_idx + 1];
+        if construct {
+            self.pending_nt = Value::Undefined;
+        }
+        // The keys the native made are roots until it is done, whichever way it ends.
+        let keys = self.key_mark();
+        let args = Argv {
+            base: f_idx + 2,
+            len: argc,
+        };
+        let r = f(self, this, args, construct);
+        self.unroot_atoms(keys);
+        r
+    }
+
+    /// `call_at` for a callee that is no script function, from the interpreter loop.
+    #[inline(never)]
+    fn call_built_in(&mut self, f_idx: usize, argc: usize) -> R<Value> {
+        if let Value::Object(h) = self.stack[f_idx] {
+            if let Class::Native(i) = self.heap.class(h) {
+                let i = *i;
+                if let Some(quick) = self.natives[i as usize].quick {
+                    if let Some(v) = quick(self, argc) {
+                        return Ok(v);
+                    }
+                }
+                return self.call_native(i, f_idx, argc, false);
+            }
+        }
+        self.call_at(f_idx, argc, None)
     }
 
     fn not_callable(&mut self, v: Value) -> Ex {
@@ -1478,7 +1498,7 @@ impl Vm {
                         tri!(self.push_frame(f_idx, argc as usize, ci, env));
                         continue 'frames;
                     }
-                    let r = tri!(self.call_at(f_idx, argc as usize, None));
+                    let r = tri!(self.call_built_in(f_idx, argc as usize));
                     self.stack.truncate(f_idx);
                     self.stack.push(r);
                 }};
@@ -1780,8 +1800,7 @@ impl Vm {
                         let Some(Value::Object(arr)) = self.stack.last().copied() else {
                             unreachable!("an array")
                         };
-                        let n = self.heap.array_len(arr);
-                        tri!(self.heap.array_set(arr, n, v).map_err(Ex::from));
+                        tri!(self.heap.array_push(arr, v).map_err(Ex::from));
                     }
                     Op::InitProp(a) => {
                         let v = pop!();
@@ -2638,6 +2657,16 @@ impl Vm {
     /// `base[k] = v` when `Heap::elem_store` has not done it.
     #[inline(never)]
     fn elem_write_slow(&mut self, base: Value, k: Value, v: Value, strict: bool) -> R<()> {
+        // A hole of a plain dense array or the place after its last element. `set_obj` finds the index on none of the
+        // three objects it looks at and is charged for each.
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if super::ops::number_index(n).is_some()
+                && self.has_plain_array_protos(h)
+                && self.heap.array_put(h, n as usize, v, 3)
+            {
+                return Ok(());
+            }
+        }
         let key = match (base, k) {
             (Value::Undefined | Value::Null | Value::Empty, _) => self.key_lenient(k)?,
             (_, Value::Object(_)) => self.key_rooted(k, &[base, v])?,

@@ -33,6 +33,26 @@ fn push_calls_a_setter_for_the_index_on_object_prototype() {
 }
 
 #[test]
+fn a_store_site_sees_a_setter_on_object_prototype_come_and_go() {
+    let src = "var seen = ''; function add(a, v) { a[a.length] = v; return a.length; } var r = ''; \
+               for (var i = 0; i < 6; i++) { \
+                 if (i === 2) Object.defineProperty(Object.prototype, '1', {set: function (v) { seen += v; }, configurable: true}); \
+                 if (i === 4) delete Object.prototype['1']; \
+                 r += add([0], i); \
+               } r + ' ' + seen";
+    assert_eq!(ok(src), r#""221122 23""#);
+}
+
+#[test]
+fn a_proxy_above_array_prototype_is_asked() {
+    let src = "var p = Object.getPrototypeOf(Array.prototype), a = [], log = ''; \
+               function add(v) { a.push(v); a[a.length] = v; } add(1); \
+               Object.setPrototypeOf(Array.prototype, new Proxy(p, {set: function (t, k, v, r) { log += k; return Reflect.set(t, k, v, r); }})); \
+               add(2); Object.setPrototypeOf(Array.prototype, p); add(3); log + ' ' + a.join()";
+    assert_eq!(ok(src), r#""23 1,1,2,2,3,3""#);
+}
+
+#[test]
 fn the_shortcut_comes_back_after_the_index_atoms_are_collected() {
     // Interning an index text turns the shortcut off; once nothing holds it, it is on again and
     // still right.
@@ -172,4 +192,92 @@ fn a_typed_array_answers_numbers_itself_at_a_warm_place() {
                for (var i = 0; i < 4; i++) { w(t, i); w(o, i); r.push(f(p), f(t) === undefined, f(o) === undefined, \
                Object.keys(t).length, Object.keys(o).length); } r.join()";
     assert_eq!(ok(src), format!("{:?}", ["7,true,true,1,0"; 4].join(",")));
+}
+
+/// Programs around the short ways of `push`, `pop` and the store after the last element, with the fuel that each spent
+/// before there were any beside that of `0`, and the sum of what the run reports at each lower limit.
+const PRICED: &[(&str, u64, u64)] = &[
+    (
+        "var a = []; for (var i = 0; i < 9; i++) a.push(i); while (a.length) a.pop();",
+        1272,
+        818836,
+    ),
+    ("var a = []; for (var i = 0; i < 9; i++) a[a.length] = i;", 893, 407225),
+    (
+        "var a = [1, , 3], b = new Array(3); a[1] = 2; b[2] = 1; b[0] = 1; b.push(1);",
+        1114,
+        630691,
+    ),
+    // A plain element of `Array.prototype` ends the walk of a store one object earlier.
+    (
+        "Array.prototype[1] = 5; var a = [0]; a[1] = 1; a.push(2); a[3] = 3;",
+        886,
+        401333,
+    ),
+    (
+        "class S extends Array {} var a = new S(); a.push(1); a[1] = 2; a.pop();",
+        1048,
+        562901,
+    ),
+    (
+        "var a = [1, 2, 3].map(function (x) { return x; }).filter(function (x) { return x > 1; });",
+        1204,
+        744272,
+    ),
+];
+
+#[test]
+fn the_short_ways_cost_what_the_long_ones_did() {
+    let fuel = |src: &str, fuel| {
+        let limits = Limits {
+            fuel,
+            ..Limits::default()
+        };
+        run_with(src, limits).fuel_used
+    };
+    for &(src, whole, below) in PRICED {
+        // The built-ins are made first, for a price that every new one changes.
+        let start = fuel("0", u64::MAX);
+        let total = fuel(src, u64::MAX) - start;
+        let sum = (0..total).map(|l| fuel(src, start + l) - start).sum::<u64>();
+        assert_eq!((total, sum), (whole, below), "{src}");
+    }
+}
+
+#[test]
+fn elements_count_the_same_whichever_way_they_are_added() {
+    // From five elements on, each counts for 16 bytes.
+    let peak = |body: &str, n: usize| {
+        let r = run_with(
+            &format!("var a = []; for (var i = 0; i < {n}; i++) {body} 0"),
+            Limits::default(),
+        );
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{:?}", r.outcome);
+        r.mem_peak
+    };
+    for body in [
+        "a.push(i);",
+        "a[a.length] = i;",
+        "a[i] = i;",
+        "{ a.push(i, i); a.pop(); }",
+    ] {
+        assert_eq!(peak(body, 3000) - peak(body, 1000), 2000 * 16, "{body}");
+    }
+}
+
+#[test]
+fn a_store_that_does_not_fit_leaves_the_memory_limit_whole() {
+    for body in ["a.push(1)", "a[a.length] = 1"] {
+        let limits = Limits {
+            memory: 1 << 20,
+            ..Limits::default()
+        };
+        let r = run_with(&format!("var a = []; for (;;) {body};"), limits);
+        assert!(
+            matches!(r.outcome, Outcome::Trap(t) if t.name() == "OutOfMemory"),
+            "{:?}",
+            r.outcome
+        );
+        assert!(r.mem_peak <= 1 << 20 && r.mem_peak > (1 << 20) - 64, "{}", r.mem_peak);
+    }
 }

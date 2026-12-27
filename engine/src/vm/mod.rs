@@ -56,7 +56,7 @@ mod with;
 pub use interp::reg;
 mod object;
 mod ops;
-mod props;
+pub(crate) mod props;
 mod realm;
 mod render;
 
@@ -144,7 +144,13 @@ pub(crate) struct NativeEntry {
     pub ctor: bool,
     /// Reads `new.target.prototype` itself, after it has checked its arguments (`Vm::take_new_target`).
     pub lazy: bool,
+    /// The short way of a call that needs neither a conversion nor a collection.
+    pub quick: Option<QuickFn>,
 }
+
+/// The whole of a call without `new`, whose callee, `this` and this many arguments are on top of the stack. `None` if
+/// nothing was done, and `NativeEntry::f` has to be called.
+pub(crate) type QuickFn = fn(&mut Vm, usize) -> Option<Value>;
 
 #[derive(Clone, Copy)]
 pub struct Atoms {

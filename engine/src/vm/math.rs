@@ -2,7 +2,7 @@
 //! result is the same on every platform; `Math.random` is a seeded generator inside the
 //! machine, so a run is reproducible.
 
-use super::{Argv, NativeFn, Vm, R};
+use super::{Argv, NativeFn, QuickFn, Vm, R};
 use crate::float16;
 use crate::shape::PropFlags;
 use crate::value::Value;
@@ -40,7 +40,8 @@ impl Vm {
             self.heap.define(math, a, Value::Number(v), PropFlags::FROZEN_HIDDEN)?;
         }
         for (n, len, f) in FUNCTIONS {
-            self.method(math, n, *len, *f)?;
+            let quick = QUICK.iter().find(|q| q.0 == *n).map(|q| q.1);
+            self.quick_method(math, n, *len, *f, quick)?;
         }
         let tag = self.new_str("Math")?;
         let key = self.realm.sym.to_string_tag;
@@ -58,9 +59,20 @@ macro_rules! unary {
             Ok(Value::Number(f(x)))
         }
     };
+    // With a short way for a number, which needs no conversion.
+    ($name:ident, $quick:ident, $f:expr) => {
+        unary!($name, $f);
+        fn $quick(vm: &mut Vm, argc: usize) -> Option<Value> {
+            let f: fn(f64) -> f64 = $f;
+            match vm.stack.last() {
+                Some(&Value::Number(x)) if argc == 1 => Some(Value::Number(f(x))),
+                _ => None,
+            }
+        }
+    };
 }
 
-unary!(abs, f64::abs);
+unary!(abs, quick_abs, f64::abs);
 unary!(acos, libm::acos);
 unary!(acosh, libm::acosh);
 unary!(asin, libm::asin);
@@ -68,26 +80,26 @@ unary!(asinh, libm::asinh);
 unary!(atan, libm::atan);
 unary!(atanh, libm::atanh);
 unary!(cbrt, libm::cbrt);
-unary!(ceil, f64::ceil);
+unary!(ceil, quick_ceil, f64::ceil);
 unary!(cos, libm::cos);
 unary!(cosh, libm::cosh);
 unary!(exp, libm::exp);
 unary!(expm1, libm::expm1);
-unary!(floor, f64::floor);
+unary!(floor, quick_floor, f64::floor);
 unary!(f16round, |x| float16::to_f64(float16::from_f64(x)));
 unary!(fround, |x| x as f32 as f64);
 unary!(log, libm::log);
 unary!(log10, libm::log10);
 unary!(log1p, libm::log1p);
 unary!(log2, libm::log2);
-unary!(round, js_round);
+unary!(round, quick_round, js_round);
 unary!(sign, |x| if x.is_nan() || x == 0.0 { x } else { x.signum() });
 unary!(sin, libm::sin);
 unary!(sinh, libm::sinh);
-unary!(sqrt, f64::sqrt);
+unary!(sqrt, quick_sqrt, f64::sqrt);
 unary!(tan, libm::tan);
 unary!(tanh, libm::tanh);
-unary!(trunc, f64::trunc);
+unary!(trunc, quick_trunc, f64::trunc);
 
 /// `Math.round`: halves go up, and a result that rounds to zero keeps the sign of `x`.
 fn js_round(x: f64) -> f64 {
@@ -161,6 +173,29 @@ fn max(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     Ok(Value::Number(if nan { f64::NAN } else { best }))
 }
 
+/// `max` of two numbers.
+fn quick_max(vm: &mut Vm, argc: usize) -> Option<Value> {
+    let (a, b) = two_numbers(vm, argc)?;
+    let second = b > a || (b == 0.0 && a == 0.0 && !b.is_sign_negative());
+    Some(Value::Number(if second { b } else { a }))
+}
+
+/// `min` of two numbers.
+fn quick_min(vm: &mut Vm, argc: usize) -> Option<Value> {
+    let (a, b) = two_numbers(vm, argc)?;
+    let second = b < a || (b == 0.0 && a == 0.0 && b.is_sign_negative());
+    Some(Value::Number(if second { b } else { a }))
+}
+
+/// The two arguments of a call with exactly these, if both are numbers and neither is `NaN`.
+#[inline(always)]
+fn two_numbers(vm: &Vm, argc: usize) -> Option<(f64, f64)> {
+    match vm.stack[..] {
+        [.., Value::Number(a), Value::Number(b)] if argc == 2 && !a.is_nan() && !b.is_nan() => Some((a, b)),
+        _ => None,
+    }
+}
+
 fn min(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let mut best = f64::INFINITY;
     let mut nan = false;
@@ -187,6 +222,18 @@ fn random(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
     let bits = x.wrapping_add(y) >> 11;
     Ok(Value::Number(bits as f64 / (1u64 << 53) as f64))
 }
+
+/// The functions with a short way for numbers.
+const QUICK: &[(&str, QuickFn)] = &[
+    ("abs", quick_abs),
+    ("ceil", quick_ceil),
+    ("floor", quick_floor),
+    ("max", quick_max),
+    ("min", quick_min),
+    ("round", quick_round),
+    ("sqrt", quick_sqrt),
+    ("trunc", quick_trunc),
+];
 
 const FUNCTIONS: &[(&str, u32, NativeFn)] = &[
     ("abs", 1, abs),

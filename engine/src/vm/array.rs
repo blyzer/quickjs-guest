@@ -11,7 +11,7 @@
 use super::desc::Desc;
 use super::props::DENSE_GAP;
 use super::props::PROP_BYTES;
-use super::{Argv, Key, NativeFn, Vm, R};
+use super::{Argv, Key, NativeFn, QuickFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
@@ -217,6 +217,10 @@ fn del_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<()> {
 
 /// `CreateDataPropertyOrThrow(o, i, v)`.
 pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    // Any element that a dense array has can be redefined, and it takes the next one if it is extensible.
+    if i < INDEX_END && vm.heap.array_put(o, i as usize, v, 1) {
+        return Ok(());
+    }
     vm.heap.budget.charge(1)?;
     if i < INDEX_END {
         return vm.define_or_throw(o, Key::Index(i as u32), &Desc::data(v, PropFlags::DEFAULT));
@@ -1029,6 +1033,28 @@ fn push(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     })
 }
 
+/// `push` of one value on a plain dense array, for the same charges.
+fn quick_push(vm: &mut Vm, argc: usize) -> Option<Value> {
+    let [.., Value::Object(o), v] = vm.stack[..] else {
+        return None;
+    };
+    if argc != 1 || !vm.has_plain_array_protos(o) {
+        return None;
+    }
+    vm.heap.array_append(o, v, 1).map(|n| Value::Number(f64::from(n)))
+}
+
+/// `pop` of a plain dense array, for the same charge.
+fn quick_pop(vm: &mut Vm, argc: usize) -> Option<Value> {
+    let [.., Value::Object(o)] = vm.stack[..] else {
+        return None;
+    };
+    if argc != 0 || !vm.has_plain_array_protos(o) {
+        return None;
+    }
+    vm.heap.array_take_last(o, 1)
+}
+
 fn pop(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
     if let Value::Object(o) = this {
         if plain_dense_array(vm, o) {
@@ -1685,7 +1711,12 @@ impl Vm {
             ("unshift", 1, unshift),
             ("with", 2, with),
         ] {
-            self.method(ap, name, len, f)?;
+            let quick = match name {
+                "pop" => Some(quick_pop as QuickFn),
+                "push" => Some(quick_push as QuickFn),
+                _ => None,
+            };
+            self.quick_method(ap, name, len, f, quick)?;
         }
         // The names a `with (array)` does not see.
         let hidden = self.heap.new_object(None)?;
