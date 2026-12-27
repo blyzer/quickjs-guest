@@ -10,11 +10,12 @@
 
 use super::desc::Desc;
 use super::props::DENSE_GAP;
+use super::props::PROP_BYTES;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{list, list_step, Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
+use crate::value::{list, list_step, Class, Obj, Value, BIG_BASE, OBJ_BASE, SLOT_BYTES};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -57,9 +58,22 @@ fn idx_key(vm: &mut Vm, i: f64) -> R<Key> {
 }
 
 pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
+    if vm.lacks_last_room(MADE_BYTES) || vm.is_eager() {
+        room_to_read(vm, o);
+    }
     vm.heap.budget.charge(1)?;
     let k = idx_key(vm, i)?;
     vm.get_obj(o, k, Value::Object(o))
+}
+
+/// Reading an element of a string or a typed array can make its value. As a getter could run here, the caller keeps `o` and all
+/// that it goes on with.
+#[cold]
+#[inline(never)]
+fn room_to_read(vm: &mut Vm, o: Handle<Obj>) {
+    if !matches!(vm.heap.class(o), Class::Array { .. }) {
+        vm.collect_for(MADE_BYTES);
+    }
 }
 
 fn has_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<bool> {
@@ -113,21 +127,26 @@ pub(super) const MADE_BYTES: u64 = 2 * OBJ_BASE + 11 * SLOT_BYTES;
 /// of the next ones. All else that the caller goes on with has to be rooted.
 #[inline(always)]
 fn room_for_element(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) {
-    if vm.is_room_turn(i as u32 as usize) || vm.lacks_last_room(SLOT_BYTES) {
+    if vm.is_room_turn(i as u32 as usize) || vm.lacks_last_room(PROP_BYTES) {
         room_for_next(vm, o, i as usize, v);
     }
 }
 
 #[inline(never)]
 fn room_for_next(vm: &mut Vm, o: Handle<Obj>, i: usize, v: Value) {
-    let is_new = match vm.heap.class(o) {
-        Class::Array { elems, .. } => i >= elems.len(),
-        Class::Typed { .. } => false,
-        _ => true,
+    let each = match vm.heap.class(o) {
+        Class::Array { elems, sparse, .. } if !sparse && i <= elems.len() => {
+            if i < elems.len() && !vm.is_eager() {
+                return;
+            }
+            SLOT_BYTES
+        }
+        // Storing a boolean or a text can make a BigInt.
+        Class::Typed { .. } if matches!(v, Value::Number(_) | Value::BigInt(_)) && !vm.is_eager() => return,
+        Class::Typed { .. } => BIG_BASE + SLOT_BYTES,
+        _ => PROP_BYTES,
     };
-    if is_new || vm.is_eager() {
-        vm.room_each_beside(v, i, SLOT_BYTES);
-    }
+    vm.room_each_beside(v, i, each);
 }
 
 /// `create_i` in a loop over all the elements.
@@ -140,6 +159,9 @@ fn add_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
 #[inline(always)]
 fn add_made_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.room_each_beside(v, i as u32 as usize, MADE_BYTES);
+    if vm.lacks_last_room(PROP_BYTES) {
+        room_for_next(vm, o, i as usize, v);
+    }
     create_i(vm, o, i, v)
 }
 

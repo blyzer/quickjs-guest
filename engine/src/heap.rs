@@ -41,6 +41,8 @@ const GC_VALUES_PER_FUEL: u64 = 8;
 const GC_FREE_ROOTS: u64 = 4096;
 /// Roots beyond those that it marks for one fuel. Most were marked already, or need no mark.
 const GC_ROOTS_PER_FUEL: u64 = 16;
+/// Live entries of a weak collection that find their places again for one fuel, as dead ones went.
+const GC_MOVED_PER_FUEL: u64 = 2;
 /// Free slots, beyond those the allocations have paid for, that it visits for one fuel.
 const GC_FREE_SLOTS_PER_FUEL: u64 = 4;
 
@@ -1885,7 +1887,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn clear_dead_weak_entries(&mut self, weak_colls: &[Handle<Obj>]) {
-        let mut freed = 0u64;
+        let (mut freed, mut moved) = (0u64, 0u64);
         for &wc in weak_colls {
             let dead: Vec<usize> = match self.objs.get(wc) {
                 Some(Obj {
@@ -1920,6 +1922,7 @@ impl Heap {
                         .min(c.table.len());
                     let live = c.entries.iter().filter(|e| !e.key.is_empty());
                     if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
+                        moved += (2 * u64::from(c.live)).saturating_sub(c.entries.len() as u64);
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());
                         move_to_room(&mut c.entries, 0);
@@ -1932,6 +1935,10 @@ impl Heap {
             }
         }
         self.budget.release(freed);
+        if !self.stress {
+            // The entries that died paid for as many. If this was the last of the fuel, the next instruction stops the run.
+            let _ = self.budget.charge(moved / GC_MOVED_PER_FUEL);
+        }
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

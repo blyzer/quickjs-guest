@@ -9,6 +9,7 @@
 
 use super::array::{list_push, new_list, to_integer, to_length, with_external};
 use super::code::Code;
+use super::props::named_elements_bytes;
 use super::string::{code_point_at_index, Text};
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
@@ -241,7 +242,12 @@ impl Vm {
         // It keeps the slots and the values of the groups meanwhile.
         let groups = u64::from(prog.ncap);
         let held = if groups < MANY_GROUPS { 0 } else { groups * GROUP_BYTES };
-        self.make_room((units << u32::from(chars.is_wide())) + 2 * held);
+        let mut made = groups * (STR_BASE + SLOT_BYTES);
+        if prog.flags.has_indices {
+            made += groups * (OBJ_BASE + 3 * SLOT_BYTES);
+        }
+        made += named_elements_bytes(prog.names.len()) << u32::from(prog.flags.has_indices);
+        self.make_room((units << u32::from(chars.is_wide())) + 2 * held + made);
         with_external(self, held, |vm| vm.match_result(&prog, &caps, &chars, s))
     }
 
@@ -903,6 +909,7 @@ impl Match<'_> {
                 }
                 0x3C if names => match t.find(&close, i + 2) {
                     Some(end) => {
+                        vm.last_room(STR_BASE + 2 * (end - i) as u64);
                         let name = vm.re_str(t.slice(i + 2, end))?;
                         // Not kept: the template can name any number.
                         let key = vm.to_key_once(name)?;

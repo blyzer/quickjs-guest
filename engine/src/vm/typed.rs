@@ -484,9 +484,13 @@ fn callback(vm: &mut Vm, this: Value, args: Argv) -> R<(Ta, Value, Value)> {
 }
 
 /// Element `k`, or `undefined` when the array no longer reaches it. It costs what
-/// `Array.prototype` pays to read one element: one for the step and one for the object asked.
+/// `Array.prototype` pays to read one element: one for the step and one for the object asked. As in `get_i`, all that the
+/// caller goes on with is rooted.
 fn element(vm: &mut Vm, t: &Ta, k: usize) -> R<Value> {
     vm.heap.budget.charge(2)?;
+    if is_big_kind(t.kind) {
+        vm.last_room(MADE_BYTES);
+    }
     vm.ta_element(t.obj, k)
 }
 
@@ -577,8 +581,8 @@ fn reduce_impl(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value> {
     scoped(vm, |vm| {
         while n < t.len {
             let k = if right { t.len - 1 - n } else { n };
-            let v = element(vm, &t, k)?;
             vm.temp_roots.push(acc);
+            let v = element(vm, &t, k)?;
             acc = vm.call_value(f, Value::Undefined, &[acc, v, Value::Number(k as f64), this])?;
             vm.temp_roots.pop();
             n += 1;
@@ -776,6 +780,7 @@ fn join_elements(vm: &mut Vm, t: &Ta, sep: Handle<Str>, mut f: impl FnMut(&mut V
     vm.temp_roots.push(Value::String(out));
     let slot = vm.temp_roots.len() - 1;
     for k in 0..t.len {
+        vm.room_each(k, MADE_BYTES);
         if k > 0 {
             out = vm.heap.concat(out, sep)?;
             vm.temp_roots[slot] = Value::String(out);
@@ -1128,6 +1133,7 @@ fn merge_elements(vm: &mut Vm, cmp: Value, t: &Ta) -> R<Vec<Raw>> {
             while l < mid && r < hi {
                 vm.heap.budget.charge(1)?;
                 // Making a value never collects, and the call roots its arguments.
+                vm.last_room(MADE_BYTES);
                 let x = vm.raw_value(items[l])?;
                 let y = vm.raw_value(items[r])?;
                 let c = vm.call_value(cmp, Value::Undefined, &[x, y])?;

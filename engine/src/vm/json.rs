@@ -16,19 +16,20 @@
 //! Script can also start another `parse` or `stringify` while one is under way, so every buffer and list
 //! is counted for as long as it is held, and given back however the call ends.
 
-use super::array::len_of;
+use super::array::{len_of, MADE_BYTES};
 use super::desc::Desc;
 use super::object::look_fuel;
 use super::Ex;
 use super::{Argv, Key, Vm, R};
 use crate::arena::Handle;
+use crate::atom::ATOM_BASE;
 use crate::budget::{Budget, Trap};
 use crate::chars::{Chars, Units};
 use crate::heap::Heap;
 use crate::num::{number_to_string, string_to_number};
 use crate::shape::PropFlags;
 use crate::stack::JSON_VALUE;
-use crate::value::{Class, Obj, Str, Value, MAX_STRING_LEN};
+use crate::value::{Class, Obj, Str, Value, MAX_STRING_LEN, STR_BASE};
 use std::collections::BTreeSet;
 
 /// Levels of nesting `parse` and `stringify` accept.
@@ -899,6 +900,11 @@ impl Vm {
         val: Value,
         rec: Option<&Rec>,
     ) -> R<Value> {
+        let text = match rec.map(|r| &r.src) {
+            Some(&RecSrc::Text(a, b)) => 2 * (b - a) as u64,
+            _ => 0,
+        };
+        self.last_room_beside(val, MADE_BYTES + text);
         let context = self.heap.new_object(Some(self.realm.object_proto))?;
         self.temp_roots.push(Value::Object(context));
         if let Some(&Rec {
@@ -1000,6 +1006,8 @@ fn json_serialize(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<Value> {
 
 /// Bytes of a name in the set of the names seen, whose nodes can be half empty.
 const SEEN_BYTES: u64 = 32;
+/// What a name that is a number takes: a text, an atom, and its places in the sets.
+const NAME_BYTES: u64 = STR_BASE + ATOM_BASE + PIN_BYTES + SEEN_BYTES + 64;
 
 /// The names in the replacer array `list`, each once, in order. Their atoms are pinned.
 #[inline(never)]
@@ -1010,6 +1018,7 @@ fn json_names(vm: &mut Vm, st: &mut Ser, list: Handle<Obj>) -> R<()> {
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     let mut i = 0u64;
     while (i as f64) < len {
+        vm.room_each(i as usize, NAME_BYTES);
         let v = vm.get_value(Value::Object(list), Key::Index(i as u32))?;
         i += 1;
         let name = match v {
@@ -1033,6 +1042,10 @@ fn json_names(vm: &mut Vm, st: &mut Ser, list: Handle<Obj>) -> R<()> {
         st.held += PIN_BYTES + SEEN_BYTES;
         seen.insert(rec_key(k));
         vm.keep_key(k)?;
+        if names.len() == names.capacity() {
+            // The list doubles, beside the old one.
+            vm.make_room(2 * KEY_BYTES * names.len() as u64);
+        }
         push_counted(&mut vm.heap, &mut st.held, &mut names, k, KEY_BYTES)?;
     }
     let set = SEEN_BYTES * seen.len() as u64;

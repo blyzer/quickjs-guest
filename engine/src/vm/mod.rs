@@ -914,7 +914,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn collect_for(&mut self, bytes: u64) {
+    pub(super) fn collect_for(&mut self, bytes: u64) {
         self.collect_now();
         // Barely enough is too little as well: the next request would find it gone.
         let short = self
@@ -994,8 +994,16 @@ impl Vm {
     /// it would gain little, as it cannot see that something large has died.
     #[inline(always)]
     pub(crate) fn last_room(&mut self, bytes: u64) {
-        if self.lacks_last_room(bytes) {
+        if self.lacks_last_room(bytes) || self.is_eager() {
             self.collect_for(bytes);
+        }
+    }
+
+    /// `last_room` where nothing else keeps `v`.
+    #[inline(always)]
+    pub(crate) fn last_room_beside(&mut self, v: Value, bytes: u64) {
+        if self.lacks_last_room(bytes) || self.is_eager() {
+            self.collect_beside(v, bytes);
         }
     }
 

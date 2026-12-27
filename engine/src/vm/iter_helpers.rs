@@ -18,12 +18,13 @@
 use super::array::MADE_BYTES;
 use super::desc::Desc;
 use super::iter::{HELPER, WRAP};
+use super::props::PROP_BYTES;
 use super::realm::HIDDEN;
 use super::string::Text;
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Value};
+use crate::value::{Class, Obj, Value, OBJ_BASE, SLOT_BYTES};
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -497,12 +498,14 @@ fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option
             sset(vm, s, S_BUF, Value::Undefined)?;
             // `allow-partial`: a short iterator still gives one window of what it had.
             if !slide && len > 0 && matches!(sget(vm, s, S_FN), Value::Bool(true)) {
+                vm.room_beside(Value::Object(buf), OBJ_BASE + SLOT_BYTES * len as u64);
                 let part: Vec<Value> = (0..len).map(|i| vm.heap.array_get(buf, i)).collect();
                 return Ok(Some(Value::Object(vm.new_array(part)?)));
             }
             return Ok(None);
         };
         if slide {
+            vm.room_beside(v, OBJ_BASE + SLOT_BYTES * size as u64);
             let mut vals: Vec<Value> = (1..len).map(|i| vm.heap.array_get(buf, i)).collect();
             vals.push(v);
             let nb = vm.with_root(v, |vm| vm.new_array(vals))?;
@@ -517,6 +520,7 @@ fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option
         Value::Object(b) => b,
         _ => unreachable!("set above"),
     };
+    vm.make_room(OBJ_BASE + SLOT_BYTES * size as u64);
     let copy: Vec<Value> = (0..size).map(|i| vm.heap.array_get(buf, i)).collect();
     let w = vm.new_array(copy)?;
     Ok(Some(Value::Object(w)))
@@ -954,6 +958,7 @@ fn zip_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             let obj = vm.heap.new_object(None)?;
             vm.temp_roots.push(Value::Object(obj));
             for i in 0..n {
+                vm.last_room(PROP_BYTES);
                 let kv = vm.heap.array_get(ents, i * ZE + 3);
                 let key = vm.to_key(kv)?;
                 let v = vm.heap.array_get(res, i);
@@ -961,6 +966,7 @@ fn zip_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             }
             Ok(Some(Value::Object(obj)))
         } else {
+            vm.make_room(OBJ_BASE + SLOT_BYTES * n as u64);
             let vals: Vec<Value> = (0..n).map(|i| vm.heap.array_get(res, i)).collect();
             Ok(Some(Value::Object(vm.new_array(vals)?)))
         }

@@ -14,7 +14,7 @@ use crate::bigint::{self, Big, MAX_BITS};
 use crate::budget::Budget;
 use crate::num::is_js_space;
 use crate::shape::PropFlags;
-use crate::value::{big_size, Class, Str, Value};
+use crate::value::{big_size, Class, Str, Value, STR_BASE};
 use std::cmp::Ordering;
 
 /// The binary operators whose operands are converted with `ToNumeric`.
@@ -84,6 +84,9 @@ pub fn num_op(op: NumOp, x: f64, y: f64) -> f64 {
 /// 32-bit digits of a result from which on it asks for room first.
 const LARGE_LIMBS: usize = 256;
 const MIXED: &str = "Cannot mix BigInt and other types, use explicit conversions";
+
+/// From this many limbs on, the text of a BigInt asks for its room.
+const LONG_LIMBS: usize = 8;
 
 impl Vm {
     // ---- making and reading -------------------------------------------------------------
@@ -202,10 +205,15 @@ impl Vm {
         Ok(Some(b.with_sign(neg)))
     }
 
-    /// The digits of a BigInt, in `radix`.
+    /// The digits of a BigInt, in `radix`. It can collect for a long one: script could run where a value becomes a text.
     pub fn big_to_str(&mut self, h: Handle<Big>, radix: u32) -> R<Handle<Str>> {
         let limbs = self.heap.big(h).limbs();
         self.charge_limbs(bigint::print_ops(limbs, radix))?;
+        // A digit for every bit at most.
+        if limbs >= LONG_LIMBS {
+            let bits = self.heap.big(h).bit_len() as u64;
+            self.room_beside(Value::BigInt(h), STR_BASE + bits / u64::from(radix.ilog2()) + 1);
+        }
         let text = self.heap.big(h).to_string_radix(radix);
         Ok(self.heap.new_str_from(&text)?)
     }

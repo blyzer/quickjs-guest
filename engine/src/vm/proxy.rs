@@ -13,10 +13,12 @@
 
 use super::desc::Desc;
 use super::object::look_fuel;
-use super::props::OwnProp;
+use super::object::KEPT_STEP;
+use super::props::{OwnProp, KEY_BYTES};
 use super::realm::HIDDEN;
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
+use crate::atom::ATOM_BASE;
 use crate::chars::DetSet;
 use crate::shape::PropFlags;
 use crate::value::{Class, Obj, Value};
@@ -542,12 +544,15 @@ impl Vm {
             return Err(self.range_error("ownKeys result is too long"));
         }
         let mark = self.key_mark();
+        // `own_keys` lists them once more.
+        self.make_room((LISTED_BYTES + KEY_BYTES) * n as u64);
         let mut keys: Vec<Key> = Vec::new();
         let mut seen_atoms: DetSet<crate::atom::Atom> = DetSet::default();
         let mut seen_index: DetSet<u32> = DetSet::default();
         let r: R<()> = (|| {
             for i in 0..n as u32 {
                 self.heap.budget.charge(1)?;
+                self.last_room(LISTED_BYTES + ATOM_BASE + KEPT_STEP);
                 self.heap.reserve_external(LISTED_BYTES)?;
                 *held += LISTED_BYTES;
                 let e = self.get_obj(o, Key::Index(i), v)?;

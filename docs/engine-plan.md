@@ -2488,7 +2488,7 @@ A list that gets much shorter **moves to storage of its new size** (`move_to_roo
 the next long one, and the memory of the process would follow what lists once were (`tests/short_lists.rs`).
 
 What it costs: after a program has dropped a long list, more garbage waits before the next collection.
-And natives that do not ask for room (those not covered under "A limit that works stays enough") meet that garbage: a few programs need
+And natives that do not ask for room meet that garbage: a few programs need
 up to 1.44 times the limit they needed before.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
@@ -2552,7 +2552,7 @@ work, natives have called script and written by the time they run out, and the f
 
 - The list of a call (`apply`, spread, a rest parameter) and the names of a `for-in` ask for the whole of it. Copies of an array and
   other loops that fill one ask every 64 elements for the next 64 (`add_i`, `add_made_i`, `room_each`), and so do `freeze`, `seal`, `toArray` of an iterator, `join` and the lists of a sort, an `arguments` object every 8.
-- An element that gets attributes of its own makes properties of all that follow it, which asks for the room of them all (`named_elements_bytes`).
+- An element that gets attributes of its own makes properties of all that follow it, which asks for the room of each one.
 - A collection that is due also runs between two promise jobs, as a job may run native code only (`run_jobs`).
 - A request that a collection did not satisfy, or only just, is not a reason for the next one before a quarter of the room that was
   left beside what is asked for, and at least 2 KiB, is taken (`Heap::is_short`), unless what is really needed does not fit. A frame that is
@@ -2564,17 +2564,22 @@ work, natives have called script and written by the time they run out, and the f
 - That rule cannot see that something large has died since, so on every turn a native loop also asks for what this one turn takes,
   and that is a reason to collect however little the last collection gave (`last_room`), if 512 bytes were taken since. A loop that
   makes garbage collects often for it only where a turn or two is all that fits.
+- A callback that is native as well (`list.forEach(Object)`), or the `next` of a built-in iterator, never gets to the interpreter, which
+  would collect. So every call that native code makes asks for the room of a turn (`room_to_call`), and so does reading an
+  element that is made for it, of a string or a `BigInt64Array` (`get_i`). Script could run at both, so the caller has rooted all it needs. What
+  makes more in a turn asks for that itself: a property with its shape (`PROP_BYTES`), an element of `Promise.all`, the text of a long BigInt, the
+  groups of a match.
 - What the index of a `Map` or `Set` takes when it grows is known to the byte and taken at once, so it is a reason to collect only if it
   does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. It may take the room of the
   turn that follows, so a native loop asks for that again right after such a growth (`room_after_growth`), before it makes anything else.
 - A weak collection gives the places of its dead entries back in the collection that finds them dead. They used to stay until half
-  were dead, so that what was in use after a collection depended on when the ones before it ran.
+  were dead, so that what was in use after a collection depended on when the ones before it ran. What finding the places of the live ones
+  again costs is charged as far as the dead ones did not pay for it.
 
-Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
-`split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, those that
-`forEach(set.add, set)` makes, the ropes that `concat`, `String.raw` or `new Set` read, and the properties that `Object.assign` and object spread
-and rest copy. JSON text that does not fit is read once more after a collection, and paid for once
-more. `tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
+A few KB above the lowest limit, single limits can still fail: a request that comes less than 512 bytes after a collection does not
+collect again. JSON text that does not fit is read once more after a collection, and paid for once more. `tests/limit_gaps.rs` runs one
+program for each kind of native at every 1,500 bytes up to 36 KB above its lowest limit, after something large died unseen, and
+`tests/limits_grow.rs` runs about 100 programs from the lowest limit that works and at
 35 above it.
 
 **The price of digits.** `toString(radix)` takes as many digits per division as fit in 32 bits, so the smallest radix no longer
