@@ -549,13 +549,13 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
         (&big, "for (var i = 0; i < 300; i++) { s.add(b); s.delete(b) }"),
         // A small one that is filled again while a native loop makes another.
         (
-            "var s = new Set, i = 0;",
-            "new Set({ [Symbol.iterator]() { return this }, value: 1, get done() { return i++ > 1500 }, \
+            "var s = new Set, k = 0;",
+            "new Set({ [Symbol.iterator]() { return this }, value: 1, get done() { return k++ > 1500 }, \
              next() { s.clear(); s.add(1); return this } });",
         ),
         (
-            "class S extends Set { add(v) { super.add(v); super.clear() } } var i = 0;",
-            "new S({ [Symbol.iterator]() { return this }, value: 1, get done() { return i++ > 1500 }, next() { return this } });",
+            "class S extends Set { add(v) { super.add(v); super.clear() } } var k = 0;",
+            "new S({ [Symbol.iterator]() { return this }, value: 1, get done() { return k++ > 1500 }, next() { return this } });",
         ),
     ] {
         // Next to the lowest limit the calls of `add` collect a little more often.
