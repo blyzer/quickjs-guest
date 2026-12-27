@@ -1664,7 +1664,8 @@ impl Heap {
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.budget.start_taking();
-        if freed >= self.worth {
+        // The same measure as in `collected_after_growth`, or what one does the other would undo.
+        if freed >= self.worth.max(self.budget.room() / 4) {
             self.worth = LEAST_WORTH;
         }
         self.price = self.price_of_collection();

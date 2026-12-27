@@ -612,6 +612,29 @@ fn a_key_that_is_deleted_and_added_again_costs_what_is_walked() {
 }
 
 #[test]
+fn a_loop_whose_collections_give_little_makes_fewer_of_them() {
+    // Every turn fills a set again, which looks like garbage, and leaves 1 KB that is garbage.
+    let src = "var live = []; for (var i = 0; i < 6000; i++) live.push({i}); var s = new Set, x; \
+               class Log extends Set { add(v) { s.clear(); x = new Uint8Array(100); for (var i = 0; i < 350; i++) s.add(i) } } \
+               new Log(new Array(300).fill(1)); 1";
+    let run = |memory| run_with(src, Limits { fuel: u64::MAX, memory });
+    let (mut low, mut high) = (0, 8 << 20);
+    while high - low > 64 {
+        let mid = (low + high) / 2;
+        *(if matches!(run(mid).outcome, Outcome::Ok { .. }) {
+            &mut high
+        } else {
+            &mut low
+        }) = mid;
+    }
+    for more in [16_000, 24_000, 36_000, 44_000] {
+        let r = run(high + more);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{more}: {:?}", r.outcome);
+        assert!(r.collections < 100, "{more}: {} collections", r.collections);
+    }
+}
+
+#[test]
 fn an_index_that_just_fits_leaves_room_for_the_next_value() {
     // The index grows for value 1025. Where it takes the last bytes, a native loop has to collect before it goes on, so the
     // limits are looked at in small steps.
