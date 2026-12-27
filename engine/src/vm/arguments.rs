@@ -57,6 +57,7 @@ impl Vm {
                 if (i % ARG_TURNS == 0 && items.len() >= ARG_TURNS) || self.is_eager() {
                     self.expect_room(ARG_TURNS as u64 * ARG_ROOM);
                 }
+                self.last_room(ARG_ROOM);
                 let a = self.key_atom(Key::Index(i as u32))?;
                 self.heap.define(o, a, *v, PropFlags::DEFAULT)?;
             }

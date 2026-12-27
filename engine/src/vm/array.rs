@@ -113,7 +113,7 @@ pub(super) const MADE_BYTES: u64 = 2 * OBJ_BASE + 11 * SLOT_BYTES;
 /// of the next ones. All else that the caller goes on with has to be rooted.
 #[inline(always)]
 fn room_for_element(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) {
-    if vm.is_room_turn(i as u32 as usize) {
+    if vm.is_room_turn(i as u32 as usize) || vm.lacks_last_room(SLOT_BYTES) {
         room_for_next(vm, o, i as usize, v);
     }
 }

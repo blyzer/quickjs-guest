@@ -1233,6 +1233,7 @@ impl Vm {
                     if i % NAME_TURNS == 0 {
                         self.expect_room(NAME_BYTES * NAME_TURNS.min(count - i) as u64);
                     }
+                    self.last_room(NAME_BYTES);
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;

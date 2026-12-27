@@ -468,6 +468,7 @@ impl Vm {
             // The names and shapes may be there already, the slots are not.
             let n = self.heap.array_dense_count(h, iu);
             self.expect_room(named_elements_bytes(n));
+            self.last_room(named_elements_bytes(n));
             self.make_room(n as u64 * SLOT_BYTES);
             self.temp_roots.truncate(keep);
             let tail = self.heap.array_split_off(h, iu);

@@ -20,6 +20,8 @@ const DESC_BYTES: u64 = 224;
 const KEY_ITEM_BYTES: u64 = 80;
 /// What natives keep for keys counts as memory in steps of so many bytes, so a few keys count as nothing.
 const KEPT_STEP: u64 = 4096;
+/// What one of them takes beside its descriptor, at most: a name, a shape and a slot.
+const LEAST_KEPT: u64 = 512;
 
 /// Fuel of looking at a property to test or change its attributes. The text of an index has to be
 /// made and hashed to find it.
@@ -263,11 +265,13 @@ impl Vm {
                         vm.temp_roots.push(x);
                     }
                     vm.expect_room(KEPT_STEP);
+                    vm.last_room(DESC_BYTES + LEAST_KEPT);
                     vm.count_kept(DESC_BYTES)?;
                     descs.push((k, d));
                 }
                 for (k, d) in &descs {
                     vm.expect_room(KEPT_STEP);
+                    vm.last_room(DESC_BYTES + LEAST_KEPT);
                     vm.define_or_throw(o, *k, d)?;
                 }
                 Ok(())

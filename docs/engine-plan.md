@@ -2559,14 +2559,16 @@ work, natives have called script and written by the time they run out, and the f
   saved really takes what was asked for, so the next collection is not due before that (`Heap::will_take_frame`); it moves down
   and up with the frame when that is given back and saved again. Without that, small calls would each collect the whole
   heap when it is nearly full. The price is that a few KB above the lowest limit that works (up to about 10 with hundreds of
-  arguments) a program can still fail, or that it needs up to about 15 KB more or fails up to about 35 KB above that limit when something large dies right after such a request, and that with
-  12 KB or less to spare small calls collect up to five times as often. A generator whose frame nearly fills the room collects at every third yield at most.
+  arguments) a program can still fail, and that with 12 KB or less to spare small calls collect up to five times as often. A generator whose
+  frame nearly fills the room collects at every third yield at most.
+- That rule cannot see that something large has died since, so on every turn a native loop also asks for what this one turn takes,
+  and that is a reason to collect however little the last collection gave (`last_room`), if 512 bytes were taken since. A loop that
+  makes garbage collects often for it only where a turn or two is all that fits.
 - What the index of a `Map` or `Set` takes when it grows is known to the byte and taken at once, so it is a reason to collect only if it
-  does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. A native loop that was promised room for its next
-  64 values asks again right after such a growth (`room_after_growth`), before it makes anything else.
-  That request counts what was taken since the point after the last collection where the least was in use: a quarter of the room is
-  worth a collection, and each time that one gives little the next takes twice as much, and half as much when it gives enough, so those that give little are not many more than the others (`Heap::is_worth_after_growth`).
-  Within a few KB of the lowest limit a loop that makes garbage collects up to about three times as often for it.
+  does not fit (`room_to_take`). A collection filled again and again with nothing dying is then no reason at all. It may take the room of the
+  turn that follows, so a native loop asks for that again right after such a growth (`room_after_growth`), before it makes anything else.
+- A weak collection gives the places of its dead entries back in the collection that finds them dead. They used to stay until half
+  were dead, so that what was in use after a collection depended on when the ones before it ran.
 
 Not covered are things of ordinary size that one native call makes in great number without a collection in between: the pieces of
 `split('')`, numbers made into strings by a long search, the text that a BigInt is converted to, the entries of `Object.fromEntries`, those that
