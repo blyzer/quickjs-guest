@@ -7,9 +7,52 @@ so there is nothing to divide by. They are checked by `tools/check.sh`.
 
 Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree after upstream's `String` work (`308ab97`).
 
-## Current measurements (26 December 2026, after PRs #42 and #44)
+## Current measurements (27 December 2026, after PR #62)
 
 These replace the figures in the sections below, which record earlier states of the engine. One shared
+2.1 GHz Xeon VM, Node 22. QuickJS here means the QuickJS-NG in `vendor/quickjs`.
+
+**Conformance** (test262 `e4a5a93`, `language` and `built-ins`, modules included; `t262` and
+`tools/t262-qjs.mjs --native vendor/quickjs`, both with `--no-default-skips`, compared with
+`tools/t262-compare.mjs --all`):
+
+| tests passed | tests | QuickJS | engine |
+|---|---|---|---|
+| every feature | 47,888 | 42,609 (88.98%) | 41,568 (86.80%) |
+| without the features `t262` skips | 41,386 | 41,239 (99.64%) | 41,254 (99.68%) |
+
+Of the features `t262` skips, QuickJS passes most tests of `Atomics` (270 of 384), `SharedArrayBuffer`
+(221 of 221), more than one realm (171 of 174), `caller` (23 of 23) and text and bytes imports (11 of 11),
+and the engine passes none of them. Explicit resource management: 427 against 68 of 430.
+
+**Wall time, wasm32** (six runs of best-of-5, engine over QuickJS):
+
+| set | geometric mean | sd | range |
+|---|---|---|---|
+| 14 programs, `bench/workloads` | 1.50x | 0.01 | 1.50 to 1.53 |
+| 6 programs, `bench/library` | 1.29x | 0.04 | 1.21 to 1.34 |
+| all 20 | 1.44x | 0.02 | 1.41 to 1.46 |
+| 7 micro programs, `bench/programs` | 1.23x | 0.05 | 1.15 to 1.30 |
+
+One program has a mean over 2x, `objects-oop` 2.19x (sd 0.49), and none is over 3x. QuickJS's own time
+for a program has a standard deviation of a median 3% of its mean over the six runs (23% at most).
+
+**Instructions retired** (`tools/irbench.mjs`, native): 1.32x on the 14 workloads, 1.04x on the 6 library
+programs, 1.23x on all 20.
+
+**Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.22x on the 14 workloads
+(worst: `string-scan` 7.91x, `text-processing` 3.42x, `tokenizer` 3.16x) and 2.58x on the library programs.
+
+**Size and startup** (`node bench/startup.mjs`): 3,076,611 B against 1,326,423 B raw (2.32x), 978,896
+against 471,609 gzipped (2.08x). The QuickJS module includes the Rust front end. Median startup 0.301 ms
+against 0.267 ms (1.13x).
+
+**Determinism** (`node tools/determinism.mjs`): 6,352 of 6,352 corpus programs give the same result, fuel,
+peak memory and collections natively and on wasm32.
+
+## Measurements of 26 December 2026, after PRs #42 and #44
+
+One shared
 2.3 GHz Xeon VM, Node 22. PR #42 (rooting and limits) and PR #44 (metering of the compiler) are included.
 
 **Conformance** (test262 `e4a5a93`, `t262`, `tools/t262-qjs.mjs`, `tools/t262-compare.mjs`), 40,514
