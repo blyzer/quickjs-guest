@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 // Time each program in bench/programs on
 //   quickjs   QuickJS-NG in the shipped wasm module (the oracle and the target to beat)
-//   hybrid    the shipped module with the Rust-first VM in front of QuickJS
 //   engine    fabric-engine native (ebench)
 //   engine32  fabric-engine as wasm32 in the same Node, the like-for-like row
 // and write bench/baseline.json. Wall times are machine-dependent; the fuel and
@@ -57,27 +56,25 @@ async function quickjs() {
   const w = instance.exports;
   const id = w.qg_session_new(256 * 1024 * 1024);
   w.qg_set_step_limit?.(id, 0);
-  // The `hybrid` column is the module with the Rust front end asked for.
-  w.qg_set_rust_front(id, 1);
   const text = (s) => new TextEncoder().encode(s + "\0");
-  const step = (code, forceQuickJS) => {
+  const step = (code) => {
     const bytes = text(code);
     const slot = w.qg_alloc(bytes.length);
     new Uint8Array(memory.buffer).set(bytes, slot);
     const t = performance.now();
-    let status = (forceQuickJS ? w.qg_eval_c : w.qg_eval)(id, slot, bytes.length - 1, 0, 0);
+    let status = w.qg_eval(id, slot, bytes.length - 1, 0, 0);
     // 0 is pending: qg_eval leaves the jobs of a promise result to the host's polls.
     for (let i = 0; status === 0 && i < 100; i++) status = w.qg_poll(id);
     const ms = performance.now() - t;
     w.qg_dealloc(slot, bytes.length);
     const n = w.qg_result_len(id);
     const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(w.qg_result_ptr(id), w.qg_result_ptr(id) + n));
-    return { status, ms, body: body.split("\n")[0], engine: w.qg_last_engine(id) };
+    return { status, ms, body: body.split("\n")[0] };
   };
   // A line `//@@` splits a program into steps, each with its jobs run before the next. The result
-  // and the engine are the last step's; the time is all of them.
-  return (code, forceQuickJS) => {
-    const rs = code.split("\n//@@\n").map((s) => step(s, forceQuickJS));
+  // is the last step's; the time is all of them.
+  return (code) => {
+    const rs = code.split("\n//@@\n").map(step);
     return { ...rs[rs.length - 1], ms: rs.reduce((t, r) => t + r.ms, 0) };
   };
 }
@@ -124,16 +121,13 @@ const rows = [];
 for (const f of names) {
   const name = f.replace(/\.js$/, "");
   const code = readFileSync(join(progDir, f), "utf8");
-  const qj = best(() => q(code, true));
-  const hy = best(() => q(code, false));
+  const qj = best(() => q(code));
   const e32 = best(() => p(code));
   const nat = native[name];
   const agree = qj.body === e32.body && qj.body === (nat?.note ?? "").replace(/^result /, "");
   rows.push({
     name,
     quickjsMs: +qj.ms.toFixed(2),
-    hybridMs: +hy.ms.toFixed(2),
-    hybridEngine: hy.engine === 1 ? "rust-vm" : "quickjs",
     engineNativeMs: nat?.ms ?? null,
     engine32Ms: +e32.ms.toFixed(2),
     engineVsQuickjs: +(e32.ms / qj.ms).toFixed(2),
@@ -146,10 +140,10 @@ for (const f of names) {
 
 const pad = (s, n) => String(s).padStart(n);
 console.log(`reps=${reps}  node ${process.version}  ${os.cpus()[0]?.model ?? "cpu"}\n`);
-console.log(`${"program".padEnd(16)} ${pad("quickjs", 9)} ${pad("hybrid", 9)} ${pad("engine", 9)} ${pad("engine32", 9)} ${pad("e32/qjs", 8)} ${pad("fuel", 12)} ${pad("memPeak", 10)}  agree`);
+console.log(`${"program".padEnd(16)} ${pad("quickjs", 9)} ${pad("engine", 9)} ${pad("engine32", 9)} ${pad("e32/qjs", 8)} ${pad("fuel", 12)} ${pad("memPeak", 10)}  agree`);
 for (const r of rows) {
   console.log(
-    `${r.name.padEnd(16)} ${pad(r.quickjsMs.toFixed(1), 9)} ${pad(r.hybridMs.toFixed(1), 9)} ${pad((r.engineNativeMs ?? NaN).toFixed(1), 9)} ${pad(r.engine32Ms.toFixed(1), 9)} ${pad(r.engineVsQuickjs.toFixed(2) + "x", 8)} ${pad(r.fuel, 12)} ${pad(r.memPeak, 10)}  ${r.resultsAgree ? "yes" : "NO"}`,
+    `${r.name.padEnd(16)} ${pad(r.quickjsMs.toFixed(1), 9)} ${pad((r.engineNativeMs ?? NaN).toFixed(1), 9)} ${pad(r.engine32Ms.toFixed(1), 9)} ${pad(r.engineVsQuickjs.toFixed(2) + "x", 8)} ${pad(r.fuel, 12)} ${pad(r.memPeak, 10)}  ${r.resultsAgree ? "yes" : "NO"}`,
   );
 }
 const geo = Math.exp(rows.reduce((s, r) => s + Math.log(r.engineVsQuickjs), 0) / rows.length);

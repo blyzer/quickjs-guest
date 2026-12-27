@@ -57,5 +57,5 @@ console.log(`startup (session/realm + "1" + teardown), ${N} runs`);
 console.log(`  quickjs   best ${tq.best.toFixed(3)} ms   median ${tq.median.toFixed(3)} ms`);
 console.log(`  engine32  best ${te.best.toFixed(3)} ms   median ${te.median.toFixed(3)} ms   (${(te.median / tq.median).toFixed(2)}x median)`);
 console.log(`module size`);
-console.log(`  fabric-guest.wasm (QuickJS + Rust front)  ${sq.raw} raw  ${sq.gzip} gzip`);
+console.log(`  fabric-guest.wasm (QuickJS)               ${sq.raw} raw  ${sq.gzip} gzip`);
 console.log(`  fabric_engine_probe.wasm (engine)         ${sp.raw} raw  ${sp.gzip} gzip   (${(sp.raw / sq.raw).toFixed(2)}x raw, ${(sp.gzip / sq.gzip).toFixed(2)}x gzip)`);

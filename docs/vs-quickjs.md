@@ -10,7 +10,8 @@ Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree af
 ## Current measurements (27 December 2026, after PR #62)
 
 These replace the figures in the sections below, which record earlier states of the engine. One shared
-2.1 GHz Xeon VM, Node 22. QuickJS here means the QuickJS-NG in `vendor/quickjs`.
+2.1 GHz Xeon VM, Node 22. QuickJS here means the QuickJS-NG in `vendor/quickjs`. Wall time, instructions and memory
+were measured before the Rust front end was removed; no program ran on it by default.
 
 **Conformance** (test262 `e4a5a93`, `language` and `built-ins`, modules included; `t262` and
 `tools/t262-qjs.mjs --native vendor/quickjs`, both with `--no-default-skips`, compared with
@@ -43,9 +44,10 @@ programs, 1.23x on all 20.
 **Memory** (`node bench/memory.mjs`, total wasm linear memory): geometric mean 2.22x on the 14 workloads
 (worst: `string-scan` 7.91x, `text-processing` 3.42x, `tokenizer` 3.16x) and 2.58x on the library programs.
 
-**Size and startup** (`node bench/startup.mjs`): 3,076,611 B against 1,326,423 B raw (2.32x), 978,896
-against 471,609 gzipped (2.08x). The QuickJS module includes the Rust front end. Median startup 0.301 ms
-against 0.267 ms (1.13x).
+**Size and startup** (`node bench/startup.mjs`, measured again after the Rust front end was removed from
+the QuickJS module): 3,076,611 B against 1,098,629 B raw (2.80x), 978,896 against 391,168 gzipped (2.50x).
+Median startup 0.341 ms against 0.315 ms (1.08x). With the front end the module was 1,326,423 B raw, and
+the ratios 2.32x and 2.08x.
 
 **Determinism** (`node tools/determinism.mjs`): 6,352 of 6,352 corpus programs give the same result, fuel,
 peak memory and collections natively and on wasm32.
@@ -255,8 +257,7 @@ The seven micro programs in `bench/programs` give 1.77x, so the "within 2x" bar 
 fails on realistic programs: 9 of 14 are over 2x and the geomean is 2.10x, above the bar.
 
 The `hybrid` column of `bench.mjs` is the shipped module with the Rust VM from `src/vm/` in front of
-QuickJS. The module no longer does that unless the host asks with `qg_set_rust_front`, as `bench.mjs`
-does. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
+QuickJS. The module no longer has it: the Rust VM and the `hybrid` column were removed on 27 December 2026. `binary-trees` is the one workload it runs itself, and it takes about 4.2 s against QuickJS's
 98 ms, about 44x slower. The other thirteen fall through to QuickJS and match it.
 
 ## Where the time goes: profiles of sieve, interpreter and nbody
