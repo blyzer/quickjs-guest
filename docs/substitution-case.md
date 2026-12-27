@@ -18,36 +18,43 @@ snapshots are not built, and the speed bar has not been measured on a quiet mach
 original QuickJS (2025-09-13), not QuickJS-NG and not this repository's module. So the baseline that
 matters to it is that build.
 
-Measured by replaying what six of its test files send to the sandbox: the 82 programs that complete,
-each with its 55 KB setup script and the host's replies, on a new context each time. All three engines are
-wasm32 in one Node 22 process, best of 7, three runs on the shared VM.
+omp-fabric is an OMP extension and runs on **Bun** (OMP requires it, and omp-fabric's own tests run under
+`bun --bun`). Measured by replaying what six of its test files send to the sandbox: the 82 runs that
+complete (failures, timeouts and limit cases are not recorded), each with its 55 KB setup script and the
+host's replies, on a new context each time. All three engines are wasm32 in one process, best of 7, three
+runs each on the shared VM.
 
 | | `quickjs-emscripten` | `fabric-guest.wasm` | `engine/` |
 |---|---|---|---|
-| Median time per program | 6.2 to 6.7 ms | 4.5 to 4.6 ms | 7.4 to 7.6 ms |
-| Geometric mean of time against `quickjs-emscripten` | 1.00 | 0.71 to 0.72 | 1.18 to 1.19 |
-| Context and setup script, no program | 6.6 to 9.6 ms | 4.2 to 5.7 ms | 6.9 to 9.3 ms |
-| Empty context | 0.2 ms | 0.2 ms | 0.3 to 0.4 ms |
+| **Bun 1.4.4**: median time per program | 4.8 to 4.9 ms | 4.2 ms | 6.9 to 7.0 ms |
+| **Bun**: geometric mean of time against `quickjs-emscripten` | 1.00 | 0.86 to 0.87 | 1.42 |
+| Node 22: median time per program | 5.7 ms | 4.2 ms | 6.9 to 7.0 ms |
+| Node: geometric mean of time against `quickjs-emscripten` | 1.00 | 0.71 to 0.72 | 1.18 to 1.19 |
 | Wasm size | 503 KB | 1,099 KB | 3,077 KB |
 
 * 81 programs give the same result on all three, and the recorded one. The other measures how deep
   recursion goes, where the three differ.
-* Most of a call is loading the setup script, not running the program. Doing that once (a snapshot, or
-  precompiled bytecode) would likely matter more than the choice of engine. Neither has been tried.
-* Against this baseline the engine is slower and 6.1 times the size.
+* **Nearly all the sandbox time is spent before the program runs**: context, stand-in host and setup script
+  take a median 95% to 97% of each replayed program, under both runtimes. These programs are very short
+  (median 3 lines). omp-fabric also type-checks each program before the sandbox sees it, and runs real
+  tools; neither is measured here, so this is not 95% of a real call.
+* Against this baseline the engine is slower, and 6.1 times the size as built. The builds are not alike
+  (the probe is built for speed, the module for size, and the probe keeps its symbol names); without
+  custom sections it is 5.7 times.
 
-Limits: these are test programs (median 7 lines), not sessions from use. The host is a JavaScript
-stand-in inside each engine, so the cost of real host calls is left out.
+Limits: these are test programs, not sessions from use. The host is a JavaScript stand-in inside each
+engine, so the cost of real host calls is left out.
 
 To reproduce, with a built module and probe (see `docs/vs-quickjs.md`):
 
 ```sh
+rm -rf /tmp/omp /tmp/records.jsonl
 cp -r <omp-fabric> /tmp/omp && (cd /tmp/omp && npm install --ignore-scripts --legacy-peer-deps)
 node engine/bench/omp-fabric/record.mjs /tmp/omp
 (cd /tmp/omp && OMP_RECORD=/tmp/records.jsonl npx vitest run tests/quickjs-runtime.test.ts \
   tests/omp-shorthand.test.ts tests/judge-helpers.test.ts tests/guest-proxy-enumeration.test.ts \
   tests/guest-web-globals.test.ts tests/guest-globals.test.ts)
-node engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.wasm \
+bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.wasm \
   engine/probe/target/wasm32-unknown-unknown/release/fabric_engine_probe.wasm
 ```
 
@@ -103,8 +110,11 @@ node engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest
 ## Decision for the owner
 
 * **Switch now:** not supported by the evidence.
-* **First, whatever is decided about the engine:** try loading omp-fabric's setup script once instead of on
-  every call.
+* **Worth looking into, whatever is decided about the engine:** the cost of the setup script. It cannot
+  simply be loaded once into a context that is reused: omp-fabric promises a new context for each execution,
+  and the script keeps state for the call it serves. It would take a snapshot or precompiled bytecode (I
+  know of no interface for either in `quickjs-emscripten`), or a context prepared before the call arrives.
+  The most there is to gain is a few milliseconds a call. None of this has been tried.
 * **Keep QuickJS in production and finish the engine behind the gates above:** supported. The language
   work is mostly done; the host interface, size and memory are not.
 * **Stop:** supported only if determinism, metering and `unsafe`-free code are not worth the remaining
@@ -112,5 +122,5 @@ node engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest
 
 ## What this does not establish
 
-One shared 2.1 GHz Xeon VM, Node 22. No quiet machine. The speed of ES modules is not measured. Snapshots are
+One shared 2.1 GHz Xeon VM, Node 22 (and Bun 1.4.4 for the omp-fabric replay only). No quiet machine. The speed of ES modules is not measured. Snapshots are
 unmeasured because they do not exist. omp-fabric's workload is its test programs, not recorded use. I did not count vulnerabilities in either engine.

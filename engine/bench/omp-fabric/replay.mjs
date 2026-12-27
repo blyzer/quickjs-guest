@@ -1,5 +1,6 @@
-// Replays what omp-fabric's own tests send to its sandbox, on three engines, all wasm32 in this Node.
-// Usage: node replay.mjs <records> <omp-fabric copy> <fabric-guest.wasm> <fabric_engine_probe.wasm> [reps]
+// Replays what omp-fabric's own tests send to its sandbox, on three engines, all wasm32 in one process.
+// Run it under Bun, which is what omp-fabric runs on, and under Node to compare.
+// Usage: bun (or node) replay.mjs <records> <omp-fabric copy> <fabric-guest.wasm> <fabric_engine_probe.wasm> [reps]
 // See record.mjs for the records. The host is a JavaScript stand-in inside each engine, so the cost
 // of real host calls is left out.
 import { readFileSync } from "node:fs";
@@ -91,24 +92,33 @@ const engines = { emscripten, guest, engine };
 const gm = (x) => Math.exp(x.reduce((s, v) => s + Math.log(v), 0) / x.length);
 const time = (f, list) => { let best = Infinity, out; for (let i = 0; i <= Number(reps); i++) { const t = performance.now(); out = f(list); const ms = performance.now() - t; if (i) best = Math.min(best, ms); } return [best, unquote(out)]; };
 const rows = [], bad = [];
+const answered = (v) => typeof v === "string" && (v.startsWith('{"v"') || v.startsWith('{"e"') || v === "{}");
 records.forEach((r, i) => {
   const list = steps(r);
-  const got = {};
-  for (const [name, f] of Object.entries(engines)) got[name] = time(f, list);
+  // Everything up to the program itself, timed beside the whole call for the same record.
+  const before = [...list.slice(0, 2), "0"];
+  const got = {}, pre = {};
+  for (const [name, f] of Object.entries(engines)) {
+    got[name] = time(f, list);
+    const [ms, out] = time(f, before);
+    if (String(out) !== "0") throw new Error(`setup failed on ${name}, record ${i}: ${out}`);
+    pre[name] = ms;
+  }
   let value; try { value = JSON.stringify(JSON.parse(got.emscripten[1]).v) ?? null; } catch {}
-  const same = got.emscripten[1] === got.guest[1] && got.emscripten[1] === got.engine[1];
+  const same = answered(got.emscripten[1]) && got.emscripten[1] === got.guest[1] && got.emscripten[1] === got.engine[1];
   if (!same || value !== r.value) bad.push({ i, same, matchesRecording: value === r.value, out: Object.fromEntries(Object.entries(got).map(([k, v]) => [k, String(v[1]).slice(0, 160)])), recorded: String(r.value).slice(0, 160) });
-  rows.push({ i, same, ...Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v[0]])) });
+  rows.push({ i, same, lines: r.code.split("\n").filter((l) => l.trim() && !/^("use strict";|async function __ompFabricMain\(\) \{|\}|\/\/# sourceMappingURL)/.test(l)).length, ...Object.fromEntries(Object.entries(got).map(([k, v]) => [k, v[0]])), pre });
 });
-// The part every call pays before the user's program runs.
-const empty = steps(records[0]).slice(0, 2);
-const setup = Object.fromEntries(Object.entries(engines).map(([n, f]) => [n, time(f, empty)[0]]));
 const bare = Object.fromEntries(Object.entries(engines).map(([n, f]) => [n, time(f, ["0"])[0]]));
 const ok = rows.filter((r) => r.same);
-const med = (k) => ok.map((r) => r[k]).sort((a, b) => a - b)[ok.length >> 1];
+const middle = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+const med = (k) => middle(ok.map((r) => r[k]));
+const by = (f) => ["emscripten", "guest", "engine"].map((k) => `${k} ${f(k)}`).join("  ");
 console.log(`programs ${rows.length}, same answer on all three ${ok.length}, differing ${bad.length}`);
-console.log(`median ms per call:  emscripten ${med("emscripten").toFixed(2)}  guest ${med("guest").toFixed(2)}  engine ${med("engine").toFixed(2)}`);
-console.log(`setup alone ms:      emscripten ${setup.emscripten.toFixed(2)}  guest ${setup.guest.toFixed(2)}  engine ${setup.engine.toFixed(2)}`);
-console.log(`empty context ms:    emscripten ${bare.emscripten.toFixed(2)}  guest ${bare.guest.toFixed(2)}  engine ${bare.engine.toFixed(2)}`);
+console.log(`median program lines ${middle(rows.map((r) => r.lines))}`);
+console.log(`median ms per call:  ${by((k) => med(k).toFixed(2))}`);
+console.log(`median ms of it before the program (context, stand-in host, setup): ${by((k) => middle(ok.map((r) => r.pre[k])).toFixed(2))}`);
+console.log(`median share of a call before the program: ${by((k) => (100 * middle(ok.map((r) => r.pre[k] / r[k]))).toFixed(0) + "%")}`);
+console.log(`empty context ms:    ${by((k) => bare[k].toFixed(2))}`);
 console.log(`geomean over emscripten: guest ${gm(ok.map((r) => r.guest / r.emscripten)).toFixed(2)}x  engine ${gm(ok.map((r) => r.engine / r.emscripten)).toFixed(2)}x;  engine over guest ${gm(ok.map((r) => r.engine / r.guest)).toFixed(2)}x`);
 console.log(JSON.stringify(bad.slice(0, 8), null, 1));
