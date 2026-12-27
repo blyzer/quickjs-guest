@@ -1218,14 +1218,25 @@ for (const [label, src] of [
   const all = k.result(k.call("[v0, v900, v1499]"));
   if (all !== "1 [1,1,1]") throw new Error(`writes to lets were lost after a stop: ${all}`);
   wasm.qg_session_free(k.session);
-  // Nor does one snippet reached from inside another get more.
+  // Nor does one snippet reached from inside another get more. The getter calls twice,
+  // so that there is more to do than the limit allows.
   const r = limitedSession(200000, 32);
   wasm.qg_set_rust_front(r.session, 1);
   r.call("let v0 = 0; let v1 = 0; function f() { v0 = v0 + 1; v1 = v1 + 1 }");
-  r.call("class Q {}; var on = false; Error.stackTraceLimit = 64; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on && new Error().stack.split('\\n').length < 60) f(); return 0 }, set(v) {} }); 1");
+  r.call("class Q {}; var on = false; Error.stackTraceLimit = 64; Object.defineProperty(globalThis, '__qg_lex', { get() { if (on && new Error().stack.split('\\n').length < 60) { f(); f() } return 0 }, set(v) {} }); 1");
   const stopped = r.result(r.call("class R {}; on = true; f(); 1"));
   if (stopped !== "2 instruction budget exceeded") throw new Error(`nested snippets: ${stopped}`);
   wasm.qg_session_free(r.session);
+  // A setter reached while the `let`s are written back can call a Rust function, which
+  // writes them back again. Nothing is freed twice, and no `let` gets an older value.
+  const back = limitedSession(0);
+  wasm.qg_set_rust_front(back.session, 1);
+  back.call('let s = "a".repeat(3); let k = 0; function f() { k = k + 1; s = s + "x"; return k }');
+  const inner = back.result(back.call("class Q {}; var n = 0; Object.defineProperty(globalThis, '__qg_lex', { configurable: true, get() { return this.held }, set(v) { this.held = v; if (n++ < 3) f() } }); f(); [s, k]"));
+  if (inner !== '1 ["aaaxxxx",4]') throw new Error(`lets written back from a setter: ${inner}`);
+  const later = back.result(back.call("class R {}; [s, k]"));
+  if (later !== '1 ["aaaxxxx",4]') throw new Error(`lets after writing back from a setter: ${later}`);
+  wasm.qg_session_free(back.session);
   // A stopped qg_eval_c program leaves no jobs for the next one.
   const c2 = limitedSession(200000);
   c2.call("Promise.resolve().then(function f() { Promise.resolve().then(f) }); for (;;) {}", wasm.qg_eval_c);
