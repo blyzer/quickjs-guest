@@ -2423,9 +2423,9 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
     let this_one = (*session).write_backs;
     for index in 0..(*session).tracked.len() {
         let _grace = Grace::new(session);
-        let (name, before) = {
+        let name = {
             let tracked = &(*session).tracked;
-            tracked[index].clone()
+            tracked[index].0.clone()
         };
         let Some(value) = current
             .iter()
@@ -2435,6 +2435,16 @@ unsafe fn sync_lexicals_to_quickjs(session: *mut Session) {
             continue;
         };
         let js = materialize(session, value);
+        // Making `js` may run a getter, which may call a Rust function and so
+        // drop what is tracked. Read it only now, and only if none did.
+        if (*session).write_backs != this_one {
+            JS_FreeValue(ctx, js);
+            break;
+        }
+        let before = {
+            let tracked = &(*session).tracked;
+            tracked[index].1
+        };
         if fg_same(ctx, before, js) != 0 {
             JS_FreeValue(ctx, js);
             continue;
