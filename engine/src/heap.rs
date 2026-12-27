@@ -17,7 +17,7 @@ use crate::shape::{
 use crate::value::{
     big_size, list, list_step, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES,
     AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
-    REACTION_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
@@ -1533,6 +1533,12 @@ impl Heap {
                                     }
                                     weak.refs.push(h);
                                 }
+                                Class::Disposables(d) => {
+                                    for r in &d.items {
+                                        self.reach_value(&mut work, &r.value);
+                                        self.reach_value(&mut work, &r.method);
+                                    }
+                                }
                                 Class::FinReg(f) => {
                                     self.reach_value(&mut work, &f.cleanup);
                                     for c in &f.cells {
@@ -1970,6 +1976,7 @@ impl Heap {
             Class::Collection(c) => spare(&c.entries, COLL_ENTRY_BYTES) + spare(&c.table, COLL_SLOT_BYTES),
             Class::Promise(p) => spare(&p.fulfill, REACTION_BYTES) + spare(&p.reject, REACTION_BYTES),
             Class::FinReg(f) => spare(&f.cells, FIN_CELL_BYTES),
+            Class::Disposables(d) => spare(&d.items, RESOURCE_BYTES),
             Class::Generator(g) => {
                 let queue = g.ag.as_ref().map_or(0, |a| a.queue.capacity() - a.queue.len());
                 spare(&g.stack, SLOT_BYTES) + spare(&g.handlers, HANDLER_BYTES) + AGREQ_BYTES * queue as u64

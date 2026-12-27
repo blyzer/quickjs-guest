@@ -192,12 +192,12 @@ pub fn each_declared(ds: &[Declarator], meter: &Meter, f: &mut dyn FnMut(&Name))
     ds.iter().try_for_each(|d| d.target.each_name(meter, f))
 }
 
-/// `let`, `const` and class names declared directly in a statement list, paid for.
+/// `let`, `const`, `using` and class names declared directly in a statement list, paid for.
 pub fn lexical_names(stmts: &[Stmt], meter: &Meter) -> Result<Vec<(Name, VarKind)>, Trap> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
-            Stmt::Var(kind @ (VarKind::Let | VarKind::Const), ds) => {
+            Stmt::Var(kind, ds) if kind.is_lexical() => {
                 each_declared(ds, meter, &mut |n| out.push((n.clone(), *kind)))?;
             }
             // A class declaration binds its name like `let`.
@@ -376,13 +376,15 @@ impl BlockFunctions<'_> {
             }
             Stmt::For { init, body, .. } => {
                 let mut names = Vec::new();
-                if let Some(ForInit::Var(VarKind::Let | VarKind::Const, ds)) = init {
-                    each_declared(ds, self.meter, &mut |n| names.push(n.clone()))?;
+                if let Some(ForInit::Var(k, ds)) = init {
+                    if k.is_lexical() {
+                        each_declared(ds, self.meter, &mut |n| names.push(n.clone()))?;
+                    }
                 }
                 self.within(names, |w| w.stmt(body))
             }
             Stmt::ForIn { left, body, .. } | Stmt::ForOf { left, body, .. } => match left {
-                ForTarget::Var(VarKind::Let | VarKind::Const, p, _) => self.pattern_scope(Some(p), |w| w.stmt(body)),
+                ForTarget::Var(k, p, _) if k.is_lexical() => self.pattern_scope(Some(p), |w| w.stmt(body)),
                 _ => self.stmt(body),
             },
             Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Labeled(_, b) | Stmt::With(_, b) => self.stmt(b),
@@ -940,7 +942,7 @@ impl Walker<'_> {
                 update,
                 body,
             } => {
-                let lexical = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)));
+                let lexical = matches!(init, Some(ForInit::Var(k, _)) if k.is_lexical());
                 let mut own = Vec::new();
                 if self.tracks() && lexical {
                     if let Some(ForInit::Var(_, ds)) = init {
@@ -965,7 +967,7 @@ impl Walker<'_> {
                 self.close(&own);
             }
             Stmt::ForIn { left, right, body } | Stmt::ForOf { left, right, body, .. } => {
-                let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
+                let lexical = matches!(left, ForTarget::Var(k, ..) if k.is_lexical());
                 let mut own = Vec::new();
                 if self.tracks() && lexical {
                     if let ForTarget::Var(_, p, _) = left {

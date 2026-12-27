@@ -19,6 +19,7 @@ pub mod compile;
 mod date;
 mod desc;
 mod destruct;
+mod dispose;
 mod error;
 mod eval;
 mod free;
@@ -209,6 +210,8 @@ pub struct WellKnown {
     pub to_primitive: Atom,
     pub to_string_tag: Atom,
     pub unscopables: Atom,
+    pub dispose: Atom,
+    pub async_dispose: Atom,
 }
 
 pub struct Realm {
@@ -273,13 +276,16 @@ pub struct Realm {
     pub eval_error_proto: Handle<Obj>,
     pub uri_error_proto: Handle<Obj>,
     pub aggregate_error_proto: Handle<Obj>,
+    pub suppressed_error_proto: Handle<Obj>,
+    /// The prototypes of `DisposableStack` and `AsyncDisposableStack`.
+    pub disposable_protos: [Handle<Obj>; 2],
     /// `%AsyncFunction.prototype%`, the prototype of async functions.
     pub async_function_proto: Handle<Obj>,
     pub promise_proto: Handle<Obj>,
     /// The intrinsic `Promise`, which `Promise.resolve` and species checks compare against.
     pub promise_ctor: Value,
     /// The natives behind the functions a promise hands out (`vm::promise::F_*`).
-    pub promise_fns: [Value; 26],
+    pub promise_fns: [Value; 28],
     /// The native `Proxy.revocable`'s revoke functions are bound over.
     pub proxy_revoke: Value,
     /// The `Iterator` constructor, `%IteratorHelperPrototype%` and `%WrapForValidIteratorPrototype%`.
@@ -344,6 +350,8 @@ impl Realm {
             eval_error_proto,
             uri_error_proto,
             aggregate_error_proto,
+            suppressed_error_proto,
+            disposable_protos,
             async_function_proto,
             promise_proto,
             promise_ctor,
@@ -392,6 +400,9 @@ impl Realm {
                 eval_error_proto,
                 uri_error_proto,
                 aggregate_error_proto,
+                suppressed_error_proto,
+                &disposable_protos[0],
+                &disposable_protos[1],
                 async_function_proto,
                 promise_proto,
             ]
@@ -1289,12 +1300,14 @@ mod cost_tests {
         assert!(block::<Coll>() <= COLL_BASE);
         assert!(block::<FinReg>() <= FIN_REG_BYTES);
         assert!(block::<PState>() <= PROMISE_BYTES);
+        assert!(block::<Disposables>() <= DISPOSABLES_BYTES);
         assert!(block::<GenState>() <= GEN_BYTES);
         assert!(block::<AgData>() <= AG_BYTES);
         assert!(size_of::<Value>() as u64 <= SLOT_BYTES);
         assert!(size_of::<CollEntry>() as u64 <= COLL_ENTRY_BYTES);
         assert!(size_of::<Reaction>() as u64 <= REACTION_BYTES);
         assert!(size_of::<FinCell>() as u64 <= FIN_CELL_BYTES);
+        assert!(size_of::<Resource>() as u64 <= RESOURCE_BYTES);
         assert!(size_of::<AgReq>() as u64 <= AGREQ_BYTES);
         assert!(size_of::<promise::Job>() as u64 <= JOB_BYTES);
         let code = size_of::<code::Code>() as u64;

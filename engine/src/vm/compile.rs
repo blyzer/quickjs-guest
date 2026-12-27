@@ -15,11 +15,14 @@ use crate::num::number_to_string;
 use crate::stack;
 use crate::syntax::ast::*;
 use crate::value::ARG_UNMAPPED;
+use dispose::Disposal;
 use eval::{BlockFnVar, Found, GlobalDecls, Holder, ADDED, ATOM_ITEM_BYTES, BLOCK_FN_BYTES, WITH};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
+#[path = "compile_dispose.rs"]
+mod dispose;
 #[path = "compile_eval.rs"]
 pub mod eval;
 #[path = "compile_module.rs"]
@@ -59,7 +62,7 @@ fn already_declared<T>(name: &Name) -> CR<T> {
 /// The binding of a `let`, `const` or class.
 fn lexical_kind(k: VarKind) -> BKind {
     match k {
-        VarKind::Const => BKind::Const,
+        VarKind::Const | VarKind::Using | VarKind::AwaitUsing => BKind::Const,
         _ => BKind::Let,
     }
 }
@@ -227,6 +230,8 @@ struct Func {
     /// one sees: its own, or for an arrow the innermost around it that is not one.
     home: usize,
     completion: Option<u32>,
+    /// The slot of what the innermost scope with a `using` has to dispose.
+    resources: u32,
     /// Compiling the value of a class field: eval code there may not use `arguments`.
     in_field: bool,
     /// The functions declared in its blocks that also set a variable outside, and which.
@@ -1379,7 +1384,7 @@ impl Compiler<'_> {
         self.store_prepared(target, prep, mode)
     }
 
-    /// `var`/`let`/`const` declarators.
+    /// `var`/`let`/`const`/`using` declarators.
     fn declarators(&mut self, kind: VarKind, decls: &[Declarator]) -> CR<()> {
         for d in decls {
             match (&d.target, &d.init) {
@@ -1395,6 +1400,9 @@ impl Compiler<'_> {
                         continue;
                     }
                     self.expr_hint(e, hint)?;
+                    if kind.is_using() {
+                        self.add_resource(kind);
+                    }
                     self.init_name(n, kind)?;
                 }
                 (Pattern::Name(n), None) => {
@@ -1417,8 +1425,9 @@ impl Compiler<'_> {
     /// The right side of a `for-in`/`for-of`. It is outside the scopes of the iterations, in one of its
     /// own where the names the loop declares are in their dead zone: opened when something can tell.
     fn for_right(&mut self, left: &ForTarget, right: &Expr) -> CR<()> {
-        let ForTarget::Var(VarKind::Let | VarKind::Const, pat, _) = left else {
-            return self.expr(right);
+        let pat = match left {
+            ForTarget::Var(k, pat, _) if k.is_lexical() => pat,
+            _ => return self.expr(right),
         };
         let mut names = NameList::default();
         pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
@@ -1442,10 +1451,11 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// The loop variable of a `for-in`/`for-of`: the value is on top of the stack.
-    fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<()> {
+    /// The loop variable of a `for-in`/`for-of`: the value is on top of the stack. For a `using` the caller ends
+    /// the disposal after the body.
+    fn for_bind(&mut self, whole: &Stmt, left: &ForTarget, body: &Stmt) -> CR<Option<Disposal>> {
         match left {
-            ForTarget::Var(k @ (VarKind::Let | VarKind::Const), pat, _) => {
+            ForTarget::Var(k, pat, _) if k.is_lexical() => {
                 let mut names = NameList::default();
                 pat.each_name(&self.meter, &mut |n| names.add(n, &self.meter))?;
                 self.check_loop_var_conflict(&names, body)?;
@@ -1456,12 +1466,18 @@ impl Compiler<'_> {
                 names.free(&self.meter);
                 self.open_scope(&decls, &captured)?;
                 captured.free(&self.meter);
-                self.bind_pattern(pat, Bind::Decl(*k))
+                let disposal = self.begin_disposal(k.is_using().then_some(*k), true)?;
+                if disposal.is_some() {
+                    self.add_resource(*k);
+                }
+                self.bind_pattern(pat, Bind::Decl(*k))?;
+                return Ok(disposal);
             }
-            ForTarget::Var(_, pat, _) => self.bind_pattern(pat, Bind::Decl(VarKind::Var)),
-            ForTarget::Expr(e) => self.assign_to(e),
-            ForTarget::Pattern(p) => self.bind_pattern(p, Bind::Assign),
+            ForTarget::Var(_, pat, _) => self.bind_pattern(pat, Bind::Decl(VarKind::Var))?,
+            ForTarget::Expr(e) => self.assign_to(e)?,
+            ForTarget::Pattern(p) => self.bind_pattern(p, Bind::Assign)?,
         }
+        Ok(None)
     }
 
     // ---- functions and the program ------------------------------------------
@@ -1486,6 +1502,7 @@ impl Compiler<'_> {
             is_program,
             arrow: false,
             completion: None,
+            resources: 0,
             in_field: false,
             block_fns: DetMap::default(),
             role: FnRole::default(),
@@ -2013,7 +2030,7 @@ impl Compiler<'_> {
         if func.generator {
             self.emit(Op::GenStart);
         }
-        self.stmts(&func.body)?;
+        self.stmts_disposing(&func.body)?;
         if split {
             self.close_scope();
         }
@@ -2106,7 +2123,7 @@ impl Compiler<'_> {
             self.emit(Op::Closure(gi));
             self.init_name(decl_name(g), VarKind::Var)?;
         }
-        self.stmts(stmts)?;
+        self.stmts_disposing(stmts)?;
         self.close_scope();
         Ok(())
     }
@@ -2556,7 +2573,7 @@ impl Compiler<'_> {
     ) -> CR<()> {
         self.set_completion_undefined();
         let lexical = match init {
-            Some(ForInit::Var(k @ (VarKind::Let | VarKind::Const), ds)) => Some((*k, ds)),
+            Some(ForInit::Var(k, ds)) if k.is_lexical() => Some((*k, ds)),
             _ => None,
         };
         if let Some((k, ds)) = lexical {
@@ -2575,6 +2592,8 @@ impl Compiler<'_> {
             self.open_scope(&decls, &captured)?;
             captured.free(&self.meter);
         }
+        let using = lexical.map(|(k, _)| k).filter(|k| k.is_using());
+        let disposal = self.begin_disposal(using, false)?;
         match init {
             Some(ForInit::Var(k, ds)) => self.declarators(*k, ds)?,
             Some(ForInit::Expr(e)) => {
@@ -2603,6 +2622,7 @@ impl Compiler<'_> {
         }
         self.emit(Op::Jump(head));
         self.bind(end);
+        self.end_disposal(disposal);
         if lexical.is_some() {
             self.close_scope();
         }
@@ -2616,7 +2636,7 @@ impl Compiler<'_> {
             self.expr(init)?;
             self.init_name(n, VarKind::Var)?;
         }
-        let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
+        let lexical = matches!(left, ForTarget::Var(k, ..) if k.is_lexical());
         self.for_right(left, right)?;
         self.emit(Op::ForInPrep);
         self.f().ctl.push(Ctl::Slot);
@@ -2705,7 +2725,7 @@ impl Compiler<'_> {
         is_await: bool,
     ) -> CR<()> {
         self.set_completion_undefined();
-        let lexical = matches!(left, ForTarget::Var(VarKind::Let | VarKind::Const, ..));
+        let lexical = matches!(left, ForTarget::Var(k, ..) if k.is_lexical());
         self.for_right(left, right)?;
         self.emit(if is_await {
             Op::GetAsyncIterator
@@ -2733,8 +2753,9 @@ impl Compiler<'_> {
         }
         self.emit(Op::TryEnterBelow(handler));
         self.f().ctl.push(Ctl::Try);
-        self.for_bind(whole, left, body)?;
+        let disposal = self.for_bind(whole, left, body)?;
         self.stmt(body)?;
+        self.end_disposal(disposal);
         if lexical {
             self.close_scope();
         }

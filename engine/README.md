@@ -112,7 +112,8 @@ static members, `extends` and `super`, public and private instance and static fi
 `Proxy.revocable`), optional chaining and tagged templates, the `Iterator` global with its helpers, and `WeakRef` and
 `FinalizationRegistry` (deterministic: a target dies in the first collection after it became unreachable, and a callback runs
 as a job after that; `docs/engine-plan.md`).
-Also built: `eval`, direct and indirect, `with`, and modules: `import` and `export`, `import()`, `import.meta`, top-level
+Also built: `using` and `await using` with `DisposableStack`, `AsyncDisposableStack` and `SuppressedError`, `eval`, direct and
+indirect, `with`, and modules: `import` and `export`, `import()`, `import.meta`, top-level
 `await` and JSON modules, all from a fixed map that the host gives (`docs/engine-plan.md`).
 Not built yet, and reported as `unsupported` instead of guessed: part of the standard library (`Object`, `Function`, `Array`, `Symbol`, `String`, `Number`, `Boolean`, `Math`, `Date`,
 `JSON`, `Reflect`, `Proxy`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`, `Promise`, `RegExp`, `BigInt`, typed arrays including `BigInt64Array`, `BigUint64Array` and `Float16Array`,

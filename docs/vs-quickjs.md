@@ -19,12 +19,13 @@ were measured before the Rust front end was removed; no program ran on it by def
 
 | tests passed | tests | QuickJS | engine |
 |---|---|---|---|
-| every feature | 47,888 | 42,609 (88.98%) | 41,568 (86.80%) |
-| without the features `t262` skips | 41,386 | 41,239 (99.64%) | 41,254 (99.68%) |
+| every feature | 47,888 | 42,609 (88.98%) | 41,925 (87.55%) |
+| without the features `t262` skips | 41,809 | 41,659 (99.64%) | 41,677 (99.68%) |
 
 Of the features `t262` skips, QuickJS passes most tests of `Atomics` (270 of 384), `SharedArrayBuffer`
 (221 of 221), more than one realm (171 of 174), `caller` (23 of 23) and text and bytes imports (11 of 11),
-and the engine passes none of them. Explicit resource management: 427 against 68 of 430.
+and the engine passes none of them. Explicit resource management (`using`) was added after PR #66: the engine passes 423 of its
+430 tests, all but those that need a second realm, and QuickJS 427.
 
 **Wall time, wasm32** (six runs of best-of-5, engine over QuickJS):
 
@@ -179,7 +180,7 @@ of these features that it needs:
 | text and bytes imports | 11 | 0 | 11 | 0 |
 | all others | 623 | 247 | 247 | 246 |
 
-fabric-engine has the Set methods since, and passes all 186.
+fabric-engine has the Set methods since, and passes all 186, and explicit resource management, and passes 423 of 430.
 A test of a missing feature can pass when it expects an error. Among the tests of the second row,
 fabric-engine's runner had no `evalScript` when this was measured (it has one now, and the 10 tests that need it pass) and has a
 clock that stands still, which failed 11 that its engine might pass.

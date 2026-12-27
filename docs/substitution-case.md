@@ -87,7 +87,7 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
 | Blocker | Evidence | What it takes |
 |---|---|---|
 | **No host interface** | The engine's only wasm exports are test probes. `docs/engine-plan.md` keeps the current `qg_*` exports and makes `hostCall` and `hostSync` journaled effects | Build it, run the module's own tests against it, then measure size and speed again |
-| **Missing features** | `Atomics`, `SharedArrayBuffer`, more than one realm, `caller`, text and bytes imports: none pass. Explicit resource management: 68 of 430 against 427 | Build them, or decide which omp-fabric does not need |
+| **Missing features** | `Atomics`, `SharedArrayBuffer`, more than one realm, `caller`, text and bytes imports: none pass | Build them, or decide which omp-fabric does not need |
 | **Size** | 3.08 MB against 1.10 MB raw | Find what takes the space, or change the bar deliberately |
 | **Memory** | 2.22x total linear memory on 14 programs and 2.58x on the 6 library programs; `string-scan` 7.9x, `text-processing` 3.4x, `tokenizer` 3.2x | Ropes for string concatenation, then measure the host footprint again |
 | **Speed evidence** | QuickJS's own time for a program spans a median 7% from fastest to slowest run, 64% at most | Measure on a quiet bare-metal machine |

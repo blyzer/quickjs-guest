@@ -396,6 +396,20 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    /// `using`: like `const`, and what it holds is disposed when its scope is left.
+    Using,
+    /// `await using`
+    AwaitUsing,
+}
+
+impl VarKind {
+    pub fn is_lexical(self) -> bool {
+        self != VarKind::Var
+    }
+
+    pub fn is_using(self) -> bool {
+        matches!(self, VarKind::Using | VarKind::AwaitUsing)
+    }
 }
 
 /// A binding or assignment pattern: a name, or a destructuring of an array or an object.

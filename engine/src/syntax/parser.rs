@@ -586,7 +586,11 @@ impl Parser {
             } else {
                 None
             };
+            let at = self.cur.start;
             let stmt = self.statement_list_item()?;
+            if top_level {
+                self.no_using(at, &stmt, "'using' is not allowed at the top level of a script")?;
+            }
             if let Some((start, end, octal)) = directive {
                 if matches!(stmt, Stmt::Expr(Expr::Str(_))) {
                     octal_directive |= octal;
@@ -649,7 +653,76 @@ impl Parser {
             self.semicolon()?;
             return Ok(Stmt::Var(kind, decls));
         }
+        if let Some(kind) = self.at_using_declaration(false)? {
+            return self.using_declaration(kind);
+        }
         self.statement()
+    }
+
+    #[inline(never)]
+    fn using_declaration(&mut self, kind: VarKind) -> R<Stmt> {
+        self.skip_using(kind)?;
+        let decls = self.declarators(kind, true)?;
+        self.semicolon()?;
+        Ok(Stmt::Var(kind, decls))
+    }
+
+    /// Whether `using` or `await using` starts a declaration here: a name follows on the same line. Both
+    /// words are names too, and `using` is one before `of` in the head of a `for`, unless a value is given.
+    #[inline(never)]
+    fn at_using_declaration(&mut self, in_for: bool) -> R<Option<VarKind>> {
+        let is_await = self.is_word("await") && self.ctx.in_async;
+        if !self.is_word("using") && !(is_await && self.using_may_follow()) {
+            return Ok(None);
+        }
+        let mut lex = self.lex.clone();
+        let mut next = lex.next_token()?;
+        if is_await {
+            let using = matches!(&next.tok, Tok::Name { name, escaped: false } if name == "using");
+            if !using || next.nl_before {
+                return Ok(None);
+            }
+            next = lex.next_token()?;
+        }
+        let Tok::Name { name, escaped } = &next.tok else {
+            return Ok(None);
+        };
+        if next.nl_before || matches!(name.as_str(), "in" | "instanceof") {
+            return Ok(None);
+        }
+        if in_for && !is_await && name == "of" && !escaped && !matches!(lex.next_token()?.tok, Tok::Punct("=")) {
+            return Ok(None);
+        }
+        Ok(Some(if is_await { VarKind::AwaitUsing } else { VarKind::Using }))
+    }
+
+    /// Whether the text after the current token could go on with `using`. Most of what is awaited does not,
+    /// and is not read twice.
+    fn using_may_follow(&self) -> bool {
+        let mut rest = self.src[self.cur.end..].iter().skip_while(|c| **c == ' ');
+        rest.next()
+            .is_some_and(|c| matches!(c, 'u' | '/') || !c.is_ascii_graphic())
+    }
+
+    /// Go to the first name of the declaration `at_using_declaration` found.
+    fn skip_using(&mut self, kind: VarKind) -> R<()> {
+        if kind == VarKind::AwaitUsing {
+            self.has_await |= self.ctx.module_top;
+            self.advance()?;
+        }
+        self.advance()?;
+        Ok(())
+    }
+
+    /// Reject the statement that starts at `at` if it declares something to dispose.
+    fn no_using(&self, at: usize, s: &Stmt, msg: &str) -> R<()> {
+        match s {
+            Stmt::Var(kind, _) if kind.is_using() => Err(ParseError {
+                pos: at,
+                ..self.err(msg)
+            }),
+            _ => Ok(()),
+        }
     }
 
     /// `let` starts a declaration when a binding follows it.
@@ -675,6 +748,9 @@ impl Parser {
     fn declarators(&mut self, kind: VarKind, allow_in: bool) -> R<Vec<Declarator>> {
         let mut out = Vec::new();
         loop {
+            if kind.is_using() && !matches!(self.cur.tok, Tok::Name { .. }) {
+                return Err(self.err("a 'using' declaration needs a name"));
+            }
             let target = self.binding_pattern(kind != VarKind::Var)?;
             if kind != VarKind::Var {
                 self.check_unique(&target)?;
@@ -684,8 +760,12 @@ impl Parser {
             } else {
                 None
             };
-            if init.is_none() && kind == VarKind::Const && allow_in {
-                return Err(self.err("a const declaration needs an initializer"));
+            if init.is_none() && !matches!(kind, VarKind::Var | VarKind::Let) && allow_in {
+                return Err(self.err(if kind == VarKind::Const {
+                    "a const declaration needs an initializer"
+                } else {
+                    "a 'using' declaration needs an initializer"
+                }));
             }
             if init.is_none() && !target.is_simple() && allow_in {
                 return Err(self.err("a destructuring declaration needs an initializer"));
@@ -1290,17 +1370,24 @@ impl Parser {
     fn for_statement_rest(&mut self, is_await: bool) -> R<Stmt> {
         self.expect_punct("(")?;
         let mut init: Option<ForInit> = None;
+        let using = self.at_using_declaration(true)?;
         if self.is_punct(";") {
             // no init
-        } else if self.is_word("var") || self.is_word("const") || self.at_let_declaration()? {
-            let kind = if self.is_word("var") {
-                VarKind::Var
-            } else if self.is_word("const") {
-                VarKind::Const
+        } else if using.is_some() || self.is_word("var") || self.is_word("const") || self.at_let_declaration()? {
+            let kind = if let Some(kind) = using {
+                self.skip_using(kind)?;
+                kind
             } else {
-                VarKind::Let
+                let kind = if self.is_word("var") {
+                    VarKind::Var
+                } else if self.is_word("const") {
+                    VarKind::Const
+                } else {
+                    VarKind::Let
+                };
+                self.advance()?;
+                kind
             };
-            self.advance()?;
             let mut decls = self.declarators(kind, false)?;
             if self.is_word("of") {
                 if decls.len() != 1 {
@@ -1322,6 +1409,9 @@ impl Parser {
                 });
             }
             if self.is_word("in") {
+                if kind.is_using() {
+                    return Err(self.err("a for-in cannot declare with 'using'"));
+                }
                 if decls.len() != 1 {
                     return Err(self.err("for-in allows one binding"));
                 }
@@ -1340,7 +1430,7 @@ impl Parser {
                 });
             }
             for d in &decls {
-                if d.init.is_none() && (kind == VarKind::Const || !d.target.is_simple()) {
+                if d.init.is_none() && (!matches!(kind, VarKind::Var | VarKind::Let) || !d.target.is_simple()) {
                     return Err(self.err("a declaration here needs an initializer"));
                 }
             }
@@ -1480,7 +1570,9 @@ impl Parser {
                 if matches!(self.cur.tok, Tok::Eof) {
                     return Err(self.err("unterminated switch"));
                 }
+                let at = self.cur.start;
                 let s = self.statement_list_item()?;
+                self.no_using(at, &s, "'using' is not allowed directly in a switch")?;
                 self.push(&mut body, s, cost::STMT)?;
             }
             self.push(&mut cases, Case { test, body }, cost::CASE)?;

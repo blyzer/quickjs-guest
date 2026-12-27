@@ -201,6 +201,8 @@ pub enum Op {
     DirectEval(u32, u32),
     /// A step of a `with` statement, by one of the `WITH_` kinds, on the name that is its atom.
     With(Atom, u8),
+    /// A step of a scope with a `using`, by one of the `DISPOSE_` kinds.
+    Dispose(u8),
     /// `value -> value`, in a plain async function or a generator just before `Return`: when the body
     /// runs inline on its caller's frame stack, an async function settles its promise with the value
     /// and leaves the promise as the call's result, and a generator ends here (its frame goes and
@@ -429,6 +431,17 @@ pub const WITH_GET: u8 = 2;
 pub const WITH_GET_STRICT: u8 = 3;
 pub const WITH_SET: u8 = 4;
 pub const WITH_SET_STRICT: u8 = 5;
+
+/// Kinds of `Op::Dispose`, all with what the scope has to dispose on top (`undefined` while that is nothing).
+/// `ADD`: `value list -> value list`, with the value added; `ADD_ASYNC` for `await using`. `NEXT`:
+/// `list -> method this true` for what is to be called next, or two values and `false` at the end.
+/// `AWAITS`: `result list -> result bool`: whether to wait for the result of that call. `THREW`:
+/// `value kind error -> value kind`: the disposal threw, and the completion below is now that.
+pub const DISPOSE_ADD: u8 = 0;
+pub const DISPOSE_ADD_ASYNC: u8 = 1;
+pub const DISPOSE_NEXT: u8 = 2;
+pub const DISPOSE_AWAITS: u8 = 3;
+pub const DISPOSE_THREW: u8 = 4;
 
 /// The argument count of `Op::DirectEval` when the arguments are in an array.
 pub const EVAL_SPREAD: u32 = u32::MAX;
