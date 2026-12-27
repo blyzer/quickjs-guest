@@ -8,6 +8,9 @@ const { instance } = await WebAssembly.instantiate(bytes, { env: { memory,
   qg_host_call() {}, qg_host_sync(_s,_a,_b,_c,_d,_e,cap){return cap===0?0:0}, qg_host_print() {},
   qg_should_interrupt() { return 0 }, qg_now_us() { return 0 } } });
 const w = instance.exports;
+// These scripts measure the Rust VM the module used to have. A module built without it would
+// silently measure QuickJS instead.
+if (w.qg_set_step_limit && !w.qg_set_rust_front) throw new Error("this module has no Rust VM; build the commit named in docs/reg-spike.md");
 function run(src) {
   const id = w.qg_session_new(64 * 1024 * 1024); w.qg_set_rust_front?.(id, 1);
   w.qg_set_step_limit?.(id, 0);

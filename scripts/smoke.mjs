@@ -174,7 +174,6 @@ const plain = wasm.qg_session_new(8 * 1024 * 1024);
     const body = new TextDecoder().decode(new Uint8Array(memory.buffer).subarray(wasm.qg_result_ptr(plain), wasm.qg_result_ptr(plain) + wasm.qg_result_len(plain)));
     return `${status} ${body} ${wasm.qg_last_engine(plain)}`;
   };
-  ev("function twice() { return 4 }");
   // A job the host interrupts fails the program that queued it, though the async function
   // only rejects its own promise.
   const before = interruptAfter;
