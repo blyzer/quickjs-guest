@@ -79,7 +79,7 @@ pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
     if i < INDEX_END {
         let v = vm.heap.array_dense_get(o, i as usize);
         if !matches!(v, Value::Empty) {
-            vm.heap.budget.charge(2)?;
+            vm.heap.budget.charge_each(2)?;
             return Ok(v);
         }
     }
@@ -126,7 +126,7 @@ fn at_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
     if i < INDEX_END {
         let v = vm.heap.array_dense_get(o, i as usize);
         if !matches!(v, Value::Empty) {
-            vm.heap.budget.charge(3)?;
+            vm.heap.budget.charge_each(3)?;
             return Ok(Some(v));
         }
     }
@@ -148,7 +148,7 @@ fn find_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
             .charge(1 + if is_by_text(vm, o) { BY_TEXT_FUEL } else { 0 })?;
         match vm.own_prop_ordinary(o, k)? {
             Some(p) if !p.accessor => {
-                vm.heap.budget.charge(2)?;
+                vm.heap.budget.charge_each(2)?;
                 return Ok(Some(p.value));
             }
             Some(_) => true,
