@@ -325,7 +325,7 @@ impl Vm {
 
     fn add_primitives(&mut self, pa: Value, pb: Value) -> R<Value> {
         if matches!(pa, Value::String(_)) || matches!(pb, Value::String(_)) {
-            // Both are primitives, so converting runs no user code and no collection.
+            // Both are primitives, so converting runs no user code. A long BigInt can collect: the caller keeps both.
             let sa = self.to_string(pa)?;
             let sb = self.to_string(pb)?;
             return Ok(Value::String(self.heap.concat(sa, sb)?));

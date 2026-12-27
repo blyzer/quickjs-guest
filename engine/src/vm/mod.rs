@@ -61,7 +61,7 @@ mod render;
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::{Budget, Trap};
+use crate::budget::{Budget, Trap, TIGHT};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
@@ -914,7 +914,7 @@ impl Vm {
 
     #[cold]
     #[inline(never)]
-    fn collect_for(&mut self, bytes: u64) {
+    pub(super) fn collect_for(&mut self, bytes: u64) {
         self.collect_now();
         // Barely enough is too little as well: the next request would find it gone.
         let short = self
@@ -979,31 +979,51 @@ impl Vm {
         cfg!(debug_assertions) && self.heap.is_stressed()
     }
 
-    /// `expect_room` in a loop that makes a value of about `each` bytes on every turn, before turn `i`.
+    /// Room in a loop that makes a value of at most `each` bytes on every turn, before turn `i`: now and then for many
+    /// turns at once, if that is worth it, and always for this one.
     #[inline]
     pub(crate) fn room_each(&mut self, i: usize, each: u64) {
         if self.is_room_turn(i) {
             self.expect_room(u64::from(ROOM_TURNS) * each);
         }
+        self.last_room(each);
     }
 
-    /// In a loop that asks with `room_each` and adds to a collection, right after it added: the index may have grown and
-    /// taken the room that was promised, all of it if it just fitted. Nothing is to be made before this.
-    #[inline]
-    pub(crate) fn room_after_growth(&mut self, each: u64) {
-        if std::mem::take(&mut self.room_taken) {
-            self.promise_again(u64::from(ROOM_TURNS) * each);
+    /// Collect if `bytes` more do not fit with `LEAST_SLACK` to spare, however little the last collection gave: what the caller
+    /// goes on with takes up to that much, and nothing can collect before it is done. `expect_room` may have found that
+    /// it would gain little, as it cannot see that something large has died.
+    #[inline(always)]
+    pub(crate) fn last_room(&mut self, bytes: u64) {
+        if self.lacks_last_room(bytes) || self.is_eager() {
+            self.collect_for(bytes);
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn promise_again(&mut self, bytes: u64) {
-        let lacks = self.heap.budget.check_fits(bytes + ROOM_SLACK).is_err() || self.heap.is_stressed();
-        if lacks && self.heap.is_worth_after_growth(LEAST_SLACK) {
-            let before = self.heap.budget.mem_used();
-            self.collect_for(bytes);
-            self.heap.collected_after_growth(before);
+    /// `last_room` where nothing else keeps `v`.
+    #[inline(always)]
+    pub(crate) fn last_room_beside(&mut self, v: Value, bytes: u64) {
+        if self.lacks_last_room(bytes) || self.is_eager() {
+            self.collect_beside(v, bytes);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lacks_last_room(&self, bytes: u64) -> bool {
+        // Decided when this is compiled for most callers, which leaves one comparison where there is much room.
+        (bytes + LEAST_SLACK > TIGHT || self.heap.budget.is_tight())
+            && self.heap.budget.check_fits(bytes + LEAST_SLACK).is_err()
+            && self.heap.has_taken_since(bytes)
+    }
+
+    /// In a loop that asks with `room_each` and adds to a collection, right after it added: the index may have grown and
+    /// taken the room of the next turn, all of it if it just fitted. Nothing is to be made before this.
+    #[inline]
+    pub(crate) fn room_after_growth(&mut self, each: u64) {
+        if std::mem::take(&mut self.room_taken) {
+            if self.heap.is_stressed() {
+                self.collect_for(each);
+            }
+            self.last_room(each);
         }
     }
 
@@ -1015,6 +1035,9 @@ impl Vm {
             if self.lacks_room(bytes, false) {
                 self.collect_beside(v, bytes);
             }
+        }
+        if self.lacks_last_room(each) {
+            self.collect_beside(v, each);
         }
     }
 

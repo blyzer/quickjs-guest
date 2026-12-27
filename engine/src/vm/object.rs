@@ -3,7 +3,7 @@
 use super::array::MADE_BYTES;
 use super::collection::ITEM_BYTES;
 use super::desc::Desc;
-use super::props::NAMED_ELEMENT_BYTES;
+use super::props::{NAMED_ELEMENT_BYTES, PROP_BYTES};
 use super::{Argv, Key, KeyMark, Vm, R};
 use crate::arena::Handle;
 use crate::atom::Atom;
@@ -19,7 +19,9 @@ const DESC_BYTES: u64 = 224;
 /// Bytes of a key and its string in the array that `Object.keys` and the like make.
 const KEY_ITEM_BYTES: u64 = 80;
 /// What natives keep for keys counts as memory in steps of so many bytes, so a few keys count as nothing.
-const KEPT_STEP: u64 = 4096;
+pub(super) const KEPT_STEP: u64 = 4096;
+/// What one of them takes beside its descriptor, at most: a name, a shape and a slot.
+const LEAST_KEPT: u64 = 512;
 
 /// Fuel of looking at a property to test or change its attributes. The text of an index has to be
 /// made and hashed to find it.
@@ -174,6 +176,7 @@ impl Vm {
             for k in keys {
                 // The search for `k` in the pattern's names.
                 self.heap.budget.charge(Budget::copy_fuel(excluded.len() as u64))?;
+                self.last_room(PROP_BYTES);
                 if excluded.contains(&k) {
                     continue;
                 }
@@ -263,11 +266,13 @@ impl Vm {
                         vm.temp_roots.push(x);
                     }
                     vm.expect_room(KEPT_STEP);
+                    vm.last_room(DESC_BYTES + LEAST_KEPT);
                     vm.count_kept(DESC_BYTES)?;
                     descs.push((k, d));
                 }
                 for (k, d) in &descs {
                     vm.expect_room(KEPT_STEP);
+                    vm.last_room(DESC_BYTES + LEAST_KEPT);
                     vm.define_or_throw(o, *k, d)?;
                 }
                 Ok(())
@@ -404,6 +409,7 @@ fn get_own_property_descriptors(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R
         vm.with_root(Value::Object(result), |vm| {
             for (i, k) in vm.own_key_list(o, false, KeyKind::All)?.into_iter().enumerate() {
                 vm.room_each(i, MADE_BYTES);
+                vm.last_room(MADE_BYTES + PROP_BYTES);
                 if let Some(p) = vm.listed_prop(o, k)? {
                     let d = vm.descriptor_object(&p)?;
                     vm.define_data(result, k, d, PropFlags::DEFAULT)?;
@@ -606,6 +612,7 @@ fn assign(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         let r: R<()> = (|| {
             let keys = vm.own_key_list(from, false, KeyKind::All)?;
             for k in keys {
+                vm.last_room(PROP_BYTES);
                 let Some(p) = vm.listed_prop(from, k)? else { continue };
                 if !p.flags.enumerable() {
                     vm.heap.budget.charge(1)?;
@@ -641,6 +648,7 @@ fn from_entries(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
                 vm.with_root(k, |vm| {
                     let v = vm.get_obj(pair, Key::Index(1), item)?;
                     vm.with_root(v, |vm| {
+                        vm.last_room(PROP_BYTES);
                         let key = vm.to_key_once(k)?;
                         vm.define_data(out, key, v, PropFlags::DEFAULT)
                     })
@@ -672,7 +680,10 @@ fn group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
             let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
             k += 1.0;
             // No script runs until the key is a name of `out`, which keeps it.
-            let key = vm.with_root(key, |vm| vm.to_key_once(key))?;
+            let key = vm.with_root(key, |vm| {
+                vm.last_room(ITEM_BYTES + PROP_BYTES);
+                vm.to_key_once(key)
+            })?;
             let group = match vm.get_obj(out, key, Value::Object(out))? {
                 Value::Object(g) => g,
                 _ => {

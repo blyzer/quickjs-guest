@@ -10,7 +10,7 @@ use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, Str, Value, LEN_AUTO};
+use crate::value::{Class, Obj, Str, Value, BIG_BASE, LEN_AUTO, SLOT_BYTES};
 
 /// Run `f`, then drop whatever it rooted, on success and on error alike.
 fn scoped<T>(vm: &mut Vm, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -275,6 +275,7 @@ fn typed_from_object(vm: &mut Vm, args: Argv, kind: u8, src: Handle<Obj>, proto:
             vm.temp_roots.push(Value::Object(t.obj));
             for k in 0..len as u32 {
                 let v = get_i(vm, src, f64::from(k))?;
+                room_to_store(vm, v);
                 vm.ta_set_element(t.obj, Key::Index(k), v)?;
             }
             return Ok(Value::Object(t.obj));
@@ -287,10 +288,19 @@ fn typed_from_object(vm: &mut Vm, args: Argv, kind: u8, src: Handle<Obj>, proto:
         for i in 0..n {
             vm.heap.budget.charge(1)?;
             let v = vm.heap.array_get(values, i);
+            room_to_store(vm, v);
             vm.ta_set_element(t.obj, Key::Index(i as u32), v)?;
         }
         Ok(Value::Object(t.obj))
     })
+}
+
+/// Before a loop stores `v`: a boolean or a text becomes a BigInt first in an array of those.
+#[inline]
+fn room_to_store(vm: &mut Vm, v: Value) {
+    if !matches!(v, Value::Number(_) | Value::BigInt(_)) {
+        vm.last_room_beside(v, BIG_BASE + SLOT_BYTES);
+    }
 }
 
 /// `IteratorToList`. The iterator, its `next` and the values stay rooted until the caller's `scoped` ends.
@@ -394,6 +404,7 @@ fn typed_from(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 kv
             };
             vm.temp_roots.push(mapped);
+            room_to_store(vm, mapped);
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), mapped, true)?;
             vm.temp_roots.truncate(roots);
         }
@@ -410,6 +421,7 @@ fn typed_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let target = create_from(vm, this, &[Value::Number(items.len() as f64)], Access::Write)?;
         vm.temp_roots.push(Value::Object(target.obj));
         for (k, v) in items.into_iter().enumerate() {
+            room_to_store(vm, v);
             vm.put_value(Value::Object(target.obj), Key::Index(k as u32), v, true)?;
         }
         Ok(Value::Object(target.obj))
@@ -484,9 +496,13 @@ fn callback(vm: &mut Vm, this: Value, args: Argv) -> R<(Ta, Value, Value)> {
 }
 
 /// Element `k`, or `undefined` when the array no longer reaches it. It costs what
-/// `Array.prototype` pays to read one element: one for the step and one for the object asked.
+/// `Array.prototype` pays to read one element: one for the step and one for the object asked. As in `get_i`, all that the
+/// caller goes on with is rooted.
 fn element(vm: &mut Vm, t: &Ta, k: usize) -> R<Value> {
     vm.heap.budget.charge(2)?;
+    if is_big_kind(t.kind) {
+        vm.last_room(MADE_BYTES);
+    }
     vm.ta_element(t.obj, k)
 }
 
@@ -577,8 +593,8 @@ fn reduce_impl(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value> {
     scoped(vm, |vm| {
         while n < t.len {
             let k = if right { t.len - 1 - n } else { n };
-            let v = element(vm, &t, k)?;
             vm.temp_roots.push(acc);
+            let v = element(vm, &t, k)?;
             acc = vm.call_value(f, Value::Undefined, &[acc, v, Value::Number(k as f64), this])?;
             vm.temp_roots.pop();
             n += 1;
@@ -776,6 +792,7 @@ fn join_elements(vm: &mut Vm, t: &Ta, sep: Handle<Str>, mut f: impl FnMut(&mut V
     vm.temp_roots.push(Value::String(out));
     let slot = vm.temp_roots.len() - 1;
     for k in 0..t.len {
+        vm.room_each(k, MADE_BYTES);
         if k > 0 {
             out = vm.heap.concat(out, sep)?;
             vm.temp_roots[slot] = Value::String(out);
@@ -894,6 +911,7 @@ fn ta_set(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         }
         for k in 0..len as usize {
             let v = get_i(vm, src, k as f64)?;
+            room_to_store(vm, v);
             vm.ta_set_element(target.obj, Key::Index((offset as usize + k) as u32), v)?;
         }
         Ok(Value::Undefined)
@@ -1128,6 +1146,7 @@ fn merge_elements(vm: &mut Vm, cmp: Value, t: &Ta) -> R<Vec<Raw>> {
             while l < mid && r < hi {
                 vm.heap.budget.charge(1)?;
                 // Making a value never collects, and the call roots its arguments.
+                vm.last_room(MADE_BYTES);
                 let x = vm.raw_value(items[l])?;
                 let y = vm.raw_value(items[r])?;
                 let c = vm.call_value(cmp, Value::Undefined, &[x, y])?;

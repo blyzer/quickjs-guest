@@ -451,7 +451,11 @@ fn string_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value
     Ok(Value::String(s))
 }
 
+/// The text of a number, or a node of a rope.
+const PIECE_BYTES: u64 = STR_BASE + 32;
+
 fn from_char_code(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    vm.make_room(STR_BASE + UNIT_BYTES * args.len as u64);
     vm.guard_units(args.len)?;
     let mut out = Vec::with_capacity(args.len);
     for i in 0..args.len {
@@ -462,6 +466,7 @@ fn from_char_code(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn from_code_point(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
+    vm.make_room(STR_BASE + 2 * UNIT_BYTES * args.len as u64);
     vm.guard_units(2 * args.len)?;
     let mut out = Vec::with_capacity(args.len);
     for i in 0..args.len {
@@ -488,6 +493,7 @@ fn raw(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         Text::build_near(vm, 0, true, |vm, out| {
             let mut i = 0.0;
             while i < len {
+                vm.room_each(i as u32 as usize, 2 * PIECE_BYTES);
                 let seg = vm.get_obj(raw_o, Key::Index(i as u32), Value::Object(raw_o))?;
                 let h = vm.to_string(seg)?;
                 out.push_str(vm, h)?;
@@ -580,6 +586,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     // Through the rope-aware concatenation, so a long chain stays cheap.
     let mut acc = vm.to_string(this)?;
     for i in 0..args.len {
+        vm.room_each_beside(Value::String(acc), i, 2 * PIECE_BYTES);
         let next = vm.with_root(Value::String(acc), |vm| vm.to_string(vm.arg(args, i)))?;
         acc = vm.heap.concat(acc, next)?;
     }

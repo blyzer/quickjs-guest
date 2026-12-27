@@ -576,6 +576,80 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
     }
 }
 
+/// The lowest memory limit that `src` works with, to 64 bytes.
+fn lowest(src: &str) -> u64 {
+    let (mut low, mut high) = (0, 8 << 20);
+    while high - low > 64 {
+        let memory = (low + high) / 2;
+        let r = run_with(src, Limits { fuel: u64::MAX, memory });
+        *(if matches!(r.outcome, Outcome::Ok { .. }) {
+            &mut high
+        } else {
+            &mut low
+        }) = memory;
+    }
+    high
+}
+
+/// Every limit up to `most` above the lowest one works, in steps of `step`.
+fn works_above_the_lowest(src: &str, step: usize, most: u64) {
+    let low = lowest(src);
+    for more in (0..=most).step_by(step) {
+        let r = run_with(
+            src,
+            Limits {
+                fuel: u64::MAX,
+                memory: low + more,
+            },
+        );
+        assert!(
+            matches!(r.outcome, Outcome::Ok { .. }),
+            "{src}\n{low} + {more}: {:?}",
+            r.outcome
+        );
+    }
+}
+
+#[test]
+fn a_native_loop_finds_the_room_of_what_died_before_it() {
+    // The collections while `s` is filled find little. Then it dies, and `z`, and no script says so: the loop at the end takes
+    // little before it needs their room.
+    let program = |z: u32, fill: u32, turns: u32, last: &str| {
+        format!(
+            "const h = []; for (let i = 0; i < 1500; i++) h.push({{i}}); let s = new Set, q = [], small = new Map; \
+             for (let i = 0; i < 556; i++) q.push([i, i]); for (let i = 0; i < 200; i++) small.set(i, i); \
+             {{ let z = new Uint8Array({z}); class L extends Set {{ add(v) {{ s.clear(); for (let i = 0; i < {fill}; i++) s.add(i) }} }} \
+             new L(new Array({turns}).fill(1)); z = null; s = null }} \
+             const it = [0, 1].values().flatMap(x => x ? small.entries() : q.slice(0, 280)); {last}"
+        )
+    };
+    for last in [
+        "new Map(it).size",
+        "new Set(it).size",
+        "new Set().union({size: 1, has() {}, keys: () => it}).size",
+    ] {
+        works_above_the_lowest(&program(12_311, 700, 8, last), 1500, 42_000);
+        works_above_the_lowest(&program(0, 1400, 10, last), 1500, 42_000);
+    }
+}
+
+#[test]
+fn what_died_in_a_weak_collection_takes_no_room_after_a_collection() {
+    let program = |ctor: &str, add: &str, n: u32, kept: u32| {
+        format!("const keep = [], w = new {ctor}; for (let i = 0; i < {n}; i++) {{ const k = {{i}}; if (i % {kept} == 0) keep.push(k); {add} }}")
+    };
+    for src in [
+        program("WeakSet", "w.add(k)", 20_000, 10),
+        program("WeakMap", "w.set(k, i)", 6_000, 3),
+    ] {
+        works_above_the_lowest(&src, 1000, 42_000);
+    }
+    // The same third of the keys is alive in both. Before a collection the dead ones do take room.
+    let all = lowest(&program("WeakSet", "w.add(k)", 3_000, 3));
+    let alive = lowest(&program("WeakSet", "if (i % 3 == 0) w.add(k)", 3_000, 3));
+    assert!(all < alive + 20_000, "{all} and {alive}");
+}
+
 #[test]
 fn a_set_that_grew_in_little_room_does_not_put_off_later_collections() {
     // `b` is alive when the index of `s` grows, so a collection finds little; it is gone when the entries are made.
@@ -585,16 +659,6 @@ fn a_set_that_grew_in_little_room_does_not_put_off_later_collections() {
              var b = [], s = new Set, x, k = 0; for (var i = 0; i < 6000; i++) b.push(i); for (var i = 0; i < 65; i++) {grow}; \
              b.length = 0; for (var i = 0; i < 200; i++) {{ x = [i]; k += Object.entries(o).length }} k"
         )
-    };
-    let lowest = |src: &str| {
-        let (mut low, mut high) = (0, 8 << 20);
-        while high - low > 64 {
-            let memory = (low + high) / 2;
-            let r = run_with(src, Limits { fuel: u64::MAX, memory });
-            let works = matches!(r.outcome, Outcome::Ok { .. });
-            *(if works { &mut high } else { &mut low }) = memory;
-        }
-        high
     };
     let (with, without) = (lowest(&program("s.add(i)")), lowest(&program("s.has(i)")));
     // The set itself is 65 * 48 bytes and its index.

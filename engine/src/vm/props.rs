@@ -15,6 +15,10 @@ use crate::value::{Class, Obj, Value, SLOT_BYTES, STR_BASE};
 /// What an element counts for as a property: a name, a key with its place in the index, and a slot.
 pub(super) const NAMED_ELEMENT_BYTES: u64 = ATOM_BASE + SHAPE_KEY + SHAPE_INDEX_ENTRY + SLOT_BYTES;
 
+/// The most that one more property takes: its name, and a shape with all the keys up to `DICT_THRESHOLD`, after which it is far less.
+pub(super) const PROP_BYTES: u64 =
+    NAMED_ELEMENT_BYTES + SHAPE_BASE + SHAPE_TRANSITION + (DICT_THRESHOLD as u64 + 1) * (SHAPE_KEY + SHAPE_INDEX_ENTRY);
+
 /// The most that `n` elements of an array need to become properties. Up to `DICT_THRESHOLD` keys each one also makes a shape,
 /// with all the keys so far.
 fn named_elements_bytes(n: usize) -> u64 {
@@ -159,6 +163,8 @@ impl Vm {
                 self.room_beside(v, bytes);
             }
         }
+        // The text of an index, or of a short name.
+        self.last_room_beside(v, 2 * (STR_BASE + LONG_NAME as u64));
         self.key_value(key)
     }
 
@@ -469,15 +475,13 @@ impl Vm {
             let n = self.heap.array_dense_count(h, iu);
             self.expect_room(named_elements_bytes(n));
             self.make_room(n as u64 * SLOT_BYTES);
-            self.temp_roots.truncate(keep);
             let tail = self.heap.array_split_off(h, iu);
             self.heap.array_mark_sparse(h);
-            for (off, v) in tail.into_iter().enumerate().skip(1) {
-                if !v.is_empty() {
-                    let a = self.key_atom(Key::Index(i + off as u32))?;
-                    self.heap.define(h, a, v, PropFlags::DEFAULT)?;
-                }
-            }
+            let at = self.temp_roots.len();
+            self.temp_roots.extend(tail);
+            let r = self.name_elements(h, i, at);
+            self.temp_roots.truncate(keep);
+            r?;
         }
         self.heap.array_mark_sparse(h);
         let a = self.key_atom(Key::Index(i))?;
@@ -487,6 +491,19 @@ impl Vm {
         }
         if i >= self.heap.array_length(h) {
             self.heap.array_set_length(h, i + 1);
+        }
+        Ok(())
+    }
+
+    /// Make the elements of `h` after `i` properties. They are on `temp_roots`, with number `i` at `at`.
+    fn name_elements(&mut self, h: Handle<Obj>, i: u32, at: usize) -> R<()> {
+        for off in 1..self.temp_roots.len() - at {
+            let v = self.temp_roots[at + off];
+            if !v.is_empty() {
+                self.last_room(PROP_BYTES);
+                let a = self.key_atom(Key::Index(i + off as u32))?;
+                self.heap.define(h, a, v, PropFlags::DEFAULT)?;
+            }
         }
         Ok(())
     }

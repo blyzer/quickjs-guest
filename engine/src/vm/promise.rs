@@ -13,10 +13,14 @@
 
 use super::array::create_i;
 use super::realm::HIDDEN;
+
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::shape::PropFlags;
 use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
+
+/// What an element of `Promise.all` and its like takes at most: its functions with what they share, and their places.
+const ELEMENT_FNS_BYTES: u64 = 2048;
 
 const CONFIG: PropFlags = PropFlags(PropFlags::CONFIGURABLE);
 
@@ -811,6 +815,7 @@ fn combinator_body(vm: &mut Vm, c: Value, iterable: Value, kind: Combinator, cap
     vm.iterate_from(it, next, |vm, item| {
         let next_promise = vm.call_value(promise_resolve, c, &[item])?;
         vm.temp_roots.push(next_promise);
+        vm.last_room(ELEMENT_FNS_BYTES);
         let (on_ful, on_rej) = match kind {
             Combinator::Race => (cap.resolve, cap.reject),
             Combinator::All => {

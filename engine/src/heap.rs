@@ -22,8 +22,8 @@ use crate::value::{
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
 
-/// The least that has to be taken for a collection after an index grew (`Heap::is_worth_after_growth`).
-const LEAST_WORTH: u64 = 512;
+/// The least that has to be taken since the last collection for one that is the last chance (`Heap::has_taken_since`).
+const LEAST_TAKEN: u64 = 512;
 
 /// A shape with this many keys moves to a private "dictionary" shape that is
 /// edited in place, so building a large object is linear, not quadratic.
@@ -41,6 +41,8 @@ const GC_VALUES_PER_FUEL: u64 = 8;
 const GC_FREE_ROOTS: u64 = 4096;
 /// Roots beyond those that it marks for one fuel. Most were marked already, or need no mark.
 const GC_ROOTS_PER_FUEL: u64 = 16;
+/// Live entries of a weak collection that find their places again for one fuel, as dead ones went.
+const GC_MOVED_PER_FUEL: u64 = 2;
 /// Free slots, beyond those the allocations have paid for, that it visits for one fuel.
 const GC_FREE_SLOTS_PER_FUEL: u64 = 4;
 
@@ -172,9 +174,6 @@ pub struct Heap {
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
-    /// How much has to be taken after a collection for another one after an index grew (`is_worth_after_growth`): more each
-    /// time that one of them gave little.
-    worth: u64,
     /// Since `will_take_frame`: the bytes of the frames that were given back and are not saved again yet.
     frames_out: Option<u64>,
     /// Collect at every point where a collection may run (`stress_gc`).
@@ -212,7 +211,6 @@ impl Heap {
             price: 0,
             due_early: false,
             short: false,
-            worth: LEAST_WORTH,
             frames_out: None,
             stress: false,
             last_key: None,
@@ -1255,6 +1253,7 @@ impl Heap {
     /// `Vm::make_room` look at the setting, so a normal run pays nothing.
     pub fn stress_gc(&mut self) {
         self.stress = true;
+        self.budget.always_tight();
         self.soft_limit = 0;
         self.atoms.never_reuse();
         self.units.never_reuse();
@@ -1314,21 +1313,10 @@ impl Heap {
                     / 4
     }
 
-    /// Whether to collect for want of room after an index grew, where native code goes on and nothing else can collect.
-    /// It takes little to make it worth it, but it takes something: a quarter of the room, unless next to nothing is
-    /// left. A cleared collection that is filled again looks like garbage here, so each time that less than that was
-    /// found it takes twice as much, and half as much each time that a collection finds what it takes.
-    pub(crate) fn is_worth_after_growth(&self, least_room: u64) -> bool {
-        let (taken, room) = (self.budget.taken(), self.budget.room());
-        self.stress || (taken >= self.worth && (room < least_room || taken >= room / 4))
-    }
-
-    /// The collection that `is_worth_after_growth` was asked about was made, with `before` bytes in use.
-    pub(crate) fn collected_after_growth(&mut self, before: u64) {
-        let gave = before.saturating_sub(self.budget.mem_used());
-        if gave < LEAST_WORTH.max(self.budget.room() / 4) {
-            self.worth = self.worth.saturating_mul(2);
-        }
+    /// Whether anything worth a collection was taken since the last one, where `bytes` do not fit and nothing but a
+    /// collection can help. If not, there is as little room as that one left.
+    pub(crate) fn has_taken_since(&self, bytes: u64) -> bool {
+        self.stress || self.budget.taken() >= LEAST_TAKEN.max(bytes / 4)
     }
 
     /// Whether `stress_gc` was called.
@@ -1664,11 +1652,6 @@ impl Heap {
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.budget.start_taking();
-        // The same measure as in `collected_after_growth`, or what one does the other would undo. Only half of it at a time,
-        // so that the collections that give little are not many more than those that give enough.
-        if freed >= self.worth.max(self.budget.room() / 4) {
-            self.worth = (self.worth / 2).max(LEAST_WORTH);
-        }
         self.price = self.price_of_collection();
         self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
         self.due_early = false;
@@ -1905,7 +1888,7 @@ impl Heap {
     #[cold]
     #[inline(never)]
     fn clear_dead_weak_entries(&mut self, weak_colls: &[Handle<Obj>]) {
-        let mut freed = 0u64;
+        let (mut freed, mut moved) = (0u64, 0u64);
         for &wc in weak_colls {
             let dead: Vec<usize> = match self.objs.get(wc) {
                 Some(Obj {
@@ -1930,15 +1913,17 @@ impl Heap {
                     c.entries[i].val = Value::Empty;
                     c.live -= 1;
                 }
-                // The entries stay in place as tombstones until the index next fills, and they
-                // count against the memory limit and (through the live size) set when the next
-                // collection runs. A weak collection that loses most of its keys in one
-                // collection is compacted at once, so its footprint follows what is alive. One whose
-                // keys collide waits for the next key it is given.
-                if c.ordered.is_none() && c.entries.len() >= 16 && (c.live as usize) * 2 <= c.entries.len() {
-                    let tlen = (4 * (c.live as usize + 1)).max(8).next_power_of_two();
+                // Their places go at once, and those of deleted ones, so that what is left in use follows from what is
+                // alive and not from when the collections before this one ran. One whose keys collide waits for the
+                // next key it is given.
+                if c.ordered.is_none() && c.entries.len() > c.live as usize {
+                    let tlen = (4 * (c.live as usize + 1))
+                        .max(8)
+                        .next_power_of_two()
+                        .min(c.table.len());
                     let live = c.entries.iter().filter(|e| !e.key.is_empty());
                     if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
+                        moved += (2 * u64::from(c.live)).saturating_sub(c.entries.len() as u64);
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());
                         move_to_room(&mut c.entries, 0);
@@ -1951,6 +1936,10 @@ impl Heap {
             }
         }
         self.budget.release(freed);
+        if !self.stress {
+            // The entries that died paid for as many. If this was the last of the fuel, the next instruction stops the run.
+            let _ = self.budget.charge(moved / GC_MOVED_PER_FUEL);
+        }
     }
 
     /// Sum of cost-model bytes over every live cell. Equals `budget.mem_used()`

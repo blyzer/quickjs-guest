@@ -9,6 +9,7 @@
 
 use super::array::{list_push, new_list, to_integer, to_length, with_external};
 use super::code::Code;
+use super::props::PROP_BYTES;
 use super::string::{code_point_at_index, Text};
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
@@ -16,7 +17,7 @@ use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
 use crate::regexp::{self, Flags, UNSET};
 use crate::shape::PropFlags;
-use crate::value::{Class, Obj, ReData, ReIter, ReOrigin, Str, Value, OBJ_BASE, RE_BYTES, SLOT_BYTES, STR_BASE};
+use crate::value::{list, Class, Obj, ReData, ReIter, ReOrigin, Str, Value, OBJ_BASE, RE_BYTES, SLOT_BYTES, STR_BASE};
 use std::rc::Rc;
 
 /// `lastIndex` is writable and nothing else.
@@ -29,6 +30,11 @@ const MAX_ARGS: usize = 65536;
 /// two values for each.
 const MANY_GROUPS: u64 = 400;
 const GROUP_BYTES: u64 = 40;
+
+/// What the start and the end of a group take for the `d` flag: an array of the two, and its place among them.
+fn pair_bytes() -> u64 {
+    OBJ_BASE + list(2, SLOT_BYTES) + SLOT_BYTES
+}
 
 /// Run `f` with `vals` kept alive, and drop them again whether it succeeds or not.
 fn rooted<T>(vm: &mut Vm, vals: &[Value], f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
@@ -237,11 +243,16 @@ impl Vm {
             .0
             .iter()
             .filter(|c| c[0] != UNSET && c[1] != UNSET);
-        let units: u64 = units.map(|c| u64::from(c[1].saturating_sub(c[0]))).sum();
+        let texts = units.map(|c| Chars::most_mem_size(c[1].saturating_sub(c[0]) as usize, chars.is_wide()));
+        let texts: u64 = texts.sum();
         // It keeps the slots and the values of the groups meanwhile.
         let groups = u64::from(prog.ncap);
         let held = if groups < MANY_GROUPS { 0 } else { groups * GROUP_BYTES };
-        self.make_room((units << u32::from(chars.is_wide())) + 2 * held);
+        let mut made = groups * (STR_BASE + SLOT_BYTES);
+        if prog.flags.has_indices && prog.names.is_empty() {
+            made += groups * pair_bytes();
+        }
+        self.make_room(texts + 2 * held + made);
         with_external(self, held, |vm| vm.match_result(&prog, &caps, &chars, s))
     }
 
@@ -278,6 +289,10 @@ impl Vm {
         self.define_data(arr, Key::Atom(self.atoms.input), Value::String(s), PropFlags::DEFAULT)?;
         self.define_data(arr, Key::Atom(self.atoms.groups), groups, PropFlags::DEFAULT)?;
         if prog.flags.has_indices {
+            if !prog.names.is_empty() {
+                // `exec` left this to here, as the names take room as well.
+                self.make_room((n as u64 + 1) * pair_bytes());
+            }
             let mut pairs: Vec<Value> = Vec::with_capacity(n + 1);
             for i in 0..=n {
                 let (a, b) = (caps[2 * i], caps[2 * i + 1]);
@@ -310,8 +325,11 @@ impl Vm {
         let g = self.heap.new_object(None)?;
         self.temp_roots.push(Value::Object(g));
         for (name, idx) in &prog.names {
+            // Not part of what `exec` asks for: the shapes are there already if another match is alive.
+            self.last_room(PROP_BYTES);
             let k = self.new_str(name)?;
-            let key = self.to_key(k)?;
+            // Nothing runs before `g` keeps the name.
+            let key = self.to_key_once(k)?;
             // A name used by several groups (in different alternatives) gets one property, at
             // the first group's place, holding the value of whichever group took part.
             if let Key::Atom(a) = key {
@@ -903,7 +921,8 @@ impl Match<'_> {
                 }
                 0x3C if names => match t.find(&close, i + 2) {
                     Some(end) => {
-                        let name = vm.re_str(t.slice(i + 2, end))?;
+                        vm.last_room(STR_BASE + 32);
+                        let name = vm.piece(t, i + 2, end)?;
                         // Not kept: the template can name any number.
                         let key = vm.to_key_once(name)?;
                         let cap = vm.get_value(self.named, key)?;
@@ -1068,6 +1087,8 @@ fn call_replacer(
     }
     // The arguments here, and the copy of them on the machine's stack.
     let bytes = 2 * SLOT_BYTES * (1 + n + last.len()) as u64;
+    // The caller holds roots of all of them.
+    vm.make_room(bytes);
     let r = with_external(vm, bytes, |vm| {
         let mut args: Vec<Value> = Vec::with_capacity(1 + n + last.len());
         args.push(Value::String(matched));
@@ -1075,7 +1096,6 @@ fn call_replacer(
             args.extend((0..n).map(|i| vm.heap.array_get(list, i)));
         }
         args.extend_from_slice(last);
-        // The caller holds roots of all of them.
         vm.call_held(f, Value::Undefined, &args)
     })?;
     vm.to_string(r)

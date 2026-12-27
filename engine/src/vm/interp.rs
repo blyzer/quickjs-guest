@@ -1,6 +1,7 @@
 //! The interpreter loop. A script-to-script call pushes a [`Frame`] and
 //! continues in the same loop, so call depth is a counter, not native stack.
 
+use super::array::MADE_BYTES;
 use super::bigint::NumOp;
 use super::binops::cmp_num;
 use super::code::*;
@@ -156,6 +157,9 @@ impl Vm {
     /// `call_value` and its like, with the callee, `this` and the arguments on the stack from `f_idx`.
     #[inline(always)]
     fn call_pushed(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
+        if self.heap.budget.is_tight() {
+            self.room_to_call(f_idx);
+        }
         self.native_depth += 1;
         self.native_stack += stack::NATIVE_CALL;
         let r = self.call_nested(f_idx, argc, construct);
@@ -163,6 +167,21 @@ impl Vm {
         self.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
         r
+    }
+
+    /// Native code that calls a function in a loop leaves garbage on every turn. A script would collect it, but a callback
+    /// that is native as well, or the `next` of a built-in iterator, never gets to the interpreter.
+    #[cold]
+    #[inline(never)]
+    fn room_to_call(&mut self, f_idx: usize) {
+        if !self.lacks_last_room(MADE_BYTES) && !self.heap.is_stressed() {
+            return;
+        }
+        let is_script =
+            matches!(self.stack[f_idx], Value::Object(h) if matches!(self.heap.class(h), Class::Function { .. }));
+        if !is_script {
+            self.collect_for(MADE_BYTES);
+        }
     }
 
     /// `new f(...args)` from native code. `f` and the arguments are roots until it returns, as in
@@ -1233,6 +1252,7 @@ impl Vm {
                     if i % NAME_TURNS == 0 {
                         self.expect_room(NAME_BYTES * NAME_TURNS.min(count - i) as u64);
                     }
+                    self.last_room(NAME_BYTES);
                     let a = self.key_atom(k)?;
                     if let Key::Index(_) = k {
                         self.keep_atom(a)?;
