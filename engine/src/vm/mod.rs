@@ -504,6 +504,8 @@ pub struct Vm {
     /// Property-name atoms a native keeps across a call back into script: a
     /// collection must not free them, or the id could name something else.
     pub(crate) temp_atoms: Vec<Atom>,
+    /// `room_to_take` gave away much since the last `room_each_added`.
+    pub(crate) room_taken: bool,
     /// How many index keys the lists of keys in use hold, next to the names on `temp_atoms`: an index has
     /// no atom, but its place in a list takes memory too.
     pub(crate) listed_indices: usize,
@@ -913,16 +915,14 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn collect_for(&mut self, bytes: u64) {
-        let (_, to_take) = self.heap.short();
-        let short = self.is_short_after_collection(bytes);
-        self.heap.set_short(short, short && to_take);
-    }
-
-    fn is_short_after_collection(&mut self, bytes: u64) -> bool {
         self.collect_now();
         // Barely enough is too little as well: the next request would find it gone.
-        let twice = bytes.saturating_add(ROOM_SLACK).saturating_mul(2);
-        self.heap.budget.check_fits(twice).is_err()
+        let short = self
+            .heap
+            .budget
+            .check_fits(bytes.saturating_add(ROOM_SLACK).saturating_mul(2))
+            .is_err();
+        self.heap.set_short(short);
     }
 
     /// Collect if `bytes` more do not fit now. Native code asks this before it takes much at once, so that
@@ -944,31 +944,24 @@ impl Vm {
         }
     }
 
-    /// `make_room` for exactly `bytes`, which are taken next and nothing else with them, if the room for `beside` more
-    /// is left then. Nothing else may keep the values `held`. As the bytes are taken, they are no reason for another
-    /// collection.
+    /// Collect if exactly `bytes`, which are taken next, do not fit. Nothing else may keep the values `held`. If they fit
+    /// there is no reason to: the interpreter collects before its next instruction if little is left then, and a loop
+    /// that was promised room asks again (`room_each_added`). So what grows again and again with nothing dying
+    /// is not a reason to collect again and again. As the bytes are taken, they are no reason for another collection.
     #[inline]
-    pub(crate) fn room_to_take(&mut self, held: &[Value], bytes: u64, beside: u64) {
-        let all = bytes.saturating_add(beside);
-        if self.heap.is_stressed()
-            || (bytes > 0 && self.heap.budget.check_fits(all.saturating_add(ROOM_SLACK)).is_err())
-        {
-            self.collect_to_take(held, bytes, all);
+    pub(crate) fn room_to_take(&mut self, held: &[Value], bytes: u64) {
+        self.room_taken |= bytes > LEAST_SLACK;
+        if self.heap.budget.check_fits(bytes).is_err() || self.heap.is_stressed() {
+            self.collect_to_take(held, bytes);
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn collect_to_take(&mut self, held: &[Value], bytes: u64, all: u64) {
-        let fits = self.heap.budget.check_fits(bytes).is_ok();
-        if fits && self.heap.is_short_to_take(all) && !self.heap.is_stressed() {
-            return;
-        }
+    fn collect_to_take(&mut self, held: &[Value], bytes: u64) {
         let keep = self.temp_roots.len();
         self.temp_roots.extend_from_slice(held);
-        let (before, _) = self.heap.short();
-        let short = self.is_short_after_collection(all);
-        self.heap.set_short(short && before, short);
+        self.collect_now();
         self.temp_roots.truncate(keep);
         self.heap.will_take(bytes);
     }
@@ -990,6 +983,14 @@ impl Vm {
     #[inline]
     pub(crate) fn room_each(&mut self, i: usize, each: u64) {
         if self.is_room_turn(i) {
+            self.expect_room(u64::from(ROOM_TURNS) * each);
+        }
+    }
+
+    /// `room_each` in a loop that adds to a collection, whose index takes much of that room when it grows.
+    #[inline]
+    pub(crate) fn room_each_added(&mut self, i: usize, each: u64) {
+        if std::mem::take(&mut self.room_taken) || self.is_room_turn(i) {
             self.expect_room(u64::from(ROOM_TURNS) * each);
         }
     }

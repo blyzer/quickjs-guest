@@ -196,6 +196,7 @@ impl Vm {
             atoms,
             temp_roots: Vec::new(),
             temp_atoms: Vec::new(),
+            room_taken: false,
             listed_indices: 0,
             kept_bytes: 0,
             kept_counted: 0,

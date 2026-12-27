@@ -169,9 +169,6 @@ pub struct Heap {
     due_early: bool,
     /// The last collection was asked for because of too little room, and there still is not twice as much (`is_short`).
     short: bool,
-    /// The same of a collection for something that was taken at once (`Vm::room_to_take`). That it would gain little says
-    /// nothing about later, when what was alive then may be gone, so only the next such request heeds it.
-    short_to_take: bool,
     /// Since `will_take_frame`: the bytes of the frames that were given back and are not saved again yet.
     frames_out: Option<u64>,
     /// Collect at every point where a collection may run (`stress_gc`).
@@ -209,7 +206,6 @@ impl Heap {
             price: 0,
             due_early: false,
             short: false,
-            short_to_take: false,
             frames_out: None,
             stress: false,
             last_key: None,
@@ -1270,14 +1266,8 @@ impl Heap {
     }
 
     /// Say after a collection for want of room whether there is enough now.
-    pub(crate) fn set_short(&mut self, short: bool, to_take: bool) {
+    pub(crate) fn set_short(&mut self, short: bool) {
         self.short = short;
-        self.short_to_take = to_take;
-    }
-
-    /// What `set_short` said, until a collection.
-    pub(crate) fn short(&self) -> (bool, bool) {
-        (self.short, self.short_to_take)
     }
 
     /// All of the `bytes` that a collection was made for are about to be taken. That is no reason for the next
@@ -1306,23 +1296,15 @@ impl Heap {
     /// since. Without this a program with a nearly full heap would collect in every call that asks, though what the
     /// call makes fits.
     pub(crate) fn is_short(&self, bytes: u64) -> bool {
-        self.short && self.is_little_taken(bytes)
-    }
-
-    /// `is_short` for what is taken at once.
-    pub(crate) fn is_short_to_take(&self, bytes: u64) -> bool {
-        (self.short || self.short_to_take) && self.is_little_taken(bytes)
-    }
-
-    fn is_little_taken(&self, bytes: u64) -> bool {
         let room = self.budget.mem_limit().saturating_sub(self.budget.ext_used());
         let fresh = self.budget.mem_used().saturating_sub(self.live);
-        fresh
-            < room
-                .saturating_sub(self.live)
-                .saturating_sub(bytes)
-                .max(4 * GC_LEAST_GAIN)
-                / 4
+        self.short
+            && fresh
+                < room
+                    .saturating_sub(self.live)
+                    .saturating_sub(bytes)
+                    .max(4 * GC_LEAST_GAIN)
+                    / 4
     }
 
     /// Whether `stress_gc` was called.
@@ -1661,7 +1643,6 @@ impl Heap {
         self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
         self.due_early = false;
         self.short = false;
-        self.short_to_take = false;
         self.frames_out = None;
         self.keep_soft_limit_below_room();
         if self.stress {

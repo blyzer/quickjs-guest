@@ -526,12 +526,16 @@ fn values_that_come_and_go_do_not_collect_again_and_again() {
     // Nothing but the values of `live` and one small collection, so a collection of the heap finds nothing.
     let live = "var live = []; for (var i = 0; i < 6000; i++) live.push({i});";
     let big = format!("{} var s = new Set(keys), b = (1n << 100000n) + 1n;", colliding(200));
+    // An index that grows by more than there is room for beside it, and entries after that until the next
+    // collection is due.
+    let refill = |n: u32, turns: u32| {
+        format!("for (var r = 0; r < {turns}; r++) {{ s.clear(); for (var i = 0; i < {n}; i++) s.add(i) }}")
+    };
     for (made, turns) in [
-        // An index that grows by more than there is room for beside it.
-        (
-            "var s = new Set;",
-            "for (var r = 0; r < 60; r++) { s.clear(); for (var i = 0; i < 1030; i++) s.add(i) }",
-        ),
+        ("var s = new Set;", &*refill(1030, 60)),
+        ("var s = new Set;", &refill(1474, 60)),
+        ("var s = new Set;", &refill(164, 100)),
+        ("var s = new Set;", &refill(130, 200)),
         // One that is made anew in its place.
         (
             "var s = new Set;",
@@ -593,6 +597,22 @@ fn a_key_that_is_deleted_and_added_again_costs_what_is_walked() {
     // The old places of the same key are in the way, but no keys are compared there.
     let (same, new) = (cost(made, &turns("-1")), cost(made, &turns("-1 - i")));
     assert!(new > 10_000 && same < 2 * new, "{same} and {new}");
+}
+
+#[test]
+fn what_a_list_gives_is_collected_while_it_is_grouped() {
+    // A callback that is no script, so only the native loop can see to it.
+    for f in [
+        "Map.groupBy(a, Boolean).size",
+        "Object.keys(Object.groupBy(a, Boolean)).length",
+    ] {
+        let limits = Limits {
+            fuel: u64::MAX,
+            memory: 2_000_000,
+        };
+        let r = run_with(&format!("var a = new Array(20000).fill(1); {f}"), limits);
+        assert!(matches!(r.outcome, Outcome::Ok { .. }), "{f}: {:?}", r.outcome);
+    }
 }
 
 #[test]

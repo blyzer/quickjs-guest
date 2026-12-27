@@ -18,7 +18,7 @@
 use super::array::same_value_zero;
 use super::iter::{ENTRIES, KEYS, VALUES};
 use super::realm::HIDDEN;
-use super::{Argv, Key, NativeFn, Vm, R, ROOM_SLACK, ROOM_TURNS};
+use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
 use crate::index::REACH;
@@ -224,7 +224,7 @@ impl Vm {
             return;
         };
         let bytes = c.entries.iter().map(|e| self.ordered_bytes(e.key)).sum();
-        self.coll_make_room([Value::Object(h), key, val], bytes);
+        self.room_to_take(&[Value::Object(h), key, val], bytes);
     }
 
     /// Add a new entry (the key is known to be absent), making room first.
@@ -341,18 +341,7 @@ impl Vm {
         } else {
             return;
         };
-        self.coll_make_room([Value::Object(h), key, val], bytes);
-    }
-
-    fn coll_make_room(&mut self, held: [Value; 3], bytes: u64) {
-        // A loop over many values has asked for the room of the next few (`room_each`), which a large request is not
-        // to take away.
-        let beside = if bytes > ROOM_SLACK {
-            u64::from(ROOM_TURNS) * ITEM_BYTES
-        } else {
-            0
-        };
-        self.room_to_take(&held, bytes, beside);
+        self.room_to_take(&[Value::Object(h), key, val], bytes);
     }
 
     /// What `key` will cost in an ordered index: `CollKey::bytes`.
@@ -687,7 +676,7 @@ fn species_getter(_: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
 }
 
 /// About what one item of a list takes on its way into a new collection: a result of `next`, a pair, an entry.
-const ITEM_BYTES: u64 = 512;
+pub(super) const ITEM_BYTES: u64 = 512;
 
 /// `new Map(iterable)` / `new Set(iterable)`: adopt the object `new` made, then feed the
 /// iterable through the (possibly overridden) `set` / `add`.
@@ -717,7 +706,7 @@ fn coll_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool, map: bool, w
     vm.temp_roots.push(adder);
     let mut i = 0;
     let r = vm.iterate(iterable, |vm, item| {
-        vm.room_each(i, ITEM_BYTES);
+        vm.room_each_added(i, ITEM_BYTES);
         i += 1;
         if !map {
             vm.call_value(adder, this, &[item])?;
@@ -772,6 +761,7 @@ fn map_group_by(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     vm.temp_roots.push(Value::Object(m));
     let mut k = 0f64;
     let r = vm.iterate(items, |vm, item| {
+        vm.room_each_added(k as usize, ITEM_BYTES);
         let key = vm.call_value(cb, Value::Undefined, &[item, Value::Number(k)])?;
         k += 1.0;
         let mark = vm.temp_roots.len();
