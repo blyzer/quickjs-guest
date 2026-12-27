@@ -1,6 +1,7 @@
 //! Properties that must hold for any program, tried on generated ones. The seed is fixed, so a run
 //! repeats; set `PROPTEST_RNG_SEED` and `PROPTEST_CASES` to search further.
 
+use fabric_engine::budget::Budget;
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::syntax::parse_script;
 use fabric_engine::vm::{steps::Program, Vm};
@@ -125,13 +126,14 @@ fn program() -> impl Strategy<Value = String> {
         .prop_map(|body| format!("var a = 1, b = 'two', c = [3];\n{}\nString([a, b, c])", body.join("\n")))
 }
 
-/// A limit: short of what the program uses without one, any value in a range, or out of the way. One
+/// A limit: short of or over what the program uses without one, any value in a range, or out of the way. One
 /// drawn from the whole range is mostly met while the machine is set up, so the others are what try the
 /// checks made while the program runs.
 #[derive(Clone, Copy, Debug)]
 enum Cap {
     Short(u64),
     At(u64),
+    Over(u64),
     Roomy,
 }
 
@@ -140,16 +142,20 @@ impl Cap {
         match self {
             Cap::Short(by) => used.saturating_sub(by),
             Cap::At(limit) => limit,
+            Cap::Over(by) => used + by,
             Cap::Roomy => roomy,
         }
     }
 }
 
-/// A fuel cap and a memory cap. Only one is short at a time, so that it is not met after the other.
+/// A fuel cap and a memory cap. Only one is short at a time, so that the other does not stop the run
+/// first. Fuel at or over what was used must change nothing, with memory to spare.
 fn caps() -> impl Strategy<Value = (Cap, Cap)> {
     prop_oneof![
         (1u64..400).prop_map(|by| (Cap::Short(by), Cap::Roomy)),
         (1u64..65536).prop_map(|by| (Cap::Roomy, Cap::Short(by))),
+        // The exact amount used is drawn on purpose: a range alone seldom draws it.
+        prop_oneof![Just(0u64), 0u64..400].prop_map(|by| (Cap::Over(by), Cap::Roomy)),
         (0u64..200_000, 0u64..4096).prop_map(|(fuel, kib)| (Cap::At(fuel), Cap::At(kib * 1024))),
     ]
 }
@@ -207,14 +213,77 @@ proptest! {
             prop_assert!(matches!(bound.outcome, Outcome::Trap(_)), "used {} of {fuel}: {:?}", bound.fuel_used, bound.outcome);
         }
         prop_assert!(bound.mem_peak <= memory, "held {} of {memory}", bound.mem_peak);
+        // A fuel limit the program fits in is not met. A tight memory limit changes when the engine
+        // collects, which costs fuel, so this is asked only with memory to spare.
+        let fits = memory >= ROOMY.memory && fuel >= free.fuel_used;
+        if !matches!(free.outcome, Outcome::Trap(_)) && fits {
+            prop_assert_eq!(&bound.outcome, &free.outcome);
+        }
         if !matches!(bound.outcome, Outcome::Trap(_)) && !matches!(free.outcome, Outcome::Trap(_)) {
             prop_assert_eq!(bound.outcome, free.outcome);
         }
     }
 }
 
+/// A charge or a claim of memory, as the engine makes them.
+#[derive(Clone, Debug)]
+enum Spend {
+    Fuel(u64),
+    OneFuel,
+    Memory(u64),
+    External(u64),
+}
+
+fn spend() -> impl Strategy<Value = Spend> {
+    prop_oneof![
+        (0u64..50).prop_map(Spend::Fuel),
+        Just(Spend::OneFuel),
+        (0u64..50).prop_map(Spend::Memory),
+        (0u64..50).prop_map(Spend::External),
+    ]
+}
+
 proptest! {
     #![proptest_config(parsing_config())]
+
+    /// Each of the budget's four charges is refused exactly when it crosses its limit. A program meets only some
+    /// of these checks, and another may stop it later, so each is tried here by itself.
+    #[test]
+    fn each_charge_is_refused_exactly_past_its_limit(
+        fuel in 0u64..200,
+        memory in 0u64..200,
+        spends in prop::collection::vec(spend(), 0..20),
+    ) {
+        let mut budget = Budget::new(fuel, memory);
+        let (mut spent, mut held, mut peak) = (0u64, 0u64, 0u64);
+        for s in spends {
+            let (granted, fits) = match s {
+                Spend::Fuel(n) => {
+                    spent += n;
+                    (budget.charge(n).is_ok(), spent <= fuel)
+                }
+                Spend::OneFuel => {
+                    spent += 1;
+                    (budget.charge_one().is_ok(), spent <= fuel)
+                }
+                Spend::Memory(n) | Spend::External(n) => {
+                    let fits = held + n <= memory;
+                    if fits {
+                        held += n;
+                        peak = peak.max(held);
+                    }
+                    let granted = match s {
+                        Spend::Memory(_) => budget.reserve(n),
+                        _ => budget.reserve_external(n),
+                    };
+                    (granted.is_ok(), fits)
+                }
+            };
+            prop_assert_eq!(granted, fits, "{:?} with {} spent and {} held", s, spent, held);
+        }
+        prop_assert_eq!(budget.fuel_used(), spent);
+        prop_assert_eq!(budget.mem_peak(), peak);
+    }
 
     /// Any text is parsed or refused.
     #[test]
