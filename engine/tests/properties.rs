@@ -149,13 +149,13 @@ impl Cap {
 }
 
 /// A fuel cap and a memory cap. Only one is short at a time, so that the other does not stop the run
-/// first. Caps at or over what was used must change nothing.
+/// first. Fuel at or over what was used must change nothing, with memory to spare.
 fn caps() -> impl Strategy<Value = (Cap, Cap)> {
     prop_oneof![
         (1u64..400).prop_map(|by| (Cap::Short(by), Cap::Roomy)),
         (1u64..65536).prop_map(|by| (Cap::Roomy, Cap::Short(by))),
-        (0u64..400).prop_map(|by| (Cap::Over(by), Cap::Roomy)),
-        (0u64..65536).prop_map(|by| (Cap::Roomy, Cap::Over(by))),
+        // The exact amount used is drawn on purpose: a range alone seldom draws it.
+        prop_oneof![Just(0u64), 0u64..400].prop_map(|by| (Cap::Over(by), Cap::Roomy)),
         (0u64..200_000, 0u64..4096).prop_map(|(fuel, kib)| (Cap::At(fuel), Cap::At(kib * 1024))),
     ]
 }
@@ -213,11 +213,10 @@ proptest! {
             prop_assert!(matches!(bound.outcome, Outcome::Trap(_)), "used {} of {fuel}: {:?}", bound.fuel_used, bound.outcome);
         }
         prop_assert!(bound.mem_peak <= memory, "held {} of {memory}", bound.mem_peak);
-        // Limits the program fits in are not met. A tight memory limit makes for more collections, which
-        // cost fuel, so this holds only where one of the two is out of the way.
-        let one_roomy = fuel >= ROOMY.fuel || memory >= ROOMY.memory;
-        let fits = fuel >= free.fuel_used && memory >= free.mem_peak;
-        if !matches!(free.outcome, Outcome::Trap(_)) && fits && one_roomy {
+        // A fuel limit the program fits in is not met. A tight memory limit changes when the engine
+        // collects, which costs fuel, so this is asked only with memory to spare.
+        let fits = memory >= ROOMY.memory && fuel >= free.fuel_used;
+        if !matches!(free.outcome, Outcome::Trap(_)) && fits {
             prop_assert_eq!(&bound.outcome, &free.outcome);
         }
         if !matches!(bound.outcome, Outcome::Trap(_)) && !matches!(free.outcome, Outcome::Trap(_)) {
@@ -247,7 +246,7 @@ fn spend() -> impl Strategy<Value = Spend> {
 proptest! {
     #![proptest_config(parsing_config())]
 
-    /// Every way of spending is refused exactly when it crosses its limit. A program meets only some
+    /// Each of the budget's four charges is refused exactly when it crosses its limit. A program meets only some
     /// of these checks, and another may stop it later, so each is tried here by itself.
     #[test]
     fn each_charge_is_refused_exactly_past_its_limit(

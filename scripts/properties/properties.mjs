@@ -61,7 +61,7 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16, r
   const setJson = (name, value) =>
     withText(name, (namePtr, nameLen) =>
       withText(JSON.stringify(value), (ptr, len) => wasm.qg_set_json(session, namePtr, nameLen, ptr, len)));
-  return { host, run, setJson };
+  return { host, run, setJson, lastEngine: () => wasm.qg_last_engine(session) };
 }
 
 // Program fragments. Each takes script steps wherever it loops, so the step limit can see it; some
@@ -156,11 +156,14 @@ const properties = {
     if (got.status !== 1) throw new Error(`${got.status} ${got.body}`);
   }),
   // A chain of jobs longer than the module runs for one program is reported, not passed off as finished.
-  "too many jobs are reported": fc.asyncProperty(fc.constantFrom(1, 1000, 199_999, 200_000, 250_000), async (jobs) => {
-    const g = await guest({ steps: 0 });
-    const got = g.run(`var n = 0; function more() { if (++n < ${jobs}) Promise.resolve().then(more) } Promise.resolve().then(more); 1`);
-    const want = jobs < 200_000 ? "1 1" : "2 interrupted";
-    if (`${got.status} ${got.body}` !== want) throw new Error(`${jobs} jobs: ${got.status} ${got.body}`);
+  // Every size is tried each time, so this needs one run.
+  "too many jobs are reported": fc.asyncProperty(fc.constant([1, 1000, 199_999, 200_000, 250_000]), async (sizes) => {
+    for (const jobs of sizes) {
+      const g = await guest({ steps: 0 });
+      const got = g.run(`var n = 0; function more() { if (++n < ${jobs}) Promise.resolve().then(more) } Promise.resolve().then(more); 1`);
+      const want = jobs < 200_000 ? "1 1" : "2 interrupted";
+      if (`${got.status} ${got.body}` !== want) throw new Error(`${jobs} jobs: ${got.status} ${got.body}`);
+    }
   }),
   "an endless loop anywhere is reported": fc.asyncProperty(endless, limit, entry, entry, async (source, steps, fn, then) => {
     // qg_eval_c leaves a promise as it is, so a result that loops only once it settles never runs there.
@@ -186,6 +189,8 @@ const properties = {
     const g = await guest({ steps: 400_000, rustFront: true });
     const names = Array.from({ length: count }, (_, i) => `v${i}`);
     g.run(names.map((v) => `let ${v} = 0`).join("; "));
+    // Without the front end there is nothing to hand back, and the check below would prove nothing.
+    if (g.lastEngine() !== 1) throw new Error("the Rust front end did not run");
     // The class sends this program to QuickJS.
     const stopped = g.run(`class Q {}; ${names.map((v) => `${v} = 1`).join("; ")}; for (;;) {}`);
     if (stopped.body !== "instruction budget exceeded") throw new Error(`${stopped.status} ${stopped.body}`);
@@ -220,7 +225,7 @@ const properties = {
 const seed = Number(process.env.FC_SEED ?? 0x71);
 const numRuns = Number(process.env.FC_RUNS ?? 100);
 // A property that draws from a few slow cases needs no more runs than this.
-const atMost = { "too many jobs are reported": 10 };
+const atMost = { "too many jobs are reported": 1 };
 let failed = 0;
 for (const [name, property] of Object.entries(properties)) {
   const started = Date.now();
