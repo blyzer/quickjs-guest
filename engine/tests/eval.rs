@@ -49,7 +49,7 @@ fn text_nested_too_deeply_can_be_caught() {
 #[test]
 fn what_is_not_built_ends_the_run() {
     let r = report(
-        "try { (0, eval)('() => { { function arguments() {} } return arguments; }') } catch (e) {}",
+        "try { (0, eval)(`'\\u00e9'.normalize()`) } catch (e) {}",
         u64::MAX,
         1 << 30,
     );

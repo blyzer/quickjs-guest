@@ -409,8 +409,11 @@ fn array_elements_with_attributes_move_out_of_the_dense_part() {
 }
 
 #[test]
-fn an_array_like_index_beyond_the_key_range_is_unsupported_not_guessed() {
-    // Keys only reach 2^32 - 2, so a generic method that must index past that says so.
-    let out = err("var o = {length: 4294967297}; Array.prototype.indexOf.call(o, 1, 4294967295)");
-    assert!(out.starts_with("Unsupported"), "{out}");
+fn an_array_like_index_beyond_the_index_keys_is_a_name() {
+    // Indexes only reach 2^32 - 2: past that a generic method goes by the name of the element.
+    let find = "Array.prototype.indexOf.call(o, 1, 4294967295)";
+    assert_eq!(ok(&format!("var o = {{length: 4294967297}}; {find}")), "-1");
+    for i in ["4294967295", "4294967296"] {
+        assert_eq!(ok(&format!("var o = {{length: 4294967297, {i}: 1}}; {find}")), i);
+    }
 }

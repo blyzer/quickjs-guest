@@ -151,3 +151,77 @@ fn super_costs_the_same_every_time() {
     );
     assert!(matches!(a.outcome, Outcome::Ok { .. }), "{:?}", a.outcome);
 }
+
+/// Past the last index an element has a name, which every turn of a loop makes and drops. They do not pile up, whatever
+/// the limit is, and only fuel ends a loop over all of them.
+#[test]
+fn loops_past_the_last_index_need_little_memory() {
+    let empty = run_with("0", Limits::default()).mem_peak;
+    for (src, want) in [
+        ("[].indexOf.call(o, 1, -3e4)", "-1"),
+        ("[].includes.call(o, 1, -3e4)", "false"),
+        ("[].slice.call(o, -3e4).length", "30000"),
+        ("[].copyWithin.call(o, -3e4, -6e4, -3e4).length", "9007199254740991"),
+        ("[].splice.call(o, -3e4, 1e4).length", "10000"),
+    ] {
+        let src = format!("var o = {{ length: 2 ** 53 - 1 }}; {src}");
+        for room in (30..400).step_by(37) {
+            let limits = Limits {
+                fuel: 100_000_000,
+                memory: empty + (room << 10),
+            };
+            let r = run_with(&src, limits);
+            assert!(
+                matches!(&r.outcome, Outcome::Ok { value } if value == want),
+                "{src} with {room} KB: {:?}",
+                r.outcome
+            );
+        }
+    }
+    for src in [
+        "[].lastIndexOf.call(o, 1)",
+        "[].reverse.call(o)",
+        "[].reduceRight.call(o, x => x, 0)",
+    ] {
+        let limits = Limits {
+            fuel: 3_000_000,
+            memory: empty + (100 << 10),
+        };
+        let r = run_with(&format!("var o = {{ length: 2 ** 53 - 1 }}; {src}"), limits);
+        assert!(
+            matches!(r.outcome, Outcome::Trap(Trap::OutOfFuel)),
+            "{src}: {:?}",
+            r.outcome
+        );
+    }
+}
+
+/// `arguments` is no name to read in a field or a static block of a class, a shorthand property included.
+#[test]
+fn a_shorthand_arguments_is_an_error_in_a_class_field() {
+    for src in [
+        "class C { x = {arguments} }",
+        "class C { static { ({arguments}) } }",
+        "class C { x = () => ({arguments}) }",
+        "class C { x = {a: 1, arguments, b: 2} }",
+        "class C { x = eval('({arguments})') } new C",
+        "class C { static x = {arguments} }",
+    ] {
+        let r = run_with(
+            &format!("try {{ (0, eval)({src:?}); 'ran' }} catch (e) {{ e.name }}"),
+            Limits::default(),
+        );
+        assert!(
+            matches!(&r.outcome, Outcome::Ok { value } if value == "\"SyntaxError\""),
+            "{src}: {:?}",
+            r.outcome
+        );
+    }
+    let src = "class C { x = function () { return {arguments}.arguments.length } } new C().x(1, 2)";
+    let r = run_with(src, Limits::default());
+    assert!(
+        matches!(&r.outcome, Outcome::Ok { value } if value == "2"),
+        "{:?}",
+        r.outcome
+    );
+}

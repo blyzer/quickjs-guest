@@ -3239,6 +3239,12 @@ impl Parser {
                 // a one-element sequence says so to `cover_pattern` and evaluates the same.
                 Ok(match e {
                     Expr::Array(_) | Expr::Object(_) => Expr::Seq(vec![e]),
+                    // `(a = 1)` at the end of an element is no target with a default either.
+                    Expr::Assign { .. } | Expr::AssignPattern(..)
+                        if matches!(self.cur.tok, Tok::Punct("," | "]" | "}")) =>
+                    {
+                        Expr::Seq(vec![e])
+                    }
                     e => e,
                 })
             }
@@ -3481,6 +3487,9 @@ impl Parser {
                     (&key_tok.tok, self.is_punct(",") || self.is_punct("}"))
                 {
                     // `{ a }` is `{ a: a }`, and `a` must be a valid reference here.
+                    if self.ctx.in_field && name == "arguments" {
+                        return Err(self.err("'arguments' is not allowed in a class field initializer"));
+                    }
                     if self.reserved(name) {
                         return Err(self.err(if *escaped {
                             format!("'{name}' is reserved and cannot be written with an escape")

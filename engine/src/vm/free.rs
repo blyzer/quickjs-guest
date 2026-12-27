@@ -256,46 +256,33 @@ pub fn declares_arguments(funcs: &[Rc<Function>]) -> bool {
     funcs.iter().any(|g| &**decl_name(g) == "arguments")
 }
 
-/// `block_functions` for a function's body.
-pub struct BodyBlockFunctions {
-    pub list: Vec<Rc<Function>>,
-    /// The function is an arrow, and one of them would make a variable `arguments` of it that does not
-    /// exist until then. That is not built, and `function_inner` refuses an arrow that could see it.
-    pub late_arguments: bool,
-}
-
 /// The functions in blocks of `f` that set a variable of it: a parameter of the name keeps its value.
-/// `var_arguments`: the body has a `var` named `arguments`.
 pub fn body_block_functions(
     f: &Function,
     lexical: &[(Name, VarKind)],
-    var_arguments: bool,
     meter: &Meter,
-) -> Result<BodyBlockFunctions, Trap> {
+) -> Result<Vec<Rc<Function>>, Trap> {
     let mut list = block_functions(&f.body, lexical, meter)?;
     let mut params = NameSet::new();
     each_param(f, meter, &mut |n| {
         params.insert(n.clone());
     })?;
     // So does the arguments object. A function of that name at the top takes its place, if no
-    // parameter could have seen it first. An arrow function has no such object, so a declaration of its
-    // own is an ordinary variable. Without one the variable would exist only once the block's function is
-    // evaluated, and until then the name is the one outside.
+    // parameter could have seen it first. An arrow function has no such object, so the name is like any
+    // other. (The specification lets the variable exist only once the block's function is evaluated, and no
+    // engine does.)
     let has = declares_arguments(&list);
     let declared = has && declares_arguments(&function_decls(&f.body));
-    let own = if f.arrow {
-        declared || var_arguments
-    } else {
+    let own = f.arrow || {
         // `each_param` went over the patterns, so this is paid for.
         let mut patterns = f.patterns.iter().flatten().chain(f.rest_pattern.iter());
         declared && f.defaults.iter().all(Option::is_none) && !patterns.any(Pattern::has_expression)
     };
-    let late_arguments = has && f.arrow && !own && !params.contains(&Name::from("arguments"));
     list.retain(|g| {
         let n = decl_name(g);
         !params.contains(n) && (own || &**n != "arguments")
     });
-    Ok(BodyBlockFunctions { list, late_arguments })
+    Ok(list)
 }
 
 struct BlockFunctions<'a> {
@@ -689,14 +676,10 @@ impl Walker<'_> {
     /// Add the names the body of `f` declares to `scope`.
     fn body_names(&self, f: &Function, scope: &mut Vec<Name>) -> Result<(), Trap> {
         let meter = &self.cache.meter;
-        let mut var_arguments = false;
-        let blocks = each_var(&f.body, meter, &mut |n| {
-            var_arguments |= &**n == "arguments";
-            scope.push(n.clone());
-        })?;
+        let blocks = each_var(&f.body, meter, &mut |n| scope.push(n.clone()))?;
         let lexical = lexical_names(&f.body, meter)?;
         if blocks && !f.strict {
-            let functions = body_block_functions(f, &lexical, var_arguments, meter)?.list;
+            let functions = body_block_functions(f, &lexical, meter)?;
             scope.extend(functions.iter().map(|g| decl_name(g).clone()));
             meter.free(functions.capacity() as u64 * FOUND_BYTES);
         }
@@ -897,7 +880,7 @@ impl Walker<'_> {
         }
     }
 
-    fn decls(&mut self, ds: &[Declarator]) {
+    pub fn decls(&mut self, ds: &[Declarator]) {
         for d in ds {
             if let Some(e) = &d.init {
                 self.expr(e);

@@ -87,6 +87,18 @@ impl Budget {
         }
     }
 
+    /// Spend `n` fuel as `n` charges of one would: a run that ends here is one unit over the limit.
+    #[inline]
+    pub fn charge_each(&mut self, n: u64) -> Result<(), Trap> {
+        let used = self.fuel_used.saturating_add(n);
+        if used > self.fuel_limit {
+            self.fuel_used = self.fuel_used.max(self.fuel_limit).saturating_add(1);
+            return Err(Trap::OutOfFuel);
+        }
+        self.fuel_used = used;
+        Ok(())
+    }
+
     /// Spend one fuel: the dispatch loop's charge for every instruction. The counter cannot
     /// overflow in any run that could finish (2^64 instructions), so it adds without the
     /// saturation `charge` needs for the large charges.

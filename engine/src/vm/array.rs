@@ -3,7 +3,7 @@
 //! The methods are written against the abstract operations (`Get`, `Set`, `HasProperty`,
 //! `DeleteProperty`), as the specification is, so they work on any array-like object. Indices
 //! are `f64` because an array-like's length may reach 2^53 - 1; a key beyond the 2^32 - 2
-//! array-index range is declared `Unsupported` rather than guessed.
+//! array-index range is a name.
 //!
 //! Not here yet: `entries`, `keys`, `values` and `Array.from` over iterables (no iterators or
 //! symbols yet), `Symbol.species` and `Symbol.isConcatSpreadable` (no symbols).
@@ -11,11 +11,11 @@
 use super::desc::Desc;
 use super::props::DENSE_GAP;
 use super::props::PROP_BYTES;
-use super::{Argv, Ex, Key, NativeFn, Vm, R};
+use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
 use crate::budget::Budget;
 use crate::shape::PropFlags;
-use crate::value::{list, list_step, Class, Obj, Value, BIG_BASE, OBJ_BASE, SLOT_BYTES};
+use crate::value::{list, list_step, Class, Obj, Value, BIG_BASE, OBJ_BASE, SLOT_BYTES, STR_BASE};
 
 const MAX_SAFE: f64 = 9007199254740991.0;
 /// Deepest nesting `flat` follows before it gives up with a `RangeError`.
@@ -48,21 +48,57 @@ pub(super) fn len_of(vm: &mut Vm, o: Handle<Obj>) -> R<f64> {
     to_length(vm, v)
 }
 
-fn idx_key(vm: &mut Vm, i: f64) -> R<Key> {
-    if i < 4294967295.0 {
-        Ok(Key::Index(i as u32))
-    } else {
-        let _ = vm;
-        Err(Ex::Unsupported("array-like index beyond 2^32 - 2"))
-    }
+/// The first number that is no index.
+const INDEX_END: f64 = 4294967295.0;
+
+/// The most that the name of an index takes: its text of 16 digits, and the atom.
+const INDEX_NAME_BYTES: u64 = crate::atom::ATOM_BASE + STR_BASE + 2 * 16 + 8;
+
+/// The name that a number past the last index is as a key, for one operation on an object, which could run script: `v`, the
+/// value for the element, is all that the caller need not keep. A loop makes one after another, and they are garbage.
+fn name_of_index(vm: &mut Vm, i: f64, v: Value) -> R<Key> {
+    vm.heap.budget.charge(6)?;
+    vm.room_each_beside(v, (i % 4294967296.0) as usize, INDEX_NAME_BYTES);
+    vm.to_key_once(Value::Number(i))
 }
 
+/// What finding an element takes more where it is a property: the text of its index is made and hashed.
+const BY_TEXT_FUEL: u64 = 2;
+
+/// Whether `o` keeps its elements as properties. (A sparse array does too, for the price of the others.)
+#[inline]
+fn is_by_text(vm: &Vm, o: Handle<Obj>) -> bool {
+    !matches!(
+        vm.heap.class(o),
+        Class::Array { .. } | Class::Typed { .. } | Class::Primitive(_) | Class::Proxy { .. } | Class::Namespace(_)
+    )
+}
+
+#[inline]
 pub(super) fn get_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
+    if i < INDEX_END {
+        let v = vm.heap.array_dense_get(o, i as usize);
+        if !matches!(v, Value::Empty) {
+            vm.heap.budget.charge_each(2)?;
+            return Ok(v);
+        }
+    }
+    get_slow(vm, o, i)
+}
+
+#[inline(never)]
+fn get_slow(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Value> {
     if vm.heap.budget.is_tight() {
         room_to_read(vm, o);
     }
-    vm.heap.budget.charge(1)?;
-    let k = idx_key(vm, i)?;
+    let k = if i < INDEX_END {
+        let more = if is_by_text(vm, o) { BY_TEXT_FUEL } else { 0 };
+        vm.heap.budget.charge(1 + more)?;
+        Key::Index(i as u32)
+    } else {
+        vm.heap.budget.charge(1)?;
+        name_of_index(vm, i, Value::Undefined)?
+    };
     vm.get_obj(o, k, Value::Object(o))
 }
 
@@ -76,8 +112,61 @@ fn room_to_read(vm: &mut Vm, o: Handle<Obj>) {
     }
 }
 
+#[inline]
 fn has_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<bool> {
-    let k = idx_key(vm, i)?;
+    if i < INDEX_END {
+        return vm.has_property(o, Key::Index(i as u32));
+    }
+    has_named(vm, o, i)
+}
+
+/// `has_i`, and `get_i` if it has. An element that an array holds itself is found at once, for the same price.
+#[inline]
+fn at_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
+    if i < INDEX_END {
+        let v = vm.heap.array_dense_get(o, i as usize);
+        if !matches!(v, Value::Empty) {
+            vm.heap.budget.charge_each(3)?;
+            return Ok(Some(v));
+        }
+    }
+    find_i(vm, o, i)
+}
+
+#[inline(never)]
+fn find_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<Option<Value>> {
+    let one_look = !matches!(
+        vm.heap.class(o),
+        Class::Proxy { .. } | Class::Typed { .. } | Class::Primitive(_) | Class::Namespace(_)
+    );
+    let found = if one_look && i < INDEX_END {
+        // The same steps, but what the object has itself is looked up once. One that is no array finds it by the text
+        // of the index, which is made and hashed.
+        let k = Key::Index(i as u32);
+        vm.heap
+            .budget
+            .charge(1 + if is_by_text(vm, o) { BY_TEXT_FUEL } else { 0 })?;
+        match vm.own_prop_ordinary(o, k)? {
+            Some(p) if !p.accessor => {
+                vm.heap.budget.charge_each(2)?;
+                return Ok(Some(p.value));
+            }
+            Some(_) => true,
+            None => match vm.heap.proto_of(o) {
+                Some(p) => vm.has_property(p, k)?,
+                None => false,
+            },
+        }
+    } else {
+        has_i(vm, o, i)?
+    };
+    Ok(if found { Some(get_i(vm, o, i)?) } else { None })
+}
+
+#[cold]
+#[inline(never)]
+fn has_named(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<bool> {
+    let k = name_of_index(vm, i, Value::Undefined)?;
     vm.has_property(o, k)
 }
 
@@ -90,10 +179,20 @@ fn set_key(vm: &mut Vm, o: Handle<Obj>, k: Key, v: Value) -> R<()> {
     }
 }
 
+#[inline]
 fn set_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     room_for_element(vm, o, i, v);
-    vm.heap.budget.charge(1)?;
-    let k = idx_key(vm, i)?;
+    vm.heap.budget.charge(1 + u64::from(is_by_text(vm, o)))?;
+    if i < INDEX_END {
+        return set_key(vm, o, Key::Index(i as u32), v);
+    }
+    set_named(vm, o, i, v)
+}
+
+#[cold]
+#[inline(never)]
+fn set_named(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    let k = name_of_index(vm, i, v)?;
     set_key(vm, o, k, v)
 }
 
@@ -103,7 +202,11 @@ fn set_len(vm: &mut Vm, o: Handle<Obj>, n: f64) -> R<()> {
 
 fn del_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<()> {
     vm.heap.budget.charge(1)?;
-    let k = idx_key(vm, i)?;
+    let k = if i < INDEX_END {
+        Key::Index(i as u32)
+    } else {
+        name_of_index(vm, i, Value::Undefined)?
+    };
     if vm.delete_property(o, k)? {
         Ok(())
     } else {
@@ -115,7 +218,16 @@ fn del_i(vm: &mut Vm, o: Handle<Obj>, i: f64) -> R<()> {
 /// `CreateDataPropertyOrThrow(o, i, v)`.
 pub(super) fn create_i(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
     vm.heap.budget.charge(1)?;
-    let k = idx_key(vm, i)?;
+    if i < INDEX_END {
+        return vm.define_or_throw(o, Key::Index(i as u32), &Desc::data(v, PropFlags::DEFAULT));
+    }
+    create_named(vm, o, i, v)
+}
+
+#[cold]
+#[inline(never)]
+fn create_named(vm: &mut Vm, o: Handle<Obj>, i: f64, v: Value) -> R<()> {
+    let k = name_of_index(vm, i, v)?;
     vm.define_or_throw(o, k, &Desc::data(v, PropFlags::DEFAULT))
 }
 
@@ -565,8 +677,7 @@ fn index_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut k = if n >= 0.0 { n } else { (len + n).max(0.0) };
         let target = vm.arg(args, 0);
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 if vm.strict_equals(v, target)? {
                     return Ok(Value::Number(k));
                 }
@@ -594,8 +705,7 @@ fn last_index_of(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut k = if n >= 0.0 { n.min(len - 1.0) } else { len + n };
         let target = vm.arg(args, 0);
         while k >= 0.0 {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 if vm.strict_equals(v, target)? {
                     return Ok(Value::Number(k));
                 }
@@ -640,8 +750,7 @@ fn slice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut n = 0.0;
         let mut k = start;
         while k < end {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 add_i(vm, a, n, v)?;
             }
             k += 1.0;
@@ -668,8 +777,7 @@ fn concat(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 }
                 let mut k = 0.0;
                 while k < len {
-                    if has_i(vm, eo, k)? {
-                        let v = get_i(vm, eo, k)?;
+                    if let Some(v) = at_i(vm, eo, k)? {
                         add_i(vm, a, n, v)?;
                     }
                     n += 1.0;
@@ -696,8 +804,7 @@ fn for_each(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let (f, t) = callback(vm, args)?;
         let mut k = 0.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 call3(vm, f, t, v, k, o)?;
             }
             k += 1.0;
@@ -714,8 +821,7 @@ fn map(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         vm.temp_roots.push(Value::Object(a));
         let mut k = 0.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 let r = call3(vm, f, t, v, k, o)?;
                 add_made_i(vm, a, k, r)?;
             }
@@ -737,8 +843,7 @@ fn filter(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut k = 0.0;
         let mut to = 0.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 vm.temp_roots[slot] = v;
                 let r = call3(vm, f, t, v, k, o)?;
                 if vm.to_boolean(r) {
@@ -758,8 +863,7 @@ fn every(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let (f, t) = callback(vm, args)?;
         let mut k = 0.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 let r = call3(vm, f, t, v, k, o)?;
                 if !vm.to_boolean(r) {
                     return Ok(Value::Bool(false));
@@ -777,8 +881,7 @@ fn some(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let (f, t) = callback(vm, args)?;
         let mut k = 0.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 let r = call3(vm, f, t, v, k, o)?;
                 if vm.to_boolean(r) {
                     return Ok(Value::Bool(true));
@@ -848,8 +951,8 @@ fn reduce_generic(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value>
             while n < len && !found {
                 let k = at(n);
                 n += 1.0;
-                if has_i(vm, o, k)? {
-                    acc = get_i(vm, o, k)?;
+                if let Some(v) = at_i(vm, o, k)? {
+                    acc = v;
                     found = true;
                 }
             }
@@ -862,8 +965,7 @@ fn reduce_generic(vm: &mut Vm, this: Value, args: Argv, right: bool) -> R<Value>
         while n < len {
             let k = at(n);
             n += 1.0;
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 acc = vm.call_held(f, Value::Undefined, &[acc, v, Value::Number(k), Value::Object(o)])?;
                 vm.temp_roots[slot] = acc;
             }
@@ -965,8 +1067,7 @@ fn shift(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value> {
         vm.temp_roots.push(first);
         let mut k = 1.0;
         while k < len {
-            if has_i(vm, o, k)? {
-                let v = get_i(vm, o, k)?;
+            if let Some(v) = at_i(vm, o, k)? {
                 set_i(vm, o, k - 1.0, v)?;
             } else {
                 del_i(vm, o, k - 1.0)?;
@@ -993,8 +1094,7 @@ fn unshift(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             while k > 0.0 {
                 let from = k - 1.0;
                 let to = k + count - 1.0;
-                if has_i(vm, o, from)? {
-                    let v = get_i(vm, o, from)?;
+                if let Some(v) = at_i(vm, o, from)? {
                     set_i(vm, o, to, v)?;
                 } else {
                     del_i(vm, o, to)?;
@@ -1085,8 +1185,7 @@ fn copy_within(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             1.0
         };
         while count > 0.0 {
-            if has_i(vm, o, from)? {
-                let v = get_i(vm, o, from)?;
+            if let Some(v) = at_i(vm, o, from)? {
                 set_i(vm, o, to, v)?;
             } else {
                 del_i(vm, o, to)?;
@@ -1118,8 +1217,7 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         let mut k = 0.0;
         while k < delete {
             let from = start + k;
-            if has_i(vm, o, from)? {
-                let v = get_i(vm, o, from)?;
+            if let Some(v) = at_i(vm, o, from)? {
                 add_i(vm, a, k, v)?;
             }
             k += 1.0;
@@ -1129,8 +1227,7 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             let mut k = start;
             while k < len - delete {
                 let (from, to) = (k + delete, k + item_count);
-                if has_i(vm, o, from)? {
-                    let v = get_i(vm, o, from)?;
+                if let Some(v) = at_i(vm, o, from)? {
                     set_i(vm, o, to, v)?;
                 } else {
                     del_i(vm, o, to)?;
@@ -1147,8 +1244,7 @@ fn splice(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
             let mut k = len - delete;
             while k > start {
                 let (from, to) = (k + delete - 1.0, k + item_count - 1.0);
-                if has_i(vm, o, from)? {
-                    let v = get_i(vm, o, from)?;
+                if let Some(v) = at_i(vm, o, from)? {
                     set_i(vm, o, to, v)?;
                 } else {
                     del_i(vm, o, to)?;
@@ -1465,8 +1561,7 @@ fn flatten_into(
     let mut target_index = start;
     let mut si = 0.0;
     while si < source_len {
-        if has_i(vm, source, si)? {
-            let mut el = get_i(vm, source, si)?;
+        if let Some(mut el) = at_i(vm, source, si)? {
             if let Some((f, t)) = cx.mapper {
                 el = call3(vm, f, t, el, si, source)?;
             }

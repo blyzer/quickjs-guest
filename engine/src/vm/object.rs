@@ -300,13 +300,15 @@ impl Vm {
             for (i, k) in keys.into_iter().enumerate() {
                 self.room_each(i, NAMED_ELEMENT_BYTES);
                 self.heap.budget.charge(look_fuel(k))?;
-                let Some(cur) = self.own_prop(o, k)? else { continue };
                 let mut d = Desc {
                     configurable: Some(false),
                     ..Desc::default()
                 };
-                if frozen && !cur.accessor {
-                    d.writable = Some(false);
+                if frozen {
+                    let Some(cur) = self.own_prop(o, k)? else { continue };
+                    if !cur.accessor {
+                        d.writable = Some(false);
+                    }
                 }
                 self.define_or_throw(o, k, &d)?;
             }

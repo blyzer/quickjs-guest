@@ -5,7 +5,7 @@ use fabric_engine::budget::Budget;
 use fabric_engine::heap::Heap;
 use fabric_engine::lang::{Limits, Outcome};
 use fabric_engine::syntax::parse_script;
-use fabric_engine::vm::compile::{compile_program, CompileError};
+use fabric_engine::vm::compile::compile_program;
 use fabric_engine::vm::run;
 
 fn ok(src: &str) -> String {
@@ -56,16 +56,10 @@ fn a_parameter_and_the_arguments_object_stay() {
     );
     let body = "function arguments() { return 1; } { function arguments() { return 2; } } return arguments();";
     assert_eq!(call(body), "2");
-    // In an arrow function it stays in its block, and code that could see the difference is refused.
-    assert_eq!(
-        ok("(() => { { function arguments() { return 5; } return arguments(); } })()"),
-        "5"
-    );
-    let program = parse_script("() => { { function arguments() {} } arguments }", false).unwrap();
-    match compile_program(&mut Heap::new(Budget::unlimited()), &program) {
-        Err(CompileError::Unsupported(w)) => assert!(w.contains("arguments"), "{w}"),
-        other => panic!("{other:?}"),
-    }
+    // An arrow function has no such object, so the name is like any other there.
+    let arrow =
+        "(() => { var t = typeof arguments; { function arguments() { return 5; } } return t + arguments(); })()";
+    assert_eq!(call(&format!("return {arrow} + typeof arguments;")), "undefined5object");
 }
 
 #[test]
