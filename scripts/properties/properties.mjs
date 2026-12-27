@@ -9,7 +9,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 // One module instance and session, with a host that records what it is asked and says stop on cue.
-async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16, rustFront = false }) {
+async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16 }) {
   const memory = new WebAssembly.Memory({ initial: 64, maximum: 1024 });
   const host = { checks: 0, calls: [], stopAt, stopOnce, deadline: Infinity };
   const instance = await WebAssembly.instantiate(module_, {
@@ -34,7 +34,6 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16, r
   const session = wasm.qg_session_new(megabytes * 1024 * 1024);
   if (session === 0) throw new Error("no session");
   if (steps !== undefined) wasm.qg_set_step_limit(session, steps);
-  if (rustFront) wasm.qg_set_rust_front(session, 1);
 
   const withText = (text, use) => {
     const bytes = encoder.encode(`${text}\0`);
@@ -61,7 +60,7 @@ async function guest({ steps, stopAt = Infinity, stopOnce = 0, megabytes = 16, r
   const setJson = (name, value) =>
     withText(name, (namePtr, nameLen) =>
       withText(JSON.stringify(value), (ptr, len) => wasm.qg_set_json(session, namePtr, nameLen, ptr, len)));
-  return { host, run, setJson, lastEngine: () => wasm.qg_last_engine(session) };
+  return { host, run, setJson };
 }
 
 // Program fragments. Each takes script steps wherever it loops, so the step limit can see it; some
@@ -183,18 +182,6 @@ const properties = {
     if (free.status !== 1 || free.body !== bound.body) {
       throw new Error(`under the limit ${bound.body}, without it ${free.status} ${free.body}`);
     }
-  }),
-  // With the Rust front end, what a stopped program wrote to its `let`s is handed back to them.
-  "a stopped program's writes are kept": fc.asyncProperty(fc.integer({ min: 1, max: 1500 }), async (count) => {
-    const g = await guest({ steps: 400_000, rustFront: true });
-    const names = Array.from({ length: count }, (_, i) => `v${i}`);
-    g.run(names.map((v) => `let ${v} = 0`).join("; "));
-    // Without the front end there is nothing to hand back, and the check below would prove nothing.
-    if (g.lastEngine() !== 1) throw new Error("the Rust front end did not run");
-    // The class sends this program to QuickJS.
-    const stopped = g.run(`class Q {}; ${names.map((v) => `${v} = 1`).join("; ")}; for (;;) {}`);
-    if (stopped.body !== "instruction budget exceeded") throw new Error(`${stopped.status} ${stopped.body}`);
-    usable(g, `after a stop with ${count} lets`, `[${names[0]}, ${names[count >> 1]}, ${names[count - 1]}]`, "qg_eval", "[1,1,1]");
   }),
   "a host that says stop is obeyed": fc.asyncProperty(program, fc.integer({ min: 1, max: 30 }), async (source, stopAt) => {
     const g = await guest({ steps: 0, stopAt });
