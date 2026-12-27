@@ -21,7 +21,7 @@ pub(super) const PROP_BYTES: u64 =
 
 /// The most that `n` elements of an array need to become properties. Up to `DICT_THRESHOLD` keys each one also makes a shape,
 /// with all the keys so far.
-pub(super) fn named_elements_bytes(n: usize) -> u64 {
+fn named_elements_bytes(n: usize) -> u64 {
     let (n, shapes) = (n as u64, n.min(DICT_THRESHOLD) as u64);
     n * NAMED_ELEMENT_BYTES
         + shapes * (SHAPE_BASE + SHAPE_TRANSITION)

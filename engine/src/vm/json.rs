@@ -901,10 +901,14 @@ impl Vm {
         rec: Option<&Rec>,
     ) -> R<Value> {
         let text = match rec.map(|r| &r.src) {
-            Some(&RecSrc::Text(a, b)) => 2 * (b - a) as u64,
+            Some(&RecSrc::Text(a, b)) => STR_BASE + text_bytes(&w.text[a..b]),
             _ => 0,
         };
-        self.last_room_beside(val, MADE_BYTES + text);
+        if text > SHORT as u64 {
+            self.room_beside(val, MADE_BYTES + text);
+        } else {
+            self.last_room_beside(val, MADE_BYTES + text);
+        }
         let context = self.heap.new_object(Some(self.realm.object_proto))?;
         self.temp_roots.push(Value::Object(context));
         if let Some(&Rec {

@@ -9,7 +9,7 @@
 
 use super::array::{list_push, new_list, to_integer, to_length, with_external};
 use super::code::Code;
-use super::props::named_elements_bytes;
+use super::props::PROP_BYTES;
 use super::string::{code_point_at_index, Text};
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
@@ -243,10 +243,9 @@ impl Vm {
         let groups = u64::from(prog.ncap);
         let held = if groups < MANY_GROUPS { 0 } else { groups * GROUP_BYTES };
         let mut made = groups * (STR_BASE + SLOT_BYTES);
-        if prog.flags.has_indices {
+        if prog.flags.has_indices && prog.names.is_empty() {
             made += groups * (OBJ_BASE + 3 * SLOT_BYTES);
         }
-        made += named_elements_bytes(prog.names.len()) << u32::from(prog.flags.has_indices);
         self.make_room((units << u32::from(chars.is_wide())) + 2 * held + made);
         with_external(self, held, |vm| vm.match_result(&prog, &caps, &chars, s))
     }
@@ -284,6 +283,10 @@ impl Vm {
         self.define_data(arr, Key::Atom(self.atoms.input), Value::String(s), PropFlags::DEFAULT)?;
         self.define_data(arr, Key::Atom(self.atoms.groups), groups, PropFlags::DEFAULT)?;
         if prog.flags.has_indices {
+            if !prog.names.is_empty() {
+                // `exec` left this to here, as the names take room as well.
+                self.make_room((n as u64 + 1) * (OBJ_BASE + 3 * SLOT_BYTES));
+            }
             let mut pairs: Vec<Value> = Vec::with_capacity(n + 1);
             for i in 0..=n {
                 let (a, b) = (caps[2 * i], caps[2 * i + 1]);
@@ -316,6 +319,8 @@ impl Vm {
         let g = self.heap.new_object(None)?;
         self.temp_roots.push(Value::Object(g));
         for (name, idx) in &prog.names {
+            // Not part of what `exec` asks for: the shapes are there already if another match is alive.
+            self.last_room(PROP_BYTES);
             let k = self.new_str(name)?;
             let key = self.to_key(k)?;
             // A name used by several groups (in different alternatives) gets one property, at
@@ -909,8 +914,8 @@ impl Match<'_> {
                 }
                 0x3C if names => match t.find(&close, i + 2) {
                     Some(end) => {
-                        vm.last_room(STR_BASE + 2 * (end - i) as u64);
-                        let name = vm.re_str(t.slice(i + 2, end))?;
+                        vm.last_room(STR_BASE + 32);
+                        let name = vm.piece(t, i + 2, end)?;
                         // Not kept: the template can name any number.
                         let key = vm.to_key_once(name)?;
                         let cap = vm.get_value(self.named, key)?;

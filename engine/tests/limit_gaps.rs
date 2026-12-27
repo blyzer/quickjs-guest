@@ -26,14 +26,20 @@ fn works_above_the_lowest(programs: &[(&str, &str)]) {
     }
 }
 
-/// Every limit from the lowest that works up to 36 KB above it works as well.
-fn check(src: &str) {
-    let works = |memory| works(src, memory);
+/// The lowest limit that works, or one of them.
+fn lowest(src: &str) -> u64 {
     let (mut low, mut high) = (0, 4 << 20);
     while high - low > 64 {
         let memory = (low + high) / 2;
-        *(if works(memory) { &mut high } else { &mut low }) = memory;
+        *(if works(src, memory) { &mut high } else { &mut low }) = memory;
     }
+    high
+}
+
+/// Every limit from the lowest that works up to 36 KB above it works as well.
+fn check(src: &str) {
+    let high = lowest(src);
+    let works = |memory| works(src, memory);
     // The search can end above limits that fail, with some that work below them.
     let limits = (0..48).map(|i| (high + i * 1500).saturating_sub(36_000));
     let failing: Vec<u64> = limits.skip_while(|&m| !works(m)).filter(|&m| !works(m)).collect();
@@ -155,4 +161,29 @@ fn others() {
         "var a=[];for(var i=0;i<4200;i++)a.push(i+0.5);var k=[];for(var i=0;i<500;i++)k.push({i});var d=new Uint8Array(10000); \
          for(var i=0;i<2000;i++)({x:i,y:[i]});d=0;String.raw({raw:a});0",
     );
+}
+
+#[test]
+fn long_values() {
+    // The room for the source text a reviver gets has to be found even when little was taken since the last collection.
+    check(
+        "const kept=[];for(let i=0;i<700;i++)kept.push({i});let s='[1,1'+'0'.repeat(40000)+']';let big=new ArrayBuffer(20000); \
+         JSON.parse(s,(k,v)=>{if(v===1){for(let i=0;i<6;i++)new ArrayBuffer(4000);big=null;}return v});0",
+    );
+}
+
+#[test]
+fn a_match_with_names_does_not_collect_every_time() {
+    let src = "var live=[];for(var i=0;i<2000;i++)live.push({i});var s='a';for(var i=0;i<62;i++)s+='(?<n'+i+'>x)?'; \
+               var r=new RegExp(s),c=0;for(var i=0;i<1000;i++){c+=r.exec('a').length}c";
+    let limit = lowest(src) + 40_000;
+    let collections = Vm::run(
+        src,
+        Limits {
+            fuel: u64::MAX,
+            memory: limit,
+        },
+    )
+    .collections;
+    assert!(collections < 500, "{collections}");
 }
