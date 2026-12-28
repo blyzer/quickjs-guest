@@ -611,6 +611,9 @@ fn what_is_not_counted_is_asked_about() {
     let names = asked.iter().position(|&n| n == 20_000 * 8);
     let keys = asked.iter().position(|&n| n == 20_001 * 12);
     assert!(names.is_some() && names < keys, "{asked:?}");
+    // The window of an iterator.
+    vm.run_source("var it = Array(9000).fill(1).values().windows(5000); it.next().value.length");
+    assert!(ASKED.take().contains(&(5_000 * 16)));
     // The tables of characters, and the list of all emoji.
     vm.run_source("/\\p{L}/u");
     assert!(ASKED.take().iter().any(|&n| n >= 150_000));

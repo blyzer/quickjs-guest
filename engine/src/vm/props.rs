@@ -943,6 +943,7 @@ impl Vm {
     /// whose atom is permanent.
     pub(super) fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
         let before = self.temp_atoms.len();
+        self.heap.budget.more(&mut self.temp_atoms, keys.len() - skip)?;
         self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
             Key::Atom(a) => Some(*a),
             Key::Index(_) => None,

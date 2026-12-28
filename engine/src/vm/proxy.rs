@@ -629,6 +629,8 @@ impl Vm {
         if ext && fixed.is_empty() {
             return Ok(());
         }
+        // A node has room for eleven keys and at least five of them.
+        self.heap.check_real(32 * result.len() as u64)?;
         let mut unchecked: BTreeSet<Key> = result.iter().copied().collect();
         for k in fixed {
             if !unchecked.remove(k) {
