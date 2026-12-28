@@ -375,10 +375,10 @@ impl Vm {
         let frames_before = self.frames.len();
         self.gen_push(g, mode, v, 0)?;
         self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
+        self.heap.budget.native_stack += stack::NATIVE_CALL;
         let r = self.run_loop(frames_before + 1);
         self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
+        self.heap.budget.native_stack -= stack::NATIVE_CALL;
         if r.is_err() {
             // First the frames a trap left above the body's, with their entries of `gen_stack`.
             self.truncate_frames(frames_before);

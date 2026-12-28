@@ -91,6 +91,9 @@ pub struct Budget {
     collected_at: u64,
     /// See `starve`.
     starved: bool,
+    /// Native stack in use, as `stack` counts it. It is no limit of a budget, but whoever is asked something from here
+    /// has to know it (`Question`).
+    pub(crate) native_stack: u32,
 }
 
 impl Budget {
@@ -118,6 +121,7 @@ impl Budget {
             collected: 0,
             collected_at: 0,
             starved: false,
+            native_stack: 0,
         }
     }
 

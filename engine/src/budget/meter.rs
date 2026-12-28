@@ -12,6 +12,8 @@ impl Budget {
     pub fn open_meter(&self) -> Meter {
         let m = Meter::with(self.room_for);
         m.0.counted.set(true);
+        m.0.stack.set(self.native_stack);
+        m.0.used.set(self.total_used());
         self.lend_fuel(&m.0);
         m.0.room.set(self.room());
         m
@@ -40,6 +42,7 @@ impl Budget {
         s.settled.set(s.held.get());
         s.peak.set(s.held.get());
         s.room.set(self.mem_limit.saturating_sub(base));
+        s.used.set(base);
         // The meter may have asked the gate in the meantime.
         if s.stopped.get() == Some(Trap::Interrupted) {
             self.halt(Trap::Interrupted);
@@ -94,6 +97,8 @@ struct MeterState {
     settled: Cell<u64>,
     room: Cell<u64>,
     peak: Cell<u64>,
+    /// Bytes the budget has in use for everything else.
+    used: Cell<u64>,
     stopped: Cell<Option<Trap>>,
     /// Opened from a budget: what it counts goes there. An unlimited meter counts for nobody.
     counted: Cell<bool>,
@@ -124,16 +129,11 @@ impl Meter {
             settled: Cell::new(0),
             room: Cell::new(u64::MAX),
             peak: Cell::new(0),
+            used: Cell::new(0),
             stopped: Cell::new(None),
             counted: Cell::new(false),
             stack: Cell::new(0),
         }))
-    }
-
-    /// The meter's work starts where `bytes` of the native stack are in use.
-    pub fn at_stack(self, bytes: u32) -> Meter {
-        self.0.stack.set(bytes);
-        self
     }
 
     /// Go one level deeper in a recursion that takes `bytes` of the native stack a level, if there is
@@ -209,7 +209,9 @@ impl Meter {
             (g.should_stop)(&Question {
                 id: g.id,
                 fuel_used: s.used_before.get().saturating_add(used),
+                used: s.used.get().saturating_add(s.held.get()),
                 room: s.room.get().saturating_sub(s.held.get()),
+                native_stack: s.stack.get(),
             })
         });
         if stop {

@@ -28,6 +28,7 @@ mod from_async;
 mod function;
 mod fuse;
 mod generator;
+pub mod host;
 mod host_globals;
 mod ic;
 mod import_call;
@@ -567,8 +568,6 @@ pub struct Vm {
     /// What `performance.now()` counts from.
     pub(crate) time_origin: f64,
     pub(crate) native_depth: u32,
-    /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
-    pub(crate) native_stack: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -615,6 +614,8 @@ pub struct Vm {
     pub(crate) last_match: regexp_statics::LastMatch,
     /// The host's modules, and those that were loaded (`vm::module`).
     pub(crate) modules: module::Modules,
+    /// The host of a session, and what it owes answers to (`vm::host`).
+    pub(crate) host: Option<Box<host::HostState>>,
     /// The message of the `RangeError` for a stack overflow. A host whose scripts know other words sets them.
     pub overflow_text: &'static str,
 }
@@ -648,24 +649,25 @@ impl Vm {
     /// there is no room it is a `RangeError`, like calls nested too deeply.
     #[inline]
     pub(super) fn deeper<T>(&mut self, bytes: u32, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
-        if self.native_stack + bytes > crate::stack::LIMIT {
+        if self.heap.budget.native_stack + bytes > crate::stack::LIMIT {
             return Err(self.stack_overflow());
         }
-        self.native_stack += bytes;
+        self.heap.budget.native_stack += bytes;
         let r = f(self);
-        self.native_stack -= bytes;
+        self.heap.budget.native_stack -= bytes;
         r
     }
 
     /// Whether native code may call a script: both the number of such calls and the stack are limited.
     #[inline]
     fn may_call(&self) -> bool {
-        self.native_depth < MAX_NATIVE_DEPTH && self.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
+        self.native_depth < MAX_NATIVE_DEPTH
+            && self.heap.budget.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
     }
 
     /// An allowance for one compilation, which starts at this depth of the native stack.
     fn open_meter(&self) -> crate::budget::Meter {
-        self.heap.budget.open_meter().at_stack(self.native_stack)
+        self.heap.budget.open_meter()
     }
 
     /// Run `source` as a script under `limits`.
@@ -996,7 +998,8 @@ impl Vm {
             + scopes
             + 5 * self.jobs.len()
             + self.kept.len()
-            + self.cleanup_queue.len();
+            + self.cleanup_queue.len()
+            + self.host.as_ref().map_or(0, |h| h.roots().count());
         let each_root = |f: &mut dyn FnMut(&Value)| {
             for list in [&few, &self.stack, &self.temp_roots, &self.nt_stack] {
                 list.iter().for_each(&mut *f);
@@ -1005,6 +1008,7 @@ impl Vm {
             self.gen_stack.iter().for_each(&mut object);
             self.kept.iter().for_each(&mut object);
             self.cleanup_queue.iter().for_each(&mut object);
+            self.host.iter().flat_map(|h| h.roots()).for_each(&mut object);
             let mut last = None;
             for h in &self.handlers {
                 if h.env != last {

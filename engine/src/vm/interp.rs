@@ -192,7 +192,7 @@ impl Vm {
             self.room_to_call(f_idx);
         }
         self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
+        self.heap.budget.native_stack += stack::NATIVE_CALL;
         // What `call_at` does with a script function, which most callbacks are.
         let script = match self.stack[f_idx] {
             Value::Object(h) => match self.heap.class(h) {
@@ -206,7 +206,7 @@ impl Vm {
             None => self.call_nested(f_idx, argc, construct),
         };
         self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
+        self.heap.budget.native_stack -= stack::NATIVE_CALL;
         self.stack.truncate(f_idx);
         r
     }

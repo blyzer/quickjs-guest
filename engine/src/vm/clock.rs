@@ -17,6 +17,8 @@ pub(crate) enum Clock {
     /// Asked at every reading for microseconds since the epoch. Whatever it answers is taken for some time
     /// (`time_of`), also an earlier one than before.
     Host(Box<dyn FnMut() -> f64>),
+    /// The same, answered by the host of the session (`vm::host`).
+    Session,
 }
 
 /// The microseconds a host meant: whole ones in the range of a `Date`, and 0 for NaN.
@@ -38,6 +40,12 @@ impl Vm {
             Clock::Host(now) => {
                 self.heap.budget.charge(ASK_FUEL)?;
                 time_of(now())
+            }
+            // What the host does meanwhile to the session is not done here, as no script may run: it waits for the next
+            // call of a host function, or the next job.
+            Clock::Session => {
+                self.heap.budget.charge(ASK_FUEL)?;
+                time_of(self.ask_host(|h| h.now_us())?)
             }
         })
     }

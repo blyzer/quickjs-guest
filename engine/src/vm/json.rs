@@ -385,6 +385,114 @@ fn unit_text(c: u16) -> String {
     char::from_u32(c as u32).map_or_else(|| format!("\\u{c:04x}"), |c| c.to_string())
 }
 
+/// Whether `units` are a text that `json_text` accepts. It makes nothing, so a host can be told before there is room
+/// for the value.
+pub(super) fn is_json(units: impl Iterator<Item = u16>) -> bool {
+    let mut u = units.peekable();
+    // For each level whether it is an object. A value may be inside of `MAX_DEPTH` others.
+    let mut objects = [false; MAX_DEPTH + 1];
+    let mut depth = 0;
+    let digits = |u: &mut std::iter::Peekable<_>| {
+        let mut n = 0;
+        while u.next_if(|c| matches!(c, 0x30..=0x39)).is_some() {
+            n += 1;
+        }
+        n > 0
+    };
+    let space =
+        |u: &mut std::iter::Peekable<_>| while u.next_if(|c| matches!(c, 0x20 | 0x09 | 0x0a | 0x0d)).is_some() {};
+    fn string(u: &mut impl Iterator<Item = u16>) -> bool {
+        if u.next() != Some(0x22) {
+            return false;
+        }
+        loop {
+            match u.next() {
+                Some(0x22) => return true,
+                Some(0x5c) => match u.next() {
+                    Some(0x22 | 0x5c | 0x2f | 0x62 | 0x66 | 0x6e | 0x72 | 0x74) => {}
+                    Some(0x75) => {
+                        for _ in 0..4 {
+                            if !matches!(u.next(), Some(0x30..=0x39 | 0x61..=0x66 | 0x41..=0x46)) {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                },
+                Some(0x20..) => {}
+                _ => return false,
+            }
+        }
+    }
+    // With its name, the next member of the object it is in.
+    let mut named = false;
+    loop {
+        space(&mut u);
+        if std::mem::take(&mut named) {
+            if !string(&mut u) {
+                return false;
+            }
+            space(&mut u);
+            if u.next() != Some(0x3a) {
+                return false;
+            }
+            space(&mut u);
+        }
+        let ok = match u.peek() {
+            Some(&open @ (0x5b | 0x7b)) => {
+                u.next();
+                space(&mut u);
+                // The same letter 2 further closes it.
+                if u.next_if(|&c| c == open + 2).is_none() {
+                    if depth == MAX_DEPTH {
+                        return false;
+                    }
+                    depth += 1;
+                    objects[depth] = open == 0x7b;
+                    named = objects[depth];
+                    continue;
+                }
+                true
+            }
+            Some(0x22) => string(&mut u),
+            Some(0x2d | 0x30..=0x39) => {
+                u.next_if(|&c| c == 0x2d);
+                (u.next_if(|&c| c == 0x30).is_some() || digits(&mut u))
+                    && (u.next_if(|&c| c == 0x2e).is_none() || digits(&mut u))
+                    && (u.next_if(|c| matches!(c, 0x65 | 0x45)).is_none() || {
+                        u.next_if(|c| matches!(c, 0x2b | 0x2d));
+                        digits(&mut u)
+                    })
+            }
+            Some(&c) => {
+                let word = match c {
+                    0x74 => "true",
+                    0x66 => "false",
+                    _ => "null",
+                };
+                word.bytes().all(|b| u.next() == Some(u16::from(b)))
+            }
+            None => false,
+        };
+        if !ok {
+            return false;
+        }
+        // What follows a value.
+        loop {
+            space(&mut u);
+            match (depth, u.next()) {
+                (0, end) => return end.is_none(),
+                (_, Some(0x2c)) => {
+                    named = objects[depth];
+                    break;
+                }
+                (_, Some(c)) if c == if objects[depth] { 0x7d } else { 0x5d } => depth -= 1,
+                _ => return false,
+            }
+        }
+    }
+}
+
 fn json_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     let (text, reviver) = (vm.arg(args, 0), vm.arg(args, 1));
     let s = vm.to_string(text)?;
@@ -487,6 +595,49 @@ impl Vm {
     pub(super) fn json_of(&mut self, text: Value) -> R<Value> {
         let s = self.to_string(text)?;
         json_parse_text(self, s, Value::Undefined)
+    }
+
+    /// The value of a JSON text whose UTF-16 is in `units` already, for the host. The caller counts those.
+    pub(super) fn json_of_units(&mut self, units: &[u16]) -> R<Value> {
+        self.heap.budget.charge(Budget::read_fuel(units.len() as u64))?;
+        let mut p = P {
+            u: units,
+            i: 0,
+            recs: None,
+            held: 0,
+        };
+        let r = self.json_text_in_room(&mut p);
+        self.heap.budget.release_external(p.held);
+        r
+    }
+
+    /// What `JSON.stringify(v)` gives, for the host: `None` for undefined. Its bytes stay counted, outside the
+    /// heap, until the caller gives them back.
+    pub(super) fn json_for_host(&mut self, v: Value) -> R<Option<String>> {
+        // `v` is a root there.
+        let args = Argv {
+            base: self.stack.len(),
+            len: 1,
+        };
+        self.stack.push(v);
+        let r = scope(self, |vm| {
+            let to_json = vm.heap.intern("toJSON")?;
+            vm.keep_atom(to_json)?;
+            let mut st = Ser::new(to_json);
+            let r = json_write(vm, &mut st, args).and_then(|any| {
+                if !any {
+                    return Ok(None);
+                }
+                // Three bytes for a unit are the most.
+                vm.make_room(3 * st.out.len as u64);
+                Ok(Some(st.out.finish_utf8(&mut vm.heap)?))
+            });
+            st.out.release(&mut vm.heap);
+            vm.heap.budget.release_external(st.held);
+            r
+        });
+        self.stack.truncate(args.base);
+        r
     }
 
     fn json_empty_key(&mut self) -> R<Key> {
@@ -989,6 +1140,16 @@ fn json_stringify(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
 }
 
 fn json_serialize(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<Value> {
+    if !json_write(vm, st, args)? {
+        return Ok(Value::Undefined);
+    }
+    vm.make_room((st.out.len as u64) << st.out.wide as u32);
+    let text = st.out.finish(&mut vm.heap)?;
+    Ok(Value::String(vm.heap.new_str(text)?))
+}
+
+/// Write the value into `st.out`. False if it has no JSON text.
+fn json_write(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<bool> {
     let (value, replacer, space) = (vm.arg(args, 0), vm.arg(args, 1), vm.arg(args, 2));
     if let Value::Object(r) = replacer {
         if vm.is_callable(replacer) {
@@ -1004,12 +1165,10 @@ fn json_serialize(vm: &mut Vm, st: &mut Ser, args: Argv) -> R<Value> {
     vm.define_data(wrapper, empty, value, PropFlags::DEFAULT)?;
     let prep = vm.json_prep(st, empty, wrapper)?;
     if matches!(prep, Prep::Skip) {
-        return Ok(Value::Undefined);
+        return Ok(false);
     }
     vm.json_emit(st, prep, 0)?;
-    vm.make_room((st.out.len as u64) << st.out.wide as u32);
-    let text = st.out.finish(&mut vm.heap)?;
-    Ok(Value::String(vm.heap.new_str(text)?))
+    Ok(true)
 }
 
 /// Bytes of a name in the set of the names seen, whose nodes can be half empty.
@@ -1434,5 +1593,83 @@ impl Vm {
         self.json_push(st, if is_array { 0x5d } else { 0x7d })?;
         st.stack.pop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::budget::Budget;
+
+    #[test]
+    fn is_json_says_what_the_reader_does() {
+        let mut vm = Vm::new(Budget::unlimited()).unwrap();
+        let mut check = |text: &str| {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let read = vm.json_of_units(&units).is_ok();
+            assert_eq!(is_json(units.iter().copied()), read, "{text}");
+            read
+        };
+        let parts = [
+            "{",
+            "}",
+            "[",
+            "]",
+            ",",
+            ":",
+            "\"a\"",
+            "\"\\u00e9\\n\"",
+            "\"\\x\"",
+            "\"\\u12g4\"",
+            "\"a\nb\"",
+            "\"",
+            "1",
+            "0",
+            "01",
+            "-0.5e+7",
+            "-",
+            "1.",
+            ".5",
+            "2E",
+            "true",
+            "tru",
+            "false",
+            "null",
+            "nul",
+            " ",
+            "\t\r\n",
+            "\u{b}",
+            "\u{a0}",
+            "\u{e9}",
+            "[1,",
+            "{\"k\":",
+            "{\"k\" :[",
+            "]}",
+            "1}",
+            "[[",
+            "]]",
+        ];
+        // The same texts every time.
+        let mut seed = 1u32;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as usize % n
+        };
+        let mut good = 0;
+        for _ in 0..200_000 {
+            let text: String = (0..1 + next(7)).map(|_| parts[next(parts.len())]).collect();
+            good += usize::from(check(&text));
+        }
+        assert!(good > 2_000, "{good} are JSON");
+        for depth in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1, MAX_DEPTH + 2] {
+            for (open, value, close) in [
+                ("[", "1", "]"),
+                ("[", "[]", "]"),
+                ("{\"a\":", "{}", "}"),
+                ("[", "", "]"),
+            ] {
+                check(&(open.repeat(depth) + value + &close.repeat(depth)));
+            }
+        }
     }
 }

@@ -120,45 +120,47 @@ impl Vm {
     /// `ClearKeptObjects`, and it is why a target seen during one job can be gone in the next.
     pub fn run_jobs(&mut self) -> R<()> {
         let r = self.run_all_jobs();
-        if self.is_cut(&r) {
-            self.recovery.stopped = true;
-        }
-        r
+        self.note_stop(r)
     }
 
     fn run_all_jobs(&mut self) -> R<()> {
         self.clear_kept();
         self.fail_cut_off()?;
-        loop {
-            // A job that only runs native code gets to no other place where a collection may start. Not after the last
-            // one: nothing would stop the run then if the fuel for the collection is not there.
-            let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
-            if waiting && self.heap.budget.has_work() {
-                self.attend();
-            }
-            if let Some(job) = self.jobs.pop_front() {
-                self.heap.budget.release(JOB_BYTES);
-                // Its storage is counted by its length.
-                if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
-                    self.jobs.shrink_to(2 * self.jobs.len());
-                }
-                let paid = self.heap.budget.charge(JOB_FUEL).map_err(Ex::from);
-                let keep = self.temp_roots.len();
-                self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
-                let r = paid.and_then(|()| self.run_job(&job));
-                self.temp_roots.truncate(keep);
-                if self.is_cut(&r) {
-                    self.lose_job(job);
-                }
-                r?;
-            } else if let Some(reg) = self.cleanup_queue.pop_front() {
-                self.run_cleanup(reg)?;
-            } else {
-                self.heap.budget.check_stop()?;
-                return Ok(());
-            }
-            self.clear_kept();
+        while self.run_next_job()? {}
+        Ok(())
+    }
+
+    /// Run the next job, and let go of what it kept alive. False when there is none.
+    pub(super) fn run_next_job(&mut self) -> R<bool> {
+        // A job that only runs native code gets to no other place where a collection may start. Not after the last
+        // one: nothing would stop the run then if the fuel for the collection is not there.
+        let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
+        if waiting && self.heap.budget.has_work() {
+            self.attend();
         }
+        if let Some(job) = self.jobs.pop_front() {
+            self.heap.budget.release(JOB_BYTES);
+            // Its storage is counted by its length.
+            if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
+                self.jobs.shrink_to(2 * self.jobs.len());
+            }
+            let paid = self.heap.budget.charge(JOB_FUEL).map_err(Ex::from);
+            let keep = self.temp_roots.len();
+            self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
+            let r = paid.and_then(|()| self.run_job(&job));
+            self.temp_roots.truncate(keep);
+            if self.is_cut(&r) {
+                self.lose_job(job);
+            }
+            r?;
+        } else if let Some(reg) = self.cleanup_queue.pop_front() {
+            self.run_cleanup(reg)?;
+        } else {
+            self.heap.budget.check_stop()?;
+            return Ok(false);
+        }
+        self.clear_kept();
+        Ok(true)
     }
 
     fn run_job(&mut self, job: &Job) -> R<()> {

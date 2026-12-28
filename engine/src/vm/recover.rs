@@ -117,6 +117,11 @@ impl Vm {
         Ok(())
     }
 
+    /// `hold_for_host` for bytes that `reserve_external` counted already.
+    pub(super) fn hold_counted(&mut self, bytes: u64) {
+        self.recovery.host_bytes += bytes;
+    }
+
     /// Give back what `hold_for_host` counted.
     pub fn release_for_host(&mut self, bytes: u64) {
         debug_assert!(bytes <= self.recovery.host_bytes, "{bytes} bytes were never held");
@@ -166,7 +171,8 @@ impl Vm {
         self.temp_roots.clear();
         self.temp_atoms = Vec::new();
         (self.listed_indices, self.kept_bytes, self.kept_counted) = (0, 0, 0);
-        (self.native_depth, self.native_stack, self.proxy_depth) = (0, 0, 0);
+        (self.native_depth, self.proxy_depth) = (0, 0);
+        self.heap.budget.native_stack = self.native_base();
         (self.pending_nt, self.lazy_nt) = (Value::Undefined, Value::Undefined);
         self.switch = super::Switch::None;
         (self.gen_yielded, self.ag_yield, self.room_taken) = (None, false, false);
@@ -181,6 +187,11 @@ impl Vm {
             "{held} bytes outside the heap, and {lasting} that last"
         );
         self.heap.budget.release_external(held.saturating_sub(lasting));
+    }
+
+    /// The native stack in use below the machine.
+    fn native_base(&self) -> u32 {
+        self.host.as_ref().map_or(0, |h| h.base)
     }
 
     /// What counts as memory outside the heap when nothing runs.
@@ -211,6 +222,13 @@ impl Vm {
     #[inline]
     pub(super) fn is_cut<T>(&self, r: &R<T>) -> bool {
         self.recovery.on && matches!(r, Err(Ex::Trap(_) | Ex::Unsupported(_)))
+    }
+
+    /// Pass on what became of a script, or of a job: if it is a stop, what it left has to go.
+    #[inline]
+    pub(super) fn note_stop<T>(&mut self, r: R<T>) -> R<T> {
+        self.recovery.stopped |= self.is_cut(&r);
+        r
     }
 
     /// `job` will not run, or not to its end.
@@ -387,7 +405,10 @@ impl Vm {
             ("indices", self.listed_indices),
             ("bytes of names", (self.kept_bytes + self.kept_counted) as usize),
             ("native calls", self.native_depth as usize),
-            ("native stack", self.native_stack as usize),
+            (
+                "native stack",
+                (self.heap.budget.native_stack - self.native_base()) as usize,
+            ),
             ("proxies", self.proxy_depth as usize),
             ("new targets", self.nt_stack.len()),
             ("generators", self.gen_stack.len()),
@@ -412,7 +433,10 @@ impl Vm {
         if held != lasting {
             out.push(format!("{held} bytes held outside the heap, not {lasting}"));
         }
-        let waiting = JOB_BYTES * self.jobs.len() as u64 + crate::value::KEPT_BYTES * self.kept.len() as u64;
+        let host_calls = self.host.as_ref().map_or(0, |h| h.pending() as u64);
+        let waiting = JOB_BYTES * self.jobs.len() as u64
+            + crate::value::KEPT_BYTES * self.kept.len() as u64
+            + super::host::PENDING_BYTES * host_calls;
         let (used, there) = (self.heap.budget.mem_used(), self.heap.recount() + waiting);
         if used != there {
             out.push(format!("{used} bytes counted, and {there} there"));

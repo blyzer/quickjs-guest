@@ -27,8 +27,11 @@ pub struct Question {
     /// By all programs of the machine so far. What a compilation spends is known here only once in a while, so this can
     /// be a little less than the last time.
     pub fuel_used: u64,
-    /// The bytes that the memory limit leaves.
+    /// The bytes in use, and those that the memory limit leaves.
+    pub used: u64,
     pub room: u64,
+    /// The native stack in use, as `stack` counts it: a host that runs another machine meanwhile starts it there.
+    pub native_stack: u32,
 }
 
 /// What a program had when `Budget::lend` set it aside.
@@ -101,17 +104,25 @@ impl Budget {
         }
     }
 
+    /// Ask the gate, if there is one, and give its answer. Nothing follows from it here.
+    pub(crate) fn question(&self) -> bool {
+        self.gate.is_some_and(|g| {
+            (g.should_stop)(&Question {
+                id: g.id,
+                fuel_used: self.fuel_used,
+                used: self.total_used(),
+                room: self.room(),
+                native_stack: self.native_stack,
+            })
+        })
+    }
+
     /// Ask now, whenever it was asked last. A program that is over is not asked about again.
     pub fn poll(&mut self) -> Result<(), Trap> {
         if self.fuel_used > self.fuel_limit {
             return Err(self.over);
         }
-        let question = |id| Question {
-            id,
-            fuel_used: self.fuel_used,
-            room: self.room(),
-        };
-        let stop = self.gate.is_some_and(|g| (g.should_stop)(&question(g.id)));
+        let stop = self.question();
         // A program that is past its turns has the same end whatever the host says.
         if self.turns > self.turn_limit {
             self.halt(Trap::OutOfFuel);
@@ -122,6 +133,24 @@ impl Budget {
             return Ok(());
         }
         Err(self.over)
+    }
+
+    /// Another number of loops and calls for the program that runs or waits. Those it took count.
+    pub(crate) fn set_turn_limit(&mut self, turns: u64) {
+        self.turn_limit = turns;
+        // The next question comes no later for this.
+        let asked = self.ask_at;
+        self.move_gate();
+        self.ask_at = self.ask_at.min(asked);
+        self.aim();
+    }
+
+    /// The host ends the program, but not by the answer to a question.
+    pub(crate) fn interrupt(&mut self) -> Trap {
+        if self.check_stop().is_ok() {
+            self.halt(Trap::Interrupted);
+        }
+        self.over
     }
 
     /// The program ends here. Every later charge fails with `why`, so native code that lets go of an error cannot lose

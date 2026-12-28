@@ -67,10 +67,10 @@ impl Vm {
         }
         // The text is compiled a level deeper too: what called it is on the stack by then.
         self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
+        self.heap.budget.native_stack += stack::NATIVE_CALL;
         let r = f(self);
         self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
+        self.heap.budget.native_stack -= stack::NATIVE_CALL;
         r
     }
 
