@@ -9,6 +9,9 @@ mod promises;
 use core::*;
 use fabric_engine::vm::steps::Program;
 
+/// Without debug assertions there are fewer ways to stop a program, and each takes less time.
+const ROUNDS: u64 = if cfg!(debug_assertions) { 1 } else { 4 };
+
 fn on_a_big_stack(test: fn() -> Tally) {
     let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(test);
     let t = thread.unwrap().join().unwrap();
@@ -36,7 +39,7 @@ fn programs_of_the_corpus_leave_nothing() {
                 let cases = cases(&std::fs::read_to_string(&path).unwrap());
                 let case = &cases[rng.below(cases.len() as u64) as usize];
                 if let Ok(p) = Program::parse(case) {
-                    fuzz(&p, &name, 1, &fresh, &mut rng, &mut t);
+                    fuzz(&p, &name, ROUNDS, &fresh, &mut rng, &mut t);
                 }
             }
         }
