@@ -330,7 +330,8 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
         // A cleanup walking the cells with a cursor starts over.
         f.epoch = f.epoch.wrapping_add(1);
     }
-    vm.heap.budget.charge(1 + before as u64)?;
+    // The cells are gone, whatever becomes of the charge.
     vm.heap.budget.release(freed);
+    vm.heap.budget.charge(1 + before as u64)?;
     Ok(Value::Bool(removed > 0))
 }
