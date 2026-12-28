@@ -194,6 +194,10 @@ struct P {
 const TERM_FUEL: u64 = 4;
 /// Fuel for finding a property's characters in the tables, and for case folding a set.
 const PROPERTY_FUEL: u64 = 512;
+/// What a table of properties takes at most when it is read for the first time, and what all emoji take: their table,
+/// and the list for a class. Neither is counted, so there is a question instead where memory can run out.
+const TABLE_BYTES: usize = 160 * 1024;
+const EMOJI_BYTES: usize = 640 * 1024;
 const FOLD_FUEL: u64 = 1024;
 
 pub fn parse(src: &[u16], flags: Flags, meter: &Meter) -> R<Parsed> {
@@ -932,6 +936,7 @@ impl P {
     /// After `\p` or `\P` without the `v` flag.
     fn property(&mut self, negate: bool) -> R<Set> {
         self.meter.step(PROPERTY_FUEL)?;
+        self.meter.check_real(TABLE_BYTES)?;
         let (name, value) = self.property_name()?;
         match charset::property_set(&name, value.as_deref()) {
             Some(s) => Ok(if negate { s.complement(MAX_CP) } else { s }),
@@ -1094,11 +1099,13 @@ impl P {
     /// After `\p` or `\P` with the `v` flag, which also names the properties of strings.
     fn property_v(&mut self, negate: bool) -> R<VSet> {
         self.meter.step(PROPERTY_FUEL)?;
+        self.meter.check_real(TABLE_BYTES)?;
         let (name, value) = self.property_name()?;
         if value.is_none() && crate::unicode::is_string_property(&name) {
             if negate {
                 return syntax("a property of strings cannot be negated");
             }
+            self.meter.check_real(EMOJI_BYTES)?;
             let mut list = crate::unicode::string_property(&name).expect("a known property of strings");
             if self.mods.ic {
                 for q in &mut list {

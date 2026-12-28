@@ -85,7 +85,7 @@ impl Vm {
         };
         self.heap.budget.charge(1)?;
         if self.proxy_depth >= super::MAX_PROXY_DEPTH {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let keep = self.temp_roots.len();
         self.temp_roots.extend([h, target, handler].map(Value::Object));
@@ -568,6 +568,9 @@ impl Vm {
                     }
                     _ => return Err(self.proxy_invariant("ownKeys trap result must contain only strings and symbols")),
                 };
+                if seen_atoms.len() == seen_atoms.capacity() {
+                    self.heap.check_real(4 * 9 * seen_atoms.len() as u64)?;
+                }
                 let fresh = match k {
                     Key::Atom(a) => seen_atoms.insert(a),
                     Key::Index(i) => seen_index.insert(i),
@@ -575,6 +578,7 @@ impl Vm {
                 if !fresh {
                     return Err(self.proxy_invariant("ownKeys trap result contains a duplicate"));
                 }
+                self.heap.budget.one_more(&mut keys)?;
                 keys.push(k);
             }
             Ok(())
@@ -625,6 +629,8 @@ impl Vm {
         if ext && fixed.is_empty() {
             return Ok(());
         }
+        // A node has room for eleven keys and at least five of them.
+        self.heap.check_real(32 * result.len() as u64)?;
         let mut unchecked: BTreeSet<Key> = result.iter().copied().collect();
         for k in fixed {
             if !unchecked.remove(k) {

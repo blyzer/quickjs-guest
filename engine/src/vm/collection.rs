@@ -21,6 +21,7 @@ use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
 use crate::arena::{move_to_room, Handle};
 use crate::budget::Budget;
+use crate::heap::shrink_spare;
 use crate::index::REACH;
 use crate::shape::PropFlags;
 use crate::value::{exact, Class, Coll, CollEntry, CollKey, Obj, Value, COLL_EMPTY, COLL_ORDERED_BYTES};
@@ -201,7 +202,8 @@ impl Vm {
         let after = c.bytes();
         let entries = c.entries.len();
         self.heap.budget.release(before);
-        self.heap.budget.reserve(after)?;
+        // Less than was there, so it fits.
+        self.heap.budget.force_reserve(after);
         self.coll_order_room(h);
         for i in 0..entries {
             let key = match self.heap.class(h) {
@@ -209,10 +211,27 @@ impl Vm {
                 _ => Value::Empty,
             };
             if !key.is_empty() {
-                self.coll_order_entry(h, key, i)?;
+                self.coll_order_entry(h, key, i).inspect_err(|_| self.coll_cut(h, i))?;
             }
         }
         Ok(())
+    }
+
+    /// A stop came before the entries from `n` on were in the ordered index. Without it they could be listed and not
+    /// found, so they go.
+    #[cold]
+    fn coll_cut(&mut self, h: Handle<Obj>, n: usize) {
+        let Class::Collection(c) = self.heap.class_mut(h) else {
+            return;
+        };
+        let before = c.bytes();
+        c.live -= c.entries[n..].iter().filter(|e| !e.key.is_empty()).count() as u32;
+        c.entries.truncate(n);
+        shrink_spare(&mut c.entries);
+        c.first = c.first.min(n as u32);
+        c.epoch = c.epoch.wrapping_add(1);
+        let after = c.bytes();
+        self.heap.budget.release(before - after);
     }
 
     /// Room for the ordered index that `h` is about to get. Its newest entry may be all that holds its key.
@@ -247,6 +266,14 @@ impl Vm {
             (elen, tlen)
         };
         let after = Coll::price(new_elen + 1, new_tlen);
+        self.heap.grow_in(h, |budget, class| match class {
+            Class::Collection(c) => budget.one_more(&mut c.entries),
+            _ => Ok(()),
+        })?;
+        if rebuild {
+            // Last, so that nothing else takes the block.
+            self.heap.check_real(4 * new_tlen as u64)?;
+        }
         if rebuild {
             self.heap.budget.charge(Budget::copy_fuel(elen as u64))?;
         }
@@ -300,6 +327,10 @@ impl Vm {
             Class::Collection(c) => c.entries.len(),
             _ => 0,
         };
+        self.heap.grow_in(h, |budget, class| match class {
+            Class::Collection(c) => budget.one_more(&mut c.entries),
+            _ => Ok(()),
+        })?;
         self.heap.alloc_charge(Coll::price(n + 1, 0) - Coll::price(n, 0))?;
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return Ok(());
@@ -308,7 +339,7 @@ impl Vm {
         c.next_seq += 1;
         c.entries.push(CollEntry { key, val, hash, seq });
         c.live += 1;
-        self.coll_order_entry(h, key, i)
+        self.coll_order_entry(h, key, i).inspect_err(|_| self.coll_cut(h, i))
     }
 
     /// `Map.prototype.set` / `Set.prototype.add` on a checked receiver.

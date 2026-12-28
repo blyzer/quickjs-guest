@@ -113,6 +113,7 @@ impl Vm {
     }
 
     fn units_value(&mut self, units: Vec<u16>) -> R<Value> {
+        self.heap.check_real(UNIT_BYTES * units.len() as u64)?;
         self.chars_value(Chars::from_vec(units))
     }
 
@@ -127,6 +128,7 @@ impl Vm {
         self.heap.budget.charge(Budget::copy_fuel(units as u64))?;
         let mut out: Vec<u16> = Vec::with_capacity(units);
         fill(&mut out);
+        self.heap.check_real(UNIT_BYTES * out.len() as u64)?;
         Ok(Value::String(self.heap.new_str(Chars::from_vec(out))?))
     }
 
@@ -181,6 +183,7 @@ impl Text {
         let r = f(vm, &mut out);
         vm.heap.budget.release_external(UNIT_BYTES * out.room as u64);
         r?;
+        vm.heap.check_real(UNIT_BYTES * out.units.len() as u64)?;
         Ok(Value::String(vm.heap.new_str(Chars::from_vec(out.units))?))
     }
 

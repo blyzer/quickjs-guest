@@ -212,6 +212,10 @@ impl Vm {
 
     fn add_disposable(&mut self, h: Handle<Obj>, value: Value, method: Value, is_async: bool) -> R<()> {
         let n = self.disposables_mut(h).items.len();
+        let items = &mut self.disposables_mut(h).items;
+        if n == items.capacity() {
+            crate::budget::grow_list(items, 1, n.max(4))?;
+        }
         self.heap.alloc_charge(list_step(n, RESOURCE_BYTES))?;
         self.disposables_mut(h).items.push(Resource {
             value,
@@ -294,8 +298,10 @@ impl Vm {
 
     /// The end of a `use` that began with `h`: the stack that has the resources now, if it was moved meanwhile.
     fn end_use(&mut self, mut h: Handle<Obj>) -> R<Handle<Obj>> {
+        let mut paid = Ok(());
         loop {
-            self.heap.budget.charge(1)?;
+            // A stop ends the call for every stack all the same.
+            paid = paid.and_then(|()| self.heap.budget.charge(1));
             let d = self.disposables_mut(h);
             d.in_use -= 1;
             let to = d.moved_to;
@@ -304,7 +310,7 @@ impl Vm {
             }
             match to {
                 Some(to) => h = to,
-                None => return Ok(h),
+                None => return Ok(paid.map(|()| h)?),
             }
         }
     }

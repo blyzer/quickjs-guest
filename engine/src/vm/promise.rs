@@ -16,6 +16,7 @@ use super::realm::HIDDEN;
 
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::budget::Trap;
 use crate::shape::PropFlags;
 use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
 
@@ -40,9 +41,12 @@ pub(super) const F_ANY_ELEM: usize = 10;
 /// Fuel one job costs, on top of what the job's own code costs.
 const JOB_FUEL: u64 = 8;
 
+/// The kind of the job `queueMicrotask` makes.
+const MICROTASK: u8 = 4;
+
 /// A queued job. `kind` 0 and 1 run a reaction on a fulfilled or rejected promise (`a` handler,
 /// `b` the value, `c`/`d`/`e` the capability of the promise `then` made); 2 asks a thenable to
-/// settle a promise (`a` the promise, `b` the thenable, `c` its `then`).
+/// settle a promise (`a` the promise, `b` the thenable, `c` its `then`); `MICROTASK` calls `a`.
 pub(crate) struct Job {
     pub kind: u8,
     pub a: Value,
@@ -52,7 +56,7 @@ pub(crate) struct Job {
     pub e: Value,
 }
 
-fn same_object(a: Value, b: Value) -> bool {
+pub(super) fn same_object(a: Value, b: Value) -> bool {
     matches!((a, b), (Value::Object(x), Value::Object(y)) if x == y)
 }
 
@@ -72,9 +76,40 @@ impl Vm {
     // ---- queue -----------------------------------------------------------------------------
 
     fn enqueue(&mut self, job: Job) -> R<()> {
-        self.heap.alloc_charge(JOB_BYTES)?;
+        if let Err(t) = self.make_job_room() {
+            self.lose_job(job);
+            return Err(t.into());
+        }
         self.jobs.push_back(job);
         Ok(())
+    }
+
+    /// Everything about one more job that can fail.
+    fn make_job_room(&mut self) -> Result<(), Trap> {
+        let (n, full) = (self.jobs.len(), self.jobs.capacity());
+        if n == full {
+            if crate::budget::real_refused() {
+                return Err(Trap::OutOfMemory);
+            }
+            if self.jobs.try_reserve_exact(n.max(4)).is_err() {
+                let less = self.jobs.try_reserve_exact(n.max(4).div_ceil(8));
+                less.map_err(|_| Trap::OutOfMemory)?;
+            }
+        }
+        self.heap.alloc_charge(JOB_BYTES)
+    }
+
+    /// Call `f` in a job of its own.
+    pub(super) fn queue_microtask(&mut self, f: Value) -> R<()> {
+        let u = Value::Undefined;
+        self.enqueue(Job {
+            kind: MICROTASK,
+            a: f,
+            b: u,
+            c: u,
+            d: u,
+            e: u,
+        })
     }
 
     /// Run queued jobs until there are none. A trap (out of fuel or memory) stops the run.
@@ -84,34 +119,48 @@ impl Vm {
     /// kept alive are let go before the first job and after every one: that is
     /// `ClearKeptObjects`, and it is why a target seen during one job can be gone in the next.
     pub fn run_jobs(&mut self) -> R<()> {
+        let r = self.run_all_jobs();
+        self.note_stop(r)
+    }
+
+    fn run_all_jobs(&mut self) -> R<()> {
         self.clear_kept();
         self.fail_cut_off()?;
-        loop {
-            // A job that only runs native code gets to no other place where a collection may start. Not after the last
-            // one: nothing would stop the run then if the fuel for the collection is not there.
-            let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
-            if waiting && self.heap.should_collect() {
-                self.collect();
-            }
-            if let Some(job) = self.jobs.pop_front() {
-                self.heap.budget.release(JOB_BYTES);
-                // Its storage is counted by its length.
-                if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
-                    self.jobs.shrink_to(2 * self.jobs.len());
-                }
-                self.heap.budget.charge(JOB_FUEL)?;
-                let keep = self.temp_roots.len();
-                self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
-                let r = self.run_job(&job);
-                self.temp_roots.truncate(keep);
-                r?;
-            } else if let Some(reg) = self.cleanup_queue.pop_front() {
-                self.run_cleanup(reg)?;
-            } else {
-                return Ok(());
-            }
-            self.clear_kept();
+        while self.run_next_job()? {}
+        Ok(())
+    }
+
+    /// Run the next job, and let go of what it kept alive. False when there is none.
+    pub(super) fn run_next_job(&mut self) -> R<bool> {
+        // A job that only runs native code gets to no other place where a collection may start. Not after the last
+        // one: nothing would stop the run then if the fuel for the collection is not there.
+        let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
+        if waiting && self.heap.budget.has_work() {
+            self.attend();
         }
+        if let Some(job) = self.jobs.pop_front() {
+            self.heap.budget.release(JOB_BYTES);
+            // Its storage is counted by its length.
+            if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
+                self.jobs.shrink_to(2 * self.jobs.len());
+            }
+            let paid = self.heap.budget.charge(JOB_FUEL).map_err(Ex::from);
+            let keep = self.temp_roots.len();
+            self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
+            let r = paid.and_then(|()| self.run_job(&job));
+            self.temp_roots.truncate(keep);
+            if self.is_cut(&r) {
+                self.lose_job(job);
+            }
+            r?;
+        } else if let Some(reg) = self.cleanup_queue.pop_front() {
+            self.run_cleanup(reg)?;
+        } else {
+            self.heap.budget.check_stop()?;
+            return Ok(false);
+        }
+        self.clear_kept();
+        Ok(true)
     }
 
     fn run_job(&mut self, job: &Job) -> R<()> {
@@ -129,6 +178,11 @@ impl Vm {
                 self.temp_roots.truncate(keep);
                 r
             }
+            // What it throws is lost, as with every job. Its `this` is the global object also in strict code.
+            MICROTASK => match self.call_value(job.a, self.global_this, &[]) {
+                Err(Ex::Throw(_)) | Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
             kind => {
                 let (result, failed) = if job.a.is_undefined() {
                     (job.b, kind == 1)
@@ -208,7 +262,8 @@ impl Vm {
         };
         // Nothing collects in here, so what the reactions hold needs no root before it is in the queue.
         let mut res = Ok(());
-        for r in reactions {
+        let mut reactions = reactions.into_iter();
+        for r in reactions.by_ref() {
             // The reactions for both ways go, and a job takes the place of the two: this never needs more room.
             self.heap.budget.release(2 * REACTION_BYTES);
             freed -= 2 * REACTION_BYTES;
@@ -225,11 +280,26 @@ impl Vm {
             }
         }
         self.heap.budget.release(freed);
+        for r in reactions {
+            self.lose_job(Job {
+                kind: state - 1,
+                a: r.handler,
+                b: v,
+                c: r.promise,
+                d: r.resolve,
+                e: r.reject,
+            });
+        }
         res
     }
 
     /// What the resolve function does with its argument, after the already-resolved check.
     pub(super) fn resolve_promise(&mut self, p: Handle<Obj>, resolution: Value) -> R<()> {
+        let r = self.resolve_with(p, resolution);
+        self.or_lose(Value::Object(p), r)
+    }
+
+    fn resolve_with(&mut self, p: Handle<Obj>, resolution: Value) -> R<()> {
         let Value::Object(ro) = resolution else {
             return self.settle(p, 1, resolution);
         };
@@ -280,6 +350,14 @@ impl Vm {
         };
         match state {
             0 => {
+                if waiting != 0 {
+                    self.heap.grow_in(p, |budget, class| match class {
+                        Class::Promise(ps) => budget
+                            .one_more(&mut ps.fulfill)
+                            .and_then(|()| budget.one_more(&mut ps.reject)),
+                        _ => Ok(()),
+                    })?;
+                }
                 self.heap
                     .alloc_charge(2 * (reactions(waiting + 1) - reactions(waiting)))?;
                 if let Class::Promise(ps) = self.heap.class_mut(p) {
@@ -455,7 +533,12 @@ impl Vm {
             self.temp_roots.push(cell);
             let exec = self.promise_fn(F_EXECUTOR, cell, Vec::new(), 2, true)?;
             self.temp_roots.push(exec);
-            let made = self.construct_value(c, &[exec])?;
+            let made = self.construct_value(c, &[exec]);
+            if self.is_cut(&made) {
+                // The constructor can have shown the promise to the program by now.
+                self.lose_function(self.record_get(cell, 1));
+            }
+            let made = made?;
             self.temp_roots.push(made);
             let res = self.record_get(cell, 0);
             let rej = self.record_get(cell, 1);
@@ -488,7 +571,8 @@ impl Vm {
             let cap = self.new_capability_direct(c)?;
             self.temp_roots.push(cap.promise);
             self.temp_roots.push(cap.resolve);
-            self.cap_settle(cap, true, x)?;
+            let r = self.cap_settle(cap, true, x);
+            self.or_lose_cap(cap, r)?;
             Ok(cap.promise)
         })();
         self.temp_roots.truncate(keep);
@@ -628,7 +712,8 @@ fn promise_then(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         vm.temp_roots.push(c);
         let cap = vm.new_capability_direct(c)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        vm.perform_then(p, f, r, Some(cap))?;
+        let r = vm.perform_then(p, f, r, Some(cap));
+        vm.or_lose_cap(cap, r)?;
         Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
@@ -690,7 +775,8 @@ fn promise_reject(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let out = (|| {
         let cap = vm.new_capability_direct(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        vm.cap_settle(cap, false, r)?;
+        let r = vm.cap_settle(cap, false, r);
+        vm.or_lose_cap(cap, r)?;
         Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
@@ -702,17 +788,20 @@ fn promise_with_resolvers(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value
     let out = (|| {
         let cap = vm.new_capability(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        let o = vm.heap.new_object(Some(vm.realm.object_proto))?;
-        vm.temp_roots.push(Value::Object(o));
-        for (name, v) in [
-            ("promise", cap.promise),
-            ("resolve", cap.resolve),
-            ("reject", cap.reject),
-        ] {
-            let a = vm.heap.intern_permanent(name)?;
-            vm.heap.define(o, a, v, PropFlags::DEFAULT)?;
-        }
-        Ok(Value::Object(o))
+        let made = (|| {
+            let o = vm.heap.new_object(Some(vm.realm.object_proto))?;
+            vm.temp_roots.push(Value::Object(o));
+            for (name, v) in [
+                ("promise", cap.promise),
+                ("resolve", cap.resolve),
+                ("reject", cap.reject),
+            ] {
+                let a = vm.heap.intern_permanent(name)?;
+                vm.heap.define(o, a, v, PropFlags::DEFAULT)?;
+            }
+            Ok(Value::Object(o))
+        })();
+        vm.or_lose_cap(cap, made)
     })();
     vm.temp_roots.truncate(keep);
     out
@@ -739,7 +828,8 @@ fn promise_try(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 vm.temp_roots.push(e);
                 let cap = vm.new_capability_direct(this)?;
                 vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-                vm.cap_settle(cap, false, e)?;
+                let r = vm.cap_settle(cap, false, e);
+                vm.or_lose_cap(cap, r)?;
                 Ok(cap.promise)
             }
             Err(e) => Err(e),
@@ -778,16 +868,15 @@ fn combinator(vm: &mut Vm, this: Value, args: Argv, kind: Combinator) -> R<Value
         let cap = vm.new_capability(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
         // Anything that goes wrong from here on rejects the promise instead of throwing.
-        let body = combinator_body(vm, this, iterable, kind, cap);
-        match body {
-            Ok(()) => Ok(cap.promise),
+        let done = match combinator_body(vm, this, iterable, kind, cap) {
             Err(Ex::Throw(e)) => {
                 vm.temp_roots.push(e);
-                vm.call_value(cap.reject, Value::Undefined, &[e])?;
-                Ok(cap.promise)
+                vm.call_value(cap.reject, Value::Undefined, &[e]).map(|_| ())
             }
-            Err(e) => Err(e),
-        }
+            r => r,
+        };
+        vm.or_lose_cap(cap, done)?;
+        Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
     out

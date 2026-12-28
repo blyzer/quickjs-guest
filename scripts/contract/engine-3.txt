@@ -1,0 +1,73 @@
+# Where the Rust engine's module (qg_last_engine gives 3) answers in another way than the reference.
+# Each case has its own exact answer here, and the reason it is accepted. One that no longer differs is
+# an error too: take it out. "node scripts/contract/check.mjs MODULE.wasm --print" writes this form.
+
+## error text/place
+because: stacks and syntax errors give no file and line yet
+thrown | 2 | text | f.js:2: false
+thrown by the engine | 2 | text | f.js:3: false
+syntax | 2 | text | f.js:2: false
+
+## hostSync/answer over the heap cap
+because: room for the answer is made before the host is asked to write it
+eval | 2 | text | "InternalError: out of memory" | sync@1("big", "", cap=0) -> 4194304
+eval | 1 | json | "\"ok:small\"" | sync@1("small", "", cap=0) -> 8 ; sync@1("small", "", cap=8) -> 8
+
+## print/builtin function
+because: the text of a native function is each engine's own
+run | 1 | undefined | "" | print@1("function max() { [native code] }")
+
+## globals/beyond the language
+because: there is no shared memory, and no error class or method beyond the language's own
+run | 1 | json | "[]"
+
+## environment/dynamic import rejects
+because: the kind of error is up to a host without modules
+run | 0>1 | json | "[\"rejected\",\"TypeError\"]"
+
+## session/before a program
+because: qg_last_engine tells which engine runs, and this one is number 3
+new | 1 | undefined | ""
+last_engine | 0
+poll | 2 | text | "guest produced no result"
+poll | 2 | text | "guest produced no result"
+eval | 1 | json | "3"
+last_engine | 3
+
+## eval_c
+because: qg_last_engine tells which engine runs, and this one is number 3
+eval_c | 1 | json | "{}" | print@1("1")
+eval_c | 1 | json | "{}" | call@1#0("w", "{}")
+poll | 1 | json | "{}"
+eval_c | 2 | text | "Error: m"
+last_engine | 3
+
+## stop/said once, while the program waits
+because: a program that is stopped is reported at once, also when it waits
+run | 2 | text | "interrupted" | call@1#0("x", "{}")
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## jobs/200,000
+because: the jobs left over by a program that was stopped are dropped
+eval 199999 | 1 | json | "\"done\""
+eval | 1 | json | "199999"
+eval | 1 | json | "199999"
+eval 200000 | 2 | text | "interrupted"
+eval | 1 | json | "200000"
+eval | 1 | json | "200000"
+eval 200001 | 2 | text | "interrupted"
+eval | 1 | json | "200000"
+eval | 1 | json | "200000"
+
+## stack overflow/uncaught, first line
+because: the language calls for a RangeError; the words are the same
+run | 2 | text | "RangeError: stack overflow"
+
+## stack overflow/toJSON in the result
+because: the language calls for a RangeError; the words are the same
+run | 2 | text | "RangeError: stack overflow"
+
+## out of memory/in a promise executor
+because: a program that is stopped is reported at once, also when it waits
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"

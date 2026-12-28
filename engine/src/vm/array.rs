@@ -391,12 +391,7 @@ pub(super) fn list_push(vm: &mut Vm, list: Handle<Obj>, v: Value) -> R<()> {
     let (bytes, step) = (OBJ_BASE + crate::value::list(n, SLOT_BYTES), list_step(n, SLOT_BYTES));
     let fuel = Budget::alloc_fuel(bytes + step) - Budget::alloc_fuel(bytes);
     vm.heap.budget.charge(fuel)?;
-    vm.heap.budget.reserve(step)?;
-    if let Class::Array { elems, len, .. } = vm.heap.class_mut(list) {
-        elems.push(v);
-        *len = elems.len() as u32;
-    }
-    Ok(())
+    Ok(vm.heap.list_add(list, v, step)?)
 }
 
 /// Run `f` with `bytes` counted for what it keeps outside the heap, and give them back however it ends.
@@ -1300,6 +1295,8 @@ const SORT_ITEM_BYTES: u64 = 16;
 
 /// The places of the texts in `keys` in the order of their UTF-16 code units. The start of each text is
 /// compared as one number, and only a tie reads the strings, so the fuel for a tie grows with what it reads.
+/// (Inside of its caller the loops have too few registers.)
+#[inline(never)]
 fn sort_by_text(vm: &mut Vm, keys: Handle<Obj>) -> R<Vec<(u64, u32)>> {
     let n = vm.heap.array_len(keys);
     let key = |vm: &Vm, i: u32| match vm.heap.array_get(keys, i as usize) {
@@ -1582,7 +1579,7 @@ fn flatten_into(
     level: u32,
 ) -> R<f64> {
     if level > MAX_FLATTEN_DEPTH {
-        return Err(vm.range_error("Maximum call stack size exceeded"));
+        return Err(vm.stack_overflow());
     }
     let mut target_index = start;
     let mut si = 0.0;

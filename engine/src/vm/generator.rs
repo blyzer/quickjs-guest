@@ -142,6 +142,8 @@ impl Vm {
         self.heap
             .budget
             .charge(Budget::copy_fuel((self.stack.len() - ret_sp) as u64))?;
+        self.heap
+            .check_real(((self.stack.len() - ret_sp) * size_of::<Value>()) as u64)?;
         let f = self.frames.last().expect("a frame is running");
         let state = GenState {
             phase: GenPhase::Start,
@@ -191,6 +193,8 @@ impl Vm {
     #[inline(never)]
     pub(super) fn gen_suspend(&mut self, v: Value, raw: bool) -> R<()> {
         self.room_to_save(v);
+        let values = self.stack.len() - self.frames.last().expect("a frame is running").ret_sp;
+        self.heap.check_real((values * size_of::<Value>()) as u64)?;
         let g = *self.gen_stack.last().expect("a generator is running");
         let f = self.frames.last().expect("a frame is running");
         let Value::Object(fo) = f.callee else {
@@ -324,7 +328,10 @@ impl Vm {
         let paid = self.heap.budget.charge(fuel).map_err(Ex::from);
         let room = paid.and_then(|()| self.stack_room(n + 2));
         if let Err(e) = room.and_then(|()| self.handler_room(open)) {
-            let _ = self.heap.gen_put(g, st);
+            if self.heap.gen_put(g, st).is_err() {
+                // There is no fuel to put it back either.
+                self.gen_finish(g);
+            }
             return Err(e);
         }
         let f_idx = self.stack.len();
@@ -362,16 +369,16 @@ impl Vm {
     /// returned the value. A body that throws, and one that returns, is marked finished.
     pub(super) fn gen_run(&mut self, g: Handle<Obj>, mode: u8, v: Value) -> R<(Value, Option<bool>)> {
         if !self.may_call() || self.frames.len() >= MAX_FRAMES {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let f_idx = self.stack.len();
         let frames_before = self.frames.len();
         self.gen_push(g, mode, v, 0)?;
         self.native_depth += 1;
-        self.native_stack += stack::NATIVE_CALL;
+        self.heap.budget.native_stack += stack::NATIVE_CALL;
         let r = self.run_loop(frames_before + 1);
         self.native_depth -= 1;
-        self.native_stack -= stack::NATIVE_CALL;
+        self.heap.budget.native_stack -= stack::NATIVE_CALL;
         if r.is_err() {
             // First the frames a trap left above the body's, with their entries of `gen_stack`.
             self.truncate_frames(frames_before);
@@ -394,7 +401,7 @@ impl Vm {
             if self.closing_for_throw() {
                 return Ok(());
             }
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         self.stack.truncate(sp);
         self.gen_push(g, mode, v, FK_GEN)

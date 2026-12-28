@@ -66,7 +66,13 @@ impl Vm {
 
     /// `AddToKeptObjects`: `o` is held until `clear_kept`.
     fn keep_during_job(&mut self, o: Handle<Obj>) -> R<()> {
-        if self.kept_set.insert(o) {
+        if !self.kept_set.contains(&o) {
+            if self.kept_set.len() == self.kept_set.capacity() {
+                // A place is an item and a byte.
+                self.heap.check_real(4 * 9 * self.kept_set.len() as u64)?;
+            }
+            self.heap.budget.one_more(&mut self.kept)?;
+            self.kept_set.insert(o);
             self.heap.alloc_charge(KEPT_BYTES)?;
             self.kept.push(o);
         }
@@ -282,6 +288,10 @@ fn fin_reg_register(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         Class::FinReg(f) => f.cells.len(),
         _ => 0,
     };
+    vm.heap.grow_in(h, |budget, class| match class {
+        Class::FinReg(f) => budget.one_more(&mut f.cells),
+        _ => Ok(()),
+    })?;
     vm.heap.alloc_charge(list_step(n, FIN_CELL_BYTES))?;
     if let Class::FinReg(f) = vm.heap.class_mut(h) {
         f.cells.push(FinCell {
@@ -320,7 +330,8 @@ fn fin_reg_unregister(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value>
         // A cleanup walking the cells with a cursor starts over.
         f.epoch = f.epoch.wrapping_add(1);
     }
-    vm.heap.budget.charge(1 + before as u64)?;
+    // The cells are gone, whatever becomes of the charge.
     vm.heap.budget.release(freed);
+    vm.heap.budget.charge(1 + before as u64)?;
     Ok(Value::Bool(removed > 0))
 }

@@ -1,11 +1,25 @@
 #!/usr/bin/env node
-// Instantiate the module and check the Rust heap, then one JavaScript eval.
+// Instantiate a module and check its heap, then what programs, limits and host functions do.
+//
+//   node scripts/smoke.mjs [MODULE.wasm]
+//
+// Without an argument it is the shipped module, fabric-guest.wasm at the root.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
-const bytes = readFileSync(join(root, "fabric-guest.wasm"));
+const path = process.argv[2] ?? join(root, "fabric-guest.wasm");
+const bytes = readFileSync(path);
+
+// The few places where the right answer depends on the engine, by the number qg_last_engine gives.
+// Each engine has one answer.
+const ENGINES = {
+  // QuickJS. A stop inside something a program does not wait for is told by the next poll.
+  2: { stoppedWhileWaiting: 0 },
+  // The Rust engine. It is told at once.
+  3: { stoppedWhileWaiting: 2 },
+};
 const memory = new WebAssembly.Memory({ initial: 64, maximum: 256 });
 const { instance } = await WebAssembly.instantiate(bytes, {
   env: {
@@ -91,7 +105,9 @@ for (const fn of [wasm.qg_eval, wasm.qg_eval_c]) {
   expect("noSuch", "ReferenceError", 2, fn);
   expect("1--2", "SyntaxError", 2, fn);
 }
-if (wasm.qg_last_engine(id) !== 2) throw new Error(`last engine ${wasm.qg_last_engine(id)}`);
+const engine = wasm.qg_last_engine(id);
+const answers = ENGINES[engine];
+if (answers === undefined || (process.argv[2] === undefined && engine !== 2)) throw new Error(`last engine ${engine}`);
 const live = wasm.qg_heap_used();
 if (live === 0) {
   throw new Error("heap stayed empty while a runtime was alive");
@@ -180,8 +196,8 @@ const plain = wasm.qg_session_new(8 * 1024 * 1024);
   interruptAfter = interruptChecks + 200;
   const stopped = ev("async function spin() { await 1; while (true) {} } spin(); 1");
   interruptAfter = before;
-  if (stopped !== "2 interrupted 2") throw new Error(`interrupted job: ${stopped}`);
-  if (ev("1 + 1") !== "1 2 2") throw new Error("the session did not recover from an interrupted job");
+  if (stopped !== `2 interrupted ${engine}`) throw new Error(`interrupted job: ${stopped}`);
+  if (ev("1 + 1") !== `1 2 ${engine}`) throw new Error("the session did not recover from an interrupted job");
 }
 wasm.qg_session_free(plain);
 // A program has a step limit of its own, so they end even if the host never says stop.
@@ -314,7 +330,10 @@ for (const [label, src] of [
   interruptOnce = interruptChecks + 200;
   const started = u.call("var p = hostCall('x'); async function f() { await p } var r = f(); new Promise(function () { for (;;) {} }); r");
   if (interruptChecks < interruptOnce) throw new Error("the host was never asked to stop");
-  if (started !== 0) throw new Error(`expected a waiting program: ${u.result(started)}`);
+  if (started !== answers.stoppedWhileWaiting) {
+    throw new Error(`a stop while waiting: ${u.result(started)}, want status ${answers.stoppedWhileWaiting}`);
+  }
+  if (started === 2 && u.result(started) !== "2 interrupted") throw new Error(`a stop while waiting: ${u.result(started)}`);
   const heard = u.result(wasm.qg_poll(u.session));
   if (heard !== "2 interrupted") throw new Error(`a waiting program kept quiet: ${heard}`);
   wasm.qg_session_free(u.session);

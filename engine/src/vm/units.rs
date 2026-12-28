@@ -169,15 +169,25 @@ impl Units {
         self.units.free_count()
     }
 
-    /// Give the parts places and make them a unit, which the caller has accounted for. `finish` is the last to
-    /// change each code. There is room for `more` units.
-    pub fn add(
+    /// Memory for `parts` in the lists here. There is room for `more` units.
+    pub(crate) fn make_room(
         &mut self,
-        parts: Parts,
+        parts: &Parts,
         more: u64,
-        atoms: &mut AtomTable,
-        mut finish: impl FnMut(&mut Code),
-    ) -> Handle<Unit> {
+        budget: &crate::budget::Budget,
+    ) -> Result<(), crate::budget::Trap> {
+        budget.more(&mut self.codes, parts.module.codes.len())?;
+        self.units.make_places(1, || more)
+    }
+
+    /// Forget the marks and free nothing.
+    pub(crate) fn unmark(&mut self) {
+        self.units.unmark();
+    }
+
+    /// Give the parts places and make them a unit, which the caller has accounted for. `finish` is the last to
+    /// change each code. `make_room` comes first.
+    pub fn add(&mut self, parts: Parts, atoms: &mut AtomTable, mut finish: impl FnMut(&mut Code)) -> Handle<Unit> {
         let Parts {
             module: Module { codes, evals, names },
             source,
@@ -195,7 +205,7 @@ impl Units {
             templates: BTreeMap::new(),
             names: names.into(),
         };
-        let h = self.units.alloc(unit, || more);
+        let h = self.units.alloc(unit, || 0).expect("`make_room` was called");
         for (mut c, &place) in codes.into_iter().zip(&*places) {
             c.unit = h;
             c.long_name = c.name.is_some_and(|a| atoms.chars(a).len() > LONG_TEXT);

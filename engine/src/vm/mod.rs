@@ -13,6 +13,7 @@ mod bigint;
 mod binops;
 mod buffer;
 mod bytes_text;
+mod clock;
 pub mod code;
 mod collection;
 pub mod compile;
@@ -27,6 +28,8 @@ mod from_async;
 mod function;
 mod fuse;
 mod generator;
+pub mod host;
+mod host_globals;
 mod ic;
 mod import_call;
 mod interp;
@@ -58,17 +61,19 @@ mod object;
 mod ops;
 pub(crate) mod props;
 mod realm;
+mod recover;
 mod render;
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::{Budget, Trap, TIGHT};
+use crate::budget::{Budget, Gate, RoomFor, Trap, TIGHT};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::{ParseContext, Source};
 use crate::value::{Obj, Str, Value, BLOCK, JOB_BYTES, KEPT_BYTES};
 use code::Code;
+pub(crate) use iter_helpers::is_helper_running;
 use std::rc::Rc;
 use units::{Parts, Unit};
 
@@ -501,6 +506,26 @@ pub(crate) struct KeyMark {
     bytes: u64,
 }
 
+/// What a run is told of the host behind it (`Vm::run_watched`): by default nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Watch {
+    pub gate: Option<Gate>,
+    /// How many loops and calls the program may take (`Budget::begin`).
+    pub turns: u64,
+    /// The host's own memory (`Budget::with_memory`).
+    pub room_for: Option<RoomFor>,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch {
+            gate: None,
+            turns: u64::MAX,
+            room_for: None,
+        }
+    }
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) stack: Vec<Value>,
@@ -538,11 +563,11 @@ pub struct Vm {
     pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
-    /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
-    pub(crate) now_ms: f64,
+    /// The clock `Date.now()` reads.
+    pub(crate) clock: clock::Clock,
+    /// What `performance.now()` counts from.
+    pub(crate) time_origin: f64,
     pub(crate) native_depth: u32,
-    /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
-    pub(crate) native_stack: u32,
     /// How many proxy operations are running inside one another (a chain of proxies recurses).
     pub(crate) proxy_depth: u32,
     /// The `new.target` the next constructor frame takes, set by `super(...)`; `undefined` means
@@ -573,6 +598,8 @@ pub struct Vm {
     /// The body that just suspended did it with `YieldAsync` (a `yield` of an async generator),
     /// not with an `await`.
     pub(crate) ag_yield: bool,
+    /// Going on after a stop (`vm::recover`).
+    pub(crate) recovery: recover::Recovery,
     #[cfg(feature = "spike")]
     pub(crate) mode: reg::Mode,
     /// Instructions dispatched (stack and register), for the spike's report.
@@ -587,6 +614,10 @@ pub struct Vm {
     pub(crate) last_match: regexp_statics::LastMatch,
     /// The host's modules, and those that were loaded (`vm::module`).
     pub(crate) modules: module::Modules,
+    /// The host of a session, and what it owes answers to (`vm::host`).
+    pub(crate) host: Option<Box<host::HostState>>,
+    /// The message of the `RangeError` for a stack overflow. A host whose scripts know other words sets them.
+    pub overflow_text: &'static str,
 }
 
 /// What compiled code and source text cost in the memory model, with the prices in `units.rs`. Constants on
@@ -618,24 +649,25 @@ impl Vm {
     /// there is no room it is a `RangeError`, like calls nested too deeply.
     #[inline]
     pub(super) fn deeper<T>(&mut self, bytes: u32, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
-        if self.native_stack + bytes > crate::stack::LIMIT {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+        if self.heap.budget.native_stack + bytes > crate::stack::LIMIT {
+            return Err(self.stack_overflow());
         }
-        self.native_stack += bytes;
+        self.heap.budget.native_stack += bytes;
         let r = f(self);
-        self.native_stack -= bytes;
+        self.heap.budget.native_stack -= bytes;
         r
     }
 
     /// Whether native code may call a script: both the number of such calls and the stack are limited.
     #[inline]
     fn may_call(&self) -> bool {
-        self.native_depth < MAX_NATIVE_DEPTH && self.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
+        self.native_depth < MAX_NATIVE_DEPTH
+            && self.heap.budget.native_stack + crate::stack::NATIVE_CALL <= crate::stack::LIMIT
     }
 
     /// An allowance for one compilation, which starts at this depth of the native stack.
     fn open_meter(&self) -> crate::budget::Meter {
-        self.heap.budget.open_meter().at_stack(self.native_stack)
+        self.heap.budget.open_meter()
     }
 
     /// Run `source` as a script under `limits`.
@@ -658,7 +690,15 @@ impl Vm {
 
     /// Run the steps of a program, as `run_steps_with` does for scripts, on a machine with its modules.
     pub fn run_program(program: steps::Program, limits: Limits, stress: bool) -> Report {
-        let budget = Budget::new(limits.fuel, limits.memory);
+        Vm::run_watched(program, limits, stress, &Watch::default())
+    }
+
+    /// `run_program` with a host behind it.
+    pub fn run_watched(program: steps::Program, limits: Limits, stress: bool, watch: &Watch) -> Report {
+        let budget = match watch.room_for {
+            Some(f) => Budget::with_memory(limits.fuel, limits.memory, f),
+            None => Budget::new(limits.fuel, limits.memory),
+        };
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
             Err(t) => {
@@ -668,9 +708,14 @@ impl Vm {
                     mem_peak: 0,
                     collections: 0,
                     fingerprint: 0,
+                    turns: 0,
                 }
             }
         };
+        // `limits.fuel` is that of the whole run, the making of the machine included.
+        let left = limits.fuel.saturating_sub(vm.heap.budget.fuel_used());
+        vm.heap.budget.begin(left, watch.turns);
+        vm.set_gate(watch.gate);
         if stress {
             vm.heap.stress_gc();
         }
@@ -723,6 +768,32 @@ impl Vm {
             mem_peak: vm.heap.budget.mem_peak(),
             collections: vm.heap.stats.collections,
             fingerprint: vm.heap.fingerprint(),
+            turns: vm.heap.budget.turns(),
+        }
+    }
+
+    /// Ask `gate` now and then from here on whether to stop. A program that it lets go on does not change by it.
+    pub fn set_gate(&mut self, gate: Option<Gate>) {
+        self.heap.budget.set_gate(gate);
+    }
+
+    /// Before another program of a host that keeps the machine: it may use memory up to `limit`. When a program before it
+    /// left too little to start with, or `is_short` says that the last one met a limit, garbage goes first, at nobody's
+    /// expense. If that is not it, this one gets `grace` more bytes: a program that lets go of something is small, but
+    /// not nothing. `Budget::begin` is for its fuel, before or after this.
+    pub fn start_program(&mut self, limit: u64, grace: u64, is_short: bool) {
+        self.heap.set_mem_limit(limit);
+        if self.needs_recovery() {
+            self.recover();
+        }
+        self.make_ready();
+        if is_short || self.heap.budget.is_starved() || self.heap.budget.room() < grace {
+            let own = self.heap.budget.lend();
+            self.collect_now();
+            self.heap.budget.give_back(own);
+            if self.heap.budget.room() < grace {
+                self.heap.set_mem_limit(limit.saturating_add(grace));
+            }
         }
     }
 
@@ -730,7 +801,14 @@ impl Vm {
         if let Some(stopped) = self.fail_cut_off().err().and_then(|e| Vm::stopped(&e)) {
             return stopped;
         }
-        let source: Source = source.chars().collect();
+        let count = source.chars().count();
+        // The text would not fit: `compile_source` finds that too, but only once it is here.
+        if self.heap.check_real(SOURCE_CHAR_BYTES * count as u64).is_err() {
+            return Outcome::Trap(Trap::OutOfMemory);
+        }
+        let mut text = Source::with_capacity(count, 0);
+        text.push_str(source);
+        let source = text;
         let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
             Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
@@ -774,7 +852,8 @@ impl Vm {
         if matches!(result, Err(Ex::Trap(_) | Ex::Unsupported(_))) {
             self.cut_off_modules();
         }
-        let jobs = self.run_jobs();
+        self.recovery.stopped |= self.is_cut(&result);
+        let jobs = if self.recovery.stopped { Ok(()) } else { self.run_jobs() };
         if jobs.is_err() {
             self.cut_off_modules();
         }
@@ -845,42 +924,103 @@ impl Vm {
         self.with_loaded(compiled, module, None, |vm, unit| vm.run_unit(unit, None))
     }
 
+    /// What `Budget::step_due` found to do before the next instruction. If the host says stop, that instruction is
+    /// the last (see `Budget::check_stop`).
+    #[inline(never)]
+    pub(crate) fn attend(&mut self) {
+        let _ = self.heap.budget.ask();
+        let wants_memory = self.heap.budget.is_look_due() && self.look_around();
+        if wants_memory || self.heap.should_collect() {
+            self.collect();
+        }
+        self.heap.budget.aim();
+    }
+
+    /// Where the host's memory can run out: see to what an instruction takes without a question, and say whether to
+    /// collect.
+    #[cold]
+    #[inline(never)]
+    fn look_around(&mut self) -> bool {
+        // An instruction pushes without a test. Before the next look here they push so many values at most.
+        const PUSHES: usize = 2 * crate::budget::LOOK_EVERY as usize;
+        fn keep_spare<T>(list: &mut Vec<T>) -> Result<(), Trap> {
+            if list.capacity() >= PUSHES && list.capacity() - list.len() < PUSHES {
+                let twice = list.len();
+                crate::budget::grow_list(list, PUSHES, twice)?;
+            }
+            Ok(())
+        }
+        let spare = keep_spare(&mut self.stack)
+            .and_then(|()| keep_spare(&mut self.temp_roots))
+            .and_then(|()| keep_spare(&mut self.temp_atoms));
+        if spare.is_err() {
+            self.heap.budget.starve();
+            return false;
+        }
+        self.heap.look_at_places();
+        self.heap.budget.look()
+    }
+
     /// Run the collector on everything it must keep.
     #[inline(never)]
     pub(crate) fn collect(&mut self) {
         self.numeric_name = None;
         self.shrink_stack();
         self.shrink_handlers();
-        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + self.handlers.len() + 64);
-        roots.extend_from_slice(&self.stack);
-        roots.extend_from_slice(&self.temp_roots);
-        roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
-        roots.extend_from_slice(&self.nt_stack);
-        roots.extend([self.pending_nt, self.lazy_nt]);
+        // The few that are not in a list.
+        let mut few: Vec<Value> = Vec::with_capacity(256);
+        few.extend([self.pending_nt, self.lazy_nt]);
         for f in &self.frames {
-            roots.push(f.this);
-            roots.push(f.callee);
-            roots.extend(f.env.map(Value::Object));
+            few.push(f.this);
+            few.push(f.callee);
+            few.extend(f.env.map(Value::Object));
         }
+        few.push(Value::Object(self.global));
+        few.push(Value::Object(self.global_lex));
+        self.realm.push_roots(&mut few);
+        self.modules.roots(&mut few);
+        few.extend(self.last_match.roots());
+        few.extend(self.recovery.roots());
         // Handlers opened one inside the other have the same scope as a rule.
         let mut last = None;
+        let mut scopes = 0;
         for h in &self.handlers {
             if h.env != last {
                 last = h.env;
-                roots.extend(last.map(Value::Object));
+                scopes += usize::from(last.is_some());
             }
         }
-        roots.push(Value::Object(self.global));
-        roots.push(Value::Object(self.global_lex));
-        self.realm.push_roots(&mut roots);
-        for j in &self.jobs {
-            roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
-        }
-        self.modules.roots(&mut roots);
-        roots.extend(self.last_match.roots());
-        roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
-        roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
-        self.heap.collect(&roots, &self.temp_atoms);
+        let count = few.len()
+            + self.stack.len()
+            + self.temp_roots.len()
+            + self.gen_stack.len()
+            + self.nt_stack.len()
+            + scopes
+            + 5 * self.jobs.len()
+            + self.kept.len()
+            + self.cleanup_queue.len()
+            + self.host.as_ref().map_or(0, |h| h.roots().count());
+        let each_root = |f: &mut dyn FnMut(&Value)| {
+            for list in [&few, &self.stack, &self.temp_roots, &self.nt_stack] {
+                list.iter().for_each(&mut *f);
+            }
+            let mut object = |o: &Handle<Obj>| f(&Value::Object(*o));
+            self.gen_stack.iter().for_each(&mut object);
+            self.kept.iter().for_each(&mut object);
+            self.cleanup_queue.iter().for_each(&mut object);
+            self.host.iter().flat_map(|h| h.roots()).for_each(&mut object);
+            let mut last = None;
+            for h in &self.handlers {
+                if h.env != last {
+                    last = h.env;
+                    last.iter().for_each(&mut object);
+                }
+            }
+            for j in &self.jobs {
+                [j.a, j.b, j.c, j.d, j.e].iter().for_each(&mut *f);
+            }
+        };
+        self.heap.collect_from(count, &each_root, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list; its room is not kept for the next.
         if self.temp_roots.capacity() > 4096 && self.temp_roots.len() < 1024 {
@@ -1212,23 +1352,33 @@ impl Vm {
             let m = self.get_text(v, self.atoms.message, &mut held);
             match (n, m) {
                 (Ok(n), Ok(m)) => Ok((n, m)),
-                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => Err(t),
+                (Err(e), _) | (_, Err(e)) if self.is_stop(&e) => Err(e),
                 _ => Ok(("Error".to_string(), String::new())),
             }
         } else {
             match self.to_string(v).and_then(|s| Ok(self.host_text(s, &mut held)?)) {
                 Ok(m) => Ok(("Uncaught".to_string(), m)),
-                Err(Ex::Trap(t)) => Err(t),
+                Err(e) if self.is_stop(&e) => Err(e),
                 Err(_) => Ok(("Uncaught".to_string(), "?".to_string())),
             }
         };
         self.temp_roots.truncate(keep);
         self.unroot_atoms(keys);
         self.heap.budget.release_external(held);
+        let texts = texts.and_then(|texts| Ok(self.heap.budget.check_stop().map(|()| texts)?));
         match texts {
             Ok((name, message)) => Outcome::Error { name, message },
-            Err(t) => Outcome::Trap(t),
+            Err(e) => {
+                self.recovery.stopped |= self.recovery.on;
+                Vm::stopped(&e).expect("a limit, or something unsupported")
+            }
         }
+    }
+
+    /// Whether what a thrown value did as its text was made ends the program. Something unsupported does if the
+    /// machine goes on after a stop; without that it always was an error without a text.
+    fn is_stop(&self, e: &Ex) -> bool {
+        matches!(e, Ex::Trap(_)) || (self.recovery.on && matches!(e, Ex::Unsupported(_)))
     }
 
     fn get_text(&mut self, v: Value, key: Atom, held: &mut u64) -> R<String> {

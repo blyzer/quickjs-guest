@@ -18,7 +18,7 @@ use crate::value::{Class, Obj, Str, Value, OBJ_BASE, STR_BASE};
 const NOT_ALLOWED: &str = "import() is not allowed here";
 
 /// Index into `Realm::promise_fns`.
-const MODULE_STEP: usize = 25;
+pub(super) const MODULE_STEP: usize = 25;
 
 /// `import()`: the graph is loaded.
 const LINK_AND_EVALUATE: u32 = 0;
@@ -50,7 +50,10 @@ fn module_step(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
         _ => Ok(()),
     };
     if let (Err(Ex::Trap(_) | Ex::Unsupported(_)), Some(p)) = (&r, promise) {
-        vm.modules.leave_import(p);
+        // `recover` finds the promise with the job.
+        if !vm.recovery.on {
+            vm.modules.leave_import(p);
+        }
     }
     r.map(|()| Value::Undefined)
 }

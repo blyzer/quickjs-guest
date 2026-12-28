@@ -106,6 +106,12 @@ impl Vm {
         self.error(self.realm.range_error_proto, msg)
     }
 
+    /// The error for calls and other recursion nested too deeply, in the words of the host.
+    #[cold]
+    pub(super) fn stack_overflow(&mut self) -> Ex {
+        self.range_error(self.overflow_text)
+    }
+
     pub fn reference_error(&mut self, msg: &str) -> Ex {
         self.error(self.realm.reference_error_proto, msg)
     }
@@ -488,6 +494,14 @@ impl Vm {
             let n = self.heap.array_dense_count(h, iu);
             self.expect_room(named_elements_bytes(n));
             self.make_room(n as u64 * SLOT_BYTES);
+            // The elements twice for a moment, the second time in a list that may double.
+            let moved = self.heap.array_len(h) - iu;
+            let more = self.heap.budget.more(&mut self.temp_roots, moved);
+            let checked = more.and_then(|()| self.heap.check_real((moved * size_of::<Value>()) as u64));
+            if let Err(t) = checked {
+                self.temp_roots.truncate(keep);
+                return Err(t.into());
+            }
             let tail = self.heap.array_split_off(h, iu);
             self.heap.array_mark_sparse(h);
             let at = self.temp_roots.len();
@@ -533,10 +547,13 @@ impl Vm {
             for a in self.heap.own_keys(h)? {
                 if let Key::Index(i) = self.key_of_atom(a) {
                     if i >= n {
+                        self.heap.budget.one_more(&mut idx)?;
                         idx.push((i, a));
                     }
                 }
             }
+            // The sort copies them.
+            self.heap.check_real(8 * idx.len() as u64)?;
             idx.sort_by_key(|x| std::cmp::Reverse(x.0));
             for (i, a) in idx {
                 if !self.heap.delete(h, a)? {
@@ -861,7 +878,10 @@ impl Vm {
         }
         self.heap.budget.check_fits(bytes)?;
         let keys = self.heap.list_keys(h, strings, symbols)?;
-        let mut out: Vec<(Key, bool)> = Vec::with_capacity(elements + keys.indices.len() + keys.named.len() + 1);
+        let len = elements + keys.indices.len() + keys.named.len() + 1;
+        // Beside the lists that `keys` has.
+        self.heap.check_real((len * size_of::<(Key, bool)>()) as u64)?;
+        let mut out: Vec<(Key, bool)> = Vec::with_capacity(len);
         match self.heap.class(h) {
             Class::Array { elems, .. } if strings => {
                 let present = elems.iter().enumerate().filter(|(_, v)| !v.is_empty());
@@ -923,6 +943,7 @@ impl Vm {
     /// whose atom is permanent.
     pub(super) fn keep_listed(&mut self, skip: usize, keys: &[(Key, bool)]) -> R<()> {
         let before = self.temp_atoms.len();
+        self.heap.budget.more(&mut self.temp_atoms, keys.len() - skip)?;
         self.temp_atoms.extend(keys[skip..].iter().filter_map(|(k, _)| match k {
             Key::Atom(a) => Some(*a),
             Key::Index(_) => None,

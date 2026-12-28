@@ -6,7 +6,7 @@
 //! alive until the job ends, and a cleanup callback runs as its own job after a collection found
 //! a dead cell. Every program here is run twice and must give the same report.
 
-use fabric_engine::budget::Trap;
+use fabric_engine::budget::{Budget, Trap};
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::Vm;
 
@@ -314,4 +314,24 @@ fn a_callback_that_registers_a_cell_does_not_disturb_the_walk() {
     );
     assert_eq!(value(&[&s1, "churn(); 0", "log.join()"]), "a,b,c");
     assert_eq!(value(&[&s1, "churn(); 0", "churn(); 0", "log.join()"]), "a,b,c,n");
+}
+
+/// What `unregister` takes out is given back, also where the fuel ends in the middle of it.
+#[test]
+fn unregister_gives_back_what_it_takes_wherever_it_is_stopped() {
+    let setup =
+        "var r = new FinalizationRegistry(() => 0), t = {}; for (let i = 0; i < 99; i++) r.register({}, i, t); 0";
+    let mut stops = 0;
+    for fuel in 0.. {
+        let mut vm = Vm::new(Budget::unlimited()).unwrap();
+        vm.run_source(setup);
+        vm.heap.budget.begin(fuel, u64::MAX);
+        let outcome = vm.run_source("r.unregister(t); 0");
+        assert_eq!(vm.heap.recount(), vm.heap.budget.mem_used(), "with {fuel}: {outcome:?}");
+        if !matches!(outcome, Outcome::Trap(_)) {
+            break;
+        }
+        stops += 1;
+    }
+    assert!(stops > 100, "{stops}");
 }

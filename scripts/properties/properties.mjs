@@ -1,10 +1,13 @@
-// Properties of the shipped module's limits and host boundary, tried on generated programs. The seed
-// is fixed, so a run repeats; set FC_SEED and FC_RUNS to search further, on your own machine.
-// Programs run on QuickJS, the default. Build the module first: scripts/build-wasm.sh
+// Properties of a module's limits and host boundary, tried on generated programs. The seed is fixed,
+// so a run repeats; set FC_SEED and FC_RUNS to search further, on your own machine.
+//
+//   node scripts/properties/properties.mjs [MODULE.wasm]
+//
+// Without an argument it is the shipped module, on QuickJS. Build it first: scripts/build-wasm.sh
 import { readFileSync } from "node:fs";
 import * as fc from "fast-check";
 
-const module_ = await WebAssembly.compile(readFileSync(new URL("../../fabric-guest.wasm", import.meta.url)));
+const module_ = await WebAssembly.compile(readFileSync(process.argv[2] ?? new URL("../../fabric-guest.wasm", import.meta.url)));
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 

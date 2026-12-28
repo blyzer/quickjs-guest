@@ -202,6 +202,35 @@ impl Default for Modules {
 }
 
 impl Modules {
+    /// What the modules that were loaded count outside the heap.
+    pub(super) fn lasting_bytes(&self) -> u64 {
+        let of_names = |n: &Rc<Names>| NAMES_BYTES + n.list.len() as u64 * NAME_BYTES;
+        let of = |r: &Record| RECORD_BYTES + r.key.len() as u64 + r.code.bytes() + r.names.as_ref().map_or(0, of_names);
+        self.records.iter().map(of).sum()
+    }
+
+    pub(super) fn any_cut_off(&self) -> bool {
+        self.any_cut_off
+    }
+
+    /// What `Vm::fail_cut_off` does, for `Vm::recover`: give the modules that were cut off the error `e`, up to the next
+    /// one whose promise is waited for, which is the caller's to reject.
+    pub(super) fn next_cut_off(&mut self, e: Value) -> Option<Handle<Obj>> {
+        if !self.any_cut_off {
+            return None;
+        }
+        for r in self.records.iter_mut().filter(|r| r.cut_off) {
+            r.error.get_or_insert(e);
+            r.cut_off = false;
+            if r.done.is_some() {
+                return r.done;
+            }
+        }
+        let left = self.left.pop();
+        self.any_cut_off = left.is_some();
+        left
+    }
+
     /// The job that would have settled `p`, the promise of an `import()`, was stopped.
     pub(super) fn leave_import(&mut self, p: Handle<Obj>) {
         self.left.push(p);

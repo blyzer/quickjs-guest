@@ -57,6 +57,7 @@ pub fn run(source: &str, budget: Budget) -> Report {
         outcome,
         fuel_used: heap.budget.fuel_used(),
         mem_peak: heap.budget.mem_peak(),
+        turns: 0,
         collections: heap.stats.collections,
         fingerprint: heap.fingerprint(),
     }

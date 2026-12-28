@@ -83,6 +83,8 @@ pub struct Report {
     pub mem_peak: u64,
     pub collections: u32,
     pub fingerprint: u64,
+    /// Loops and calls (`Budget::turns`).
+    pub turns: u64,
 }
 
 /// Parse and run `source` as a script under `limits`.

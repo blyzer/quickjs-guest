@@ -9,9 +9,17 @@ pub const ALLOC_FUEL_SHIFT: u32 = 6;
 /// Fuel charged for copying or scanning `n` units of text or properties.
 pub const COPY_FUEL_SHIFT: u32 = 4;
 
-use crate::stack;
+mod gate;
+mod meter;
+mod real;
+#[cfg(debug_assertions)]
+pub mod refuse;
+
+pub use gate::{Gate, Question};
+pub use meter::Meter;
+pub(crate) use real::{grow_list, real_refused, LOOK_EVERY};
+pub use real::{Room, RoomFor, LARGE};
 use std::cell::Cell;
-use std::rc::Rc;
 
 /// Why execution stopped before producing a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +29,8 @@ pub enum Trap {
     /// Source nesting or call depth beyond the configured counter.
     TooDeep,
     StringTooLong,
+    /// The host said stop (`Gate`).
+    Interrupted,
 }
 
 impl Trap {
@@ -30,6 +40,7 @@ impl Trap {
             Trap::OutOfMemory => "OutOfMemory",
             Trap::TooDeep => "TooDeep",
             Trap::StringTooLong => "StringTooLong",
+            Trap::Interrupted => "Interrupted",
         }
     }
 }
@@ -40,10 +51,22 @@ pub(crate) const TIGHT: u64 = 4096;
 /// Fuel and heap limits plus the counters that enforce them.
 #[derive(Clone, Debug)]
 pub struct Budget {
-    fuel_limit: u64,
+    /// What every charge compares with: the fuel at which the gate is asked next, or the limit if that comes first.
+    /// Whatever needs more goes to `ask`.
+    ask_at: u64,
+    /// Only rises, through all programs of a machine.
     fuel_used: u64,
-    /// What `step` compares with: the fuel limit, or 0 when it has to look closer (`step_due`).
+    /// What `step` compares with, never more than `ask_at` or `look_at`. Only `aim` raises it. To set it to 0 is always
+    /// right: the next instruction then looks closer (`step_due`).
     stop: u64,
+    /// 0 once the program was stopped for another reason than its fuel, until `begin`.
+    fuel_limit: u64,
+    /// What a charge over `fuel_limit` is told.
+    over: Trap,
+    gate: Option<Gate>,
+    /// Loops and calls (`turn`), and how many there may be. Compared only at the gate.
+    turns: u64,
+    turn_limit: u64,
     mem_limit: u64,
     mem_used: u64,
     /// The least `mem_used` was since `start_taking`.
@@ -58,14 +81,35 @@ pub struct Budget {
     margin: u64,
     /// Bytes in use at which the next collection is due.
     soft_limit: u64,
+    /// The machine's own memory (`budget::real`), and the bytes in use from which on `reserve` has to look closer: the
+    /// limit, or less when there is something to ask.
+    room_for: Option<RoomFor>,
+    mark: u64,
+    /// The largest block it was asked about since the last look. Native code may be about to make it.
+    asked: Cell<u64>,
+    /// The fuel after which a program looks how much memory is left. Without `room_for` it never does.
+    look_at: u64,
+    /// Bytes in use after the last collection, and the fuel used then.
+    collected: u64,
+    collected_at: u64,
+    /// See `starve`.
+    starved: bool,
+    /// Native stack in use, as `stack` counts it. It is no limit of a budget, but whoever is asked something from here
+    /// has to know it (`Question`).
+    pub(crate) native_stack: u32,
 }
 
 impl Budget {
     pub fn new(fuel_limit: u64, mem_limit: u64) -> Budget {
         Budget {
-            fuel_limit,
+            ask_at: fuel_limit,
             fuel_used: 0,
             stop: 0,
+            fuel_limit,
+            over: Trap::OutOfFuel,
+            gate: None,
+            turns: 0,
+            turn_limit: u64::MAX,
             mem_limit,
             mem_used: 0,
             mem_low: 0,
@@ -74,6 +118,14 @@ impl Budget {
             tight_from: mem_limit.saturating_sub(TIGHT),
             margin: TIGHT,
             soft_limit: u64::MAX,
+            room_for: None,
+            mark: mem_limit,
+            asked: Cell::new(0),
+            look_at: u64::MAX,
+            collected: 0,
+            collected_at: 0,
+            starved: false,
+            native_stack: 0,
         }
     }
 
@@ -86,8 +138,18 @@ impl Budget {
     #[inline]
     pub fn charge(&mut self, n: u64) -> Result<(), Trap> {
         self.fuel_used = self.fuel_used.saturating_add(n);
+        if self.fuel_used > self.ask_at {
+            self.ask()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `charge` without a question: whoever is due to be asked is so at the next charge.
+    pub(crate) fn charge_unasked(&mut self, n: u64) -> Result<(), Trap> {
+        self.fuel_used = self.fuel_used.saturating_add(n);
         if self.fuel_used > self.fuel_limit {
-            Err(Trap::OutOfFuel)
+            Err(self.over)
         } else {
             Ok(())
         }
@@ -97,12 +159,22 @@ impl Budget {
     #[inline]
     pub fn charge_each(&mut self, n: u64) -> Result<(), Trap> {
         let used = self.fuel_used.saturating_add(n);
-        if used > self.fuel_limit {
-            self.fuel_used = self.fuel_used.max(self.fuel_limit).saturating_add(1);
-            return Err(Trap::OutOfFuel);
+        if used > self.ask_at {
+            return self.ask_each(used);
         }
         self.fuel_used = used;
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_each(&mut self, used: u64) -> Result<(), Trap> {
+        self.fuel_used = if used > self.fuel_limit {
+            self.fuel_used.max(self.fuel_limit).saturating_add(1)
+        } else {
+            used
+        };
+        self.ask()
     }
 
     /// Spend one fuel: the dispatch loop's charge for every instruction. The counter cannot
@@ -111,26 +183,27 @@ impl Budget {
     #[inline(always)]
     pub fn charge_one(&mut self) -> Result<(), Trap> {
         self.fuel_used = self.fuel_used.wrapping_add(1);
-        if self.fuel_used > self.fuel_limit {
-            Err(Trap::OutOfFuel)
+        if self.fuel_used > self.ask_at {
+            self.ask()
         } else {
             Ok(())
         }
     }
 
-    /// Spend `n` fuel if that much is left. The caller that is told no goes the slow way, which charges the same and fails.
+    /// Spend `n` fuel if that much is left before the next question. The caller that is told no goes the slow way, which
+    /// charges the same, asks, and fails or goes on: both ways must do the same.
     #[inline(always)]
     pub(crate) fn spend(&mut self, n: u64) -> bool {
         let used = self.fuel_used.wrapping_add(n);
-        let fits = used <= self.fuel_limit;
+        let fits = used <= self.ask_at;
         if fits {
             self.fuel_used = used;
         }
         fits
     }
 
-    /// The dispatch loop's charge for every instruction, `charge_one` with the question whether a collection is due in the
-    /// same comparison. On `true` the caller asks `step_due`: `stop` is 0 from the moment one of them can be so.
+    /// The dispatch loop's charge for every instruction, `charge_one` with everything else that can be due in the same
+    /// comparison. On `true` the caller asks `step_due`.
     #[inline(always)]
     pub(crate) fn step(&mut self) -> bool {
         self.fuel_used = self.fuel_used.wrapping_add(1);
@@ -149,16 +222,35 @@ impl Budget {
         fits
     }
 
-    /// After a `step` that said so: out of fuel, or whether to collect now.
+    /// After a `step` that said so: whether the program is over, or there is something to do before the instruction
+    /// (`Vm::attend`). It must not ask the gate itself: a call to the host in here costs the instruction loop 1 to 2%.
     pub(crate) fn step_due(&mut self) -> Result<bool, Trap> {
         if self.fuel_used > self.fuel_limit {
-            return Err(Trap::OutOfFuel);
+            return Err(self.over);
         }
-        let due = self.collection_due();
+        if self.starved {
+            return Err(self.end_starved());
+        }
+        let due = self.has_work() || self.fuel_used > self.ask_at;
         if !due {
-            self.stop = self.fuel_limit;
+            self.aim();
         }
         Ok(due)
+    }
+
+    /// Set `stop` for the instructions that follow: to the first point where one of them has something to do.
+    pub(crate) fn aim(&mut self) {
+        self.stop = if self.collection_due() || self.starved {
+            0
+        } else {
+            self.ask_at.min(self.look_at)
+        };
+    }
+
+    /// Whether there is a collection to make, or a look to take.
+    #[inline]
+    pub(crate) fn has_work(&self) -> bool {
+        self.collection_due() || self.is_look_due()
     }
 
     #[inline]
@@ -198,6 +290,7 @@ impl Budget {
     pub fn release_external(&mut self, bytes: u64) {
         self.ext_used -= bytes;
         self.set_tight();
+        self.lower_mark();
     }
 
     /// Whether `TIGHT` bytes more might not fit. One comparison, for what is asked before every small thing.
@@ -219,12 +312,15 @@ impl Budget {
 
     /// Account `bytes` of new heap. Fails without changing anything when the
     /// limit would be crossed.
-    #[inline]
+    #[inline(always)]
     pub fn reserve(&mut self, bytes: u64) -> Result<(), Trap> {
+        if real::counted_refused() {
+            return Err(Trap::OutOfMemory);
+        }
         let next = self.mem_used.saturating_add(bytes);
         let total = next.saturating_add(self.ext_used);
-        if total > self.mem_limit {
-            return Err(Trap::OutOfMemory);
+        if total > self.mark {
+            self.look_closer(total, bytes)?;
         }
         self.mem_used = next;
         if next >= self.soft_limit {
@@ -237,10 +333,11 @@ impl Budget {
     }
 
     /// Spend `fuel` and account `bytes` at once for several steps that do so one after the other. False, and nothing
-    /// done, if one of them would fail: the caller then goes the way that charges step by step and stops where that stops.
+    /// done, if one of them would fail or ask the gate: the caller then goes the way that charges step by step and stops
+    /// where that stops.
     #[inline]
     pub(crate) fn take(&mut self, fuel: u64, bytes: u64) -> bool {
-        self.fuel_limit.saturating_sub(self.fuel_used) >= fuel && self.reserve(bytes).is_ok() && {
+        self.ask_at.saturating_sub(self.fuel_used) >= fuel && self.reserve(bytes).is_ok() && {
             self.fuel_used += fuel;
             true
         }
@@ -251,7 +348,7 @@ impl Budget {
     #[inline]
     pub fn check_fits(&self, bytes: u64) -> Result<(), Trap> {
         let total = self.total_used().saturating_add(bytes);
-        if total > self.mem_limit {
+        if total > self.mem_limit || (bytes >= LARGE && !self.is_real(bytes)) {
             Err(Trap::OutOfMemory)
         } else {
             Ok(())
@@ -260,9 +357,12 @@ impl Budget {
 
     /// Account for `bytes` kept outside the heap until `release_external`.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
-        let total = self.total_used().saturating_add(bytes);
-        if total > self.mem_limit {
+        if real::counted_refused() {
             return Err(Trap::OutOfMemory);
+        }
+        let total = self.total_used().saturating_add(bytes);
+        if total > self.mark {
+            self.look_closer(total, bytes)?;
         }
         self.ext_used += bytes;
         self.set_tight();
@@ -270,51 +370,6 @@ impl Budget {
             self.mem_peak = total;
         }
         Ok(())
-    }
-
-    /// An allowance for one compilation: what is left of the fuel and the memory now. Nothing it
-    /// counts reaches the budget before `settle` or `close_meter`.
-    pub fn open_meter(&self) -> Meter {
-        let m = Meter::unlimited();
-        m.0.counted.set(true);
-        m.0.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
-        m.0.room.set(self.room());
-        m
-    }
-
-    /// Bring the budget up to date with `m`: its fuel is spent here, and what it holds counts as
-    /// memory outside the heap. Fails when `m` stopped or either limit is crossed.
-    pub fn settle(&mut self, m: &Meter) -> Result<(), Trap> {
-        let s = &*m.0;
-        if !s.counted.get() {
-            return Ok(());
-        }
-        let base = self.mem_used.saturating_add(self.ext_used - s.settled.get());
-        self.mem_peak = self.mem_peak.max(base.saturating_add(s.peak.get()).min(self.mem_limit));
-        self.ext_used = self.ext_used - s.settled.get() + s.held.get();
-        self.set_tight();
-        s.settled.set(s.held.get());
-        s.peak.set(s.held.get());
-        s.room.set(self.mem_limit.saturating_sub(base));
-        let spent = self.charge(s.fuel.replace(0));
-        s.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
-        spent?;
-        match s.stopped.get() {
-            Some(t) => Err(t),
-            None if s.held.get() > s.room.get() => Err(Trap::OutOfMemory),
-            None => Ok(()),
-        }
-    }
-
-    /// The compilation is over: settle `m` and give back everything it holds. Always gives it
-    /// back, whatever the result says.
-    pub fn close_meter(&mut self, m: &Meter) -> Result<(), Trap> {
-        let r = self.settle(m);
-        self.ext_used -= m.0.settled.replace(0);
-        self.set_tight();
-        m.0.held.set(0);
-        m.0.peak.set(0);
-        r
     }
 
     /// Bytes held outside the heap.
@@ -346,6 +401,7 @@ impl Budget {
     pub fn release(&mut self, bytes: u64) {
         self.mem_used = self.mem_used.saturating_sub(bytes);
         self.mem_low = self.mem_low.min(self.mem_used);
+        self.lower_mark();
     }
 
     /// Count `taken` from here.
@@ -375,148 +431,3 @@ impl Budget {
         self.mem_peak
     }
 }
-
-/// The fuel and memory of one compilation, counted as it goes. The lexer, its look-ahead copies, the
-/// parser and the compiler share one counter (a clone is the same meter), so text read twice is paid
-/// for twice. Memory held here is temporary: `Budget::close_meter` gives it all back.
-///
-/// Once a limit is crossed the meter has stopped for good: every later call fails with the same trap,
-/// so code that ignores one failure (a look-ahead that answers "no") cannot go on for long.
-#[derive(Clone, Debug)]
-pub struct Meter(Rc<MeterState>);
-
-#[derive(Debug)]
-struct MeterState {
-    /// Spent since the last settlement, and what was left then.
-    fuel: Cell<u64>,
-    fuel_left: Cell<u64>,
-    /// Bytes held now, the part of them the budget knows, the most there may be, and the most there
-    /// were since the last settlement.
-    held: Cell<u64>,
-    settled: Cell<u64>,
-    room: Cell<u64>,
-    peak: Cell<u64>,
-    stopped: Cell<Option<Trap>>,
-    /// Opened from a budget: what it counts goes there. An unlimited meter counts for nobody.
-    counted: Cell<bool>,
-    /// Native stack in use (see `stack`), what was in use when the meter was opened included.
-    stack: Cell<u32>,
-}
-
-impl Meter {
-    /// A meter that never stops: for callers with no machine, such as a parse-only check.
-    pub fn unlimited() -> Meter {
-        Meter(Rc::new(MeterState {
-            fuel: Cell::new(0),
-            fuel_left: Cell::new(u64::MAX),
-            held: Cell::new(0),
-            settled: Cell::new(0),
-            room: Cell::new(u64::MAX),
-            peak: Cell::new(0),
-            stopped: Cell::new(None),
-            counted: Cell::new(false),
-            stack: Cell::new(0),
-        }))
-    }
-
-    /// The meter's work starts where `bytes` of the native stack are in use.
-    pub fn at_stack(self, bytes: u32) -> Meter {
-        self.0.stack.set(bytes);
-        self
-    }
-
-    /// Go one level deeper in a recursion that takes `bytes` of the native stack a level, if there is
-    /// room. Unlike the other limits this one does not stop the meter.
-    #[inline]
-    pub fn enter(&self, bytes: u32) -> Result<(), Trap> {
-        self.check_stack(bytes)?;
-        self.0.stack.set(self.0.stack.get() + bytes);
-        Ok(())
-    }
-
-    /// Come back from `enter`.
-    #[inline]
-    pub fn leave(&self, bytes: u32) {
-        self.0.stack.set(self.0.stack.get() - bytes);
-    }
-
-    /// Whether `bytes` more of the native stack are free.
-    #[inline]
-    pub fn check_stack(&self, bytes: u32) -> Result<(), Trap> {
-        if self.0.stack.get().saturating_add(bytes) > stack::LIMIT {
-            Err(Trap::TooDeep)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// The limit that stopped this meter, if one did.
-    pub fn stopped(&self) -> Option<Trap> {
-        self.0.stopped.get()
-    }
-
-    /// Fail if the meter has stopped.
-    pub fn check(&self) -> Result<(), Trap> {
-        self.stopped().map_or(Ok(()), Err)
-    }
-
-    /// Spend `n` fuel.
-    #[inline]
-    pub fn step(&self, n: u64) -> Result<(), Trap> {
-        self.check()?;
-        let s = &*self.0;
-        let used = s.fuel.get().saturating_add(n);
-        s.fuel.set(used);
-        if used > s.fuel_left.get() && s.stopped.get().is_none() {
-            s.stopped.set(Some(Trap::OutOfFuel));
-        }
-        self.check()
-    }
-
-    /// Count `bytes` more, before they are allocated.
-    #[inline]
-    pub fn hold(&self, bytes: u64) -> Result<(), Trap> {
-        self.check()?;
-        let s = &*self.0;
-        let held = s.held.get().saturating_add(bytes);
-        if held > s.room.get() {
-            s.stopped.set(Some(Trap::OutOfMemory));
-            return Err(Trap::OutOfMemory);
-        }
-        s.held.set(held);
-        if held > s.peak.get() {
-            s.peak.set(held);
-        }
-        Ok(())
-    }
-
-    /// Give `bytes` back.
-    #[inline]
-    pub fn free(&self, bytes: u64) {
-        self.0.held.set(self.0.held.get().saturating_sub(bytes));
-    }
-
-    /// Bytes held now.
-    pub fn held(&self) -> u64 {
-        self.0.held.get()
-    }
-
-    /// Append `item` to `v`, whose items cost `unit` bytes each (a fixed number, never `size_of`).
-    /// The meter decides how `v` grows, so its capacity, and what is counted for it, is the same on
-    /// every target: it doubles, and while it does the old and the new storage both count.
-    #[inline]
-    pub fn push<T>(&self, v: &mut Vec<T>, item: T, unit: u64) -> Result<(), Trap> {
-        if v.len() == v.capacity() {
-            let old = v.capacity() as u64;
-            let new = (old * 2).max(MIN_CAPACITY);
-            self.hold(new * unit)?;
-            v.reserve_exact((new - old) as usize);
-            self.free(old * unit);
-        }
-        v.push(item);
-        Ok(())
-    }
-}
-
-/// The capacity of a list the meter grows, at its first item.
-const MIN_CAPACITY: u64 = 2;

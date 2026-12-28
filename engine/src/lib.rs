@@ -20,6 +20,7 @@ pub mod num;
 pub mod numfmt;
 pub mod regexp;
 pub mod selftest;
+pub mod session;
 pub mod shape;
 pub mod stack;
 pub mod syntax;

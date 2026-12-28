@@ -432,7 +432,8 @@ prints the integer part exactly and the fraction with the shortest digits that r
   precision in the differential corpus (`corpus/math.js`, 20 cases).
 - **`Math.random` is deterministic.** It is xorshift128+ seeded from a fixed default, state held in the
   VM, reseedable with `Vm::seed_random`. Two runs of the same program give the same numbers, which is the
-  point; a host that wants entropy seeds it.
+  point; a host that wants entropy seeds it, or has `Vm::seed_random_from_clock` do it from its clock and the
+  number of a session.
 
 **A determinism check that did not check enough, and what it found.** The earlier "native and wasm32
 agree" claim ran only the M0 evaluator, because `jsr` and `determinism.mjs` still drove `lang::run`, not
@@ -1011,7 +1012,10 @@ time value, `NaN` when invalid, no space beyond the object.
 **Two decisions that keep a run reproducible.** The local zone is UTC (no offset, no daylight saving), so
 `getHours` and `getUTCHours` agree and a program gives the same answer on every host; QuickJS, built for the guest,
 behaves the same. The clock is a field of the machine (`Vm::set_now`), starting at 0: `Date.now()` and `new Date()`
-never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run.
+never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run, or
+gives a function to ask (`Vm::set_clock`), which `src/vm/clock.rs` calls at every reading. Then a run repeats exactly
+if the answers do. Whatever the function answers is taken for a time a `Date` can hold: NaN for 0, and what is out of
+range for the nearest end of it.
 
 **Parsing.** `Date.parse` takes the ISO format strictly (expanded years, `T` or a space, `Z` or an offset with or
 without a colon, `24:00:00`, any number of fraction digits) and then the looser forms QuickJS reads: `Jan 15 2020
@@ -3075,3 +3079,46 @@ a collection is in the way. Otherwise it does nothing, and the long way stops wh
 
 One answer changed: a second read of `Infinity` or `NaN` as a named property of a typed array found a property of that name on the prototype.
 It is `undefined` now, as the specification says and as the first read was.
+
+## What a host adds
+
+A machine by itself has the language and nothing else, and answers the same on every run. Its owner can add, each on
+its own:
+
+- `Vm::overflow_text`, the message of the `RangeError` for calls and other recursion nested too deeply.
+- `Vm::set_clock`, a function to ask for the time, and `Vm::seed_random_from_clock` (see `Date` and `Math` above).
+- `Vm::install_host_globals` (`src/vm/host_globals.rs`): `performance` with `now` and `timeOrigin`, `queueMicrotask`,
+  `atob` and `btoa`, with the attributes and answers they have in QuickJS-NG. `performance.now()` is the time since
+  the globals were made, as the clock has it, so it goes back if the clock does. A microtask is a job like those of
+  promises and takes its turn with them. There is no `DOMException`: a character that `atob` or `btoa` cannot take is
+  an `Error` whose own `name`, `message` and `code` are those of the DOM's `InvalidCharacterError`.
+
+A question to the clock costs 16 units of fuel, the text of `atob` and `btoa` is paid for as it is read, and what they
+hold next to the heap counts as memory. `tests/host_globals.rs` has the cases, with a collection wherever one may run.
+
+## Stops, sessions and a module for hosts
+
+`engine/guest` serves the `qg_*` interface of `src/lib.rs` from this engine, as a second module that is not shipped. Without a host nothing
+changed: results, fuel, peak memory and collections of every program are what they were.
+
+- **The gate** (`budget/gate.rs`). A host can be asked every 5,000 units of fuel whether to stop, in natives and in the compiler as
+  well. The same place compares the count of *turns*, loops and calls, with its limit: that is the step limit of the module. The
+  instruction loop pays nothing for either, as the gate is one more point where it stops to look closer.
+- **After a stop** (`vm/recover.rs`) the machine goes on. A stop leaves native code at any point, so `Vm::recover` empties what only the
+  running program had, rejects the promises that nobody will settle any more, drops the jobs, and collects. It needs no memory, runs no
+  script and asks nobody. 32 KB of the limit are given only to a program that finds the rest full, so it can let go of something.
+- **Memory that is really there** (`budget/real.rs`). The limit is about counted bytes. A host whose own memory can end before that is
+  asked before anything of 32 KB or more is made, and every 32 KB as the heap grows; without memory the program ends with `OutOfMemory`.
+  What is smaller comes out of a block that the allocator of the module keeps aside. A host that is asked something can use memory
+  itself, so what was there before a question is asked about once more after it.
+- **Sessions** (`session.rs`, `vm/host.rs`) are the interface without the pointers: programs one after another, their results, the
+  promises of `hostCall`, `hostSync`, `print`. A session that runs is out of the table, so nothing can reach it. What the host does to
+  it from inside a function waits in one inbox, in order, until the function returns. All sessions share one native stack, whose depth is
+  told to the host before each call and where a session inside another begins to count.
+- **`engine/guest`** has the numbers and pointers, and with its allocator and the probe the only `unsafe` code. It is built with a stack
+  of 1 MiB. A text that does not lie in memory is refused.
+
+How it is tested: `tests/gate.rs`, `tests/recover.rs`, `tests/stops.rs` (a small run of `examples/stopfuzz`, which stops programs anywhere
+and looks at the whole machine after it), `tests/host/`, and the module's own smoke, property and contract tests in `scripts/`, which
+take the path of a module. `node tools/modules.mjs A.wasm B.wasm` compares the least memory limits and the times of two modules;
+`docs/substitution-case.md` has the numbers.

@@ -205,6 +205,7 @@ fn build(vm: &mut Vm) -> R<Value> {
         |heap, program, meter| Ok((compile_program_metered(heap, program, meter)?, ())),
     )?;
     let factory = vm.exec_module(compiled)?;
+    let known = vm.natives.len();
     let keep = vm.temp_roots.len();
     vm.temp_roots.push(factory);
     let r = (|| {
@@ -227,6 +228,10 @@ fn build(vm: &mut Vm) -> R<Value> {
         natives.push(Value::Symbol(vm.realm.sym.iterator));
         vm.call_value(factory, Value::Undefined, &natives)
     })();
+    if r.is_err() {
+        // They were for the function that was not made.
+        vm.natives.truncate(known);
+    }
     vm.temp_roots.truncate(keep);
     r
 }

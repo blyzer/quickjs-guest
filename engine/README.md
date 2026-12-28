@@ -6,8 +6,8 @@ The plan, the acceptance criteria and the milestone list are in
 substrate, and the harnesses that measure it. It is its own Cargo workspace; the
 shipped `fabric-guest.wasm` does not use it yet.
 
-`#![forbid(unsafe_code)]` on the engine. The only unsafe code is in `probe/`, the
-wasm export shim, and is not part of the engine.
+`#![forbid(unsafe_code)]` on the engine. The only unsafe code is at the wasm
+boundary, in `probe/` and `guest/`, and is not part of the engine.
 
 ## What is here
 
@@ -19,6 +19,7 @@ wasm export shim, and is not part of the engine.
 | `src/chars.rs` | Latin-1 or UTF-16 text, canonical (so equal text is equal representation); a fixed-seed hasher. |
 | `src/shape.rs` | Hidden classes: transitions, an index past 8 keys, a private dictionary shape past 64. |
 | `src/budget.rs` | Fuel and memory limits and counters. |
+| `src/session.rs`, `src/vm/host.rs` | Programs of a host one after another, with `hostCall`, `hostSync` and `print`. |
 | `src/num.rs` | `Number::toString`, `StringToNumber`, array-index test. |
 | `src/vm/units.rs` | The compiled code of each text: loaded, collected and freed as a whole. |
 | `src/lang/` | A small evaluator so the harnesses have something to run. **Thrown away in M1.** |
@@ -34,6 +35,8 @@ wasm export shim, and is not part of the engine.
 | `corpus/cases.js` | Hand-written differential cases. |
 | `test262-sample/` | A tiny committed test262-shaped tree the runner is tested on. |
 | `baselines/test262-passing.tsv` | The tests that must keep passing on the real suite. |
+| `guest/` | The engine behind the module's `qg_*` interface (`../scripts/build-engine-wasm.sh`). Not shipped. |
+| `tools/modules.mjs` | Least memory limits and times of two modules with that interface, side by side. |
 | `probe/` | The engine built as wasm32, for the determinism check and benchmarks. |
 
 ## Running it

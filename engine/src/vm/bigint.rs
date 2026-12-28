@@ -111,6 +111,10 @@ impl Vm {
 
     fn charge_limbs(&mut self, ops: u64) -> R<()> {
         self.heap.budget.charge(bigint::fuel_for(ops))?;
+        // The numbers that the work goes through, of which none is longer than `MAX_BITS`.
+        if ops >= LONG_LIMBS as u64 {
+            self.heap.check_real(6 * MAX_BITS / 8)?;
+        }
         Ok(())
     }
 
@@ -213,6 +217,11 @@ impl Vm {
         if limbs >= LONG_LIMBS {
             let bits = self.heap.big(h).bit_len();
             self.room_beside(Value::BigInt(h), STR_BASE + bits / u64::from(radix.ilog2()) + 1);
+        }
+        if limbs >= LONG_LIMBS {
+            // The digits, and the string made of them.
+            self.heap
+                .check_real(2 * self.heap.big(h).bit_len() / u64::from(radix.ilog2()))?;
         }
         let text = self.heap.big(h).to_string_radix(radix);
         Ok(self.heap.new_str_from(&text)?)

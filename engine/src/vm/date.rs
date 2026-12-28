@@ -2,9 +2,10 @@
 //!
 //! The local time zone is UTC, with no offset and no daylight saving, so `getHours` and
 //! `getUTCHours` agree and a run gives the same answer on every host. The clock is a field of
-//! the machine (`Vm::set_now`): `Date.now()` and `new Date()` read it and never the host's, so a
-//! run is reproducible. It starts at 0.
+//! the machine (`vm::clock`): it stands still at 0, or the time of `Vm::set_now`, so a run is
+//! reproducible, unless a host answers for it.
 
+use super::clock::Clock;
 use super::ops::Hint;
 use super::realm::HIDDEN;
 use super::{Argv, Key, NativeFn, Vm, R};
@@ -545,12 +546,10 @@ fn set_this_time(vm: &mut Vm, this: Value, t: f64) {
 }
 
 impl Vm {
-    /// Set the clock `Date.now()` and `new Date()` read, in milliseconds since the epoch.
+    /// Have the clock stand still at this time, in milliseconds since the epoch.
     pub fn set_now(&mut self, ms: f64) {
-        self.now_ms = time_clip(ms);
-        if self.now_ms.is_nan() {
-            self.now_ms = 0.0;
-        }
+        // NaN, for a time no `Date` can hold, becomes 0.
+        self.clock = Clock::Fixed(time_clip(ms) as i64);
     }
 
     pub(super) fn install_date(&mut self) -> R<()> {
@@ -631,12 +630,12 @@ impl Vm {
 fn date_ctor(vm: &mut Vm, this: Value, args: Argv, construct: bool) -> R<Value> {
     let nt = vm.take_new_target(construct);
     if !construct {
-        let t = vm.now_ms;
+        let t = vm.now_ms()?;
         let f = fields(t);
         return vm.date_string_value(format!("{} {}", date_string(&f), time_string(&f)));
     }
     let tv = match args.len {
-        0 => vm.now_ms,
+        0 => vm.now_ms()?,
         1 => {
             let v = vm.arg(args, 0);
             let existing = match v {
@@ -697,7 +696,7 @@ fn to_integer_of(n: f64) -> f64 {
 }
 
 fn date_now(vm: &mut Vm, _: Value, _: Argv, _: bool) -> R<Value> {
-    Ok(Value::Number(vm.now_ms))
+    Ok(Value::Number(vm.now_ms()?))
 }
 
 fn date_parse(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {

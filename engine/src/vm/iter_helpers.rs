@@ -81,6 +81,12 @@ fn snum(vm: &Vm, s: Handle<Obj>, i: usize) -> f64 {
     }
 }
 
+/// Whether an iterator of this `kind` with the state `s` is a helper that is running. For tests.
+pub(crate) fn is_helper_running(heap: &crate::heap::Heap, s: Value, kind: u8) -> bool {
+    let state = |s| heap.array_dense_get(s, S_STATE);
+    kind == HELPER && matches!(s, Value::Object(s) if matches!(state(s), Value::Number(n) if n == RUNNING))
+}
+
 /// The helper or wrapper behind `this`, checked to be of kind `want`: its object and state array.
 fn state_of(vm: &mut Vm, this: Value, want: u8) -> R<(Handle<Obj>, Handle<Obj>)> {
     if let Value::Object(h) = this {
@@ -475,6 +481,12 @@ fn chunks_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<
     }
 }
 
+/// Some elements of a list, for an array that the caller has made room for.
+fn copy_list(vm: &Vm, list: Handle<Obj>, places: std::ops::Range<usize>) -> R<Vec<Value>> {
+    vm.heap.check_real(SLOT_BYTES * places.len() as u64)?;
+    Ok(places.map(|i| vm.heap.array_get(list, i)).collect())
+}
+
 /// `windows(size)`: arrays of the last `size` values, one new value at a time; nothing when the
 /// iterator ends before the first window is full. Each window is a new array.
 fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option<Value>> {
@@ -501,14 +513,15 @@ fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option
             // `allow-partial`: a short iterator still gives one window of what it had.
             if !slide && len > 0 && matches!(sget(vm, s, S_FN), Value::Bool(true)) {
                 vm.room_beside(Value::Object(buf), OBJ_BASE + SLOT_BYTES * len as u64);
-                let part: Vec<Value> = (0..len).map(|i| vm.heap.array_get(buf, i)).collect();
+                let part = copy_list(vm, buf, 0..len)?;
                 return Ok(Some(Value::Object(vm.new_array(part)?)));
             }
             return Ok(None);
         };
         if slide {
             vm.room_beside(v, OBJ_BASE + SLOT_BYTES * size as u64);
-            let mut vals: Vec<Value> = (1..len).map(|i| vm.heap.array_get(buf, i)).collect();
+            let mut vals = copy_list(vm, buf, 1..len)?;
+            vm.heap.budget.one_more(&mut vals)?;
             vals.push(v);
             let nb = vm.with_root(v, |vm| vm.new_array(vals))?;
             sset(vm, s, S_BUF, Value::Object(nb))?;
@@ -523,7 +536,7 @@ fn windows_step(vm: &mut Vm, s: Handle<Obj>, it: Value, next: Value) -> R<Option
         _ => unreachable!("set above"),
     };
     vm.make_room(OBJ_BASE + SLOT_BYTES * size as u64);
-    let copy: Vec<Value> = (0..size).map(|i| vm.heap.array_get(buf, i)).collect();
+    let copy = copy_list(vm, buf, 0..size)?;
     let w = vm.new_array(copy)?;
     Ok(Some(Value::Object(w)))
 }
@@ -970,7 +983,7 @@ fn zip_step(vm: &mut Vm, s: Handle<Obj>) -> R<Option<Value>> {
             Ok(Some(Value::Object(obj)))
         } else {
             vm.make_room(OBJ_BASE + SLOT_BYTES * n as u64);
-            let vals: Vec<Value> = (0..n).map(|i| vm.heap.array_get(res, i)).collect();
+            let vals = copy_list(vm, res, 0..n)?;
             Ok(Some(Value::Object(vm.new_array(vals)?)))
         }
     })();

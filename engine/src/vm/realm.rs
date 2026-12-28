@@ -211,11 +211,13 @@ impl Vm {
             numeric_name: None,
             symbol_registry: Default::default(),
             rng: Vm::default_rng(),
-            now_ms: 0.0,
+            clock: super::clock::Clock::Fixed(0),
+            time_origin: 0.0,
             native_depth: 0,
-            native_stack: 0,
             last_match: Default::default(),
             modules: Default::default(),
+            host: None,
+            overflow_text: "Maximum call stack size exceeded",
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,
@@ -231,6 +233,7 @@ impl Vm {
             cleanup_queue: std::collections::VecDeque::new(),
             gen_yielded: None,
             ag_yield: false,
+            recovery: Default::default(),
             #[cfg(feature = "spike")]
             mode: super::reg::mode(),
             #[cfg(feature = "spike")]
@@ -250,6 +253,13 @@ impl Vm {
 
     /// A native function object, defined on `target` under `name` unless `target` is None.
     pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
+        let known = self.natives.len();
+        // One that could not be finished is never called, and whoever needs it makes another.
+        self.native_entry(name, len, f, ctor)
+            .inspect_err(|_| self.natives.truncate(known))
+    }
+
+    fn native_entry(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
         self.natives.push(NativeEntry {
             f,
             ctor,

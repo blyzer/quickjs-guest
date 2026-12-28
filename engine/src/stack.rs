@@ -18,6 +18,8 @@ pub const LIMIT: u32 = 840_000;
 
 /// A call from native code back into a script, with the built-in that makes it.
 pub const NATIVE_CALL: u32 = 4400;
+/// The making of a session, which a host may ask for while another one runs.
+pub const NEW_SESSION: u32 = 20_000;
 /// A bound function called by a script, which calls its target from native code.
 pub const INDIRECT_CALL: u32 = 2700;
 /// An operation on a proxy whose target may be another proxy.

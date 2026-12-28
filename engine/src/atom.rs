@@ -146,6 +146,7 @@ impl AtomTable {
             }
             return Ok(Atom(i));
         }
+        self.make_room(budget)?;
         budget.reserve(ATOM_BASE + chars.mem_size())?;
         let entry = Entry {
             chars: chars.clone(),
@@ -160,12 +161,24 @@ impl AtomTable {
         if chars.array_index().is_some() {
             self.index_atoms += 1;
         }
-        let index = self.place(entry, budget);
+        let index = self.place(entry);
         self.texts.insert(index, text_of(&self.entries));
         Ok(Atom(index))
     }
 
-    fn place(&mut self, entry: Entry, budget: &Budget) -> u32 {
+    /// Memory for one more entry, before it is paid for.
+    fn make_room(&mut self, budget: &Budget) -> Result<(), Trap> {
+        if self.first_free as usize >= self.entries.len() && self.entries.len() == self.entries.capacity() {
+            grow(&mut self.entries, budget.room() / ATOM_BASE)?;
+        }
+        if budget.is_real(self.texts.growth()) {
+            Ok(())
+        } else {
+            Err(Trap::OutOfMemory)
+        }
+    }
+
+    fn place(&mut self, entry: Entry) -> u32 {
         let i = self.first_free;
         if let Some(place) = self.entries.get_mut(i as usize) {
             if let Place::Free(next) = *place {
@@ -175,9 +188,6 @@ impl AtomTable {
             *place = Place::Used(entry);
             i
         } else {
-            if self.entries.len() == self.entries.capacity() {
-                grow(&mut self.entries, budget.room() / ATOM_BASE);
-            }
             self.entries.push(Place::Used(entry));
             (self.entries.len() - 1) as u32
         }
@@ -196,6 +206,7 @@ impl AtomTable {
         budget: &mut Budget,
     ) -> Result<Atom, Trap> {
         let chars = description.cloned().unwrap_or_else(Chars::empty);
+        self.make_room(budget)?;
         budget.reserve(ATOM_BASE + chars.mem_size())?;
         let entry = Entry {
             chars,
@@ -207,13 +218,14 @@ impl AtomTable {
             has_description: description.is_some(),
             private: false,
         };
-        let index = self.place(entry, budget);
+        let index = self.place(entry);
         self.symbols += 1;
         Ok(Atom(index))
     }
 
     /// A fresh private name `#x` (`description` is `#x`): a symbol that own-key listing skips.
     pub fn new_private(&mut self, description: &Chars, budget: &mut Budget) -> Result<Atom, Trap> {
+        self.make_room(budget)?;
         budget.reserve(ATOM_BASE + description.mem_size())?;
         let entry = Entry {
             chars: description.clone(),
@@ -225,7 +237,7 @@ impl AtomTable {
             has_description: true,
             private: true,
         };
-        let index = self.place(entry, budget);
+        let index = self.place(entry);
         self.symbols += 1;
         Ok(Atom(index))
     }
@@ -298,6 +310,14 @@ impl AtomTable {
         }
     }
 
+    /// Forget the marks and free nothing.
+    pub(crate) fn unmark(&self) {
+        self.entries
+            .iter()
+            .filter_map(Place::entry)
+            .for_each(|e| e.marked.set(false));
+    }
+
     /// Free every atom that is not marked, pinned or permanent. Returns the number
     /// freed and their cost-model bytes. Free places are treated as `Arena::sweep` does.
     /// Nothing else frees one: native code relies on that where it holds an atom it did not root and nothing can
@@ -334,10 +354,9 @@ impl AtomTable {
         }
         if freed != 0 {
             let live = |p: &Place| matches!(p, Place::Used(e) if !e.symbol);
-            let left: Vec<u32> = (0..self.entries.len() as u32)
-                .filter(|&i| live(&self.entries[i as usize]))
-                .collect();
-            self.texts.rebuild(left.iter().copied(), 0, text_of(&self.entries));
+            let left = (0..self.entries.len() as u32).filter(|&i| live(&self.entries[i as usize]));
+            self.texts
+                .rebuild(left.clone().count(), left, 0, text_of(&self.entries));
         }
         (freed, bytes)
     }
