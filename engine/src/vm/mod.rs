@@ -611,6 +611,8 @@ pub struct Vm {
     pub(crate) last_match: regexp_statics::LastMatch,
     /// The host's modules, and those that were loaded (`vm::module`).
     pub(crate) modules: module::Modules,
+    /// The message of the `RangeError` for a stack overflow. A host whose scripts know other words sets them.
+    pub overflow_text: &'static str,
 }
 
 /// What compiled code and source text cost in the memory model, with the prices in `units.rs`. Constants on
@@ -643,7 +645,7 @@ impl Vm {
     #[inline]
     pub(super) fn deeper<T>(&mut self, bytes: u32, f: impl FnOnce(&mut Vm) -> R<T>) -> R<T> {
         if self.native_stack + bytes > crate::stack::LIMIT {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         self.native_stack += bytes;
         let r = f(self);

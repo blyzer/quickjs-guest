@@ -128,9 +128,7 @@ impl Vm {
                 return Err(self.syntax_error(&format!("Invalid regular expression: /{src}/: {m}")));
             }
             Err(regexp::Error::Unsupported(w)) => return Err(Ex::Unsupported(w)),
-            Err(regexp::Error::Stopped(Trap::TooDeep)) => {
-                return Err(self.range_error("Maximum call stack size exceeded"))
-            }
+            Err(regexp::Error::Stopped(Trap::TooDeep)) => return Err(self.stack_overflow()),
             Err(regexp::Error::Stopped(t)) => return Err(Ex::Trap(t)),
         };
         let bytes = RE_BYTES + prog.mem_bytes();

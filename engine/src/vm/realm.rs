@@ -216,6 +216,7 @@ impl Vm {
             native_stack: 0,
             last_match: Default::default(),
             modules: Default::default(),
+            overflow_text: "Maximum call stack size exceeded",
             proxy_depth: 0,
             pending_nt: Value::Undefined,
             lazy_nt: Value::Undefined,

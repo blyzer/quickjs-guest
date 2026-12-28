@@ -63,7 +63,7 @@ impl Vm {
     #[inline]
     fn nested(&mut self, f: impl FnOnce(&mut Vm) -> R<Value>) -> R<Value> {
         if !self.may_call() {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         // The text is compiled a level deeper too: what called it is on the stack by then.
         self.native_depth += 1;

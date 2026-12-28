@@ -158,7 +158,7 @@ impl Vm {
         self.compile_in_room(source, parse, compile).map_err(|e| match e {
             CompileError::Syntax(m) => self.syntax_error(&m),
             CompileError::Unsupported(_) => Ex::Unsupported(what),
-            CompileError::Trap(Trap::TooDeep) => self.range_error("Maximum call stack size exceeded"),
+            CompileError::Trap(Trap::TooDeep) => self.stack_overflow(),
             CompileError::Trap(t) => Ex::Trap(t),
         })
     }

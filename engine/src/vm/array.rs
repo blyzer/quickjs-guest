@@ -1577,7 +1577,7 @@ fn flatten_into(
     level: u32,
 ) -> R<f64> {
     if level > MAX_FLATTEN_DEPTH {
-        return Err(vm.range_error("Maximum call stack size exceeded"));
+        return Err(vm.stack_overflow());
     }
     let mut target_index = start;
     let mut si = 0.0;

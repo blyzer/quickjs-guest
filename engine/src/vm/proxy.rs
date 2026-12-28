@@ -85,7 +85,7 @@ impl Vm {
         };
         self.heap.budget.charge(1)?;
         if self.proxy_depth >= super::MAX_PROXY_DEPTH {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let keep = self.temp_roots.len();
         self.temp_roots.extend([h, target, handler].map(Value::Object));

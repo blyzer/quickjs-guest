@@ -106,6 +106,12 @@ impl Vm {
         self.error(self.realm.range_error_proto, msg)
     }
 
+    /// The error for calls and other recursion nested too deeply, in the words of the host.
+    #[cold]
+    pub(super) fn stack_overflow(&mut self) -> Ex {
+        self.range_error(self.overflow_text)
+    }
+
     pub fn reference_error(&mut self, msg: &str) -> Ex {
         self.error(self.realm.reference_error_proto, msg)
     }

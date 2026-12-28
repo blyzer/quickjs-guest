@@ -176,7 +176,7 @@ impl Vm {
     /// be long, which would take their room once more.
     pub(super) fn call_held(&mut self, f: Value, this: Value, args: &[Value]) -> R<Value> {
         if !self.may_call() {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let f_idx = self.stack.len();
         self.stack.push(f);
@@ -241,7 +241,7 @@ impl Vm {
     /// is undefined. The caller holds roots of `f` and the arguments, or does not go on with them.
     pub(super) fn construct_with(&mut self, f: Value, args: &[Value], nt: Value) -> R<Value> {
         if !self.may_call() {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let f_idx = self.stack.len();
         self.stack.push(f);
@@ -303,7 +303,7 @@ impl Vm {
             if self.may_call() {
                 Ok(f_idx)
             } else {
-                Err(self.range_error("Maximum call stack size exceeded"))
+                Err(self.stack_overflow())
             }
         });
         if r.is_err() {
@@ -803,7 +803,7 @@ impl Vm {
         construct: bool,
     ) -> R<()> {
         if self.frames.len() >= MAX_FRAMES {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let code = self.heap.units.code(code_idx).clone();
         let base = f_idx + 2;

@@ -50,10 +50,6 @@ impl Vm {
         self.heap.define(json, key, tag, PropFlags(PropFlags::CONFIGURABLE))?;
         Ok(())
     }
-
-    fn too_deep(&mut self) -> super::Ex {
-        self.range_error("Maximum call stack size exceeded")
-    }
 }
 
 /// Run `f` and drop whatever it rooted, on success and on error alike.
@@ -544,7 +540,7 @@ impl Vm {
 
     fn json_value(&mut self, p: &mut P, depth: usize) -> R<Value> {
         if depth > MAX_DEPTH {
-            return Err(self.too_deep());
+            return Err(self.stack_overflow());
         }
         self.heap.budget.charge(VALUE_FUEL)?;
         p.skip_ws();
@@ -847,7 +843,7 @@ impl Vm {
         depth: usize,
     ) -> R<Value> {
         if depth > MAX_DEPTH {
-            return Err(self.too_deep());
+            return Err(self.stack_overflow());
         }
         self.heap.budget.charge(1)?;
         let val = self.get_value(Value::Object(holder), name)?;
@@ -1380,7 +1376,7 @@ impl Vm {
 
     fn json_emit_object(&mut self, st: &mut Ser, o: Handle<Obj>, depth: usize) -> R<()> {
         if depth > MAX_DEPTH {
-            return Err(self.too_deep());
+            return Err(self.stack_overflow());
         }
         // The search for `o` among the objects it is in.
         self.heap.budget.charge(Budget::copy_fuel(depth as u64))?;

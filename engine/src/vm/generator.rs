@@ -369,7 +369,7 @@ impl Vm {
     /// returned the value. A body that throws, and one that returns, is marked finished.
     pub(super) fn gen_run(&mut self, g: Handle<Obj>, mode: u8, v: Value) -> R<(Value, Option<bool>)> {
         if !self.may_call() || self.frames.len() >= MAX_FRAMES {
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         let f_idx = self.stack.len();
         let frames_before = self.frames.len();
@@ -401,7 +401,7 @@ impl Vm {
             if self.closing_for_throw() {
                 return Ok(());
             }
-            return Err(self.range_error("Maximum call stack size exceeded"));
+            return Err(self.stack_overflow());
         }
         self.stack.truncate(sp);
         self.gen_push(g, mode, v, FK_GEN)
