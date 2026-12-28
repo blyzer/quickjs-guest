@@ -7,9 +7,54 @@ so there is nothing to divide by. They are checked by `tools/check.sh`.
 
 Numbers below come from one 2.1 GHz Xeon VM under Node 22, on the merged tree after upstream's `String` work (`308ab97`).
 
-## Current measurements (27 December 2026, after PR #62)
+## Current measurements of speed (28 December 2026)
 
-These replace the figures in the sections below, which record earlier states of the engine. One shared
+Speed, memory and size were measured again after the changes under "Speed: the loop, calls, caches and short ways" in
+`docs/engine-plan.md`. Conformance is as in the next section; no test262 test moved. Same shared 2.1 GHz Xeon VM, Node 22, and
+the QuickJS module as built from this tree, without a Rust front end.
+
+**Wall time, wasm32** (six runs of best-of-5, engine over QuickJS; below 1 the engine is faster):
+
+| set | geometric mean | sd | range | before |
+|---|---|---|---|---|
+| 14 programs, `bench/workloads` | 0.88x | 0.03 | 0.82 to 0.92 | 1.50x |
+| 6 programs, `bench/library` | 1.16x | 0.04 | 1.10 to 1.19 | 1.29x |
+| all 20 | 0.95x | 0.03 | 0.91 to 0.98 | 1.44x |
+| 7 micro programs, `bench/programs` | 0.82x | 0.04 | 0.77 to 0.87 | 1.23x |
+
+The slowest are `regexp-replace` 1.78x (sd 0.15), `dynamic-keys` 1.63x (sd 0.38), `classes` 1.36x (sd 0.22) and
+`text-processing` 1.23x (sd 0.27). No program has a mean over 2x. The machine is shared, so a difference of a few percent is
+not one.
+
+**Instructions retired** (`tools/irbench.mjs`, native): 0.90x on the 14 workloads (1.31x before), 0.95x on the 6 library programs,
+0.91x on all 20.
+
+| program | engine's own, before | after | ratio before | ratio after | wall time after |
+|---|---|---|---|---|---|
+| `array-pipeline` | 362.6 M | 243.2 M | 1.36x | 0.92x | 1.19x |
+| `binary-trees` | 1,142.5 M | 775.3 M | 1.27x | 0.89x | 1.18x |
+| `closures` | 554.8 M | 395.2 M | 1.39x | 1.02x | 0.98x |
+| `interpreter` | 1,020.4 M | 666.9 M | 1.47x | 0.96x | 0.86x |
+| `matmul` | 212.8 M | 133.5 M | 1.52x | 0.96x | 0.56x |
+| `nbody` | 1,727.5 M | 1,153.0 M | 1.51x | 1.01x | 0.78x |
+| `objects-oop` | 730.4 M | 451.4 M | 1.42x | 0.89x | 1.01x |
+| `quicksort` | 492.6 M | 306.1 M | 1.13x | 0.71x | 0.69x |
+| `sieve` | 937.6 M | 631.8 M | 1.52x | 1.02x | 0.79x |
+| `string-scan` | 163.2 M | 118.5 M | 0.93x | 0.68x | 0.59x |
+| `string-sort` | 98.5 M | 70.9 M | 1.13x | 0.84x | 0.83x |
+| `text-processing` | 298.7 M | 207.9 M | 1.48x | 1.04x | 1.23x |
+| `tokenizer` | 464.4 M | 289.7 M | 1.27x | 0.79x | 1.02x |
+| `word-count` | 317.9 M | 271.0 M | 1.14x | 0.97x | 1.00x |
+
+**Memory** (total wasm linear memory): 2.25x on the 14 workloads (worst: `string-scan` 7.91x) and 2.56x on the library programs.
+What programs are charged did not change.
+
+**Size and startup**: 3,080,919 B against 1,099,374 B raw (2.80x), 987,783 against 391,183 gzipped (2.53x). Median startup 0.339 ms
+against 0.278 ms (1.22x).
+
+## Measurements of 27 December 2026, after PR #62
+
+These conformance figures are the newest; speed was measured again above. The sections below record earlier states of the engine. One shared
 2.1 GHz Xeon VM, Node 22. QuickJS here means the QuickJS-NG in `vendor/quickjs`. Wall time, instructions and memory
 were measured before the Rust front end was removed; no program ran on it by default.
 
@@ -452,6 +497,21 @@ upstream on `sieve` (199 ms), so part of the difference is code layout, not the 
 spread between runs on this machine is about 10 ms on a 190 ms program, so a 6% difference on one
 program is borderline. The change is `dcf6fca` in the history if a quieter machine is available to
 settle it.
+
+## Tried and not kept: ways to shorten the interpreter loop
+
+From the work of 28 December 2026. Each was measured in instructions on the 14 workloads.
+
+| tried | result |
+|---|---|
+| the short ways of built-ins written into `run_loop` itself | 2% to 9% more on nine workloads: the loop keeps fewer values in registers |
+| `#[cold]` on the slow paths | 1.122x to 1.130x of QuickJS |
+| pushing a frame in line in the loop | more instructions |
+| going straight to the next op after a read of a global | 4% more on `sieve`, `nbody` and `matmul` |
+| a shape of its own for the global object; an op that compares a global with a constant | no gain worth the code |
+
+`run_loop` is one function, and small edits move its registers and its stack slots, so a change to it has to be measured on all
+workloads.
 
 ## What this does not cover
 

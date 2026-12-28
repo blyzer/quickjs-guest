@@ -2,8 +2,8 @@
 
 For the owner of omp-fabric, who has to decide whether `engine/` should replace QuickJS-NG in
 `fabric-guest.wasm`. omp-fabric does not load that module today: see "What omp-fabric runs today".
-Unless a section says otherwise, every number is in `docs/vs-quickjs.md` ("Current measurements") with
-the commands that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed. QuickJS here means QuickJS-NG.
+Unless a section says otherwise, every number is in `docs/vs-quickjs.md` (the two newest sections) with
+the commands that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed, and speed on 28 December. QuickJS here means QuickJS-NG.
 
 ## The answer today
 
@@ -62,8 +62,8 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
 
 | Criterion (`docs/engine-plan.md`) | Bar | Measured | Verdict |
 |---|---|---|---|
-| Conformance | at least QuickJS's test262 pass rate, same revision | without the features `t262` skips 99.68% against 99.64%; with every feature 86.80% against 88.98% | **met only without the skipped features** |
-| Speed | within 2x of QuickJS on a fixed set | wall time 1.44x ± 0.02 on 20 programs, including `JSON`, `RegExp`, class and `Promise` ones, worst 2.19x; 1.23x in instructions retired | met on this machine, which is shared and cannot settle it |
+| Conformance | at least QuickJS's test262 pass rate, same revision | without the features `t262` skips 99.68% against 99.64%; with every feature 87.55% against 88.98% | **met only without the skipped features** |
+| Speed | within 2x of QuickJS on a fixed set | wall time 0.95x ± 0.03 on 20 programs, including `JSON`, `RegExp`, class and `Promise` ones, worst 1.78x; 0.91x in instructions retired (28 December 2026) | met on this machine, which is shared and cannot settle it |
 | Size | within 1.5x of QuickJS's wasm | 2.80x raw, 2.50x gzip | **not met** |
 | Determinism | same result, fuel and heap on any platform | 6,352 of 6,352 corpus programs identical native vs wasm32 (result, fuel, peak memory, collections); arm64 and wasm64 jobs green in CI | met |
 | Exact resource control | fuel per instruction and allocation, depth as a counter | reviews of fuel, memory and rooting are complete and their findings fixed (#42 and the metering of the compiler, #44; internal reviews, not an outside audit). The known limits are in `docs/engine-plan.md`, among them that just above the lowest memory limit that works a program can still fail at a higher one, so the peak memory a program reported is not a limit it is sure to fit in (up to about 1 MB more was needed in one case) | met, with those limits |
@@ -98,9 +98,9 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
 0. The engine serves the module's `qg_*` interface, with `hostCall` and `hostSync`, and passes the
    module's smoke and property tests.
 1. test262 pass rate at or above QuickJS's on the same revision and rules, with module tests included
-   and every gap listed (today 86.80% against 88.98% with every feature).
+   and every gap listed (today 87.55% against 88.98% with every feature).
 2. Geometric mean at or below 2.0x and no program above 3.0x, on a quiet machine, on `bench/workloads`
-   and `bench/library` together (today 1.44x and 2.19x on a shared machine).
+   and `bench/library` together (today 0.95x and 1.78x on a shared machine).
 3. Total linear memory at or below 1.5x QuickJS (today 2.22x).
 4. Wasm size at or below 1.5x QuickJS (today 2.80x raw).
 5. Determinism, exact fuel and `forbid(unsafe_code)` checks stay green, and no open finding of the
