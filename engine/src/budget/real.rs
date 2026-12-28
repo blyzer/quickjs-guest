@@ -91,9 +91,17 @@ impl Budget {
                 Room::Low => self.look_soon(),
                 Room::None => return Err(Trap::OutOfMemory),
             }
-            self.mark = total.saturating_add(STEP).min(self.mem_limit);
+            self.mark = total.saturating_add(STEP - 1).min(self.mem_limit);
         }
         Ok(())
+    }
+
+    /// After fewer bytes are in use: `mark` is never `STEP` above them, so that whatever is `LARGE` is asked about.
+    #[inline]
+    pub(super) fn lower_mark(&mut self) {
+        if self.room_for.is_some() {
+            self.mark = self.mark.min(self.total_used().saturating_add(STEP - 1));
+        }
     }
 
     /// The next instruction takes a look, and decides whether to collect.
@@ -172,5 +180,54 @@ impl Budget {
         self.collected = 0;
         self.mark = if self.room_for.is_some() { 0 } else { bytes };
         self.set_tight();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static LARGEST: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn room_for(bytes: usize) -> Room {
+        LARGEST.set(LARGEST.get().max(bytes));
+        if bytes > 100 * LARGE as usize {
+            Room::None
+        } else {
+            Room::Plenty
+        }
+    }
+
+    #[test]
+    fn whatever_is_large_is_asked_about() {
+        let mut b = Budget::with_memory(u64::MAX, u64::MAX, room_for);
+        // Much is in use, then little, and much may be asked for at once: in the heap and outside.
+        for large in [LARGE, 10 * LARGE] {
+            for before in [0, 1, LARGE - 1, LARGE, 50 * LARGE] {
+                for (outside, outside_before) in [(false, false), (false, true), (true, false), (true, true)] {
+                    if outside_before {
+                        b.reserve_external(before).unwrap();
+                        b.release_external(before);
+                    } else {
+                        b.reserve(before).unwrap();
+                        b.release(before);
+                    }
+                    LARGEST.set(0);
+                    if outside {
+                        b.reserve_external(large).unwrap();
+                        b.release_external(large);
+                    } else {
+                        b.reserve(large).unwrap();
+                        b.release(large);
+                    }
+                    assert_eq!(LARGEST.get() as u64, large, "after {before}");
+                }
+            }
+        }
+        assert_eq!(b.reserve(101 * LARGE), Err(Trap::OutOfMemory));
+        assert_eq!(b.total_used(), 0);
     }
 }

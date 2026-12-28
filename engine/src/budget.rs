@@ -280,6 +280,7 @@ impl Budget {
     pub fn release_external(&mut self, bytes: u64) {
         self.ext_used -= bytes;
         self.set_tight();
+        self.lower_mark();
     }
 
     /// Whether `TIGHT` bytes more might not fit. One comparison, for what is asked before every small thing.
@@ -384,6 +385,7 @@ impl Budget {
     pub fn release(&mut self, bytes: u64) {
         self.mem_used = self.mem_used.saturating_sub(bytes);
         self.mem_low = self.mem_low.min(self.mem_used);
+        self.lower_mark();
     }
 
     /// Count `taken` from here.
