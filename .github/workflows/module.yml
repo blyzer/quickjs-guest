@@ -1,7 +1,7 @@
 name: module
 
-# Tests of the shipped wasm module: the smoke test and the property tests. They run when the
-# module or the tests change.
+# Tests of the shipped wasm module: the smoke test, the contract of its interface and the property
+# tests. They run when the module or the tests change.
 on:
   workflow_dispatch:
   push:
@@ -53,6 +53,9 @@ jobs:
       - name: Smoke test
         timeout-minutes: 5
         run: node scripts/smoke.mjs
+      - name: Contract of the qg_* interface
+        timeout-minutes: 5
+        run: node scripts/contract/check.mjs fabric-guest.wasm
       - name: Properties of the module's limits and host boundary
         # A module that stops heeding its host would otherwise hang until the job's own limit.
         timeout-minutes: 10
