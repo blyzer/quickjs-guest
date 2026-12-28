@@ -349,6 +349,7 @@ impl Vm {
         h.shared.publish(limit, used, native_stack);
         let r = f(&mut *h.host);
         self.check_closed()?;
+        self.heap.budget.check_left()?;
         Ok(r)
     }
 

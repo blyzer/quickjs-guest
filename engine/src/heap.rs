@@ -1734,6 +1734,7 @@ impl Heap {
         let sid = self.obj(h).shape;
         let n = self.shape(sid).len();
         self.budget.charge(1 + Budget::copy_fuel(n as u64) + list_fuel(n))?;
+        self.check_real((n * size_of::<(Atom, bool)>()) as u64)?;
         let mut out = OwnKeys {
             indices: Vec::new(),
             named: Vec::with_capacity(if strings { n } else { 0 }),
@@ -1744,11 +1745,15 @@ impl Heap {
             if self.atoms.is_symbol(a) {
                 // A private name is a key of the object, but never one a script can list.
                 if symbols && !self.atoms.is_private(a) {
+                    self.budget.one_more(&mut syms)?;
                     syms.push((a, flags.enumerable()));
                 }
             } else if strings {
                 match self.atoms.chars(a).array_index() {
-                    Some(i) => out.indices.push((i, a, flags.enumerable())),
+                    Some(i) => {
+                        self.budget.one_more(&mut out.indices)?;
+                        out.indices.push((i, a, flags.enumerable()));
+                    }
                     None => out.named.push((a, flags.enumerable())),
                 }
             }
@@ -1757,6 +1762,7 @@ impl Heap {
             self.budget.charge(4 * list_fuel(out.indices.len()))?;
             out.indices.sort_unstable_by_key(|x| x.0);
         }
+        self.budget.more(&mut out.named, syms.len())?;
         out.named.append(&mut syms);
         Ok(out)
     }

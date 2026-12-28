@@ -205,6 +205,7 @@ impl Meter {
             return;
         }
         let gate = s.gate.get();
+        let used_memory = Cell::new(false);
         let stop = gate.is_some_and(|g| {
             (g.should_stop)(&Question {
                 id: g.id,
@@ -212,10 +213,15 @@ impl Meter {
                 used: s.used.get().saturating_add(s.held.get()),
                 room: s.room.get().saturating_sub(s.held.get()),
                 native_stack: s.stack.get(),
+                used_memory: &used_memory,
             })
         });
+        // A front end asks for room where it makes something, so only what is kept aside matters here.
+        let ran_out = used_memory.get() && s.room_for.is_some_and(|f| f(0) == Room::None);
         if stop {
             s.stopped.set(Some(Trap::Interrupted));
+        } else if ran_out {
+            s.stopped.set(Some(Trap::OutOfMemory));
         } else {
             // Without a gate it is the turns that are compared there, and a compilation takes none.
             let every = gate.map_or(Gate::EVERY, |g| g.every);
@@ -241,6 +247,15 @@ impl Meter {
             s.peak.set(held);
         }
         Ok(())
+    }
+
+    /// Something of `bytes` is made next that nobody counts: whether there is memory for it.
+    pub fn check_real(&self, bytes: usize) -> Result<(), Trap> {
+        self.check()?;
+        if super::real::real_refused() || self.0.room_for.is_some_and(|f| f(bytes) == Room::None) {
+            self.0.stopped.set(Some(Trap::OutOfMemory));
+        }
+        self.check()
     }
 
     #[cold]

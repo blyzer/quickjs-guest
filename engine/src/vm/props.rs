@@ -878,7 +878,10 @@ impl Vm {
         }
         self.heap.budget.check_fits(bytes)?;
         let keys = self.heap.list_keys(h, strings, symbols)?;
-        let mut out: Vec<(Key, bool)> = Vec::with_capacity(elements + keys.indices.len() + keys.named.len() + 1);
+        let len = elements + keys.indices.len() + keys.named.len() + 1;
+        // Beside the lists that `keys` has.
+        self.heap.check_real((len * size_of::<(Key, bool)>()) as u64)?;
+        let mut out: Vec<(Key, bool)> = Vec::with_capacity(len);
         match self.heap.class(h) {
             Class::Array { elems, .. } if strings => {
                 let present = elems.iter().enumerate().filter(|(_, v)| !v.is_empty());

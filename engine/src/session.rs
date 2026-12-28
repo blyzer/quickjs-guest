@@ -153,8 +153,8 @@ impl Session {
         &self.vm
     }
 
-    /// `Vm::check_at_rest`, and that the text of the result is all that is held besides what waits to be done. For tests.
-    /// Jobs may wait after a program that is not over or failed.
+    /// `Vm::check_at_rest`, and that the text of the result is all that is held besides what waits to be done. For
+    /// tests. Jobs may wait after a program that is not over or failed.
     pub fn check(&self) -> Result<(), String> {
         let left = self.vm.left_over();
         match left.into_iter().find(|what| !what.ends_with(" jobs left")) {
@@ -384,8 +384,8 @@ impl Session {
         self.vm.recover_for_host();
     }
 
-    /// Something stopped what came after the value of a program, its jobs or what the host did last. One that has failed
-    /// keeps its own error.
+    /// Something stopped what came after the value of a program, its jobs or what the host did last. One that has
+    /// failed keeps its own error.
     fn late_stop(&mut self, stop: Stop) {
         match self.state {
             State::Err => self.vm.recover_for_host(),
@@ -399,8 +399,8 @@ impl Session {
         }
     }
 
-    /// The end of what the host began between two programs. If something stopped it, that is the error of a program that
-    /// waits; one that has ended keeps its result.
+    /// The end of what the host began between two programs. If something stopped it, that is the error of a program
+    /// that waits; one that has ended keeps its result.
     fn end_between(&mut self, r: Result<(), Ex>) {
         let r = r.and_then(|()| self.vm.end_without_jobs());
         if let Err(e) = r {
@@ -538,8 +538,8 @@ impl Sessions {
         drop(gone);
     }
 
-    /// Do `f` with a session, which is out of the table meanwhile, or `too_deep` if so many run inside of one another that
-    /// no script can run in this one. `none` if there is no such session or it is running.
+    /// Do `f` with a session, which is out of the table meanwhile, or `too_deep` if so many run inside of one another
+    /// that no script can run in this one. `none` if there is no such session or it is running.
     fn with<T>(
         &self,
         id: u32,

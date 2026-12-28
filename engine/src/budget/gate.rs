@@ -2,6 +2,7 @@
 //! is compared with its limit there. Neither changes anything about a program that goes on.
 
 use super::{Budget, Trap};
+use std::cell::Cell;
 
 /// Whom a budget asks now and then whether the program has to stop.
 #[derive(Clone, Copy, Debug)]
@@ -22,7 +23,7 @@ impl Gate {
 
 /// What a gate is asked with.
 #[derive(Clone, Copy, Debug)]
-pub struct Question {
+pub struct Question<'a> {
     pub id: u32,
     /// By all programs of the machine so far. What a compilation spends is known here only once in a while, so this can
     /// be a little less than the last time.
@@ -32,6 +33,8 @@ pub struct Question {
     pub room: u64,
     /// The native stack in use, as `stack` counts it: a host that runs another machine meanwhile starts it there.
     pub native_stack: u32,
+    /// For the host to set, if it has used memory of the machine meanwhile: what `budget::real` said may not hold any more.
+    pub used_memory: &'a Cell<bool>,
 }
 
 /// What a program had when `Budget::lend` set it aside.
@@ -106,8 +109,13 @@ impl Budget {
 
     /// Ask the gate, if there is one, and give its answer. Nothing follows from it here.
     pub(crate) fn question(&self) -> bool {
+        self.put_question(&Cell::new(false))
+    }
+
+    fn put_question(&self, used_memory: &Cell<bool>) -> bool {
         self.gate.is_some_and(|g| {
             (g.should_stop)(&Question {
+                used_memory,
                 id: g.id,
                 fuel_used: self.fuel_used,
                 used: self.total_used(),
@@ -122,12 +130,15 @@ impl Budget {
         if self.fuel_used > self.fuel_limit {
             return Err(self.over);
         }
-        let stop = self.question();
+        let used_memory = Cell::new(false);
+        let stop = self.put_question(&used_memory);
         // A program that is past its turns has the same end whatever the host says.
         if self.turns > self.turn_limit {
             self.halt(Trap::OutOfFuel);
         } else if stop {
             self.halt(Trap::Interrupted);
+        } else if used_memory.get() && !self.is_still_there() {
+            self.run_out();
         } else {
             self.move_gate();
             return Ok(());
@@ -207,8 +218,8 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Room, LARGE};
     use super::*;
-    use std::cell::Cell;
 
     thread_local! {
         static ASKED: Cell<u32> = const { Cell::new(0) };
@@ -284,5 +295,60 @@ mod tests {
             b.charge(1).unwrap();
             assert_eq!(ASKED.get(), 2);
         }
+    }
+
+    /// A host that is asked may use the memory that native code was just told about.
+    #[test]
+    fn what_was_there_before_a_question_is_asked_about_after_it() {
+        thread_local! {
+            static LEFT: Cell<usize> = const { Cell::new(0) };
+        }
+        fn room_for(bytes: usize) -> Room {
+            if bytes < LEFT.get() {
+                Room::Plenty
+            } else {
+                Room::None
+            }
+        }
+        fn take(q: &Question) -> bool {
+            LEFT.set(LEFT.get() / 2);
+            q.used_memory.set(true);
+            STOP.get()
+        }
+        let gate = Gate {
+            should_stop: take,
+            id: 1,
+            every: 100,
+        };
+        let budget = |left| {
+            LEFT.set(left);
+            STOP.set(false);
+            let mut b = Budget::with_memory(u64::MAX, 1 << 30, room_for);
+            b.set_gate(Some(gate));
+            b
+        };
+        let large = 3 * LARGE;
+        let mut b = budget(4 * large as usize);
+        b.check_fits(large).unwrap();
+        b.charge(101).unwrap();
+        b.check_fits(LARGE).unwrap();
+        assert_eq!(b.charge(101), Err(Trap::OutOfMemory));
+        // It is the end of this program, as with other limits, and a look is the end of what native code was told.
+        assert_eq!(
+            (b.check_stop(), b.charge(1)),
+            (Err(Trap::OutOfMemory), Err(Trap::OutOfMemory))
+        );
+        b.begin(u64::MAX, u64::MAX);
+        b.look();
+        b.charge(101).unwrap();
+        // The host that says stop is heard first.
+        b.check_fits(LARGE).unwrap();
+        STOP.set(true);
+        assert_eq!(b.charge(101), Err(Trap::Interrupted));
+        // A compilation has the same questions, and its lists are made as soon as there is room for them.
+        let b = budget(2);
+        let m = b.open_meter();
+        m.step(101).unwrap();
+        assert_eq!(m.step(101), Err(Trap::OutOfMemory));
     }
 }

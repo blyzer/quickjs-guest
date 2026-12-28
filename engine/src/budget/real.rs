@@ -74,7 +74,38 @@ impl Budget {
     /// Whether the machine has a block of `bytes`.
     #[inline]
     pub(crate) fn is_real(&self, bytes: u64) -> bool {
-        !real_refused() && (bytes < LARGE || self.room_for.is_none_or(|f| f(bytes as usize) != Room::None))
+        !real_refused() && (bytes < LARGE || self.is_large_real(bytes))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_large_real(&self, bytes: u64) -> bool {
+        self.room_for.is_none_or(|f| self.ask_for(f, bytes) != Room::None)
+    }
+
+    fn ask_for(&self, room_for: RoomFor, bytes: u64) -> Room {
+        self.asked.set(self.asked.get().max(bytes));
+        room_for(bytes as usize)
+    }
+
+    /// Whether what was there when it was asked about is there now, after the host has used memory itself.
+    pub(super) fn is_still_there(&self) -> bool {
+        self.room_for.is_none_or(|f| f(self.asked.get() as usize) != Room::None)
+    }
+
+    /// The host was called, and may have used up the memory. Nothing large is about to be made where that is done.
+    pub(crate) fn check_left(&mut self) -> Result<(), Trap> {
+        match self.room_for.map(|f| f(0)) {
+            Some(Room::None) => Err(self.run_out()),
+            _ => Ok(()),
+        }
+    }
+
+    /// The host has used up the memory: the program ends here.
+    pub(super) fn run_out(&mut self) -> Trap {
+        self.halt(Trap::OutOfMemory);
+        self.starve();
+        Trap::OutOfMemory
     }
 
     /// Room for one more item in a list that can get long, before the item is paid for: twice the room if there is memory
@@ -106,8 +137,8 @@ impl Budget {
             return Err(Trap::OutOfMemory);
         }
         if let Some(room_for) = self.room_for {
-            let large = if bytes < LARGE { 0 } else { bytes as usize };
-            match room_for(large) {
+            let large = if bytes < LARGE { 0 } else { bytes };
+            match self.ask_for(room_for, large) {
                 Room::Plenty => {}
                 Room::Low => self.look_soon(),
                 Room::None => return Err(Trap::OutOfMemory),
@@ -139,6 +170,7 @@ impl Budget {
     /// The end of a look: whether to collect for want of real memory. The next look is `LOOK_EVERY` from here.
     pub(crate) fn look(&mut self) -> bool {
         self.look_at = self.fuel_used.saturating_add(LOOK_EVERY);
+        self.asked.set(0);
         match self.room_for.map(|f| f(0)) {
             None | Some(Room::Plenty) => false,
             Some(Room::Low) => self.is_worth_it(),

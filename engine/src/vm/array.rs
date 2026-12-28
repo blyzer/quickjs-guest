@@ -1295,6 +1295,8 @@ const SORT_ITEM_BYTES: u64 = 16;
 
 /// The places of the texts in `keys` in the order of their UTF-16 code units. The start of each text is
 /// compared as one number, and only a tie reads the strings, so the fuel for a tie grows with what it reads.
+/// (Inside of its caller the loops have too few registers.)
+#[inline(never)]
 fn sort_by_text(vm: &mut Vm, keys: Handle<Obj>) -> R<Vec<(u64, u32)>> {
     let n = vm.heap.array_len(keys);
     let key = |vm: &Vm, i: u32| match vm.heap.array_get(keys, i as usize) {

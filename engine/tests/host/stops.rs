@@ -2,7 +2,8 @@
 //! something, sessions inside of others.
 
 use super::*;
-use fabric_engine::session::GRACE;
+use fabric_engine::budget::Room;
+use fabric_engine::session::{Session, GRACE};
 
 const LATE: &str = "var log = [], p = hostCall('x'); p.then(() => log.push('went on'), e => log.push(e.name));";
 
@@ -588,4 +589,103 @@ fn memory_is_refused_anywhere() {
             }
         }
     });
+}
+
+#[test]
+fn what_is_not_counted_is_asked_about() {
+    use fabric_engine::budget::Budget;
+    use fabric_engine::vm::Vm;
+    thread_local! {
+        static ASKED: RefCell<Vec<usize>> = RefCell::default();
+    }
+    fn room_for(bytes: usize) -> Room {
+        ASKED.with_borrow_mut(|asked| asked.push(bytes));
+        Room::Plenty
+    }
+    let mut vm = Vm::new(Budget::with_memory(u64::MAX, 64 << 20, room_for)).expect("a machine");
+    vm.run_source("var o = {}; for (var i = 0; i < 20000; i++) o['k' + i] = i");
+    ASKED.take();
+    vm.run_source("Object.getOwnPropertyNames(o).length");
+    let asked = ASKED.take();
+    // The names with their flags, and then the same as keys.
+    let names = asked.iter().position(|&n| n == 20_000 * 8);
+    let keys = asked.iter().position(|&n| n == 20_001 * 12);
+    assert!(names.is_some() && names < keys, "{asked:?}");
+    // The tables of characters, and the list of all emoji.
+    vm.run_source("/\\p{L}/u");
+    assert!(ASKED.take().iter().any(|&n| n >= 150_000));
+    vm.run_source("/[\\p{Basic_Emoji}]/v");
+    assert!(ASKED.take().iter().any(|&n| n >= 600_000));
+}
+
+/// A host that uses up the memory of the machine from inside of what it is called for, as one does that runs other
+/// sessions there. Whatever a machine was told before that is not true any more.
+#[test]
+fn memory_that_the_host_takes_away() {
+    thread_local! {
+        /// The largest block that there is, whether a question takes it, and the last block that was asked about.
+        static LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+        static TAKES: Cell<bool> = const { Cell::new(false) };
+        static LAST: Cell<usize> = const { Cell::new(0) };
+    }
+    fn room_for(bytes: usize) -> Room {
+        LAST.set(bytes);
+        // Where nothing is left there is no answer but no.
+        if bytes < LEFT.get() {
+            Room::Plenty
+        } else {
+            Room::None
+        }
+    }
+    struct Taker;
+    impl Host for Taker {
+        fn call(&mut self, _: u32, _: &str, _: &str) {
+            LEFT.set(0);
+        }
+        fn sync(&mut self, _: &str, _: &str, _: &mut [u8]) -> i32 {
+            0
+        }
+        fn print(&mut self, _: &str) {}
+        fn now_us(&mut self) -> f64 {
+            0.0
+        }
+    }
+    fn take(q: &Question) -> bool {
+        if TAKES.get() && LAST.get() >= 300_000 {
+            LEFT.set(300_000);
+            q.used_memory.set(true);
+        }
+        false
+    }
+    let gate = Gate {
+        should_stop: take,
+        id: 0,
+        every: Gate::EVERY,
+    };
+    let options = Options {
+        memory: 64 << 20,
+        gate: Some(gate),
+        room_for: Some(room_for),
+        ..Options::default()
+    };
+    let mut s = Session::new(Box::new(Taker), options).expect("a session");
+    // The text is asked about, then paid for, which takes a question, and then made.
+    let text = b"'ab'.repeat(200000).length";
+    let run = |s: &mut Session, source: &[u8]| {
+        s.eval(source, b"");
+        String::from_utf8_lossy(s.result()).into_owned()
+    };
+    assert_eq!(run(&mut s, text), "400000");
+    TAKES.set(true);
+    assert_eq!(run(&mut s, text), "InternalError: out of memory");
+    TAKES.set(false);
+    assert_eq!(run(&mut s, b"'ab'.repeat(20000).length"), "40000");
+    // And nothing at all is left after a host function.
+    assert_eq!(
+        run(&mut s, b"try { hostCall('x') } catch {} 1"),
+        "InternalError: out of memory"
+    );
+    LEFT.set(usize::MAX);
+    assert_eq!(run(&mut s, text), "400000");
+    s.check().expect("in order");
 }

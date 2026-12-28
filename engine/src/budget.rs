@@ -19,6 +19,7 @@ pub use gate::{Gate, Question};
 pub use meter::Meter;
 pub(crate) use real::{grow_list, real_refused, LOOK_EVERY};
 pub use real::{Room, RoomFor, LARGE};
+use std::cell::Cell;
 
 /// Why execution stopped before producing a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +85,8 @@ pub struct Budget {
     /// limit, or less when there is something to ask.
     room_for: Option<RoomFor>,
     mark: u64,
+    /// The largest block it was asked about since the last look. Native code may be about to make it.
+    asked: Cell<u64>,
     /// The fuel after which a program looks how much memory is left. Without `room_for` it never does.
     look_at: u64,
     /// Bytes in use after the last collection, and the fuel used then.
@@ -117,6 +120,7 @@ impl Budget {
             soft_limit: u64::MAX,
             room_for: None,
             mark: mem_limit,
+            asked: Cell::new(0),
             look_at: u64::MAX,
             collected: 0,
             collected_at: 0,

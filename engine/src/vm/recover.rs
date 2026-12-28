@@ -135,7 +135,7 @@ impl Vm {
         self.recovery.host_bytes
     }
 
-    /// Have the error for the next stop. If there is not even memory for that, the next `recover` or program tries again.
+    /// Have the error for the next stop. If there is not even memory for that, the next `recover` or program tries it.
     pub(super) fn make_ready(&mut self) {
         if !self.recovery.on || self.recovery.error.is_some() {
             return;
