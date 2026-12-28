@@ -58,6 +58,7 @@ mod object;
 mod ops;
 pub(crate) mod props;
 mod realm;
+mod recover;
 mod render;
 
 use crate::arena::Handle;
@@ -69,6 +70,7 @@ use crate::lang::{Limits, Outcome, Report};
 use crate::syntax::{ParseContext, Source};
 use crate::value::{Obj, Str, Value, BLOCK, JOB_BYTES, KEPT_BYTES};
 use code::Code;
+pub(crate) use iter_helpers::is_helper_running;
 use std::rc::Rc;
 use units::{Parts, Unit};
 
@@ -593,6 +595,8 @@ pub struct Vm {
     /// The body that just suspended did it with `YieldAsync` (a `yield` of an async generator),
     /// not with an `await`.
     pub(crate) ag_yield: bool,
+    /// Going on after a stop (`vm::recover`).
+    pub(crate) recovery: recover::Recovery,
     #[cfg(feature = "spike")]
     pub(crate) mode: reg::Mode,
     /// Instructions dispatched (stack and register), for the spike's report.
@@ -771,6 +775,10 @@ impl Vm {
     /// not nothing. `Budget::begin` is for its fuel, before or after this.
     pub fn start_program(&mut self, limit: u64, grace: u64, is_short: bool) {
         self.heap.set_mem_limit(limit);
+        if self.needs_recovery() {
+            self.recover();
+        }
+        self.make_ready();
         if is_short || self.heap.budget.is_starved() || self.heap.budget.room() < grace {
             let own = self.heap.budget.lend();
             self.collect_now();
@@ -836,7 +844,8 @@ impl Vm {
         if matches!(result, Err(Ex::Trap(_) | Ex::Unsupported(_))) {
             self.cut_off_modules();
         }
-        let jobs = self.run_jobs();
+        self.recovery.stopped |= self.is_cut(&result);
+        let jobs = if self.recovery.stopped { Ok(()) } else { self.run_jobs() };
         if jobs.is_err() {
             self.cut_off_modules();
         }
@@ -963,6 +972,7 @@ impl Vm {
         self.realm.push_roots(&mut few);
         self.modules.roots(&mut few);
         few.extend(self.last_match.roots());
+        few.extend(self.recovery.roots());
         // Handlers opened one inside the other have the same scope as a rule.
         let mut last = None;
         let mut scopes = 0;
@@ -1332,23 +1342,33 @@ impl Vm {
             let m = self.get_text(v, self.atoms.message, &mut held);
             match (n, m) {
                 (Ok(n), Ok(m)) => Ok((n, m)),
-                (Err(Ex::Trap(t)), _) | (_, Err(Ex::Trap(t))) => Err(t),
+                (Err(e), _) | (_, Err(e)) if self.is_stop(&e) => Err(e),
                 _ => Ok(("Error".to_string(), String::new())),
             }
         } else {
             match self.to_string(v).and_then(|s| Ok(self.host_text(s, &mut held)?)) {
                 Ok(m) => Ok(("Uncaught".to_string(), m)),
-                Err(Ex::Trap(t)) => Err(t),
+                Err(e) if self.is_stop(&e) => Err(e),
                 Err(_) => Ok(("Uncaught".to_string(), "?".to_string())),
             }
         };
         self.temp_roots.truncate(keep);
         self.unroot_atoms(keys);
         self.heap.budget.release_external(held);
+        let texts = texts.and_then(|texts| Ok(self.heap.budget.check_stop().map(|()| texts)?));
         match texts {
             Ok((name, message)) => Outcome::Error { name, message },
-            Err(t) => Outcome::Trap(t),
+            Err(e) => {
+                self.recovery.stopped |= self.recovery.on;
+                Vm::stopped(&e).expect("a limit, or something unsupported")
+            }
         }
+    }
+
+    /// Whether what a thrown value did as its text was made ends the program. Something unsupported does if the
+    /// machine goes on after a stop; without that it always was an error without a text.
+    fn is_stop(&self, e: &Ex) -> bool {
+        matches!(e, Ex::Trap(_)) || (self.recovery.on && matches!(e, Ex::Unsupported(_)))
     }
 
     fn get_text(&mut self, v: Value, key: Atom, held: &mut u64) -> R<String> {

@@ -986,7 +986,7 @@ impl Heap {
     pub fn ag_enqueue(&mut self, h: Handle<Obj>, r: AgReq) -> Result<(), Trap> {
         let n = self.ag(h).expect("an async generator").queue.len();
         let queue = &mut self.ag_mut(h).expect("an async generator").queue;
-        if n == queue.capacity() && queue.try_reserve(1).is_err() {
+        if n == queue.capacity() && (crate::budget::real_refused() || queue.try_reserve(1).is_err()) {
             return Err(Trap::OutOfMemory);
         }
         self.alloc_charge(list(n + 1, AGREQ_BYTES) - list(n, AGREQ_BYTES))?;
@@ -1001,9 +1001,11 @@ impl Heap {
         let left = queue.len();
         // As `shrink_spare` does for a list.
         if left < queue.capacity() / 4 {
-            let mut small = std::collections::VecDeque::with_capacity(2 * left);
-            small.append(queue);
-            *queue = small;
+            let mut small = std::collections::VecDeque::new();
+            if small.try_reserve_exact(2 * left).is_ok() {
+                small.append(queue);
+                *queue = small;
+            }
         }
         if r.is_some() {
             self.budget
@@ -2625,6 +2627,36 @@ impl Heap {
             }
         }
         h.finish()
+    }
+
+    /// Check that no object says it is busy while nothing runs. A registry may wait if it `is_queued`. For tests.
+    pub fn check_nothing_runs(&self, is_queued: impl Fn(Handle<Obj>) -> bool) -> Result<(), String> {
+        for (h, o) in self.objs.iter() {
+            let busy = match &o.class {
+                Class::Generator(g) => {
+                    let waits = g.ag.as_ref().map_or(0, |a| a.queue.len());
+                    let idle = g.ag.as_ref().is_none_or(|a| !a.executing && !a.awaiting_return);
+                    g.phase == GenPhase::Running
+                        || (idle && waits > 0)
+                        || (g.ag.as_ref().is_some_and(|a| a.executing) && g.phase != GenPhase::Suspended)
+                }
+                Class::FinReg(f) => f.queued != is_queued(h) || f.cells.iter().any(|c| c.is_spent()),
+                Class::Disposables(d) => d.in_use > 0 || d.moved_to.is_some() || d.handed,
+                Class::Iter { target, kind, .. } => crate::vm::is_helper_running(self, *target, *kind),
+                _ => false,
+            };
+            if busy {
+                let class = match &o.class {
+                    Class::Generator(g) if g.ag.is_some() => "async generator",
+                    Class::Generator(_) => "generator",
+                    Class::FinReg(_) => "registry",
+                    Class::Disposables(_) => "disposable stack",
+                    _ => "iterator helper",
+                };
+                return Err(format!("the {class} {} is busy", h.index()));
+            }
+        }
+        Ok(())
     }
 
     /// Check that no live cell points at a freed one. For tests.

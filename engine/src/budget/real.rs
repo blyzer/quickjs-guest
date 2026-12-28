@@ -27,10 +27,31 @@ pub(super) const STEP: u64 = LARGE;
 /// How much fuel, and so how many instructions, may go by between two looks.
 pub(crate) const LOOK_EVERY: u64 = 2_000;
 
+/// Whether a test wants no storage to be there (`budget::refuse`).
+#[inline(always)]
+pub(crate) fn real_refused() -> bool {
+    #[cfg(debug_assertions)]
+    return super::refuse::real();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
+/// The same for the memory limit.
+#[inline(always)]
+pub(super) fn counted_refused() -> bool {
+    #[cfg(debug_assertions)]
+    return super::refuse::counted();
+    #[cfg(not(debug_assertions))]
+    false
+}
+
 /// Make a list longer: by `want` items if there is memory for that, or by fewer, but not by less than `least`.
 #[cold]
 #[inline(never)]
 pub(crate) fn grow_list<T>(list: &mut Vec<T>, least: usize, mut want: usize) -> Result<(), Trap> {
+    if real_refused() {
+        return Err(Trap::OutOfMemory);
+    }
     while list.try_reserve_exact(want).is_err() {
         if want <= least {
             return Err(Trap::OutOfMemory);
@@ -53,7 +74,7 @@ impl Budget {
     /// Whether the machine has a block of `bytes`.
     #[inline]
     pub(crate) fn is_real(&self, bytes: u64) -> bool {
-        bytes < LARGE || self.room_for.is_none_or(|f| f(bytes as usize) != Room::None)
+        !real_refused() && (bytes < LARGE || self.room_for.is_none_or(|f| f(bytes as usize) != Room::None))
     }
 
     /// Room for one more item in a list that can get long, before the item is paid for: twice the room if there is memory

@@ -227,7 +227,10 @@ impl Meter {
         self.check()?;
         let s = &*self.0;
         let held = s.held.get().saturating_add(bytes);
-        if held > s.room.get() || ((held > s.mark.get() || bytes >= LARGE) && !self.is_real(held, bytes)) {
+        if held > s.room.get()
+            || super::real::counted_refused()
+            || ((held > s.mark.get() || bytes >= LARGE) && !self.is_real(held, bytes))
+        {
             s.stopped.set(Some(Trap::OutOfMemory));
             return Err(Trap::OutOfMemory);
         }

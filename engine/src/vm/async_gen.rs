@@ -127,6 +127,7 @@ impl Vm {
         let keep = self.temp_roots.len();
         self.temp_roots.push(Value::Object(g));
         let r = self.ag_drain_loop(g);
+        let r = self.or_close(g, r);
         self.temp_roots.truncate(keep);
         r
     }
@@ -193,6 +194,7 @@ impl Vm {
         } else {
             self.settle(req.promise, 2, value)
         };
+        let r = self.or_lose(Value::Object(req.promise), r);
         self.temp_roots.truncate(keep);
         r
     }
@@ -496,7 +498,8 @@ fn ag_resume(vm: &mut Vm, args: Argv, mode: u8) -> R<Value> {
         return Ok(Value::Undefined);
     }
     let v = vm.arg(args, 1);
-    vm.ag_run(g, mode, v)?;
+    let r = vm.ag_run(g, mode, v);
+    vm.or_close(g, r)?;
     vm.ag_drain(g)?;
     Ok(Value::Undefined)
 }
@@ -520,7 +523,8 @@ fn ag_return_settled(vm: &mut Vm, args: Argv, ok: bool) -> R<Value> {
     let v = vm.arg(args, 1);
     vm.heap.ag_mut(g).expect("an async generator").awaiting_return = false;
     if let Some(req) = vm.heap.ag_dequeue(g) {
-        vm.ag_complete(req, v, true, ok)?;
+        let r = vm.ag_complete(req, v, true, ok);
+        vm.or_close(g, r)?;
     }
     vm.ag_drain(g)?;
     Ok(Value::Undefined)

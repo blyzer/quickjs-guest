@@ -12,10 +12,12 @@ pub const COPY_FUEL_SHIFT: u32 = 4;
 mod gate;
 mod meter;
 mod real;
+#[cfg(debug_assertions)]
+pub mod refuse;
 
 pub use gate::{Gate, Question};
 pub use meter::Meter;
-pub(crate) use real::{grow_list, LOOK_EVERY};
+pub(crate) use real::{grow_list, real_refused, LOOK_EVERY};
 pub use real::{Room, RoomFor, LARGE};
 
 /// Why execution stopped before producing a value.
@@ -304,6 +306,9 @@ impl Budget {
     /// limit would be crossed.
     #[inline(always)]
     pub fn reserve(&mut self, bytes: u64) -> Result<(), Trap> {
+        if real::counted_refused() {
+            return Err(Trap::OutOfMemory);
+        }
         let next = self.mem_used.saturating_add(bytes);
         let total = next.saturating_add(self.ext_used);
         if total > self.mark {
@@ -344,6 +349,9 @@ impl Budget {
 
     /// Account for `bytes` kept outside the heap until `release_external`.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
+        if real::counted_refused() {
+            return Err(Trap::OutOfMemory);
+        }
         let total = self.total_used().saturating_add(bytes);
         if total > self.mark {
             self.look_closer(total, bytes)?;

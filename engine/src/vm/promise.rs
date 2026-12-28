@@ -53,7 +53,7 @@ pub(crate) struct Job {
     pub e: Value,
 }
 
-fn same_object(a: Value, b: Value) -> bool {
+pub(super) fn same_object(a: Value, b: Value) -> bool {
     matches!((a, b), (Value::Object(x), Value::Object(y)) if x == y)
 }
 
@@ -73,7 +73,10 @@ impl Vm {
     // ---- queue -----------------------------------------------------------------------------
 
     fn enqueue(&mut self, job: Job) -> R<()> {
-        self.make_job_room()?;
+        if let Err(t) = self.make_job_room() {
+            self.lose_job(job);
+            return Err(t.into());
+        }
         self.jobs.push_back(job);
         Ok(())
     }
@@ -81,9 +84,14 @@ impl Vm {
     /// Everything about one more job that can fail.
     fn make_job_room(&mut self) -> Result<(), Trap> {
         let (n, full) = (self.jobs.len(), self.jobs.capacity());
-        if n == full && self.jobs.try_reserve_exact(n.max(4)).is_err() {
-            let less = self.jobs.try_reserve_exact(n.max(4).div_ceil(8));
-            less.map_err(|_| Trap::OutOfMemory)?;
+        if n == full {
+            if crate::budget::real_refused() {
+                return Err(Trap::OutOfMemory);
+            }
+            if self.jobs.try_reserve_exact(n.max(4)).is_err() {
+                let less = self.jobs.try_reserve_exact(n.max(4).div_ceil(8));
+                less.map_err(|_| Trap::OutOfMemory)?;
+            }
         }
         self.heap.alloc_charge(JOB_BYTES)
     }
@@ -95,6 +103,14 @@ impl Vm {
     /// kept alive are let go before the first job and after every one: that is
     /// `ClearKeptObjects`, and it is why a target seen during one job can be gone in the next.
     pub fn run_jobs(&mut self) -> R<()> {
+        let r = self.run_all_jobs();
+        if self.is_cut(&r) {
+            self.recovery.stopped = true;
+        }
+        r
+    }
+
+    fn run_all_jobs(&mut self) -> R<()> {
         self.clear_kept();
         self.fail_cut_off()?;
         loop {
@@ -110,11 +126,14 @@ impl Vm {
                 if self.jobs.capacity() > 64 && self.jobs.len() < self.jobs.capacity() / 4 {
                     self.jobs.shrink_to(2 * self.jobs.len());
                 }
-                self.heap.budget.charge(JOB_FUEL)?;
+                let paid = self.heap.budget.charge(JOB_FUEL).map_err(Ex::from);
                 let keep = self.temp_roots.len();
                 self.temp_roots.extend_from_slice(&[job.a, job.b, job.c, job.d, job.e]);
-                let r = self.run_job(&job);
+                let r = paid.and_then(|()| self.run_job(&job));
                 self.temp_roots.truncate(keep);
+                if self.is_cut(&r) {
+                    self.lose_job(job);
+                }
                 r?;
             } else if let Some(reg) = self.cleanup_queue.pop_front() {
                 self.run_cleanup(reg)?;
@@ -220,7 +239,8 @@ impl Vm {
         };
         // Nothing collects in here, so what the reactions hold needs no root before it is in the queue.
         let mut res = Ok(());
-        for r in reactions {
+        let mut reactions = reactions.into_iter();
+        for r in reactions.by_ref() {
             // The reactions for both ways go, and a job takes the place of the two: this never needs more room.
             self.heap.budget.release(2 * REACTION_BYTES);
             freed -= 2 * REACTION_BYTES;
@@ -237,11 +257,26 @@ impl Vm {
             }
         }
         self.heap.budget.release(freed);
+        for r in reactions {
+            self.lose_job(Job {
+                kind: state - 1,
+                a: r.handler,
+                b: v,
+                c: r.promise,
+                d: r.resolve,
+                e: r.reject,
+            });
+        }
         res
     }
 
     /// What the resolve function does with its argument, after the already-resolved check.
     pub(super) fn resolve_promise(&mut self, p: Handle<Obj>, resolution: Value) -> R<()> {
+        let r = self.resolve_with(p, resolution);
+        self.or_lose(Value::Object(p), r)
+    }
+
+    fn resolve_with(&mut self, p: Handle<Obj>, resolution: Value) -> R<()> {
         let Value::Object(ro) = resolution else {
             return self.settle(p, 1, resolution);
         };
@@ -475,7 +510,12 @@ impl Vm {
             self.temp_roots.push(cell);
             let exec = self.promise_fn(F_EXECUTOR, cell, Vec::new(), 2, true)?;
             self.temp_roots.push(exec);
-            let made = self.construct_value(c, &[exec])?;
+            let made = self.construct_value(c, &[exec]);
+            if self.is_cut(&made) {
+                // The constructor can have shown the promise to the program by now.
+                self.lose_function(self.record_get(cell, 1));
+            }
+            let made = made?;
             self.temp_roots.push(made);
             let res = self.record_get(cell, 0);
             let rej = self.record_get(cell, 1);
@@ -508,7 +548,8 @@ impl Vm {
             let cap = self.new_capability_direct(c)?;
             self.temp_roots.push(cap.promise);
             self.temp_roots.push(cap.resolve);
-            self.cap_settle(cap, true, x)?;
+            let r = self.cap_settle(cap, true, x);
+            self.or_lose_cap(cap, r)?;
             Ok(cap.promise)
         })();
         self.temp_roots.truncate(keep);
@@ -648,7 +689,8 @@ fn promise_then(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
         vm.temp_roots.push(c);
         let cap = vm.new_capability_direct(c)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        vm.perform_then(p, f, r, Some(cap))?;
+        let r = vm.perform_then(p, f, r, Some(cap));
+        vm.or_lose_cap(cap, r)?;
         Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
@@ -710,7 +752,8 @@ fn promise_reject(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let out = (|| {
         let cap = vm.new_capability_direct(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        vm.cap_settle(cap, false, r)?;
+        let r = vm.cap_settle(cap, false, r);
+        vm.or_lose_cap(cap, r)?;
         Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
@@ -722,17 +765,20 @@ fn promise_with_resolvers(vm: &mut Vm, this: Value, _: Argv, _: bool) -> R<Value
     let out = (|| {
         let cap = vm.new_capability(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-        let o = vm.heap.new_object(Some(vm.realm.object_proto))?;
-        vm.temp_roots.push(Value::Object(o));
-        for (name, v) in [
-            ("promise", cap.promise),
-            ("resolve", cap.resolve),
-            ("reject", cap.reject),
-        ] {
-            let a = vm.heap.intern_permanent(name)?;
-            vm.heap.define(o, a, v, PropFlags::DEFAULT)?;
-        }
-        Ok(Value::Object(o))
+        let made = (|| {
+            let o = vm.heap.new_object(Some(vm.realm.object_proto))?;
+            vm.temp_roots.push(Value::Object(o));
+            for (name, v) in [
+                ("promise", cap.promise),
+                ("resolve", cap.resolve),
+                ("reject", cap.reject),
+            ] {
+                let a = vm.heap.intern_permanent(name)?;
+                vm.heap.define(o, a, v, PropFlags::DEFAULT)?;
+            }
+            Ok(Value::Object(o))
+        })();
+        vm.or_lose_cap(cap, made)
     })();
     vm.temp_roots.truncate(keep);
     out
@@ -759,7 +805,8 @@ fn promise_try(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
                 vm.temp_roots.push(e);
                 let cap = vm.new_capability_direct(this)?;
                 vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
-                vm.cap_settle(cap, false, e)?;
+                let r = vm.cap_settle(cap, false, e);
+                vm.or_lose_cap(cap, r)?;
                 Ok(cap.promise)
             }
             Err(e) => Err(e),
@@ -798,16 +845,15 @@ fn combinator(vm: &mut Vm, this: Value, args: Argv, kind: Combinator) -> R<Value
         let cap = vm.new_capability(this)?;
         vm.temp_roots.extend_from_slice(&[cap.promise, cap.resolve, cap.reject]);
         // Anything that goes wrong from here on rejects the promise instead of throwing.
-        let body = combinator_body(vm, this, iterable, kind, cap);
-        match body {
-            Ok(()) => Ok(cap.promise),
+        let done = match combinator_body(vm, this, iterable, kind, cap) {
             Err(Ex::Throw(e)) => {
                 vm.temp_roots.push(e);
-                vm.call_value(cap.reject, Value::Undefined, &[e])?;
-                Ok(cap.promise)
+                vm.call_value(cap.reject, Value::Undefined, &[e]).map(|_| ())
             }
-            Err(e) => Err(e),
-        }
+            r => r,
+        };
+        vm.or_lose_cap(cap, done)?;
+        Ok(cap.promise)
     })();
     vm.temp_roots.truncate(keep);
     out

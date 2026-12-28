@@ -328,7 +328,10 @@ impl Vm {
         let paid = self.heap.budget.charge(fuel).map_err(Ex::from);
         let room = paid.and_then(|()| self.stack_room(n + 2));
         if let Err(e) = room.and_then(|()| self.handler_room(open)) {
-            let _ = self.heap.gen_put(g, st);
+            if self.heap.gen_put(g, st).is_err() {
+                // There is no fuel to put it back either.
+                self.gen_finish(g);
+            }
             return Err(e);
         }
         let f_idx = self.stack.len();

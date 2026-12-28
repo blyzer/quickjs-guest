@@ -41,6 +41,7 @@ pub(crate) struct Loan {
     gate: Option<Gate>,
     turns: u64,
     turn_limit: u64,
+    mem_peak: u64,
 }
 
 impl Budget {
@@ -152,13 +153,14 @@ impl Budget {
             gate: self.gate.take(),
             turns: self.turns,
             turn_limit: self.turn_limit,
+            mem_peak: self.mem_peak,
         };
         self.begin(u64::MAX, u64::MAX);
         own
     }
 
     /// Go on as before `lend`. The fuel that was spent since is added to the limits, not taken back: `fuel_used` only
-    /// rises, and what was noted of it stays right.
+    /// rises, and what was noted of it stays right. Memory that was taken since and given back is not in the peak.
     pub(crate) fn give_back(&mut self, own: Loan) {
         let spent = self.fuel_used - own.fuel_used;
         // 0 says that the program was stopped, and stays.
@@ -169,6 +171,7 @@ impl Budget {
         self.ask_at = own.ask_at.saturating_add(spent).min(self.fuel_limit);
         (self.over, self.gate) = (own.over, own.gate);
         (self.turns, self.turn_limit) = (own.turns, own.turn_limit);
+        self.mem_peak = own.mem_peak.max(self.total_used());
         self.aim();
     }
 }
@@ -206,7 +209,10 @@ mod tests {
         b.begin(1000, 10);
         b.charge(50).unwrap();
         b.add_turns(3);
+        b.reserve(100).unwrap();
         let own = b.lend();
+        b.reserve(500).unwrap();
+        b.release(400);
         STOP.set(true);
         b.charge(5000).unwrap();
         b.add_turns(5000);
@@ -214,6 +220,7 @@ mod tests {
         b.give_back(own);
         STOP.set(false);
         assert_eq!((ASKED.get(), b.turns(), b.fuel_used()), (0, 3, 5050));
+        assert_eq!((b.mem_used(), b.mem_peak()), (200, 200));
         // The next question comes as far away as it was, and so does the end.
         b.charge(50).unwrap();
         assert_eq!(ASKED.get(), 0);

@@ -71,6 +71,11 @@ fn handler_bytes(n: usize) -> u64 {
     }
 }
 
+/// What room for so many operands and open handlers counts for.
+pub(super) fn room_bytes(stack: usize, handlers: usize) -> u64 {
+    stack_bytes(stack) + handler_bytes(handlers)
+}
+
 /// What the `finally` with this table does for a pending jump. Apart from the loop, whose code is sensitive to its size.
 #[inline(never)]
 fn fin_action(code: &Code, table: u32, kind: u32) -> FinAction {

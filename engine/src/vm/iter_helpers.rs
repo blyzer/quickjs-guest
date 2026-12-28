@@ -81,6 +81,12 @@ fn snum(vm: &Vm, s: Handle<Obj>, i: usize) -> f64 {
     }
 }
 
+/// Whether an iterator of this `kind` with the state `s` is a helper that is running. For tests.
+pub(crate) fn is_helper_running(heap: &crate::heap::Heap, s: Value, kind: u8) -> bool {
+    let state = |s| heap.array_dense_get(s, S_STATE);
+    kind == HELPER && matches!(s, Value::Object(s) if matches!(state(s), Value::Number(n) if n == RUNNING))
+}
+
 /// The helper or wrapper behind `this`, checked to be of kind `want`: its object and state array.
 fn state_of(vm: &mut Vm, this: Value, want: u8) -> R<(Handle<Obj>, Handle<Obj>)> {
     if let Value::Object(h) = this {

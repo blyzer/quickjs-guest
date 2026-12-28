@@ -24,6 +24,11 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    /// What it counts outside the heap.
+    pub(crate) fn lasting_bytes(&self) -> u64 {
+        REGISTERED_BYTES * self.by_key.len() as u64
+    }
+
     pub(crate) fn contains(&self, a: Atom) -> bool {
         self.symbols.contains(&a)
     }

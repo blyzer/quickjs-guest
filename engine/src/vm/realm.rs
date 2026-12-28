@@ -231,6 +231,7 @@ impl Vm {
             cleanup_queue: std::collections::VecDeque::new(),
             gen_yielded: None,
             ag_yield: false,
+            recovery: Default::default(),
             #[cfg(feature = "spike")]
             mode: super::reg::mode(),
             #[cfg(feature = "spike")]
@@ -250,6 +251,13 @@ impl Vm {
 
     /// A native function object, defined on `target` under `name` unless `target` is None.
     pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
+        let known = self.natives.len();
+        // One that could not be finished is never called, and whoever needs it makes another.
+        self.native_entry(name, len, f, ctor)
+            .inspect_err(|_| self.natives.truncate(known))
+    }
+
+    fn native_entry(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
         self.natives.push(NativeEntry {
             f,
             ctor,
