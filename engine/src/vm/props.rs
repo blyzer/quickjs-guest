@@ -488,6 +488,14 @@ impl Vm {
             let n = self.heap.array_dense_count(h, iu);
             self.expect_room(named_elements_bytes(n));
             self.make_room(n as u64 * SLOT_BYTES);
+            // The elements twice for a moment, the second time in a list that may double.
+            let moved = self.heap.array_len(h) - iu;
+            let more = self.heap.budget.more(&mut self.temp_roots, moved);
+            let checked = more.and_then(|()| self.heap.check_real((moved * size_of::<Value>()) as u64));
+            if let Err(t) = checked {
+                self.temp_roots.truncate(keep);
+                return Err(t.into());
+            }
             let tail = self.heap.array_split_off(h, iu);
             self.heap.array_mark_sparse(h);
             let at = self.temp_roots.len();
@@ -533,10 +541,13 @@ impl Vm {
             for a in self.heap.own_keys(h)? {
                 if let Key::Index(i) = self.key_of_atom(a) {
                     if i >= n {
+                        self.heap.budget.one_more(&mut idx)?;
                         idx.push((i, a));
                     }
                 }
             }
+            // The sort copies them.
+            self.heap.check_real(8 * idx.len() as u64)?;
             idx.sort_by_key(|x| std::cmp::Reverse(x.0));
             for (i, a) in idx {
                 if !self.heap.delete(h, a)? {

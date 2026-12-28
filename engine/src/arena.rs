@@ -8,6 +8,7 @@
 //! A sweep drops the free slots at the end and their storage. The other free slots are used again from
 //! the lowest up, so that the end comes free sooner.
 
+use crate::budget::{grow_list, Budget, Trap};
 use std::cell::Cell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -96,7 +97,12 @@ pub struct Arena<T> {
 /// block instead, and that leaves a gap that no other block of the old size fits in: a program that makes lists
 /// long and then short would take new memory for each, though the short ones are all that is counted.
 pub(crate) fn move_to_room<T>(list: &mut Vec<T>, room: usize) {
-    let mut small = Vec::with_capacity(room.max(list.len()));
+    let mut small = Vec::new();
+    if small.try_reserve_exact(room.max(list.len())).is_err() {
+        // No memory for both at once.
+        list.shrink_to(room);
+        return;
+    }
     small.append(list);
     *list = small;
 }
@@ -113,10 +119,11 @@ pub(crate) fn shrink_to_double<T>(list: &mut Vec<T>) {
 /// has no room for needs no storage either, which is up to half of it. The least step keeps the copies few.
 #[cold]
 #[inline(never)]
-pub(crate) fn grow<T>(list: &mut Vec<T>, more: u64) {
+pub(crate) fn grow<T>(list: &mut Vec<T>, more: u64) -> Result<(), Trap> {
     let len = list.len().max(4);
     let more = usize::try_from(more).unwrap_or(len).saturating_add(1);
-    list.reserve_exact(more.clamp(len.div_ceil(8), len));
+    let least = len.div_ceil(8);
+    grow_list(list, least, more.clamp(least, len))
 }
 
 impl<T> Arena<T> {
@@ -157,21 +164,23 @@ impl<T> Arena<T> {
 
     /// Put `value` in the lowest free slot, or in a new one. `more` says how many others may follow at most: it
     /// is asked when the storage has to grow.
-    pub fn alloc(&mut self, value: T, more: impl FnOnce() -> u64) -> Handle<T> {
+    /// Fails, with nothing done, only when there is no memory for the storage.
+    #[inline(always)]
+    pub fn alloc(&mut self, value: T, more: impl FnOnce() -> u64) -> Result<Handle<T>, Trap> {
         let index = self.first_free;
         if let Some(slot) = self.slots.get_mut(index as usize) {
             self.first_free = slot.link.get();
             self.free -= 1;
             slot.link.set(UNMARKED);
             slot.value = Some(value);
-            Handle {
+            Ok(Handle {
                 index,
                 gen: slot.gen,
                 _marker: PhantomData,
-            }
+            })
         } else {
             if self.slots.len() == self.slots.capacity() {
-                grow(&mut self.slots, more());
+                grow(&mut self.slots, more())?;
             }
             let (index, gen) = (self.slots.len() as u32, self.fresh_gen);
             self.slots.push(Slot {
@@ -179,11 +188,28 @@ impl<T> Arena<T> {
                 link: Cell::new(UNMARKED),
                 value: Some(value),
             });
-            Handle {
+            Ok(Handle {
                 index,
                 gen,
                 _marker: PhantomData,
-            }
+            })
+        }
+    }
+
+    /// Whether there are few places left and no memory for more.
+    pub(crate) fn is_cramped(&self, budget: &Budget) -> bool {
+        const FEW: usize = 4096;
+        let places = self.free as usize + self.slots.capacity() - self.slots.len();
+        places < FEW && !budget.is_real((self.slots.capacity() / 8 * 9 * Self::SLOT) as u64)
+    }
+
+    /// Storage for `n` more values, so that the next `n` calls of `alloc` succeed.
+    #[inline]
+    pub(crate) fn make_places(&mut self, n: usize, more: impl FnOnce() -> u64) -> Result<(), Trap> {
+        if self.free as usize >= n || self.slots.capacity() - self.slots.len() >= n {
+            Ok(())
+        } else {
+            grow(&mut self.slots, more().max(n as u64))
         }
     }
 
@@ -243,6 +269,23 @@ impl<T> Arena<T> {
     /// Handles of every live value, in slot order.
     pub fn handles(&self) -> Vec<Handle<T>> {
         self.iter().map(|(h, _)| h).collect()
+    }
+
+    /// The value at place `i`, if one is there.
+    pub fn handle_at(&self, i: usize) -> Option<Handle<T>> {
+        let slot = self.slots.get(i).filter(|s| s.value.is_some())?;
+        Some(Handle {
+            index: i as u32,
+            gen: slot.gen,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Forget the marks and free nothing.
+    pub fn unmark(&mut self) {
+        for slot in self.slots.iter_mut().filter(|s| s.value.is_some()) {
+            slot.link.set(UNMARKED);
+        }
     }
 
     /// Free every unmarked value, clear the marks, and return how many values were freed and the sum
@@ -314,7 +357,9 @@ mod tests {
         let mut old: Vec<Handle<u32>> = Vec::new();
         for round in 0..20 {
             // Different numbers of slots are dropped, and a few that were free before go with them.
-            let fresh: Vec<_> = (0..100 + round * 37 % 90).map(|i| a.alloc(i, || 1 << 20)).collect();
+            let fresh: Vec<_> = (0..100 + round * 37 % 90)
+                .map(|i| a.alloc(i, || 1 << 20).unwrap())
+                .collect();
             for &h in &old {
                 assert!(a.get(h).is_none() && a.get_mut(h).is_none() && a.mark(h).is_none() && !fresh.contains(&h));
             }
@@ -332,7 +377,7 @@ mod tests {
         let mut grown = 0;
         for i in 0..1000u32 {
             let before = a.capacity();
-            a.alloc(i, || 999 - u64::from(i));
+            a.alloc(i, || 999 - u64::from(i)).unwrap();
             grown += u32::from(a.capacity() != before);
         }
         assert!(a.capacity() < 1010 && grown < 12, "{} {grown}", a.capacity());
@@ -340,7 +385,7 @@ mod tests {
         let mut a = Arena::new();
         for i in 0..1000u32 {
             let before = a.capacity();
-            a.alloc(i, || 0);
+            a.alloc(i, || 0).unwrap();
             grown += u32::from(a.capacity() != before);
         }
         assert!(grown < 80, "{grown}");
@@ -349,19 +394,19 @@ mod tests {
     #[test]
     fn free_slots_at_the_end_go_with_their_storage() {
         let mut a = Arena::new();
-        let all: Vec<_> = (0..10_000).map(|i| a.alloc(i, || 1 << 20)).collect();
+        let all: Vec<_> = (0..10_000).map(|i| a.alloc(i, || 1 << 20).unwrap()).collect();
         keep(&mut a, &[all[9_999]]);
         assert_eq!((a.slot_count(), a.free_count()), (10_000, 9_999));
         keep(&mut a, &[all[9_999]]);
         assert_eq!((a.slot_count(), a.free_count()), (10_000, 9_999));
         // The lowest is used first, and a value in it does not keep the rest.
-        let low: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20)).collect();
+        let low: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20).unwrap()).collect();
         assert!(low.iter().enumerate().all(|(i, h)| h.index() == i as u32));
         keep(&mut a, &[low[100], low[150]]);
         assert_eq!((a.slot_count(), a.free_count()), (151, 149));
         assert!(a.capacity() <= 302, "{}", a.capacity());
         // The list of free slots names none of those that were dropped.
-        let more: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20).index()).collect();
+        let more: Vec<_> = (0..200).map(|i| a.alloc(i, || 1 << 20).unwrap().index()).collect();
         let want: Vec<u32> = (0..100).chain(101..150).chain(151..202).collect();
         assert_eq!(more, want);
         keep(&mut a, &[]);

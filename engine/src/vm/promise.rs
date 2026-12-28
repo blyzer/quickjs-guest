@@ -16,6 +16,7 @@ use super::realm::HIDDEN;
 
 use super::{Argv, Ex, Key, NativeFn, Vm, R};
 use crate::arena::Handle;
+use crate::budget::Trap;
 use crate::shape::PropFlags;
 use crate::value::{reactions, Class, Obj, PState, Reaction, Value, JOB_BYTES, REACTION_BYTES};
 
@@ -72,9 +73,19 @@ impl Vm {
     // ---- queue -----------------------------------------------------------------------------
 
     fn enqueue(&mut self, job: Job) -> R<()> {
-        self.heap.alloc_charge(JOB_BYTES)?;
+        self.make_job_room()?;
         self.jobs.push_back(job);
         Ok(())
+    }
+
+    /// Everything about one more job that can fail.
+    fn make_job_room(&mut self) -> Result<(), Trap> {
+        let (n, full) = (self.jobs.len(), self.jobs.capacity());
+        if n == full && self.jobs.try_reserve_exact(n.max(4)).is_err() {
+            let less = self.jobs.try_reserve_exact(n.max(4).div_ceil(8));
+            less.map_err(|_| Trap::OutOfMemory)?;
+        }
+        self.heap.alloc_charge(JOB_BYTES)
     }
 
     /// Run queued jobs until there are none. A trap (out of fuel or memory) stops the run.
@@ -90,8 +101,8 @@ impl Vm {
             // A job that only runs native code gets to no other place where a collection may start. Not after the last
             // one: nothing would stop the run then if the fuel for the collection is not there.
             let waiting = !self.jobs.is_empty() || !self.cleanup_queue.is_empty();
-            if waiting && self.heap.should_collect() {
-                self.collect();
+            if waiting && self.heap.budget.has_work() {
+                self.attend();
             }
             if let Some(job) = self.jobs.pop_front() {
                 self.heap.budget.release(JOB_BYTES);
@@ -281,6 +292,14 @@ impl Vm {
         };
         match state {
             0 => {
+                if waiting != 0 {
+                    self.heap.grow_in(p, |budget, class| match class {
+                        Class::Promise(ps) => budget
+                            .one_more(&mut ps.fulfill)
+                            .and_then(|()| budget.one_more(&mut ps.reject)),
+                        _ => Ok(()),
+                    })?;
+                }
                 self.heap
                     .alloc_charge(2 * (reactions(waiting + 1) - reactions(waiting)))?;
                 if let Class::Promise(ps) = self.heap.class_mut(p) {

@@ -212,6 +212,10 @@ impl Vm {
 
     fn add_disposable(&mut self, h: Handle<Obj>, value: Value, method: Value, is_async: bool) -> R<()> {
         let n = self.disposables_mut(h).items.len();
+        let items = &mut self.disposables_mut(h).items;
+        if n == items.capacity() {
+            crate::budget::grow_list(items, 1, n.max(4))?;
+        }
         self.heap.alloc_charge(list_step(n, RESOURCE_BYTES))?;
         self.disposables_mut(h).items.push(Resource {
             value,

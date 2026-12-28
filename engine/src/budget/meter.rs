@@ -1,6 +1,7 @@
 //! The allowance of a compilation, and what it counts.
 
-use super::{Budget, Gate, Question, Trap};
+use super::real::STEP;
+use super::{Budget, Gate, Question, Room, RoomFor, Trap, LARGE};
 use crate::stack;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -9,7 +10,7 @@ impl Budget {
     /// An allowance for one compilation: what is left of the fuel and the memory now. Nothing it
     /// counts reaches the budget before `settle` or `close_meter`.
     pub fn open_meter(&self) -> Meter {
-        let m = Meter::unlimited();
+        let m = Meter::with(self.room_for);
         m.0.counted.set(true);
         self.lend_fuel(&m.0);
         m.0.room.set(self.room());
@@ -98,12 +99,21 @@ struct MeterState {
     counted: Cell<bool>,
     /// Native stack in use (see `stack`), what was in use when the meter was opened included.
     stack: Cell<u32>,
+    /// As in the budget; `mark` is about `held`.
+    room_for: Option<RoomFor>,
+    mark: Cell<u64>,
 }
 
 impl Meter {
     /// A meter that never stops: for callers with no machine, such as a parse-only check.
     pub fn unlimited() -> Meter {
+        Meter::with(None)
+    }
+
+    fn with(room_for: Option<RoomFor>) -> Meter {
         Meter(Rc::new(MeterState {
+            room_for,
+            mark: Cell::new(if room_for.is_some() { 0 } else { u64::MAX }),
             fuel: Cell::new(0),
             fuel_left: Cell::new(u64::MAX),
             limit_left: Cell::new(u64::MAX),
@@ -207,7 +217,7 @@ impl Meter {
         self.check()?;
         let s = &*self.0;
         let held = s.held.get().saturating_add(bytes);
-        if held > s.room.get() {
+        if held > s.room.get() || ((held > s.mark.get() || bytes >= LARGE) && !self.is_real(held, bytes)) {
             s.stopped.set(Some(Trap::OutOfMemory));
             return Err(Trap::OutOfMemory);
         }
@@ -216,6 +226,16 @@ impl Meter {
             s.peak.set(held);
         }
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_real(&self, held: u64, bytes: u64) -> bool {
+        let Some(room_for) = self.0.room_for else { return true };
+        self.0.mark.set(held.saturating_add(STEP));
+        // Of the lists that a front end makes some double on their own. Each is a part of what is held.
+        let block = bytes.max(held / 4);
+        room_for(if block < LARGE { 0 } else { block as usize }) != Room::None
     }
 
     /// Give `bytes` back.

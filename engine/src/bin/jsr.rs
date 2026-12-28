@@ -130,7 +130,16 @@ fn main() {
         every,
     });
     host::SEEN.with(|s| s.borrow_mut().at = std::time::Instant::now());
-    let report = Vm::run_watched(program, limits, stress, &Watch { gate, turns });
+    let report = Vm::run_watched(
+        program,
+        limits,
+        stress,
+        &Watch {
+            gate,
+            turns,
+            room_for: None,
+        },
+    );
     if gate.is_some() {
         let after = report.fuel_used;
         host::SEEN.with(|s| {

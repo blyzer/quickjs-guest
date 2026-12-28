@@ -31,6 +31,18 @@ pub struct Question {
     pub room: u64,
 }
 
+/// What a program had when `Budget::lend` set it aside.
+#[must_use]
+pub(crate) struct Loan {
+    fuel_used: u64,
+    fuel_limit: u64,
+    ask_at: u64,
+    over: Trap,
+    gate: Option<Gate>,
+    turns: u64,
+    turn_limit: u64,
+}
+
 impl Budget {
     /// Ask `gate` from here on, the first time after `gate.every` more fuel. `Vm::set_gate` is the way in: while a
     /// machine is made its host has no number to ask about yet.
@@ -126,6 +138,115 @@ impl Budget {
             Err(self.over)
         } else {
             Ok(())
+        }
+    }
+
+    /// Set the program aside for work that is not its own, such as what comes between two programs: until `give_back`
+    /// nothing is limited but memory, no turn counts and nobody is asked.
+    pub(crate) fn lend(&mut self) -> Loan {
+        let own = Loan {
+            fuel_used: self.fuel_used,
+            fuel_limit: self.fuel_limit,
+            ask_at: self.ask_at,
+            over: self.over,
+            gate: self.gate.take(),
+            turns: self.turns,
+            turn_limit: self.turn_limit,
+        };
+        self.begin(u64::MAX, u64::MAX);
+        own
+    }
+
+    /// Go on as before `lend`. The fuel that was spent since is added to the limits, not taken back: `fuel_used` only
+    /// rises, and what was noted of it stays right.
+    pub(crate) fn give_back(&mut self, own: Loan) {
+        let spent = self.fuel_used - own.fuel_used;
+        // 0 says that the program was stopped, and stays.
+        self.fuel_limit = match own.fuel_limit {
+            0 => 0,
+            n => n.saturating_add(spent),
+        };
+        self.ask_at = own.ask_at.saturating_add(spent).min(self.fuel_limit);
+        (self.over, self.gate) = (own.over, own.gate);
+        (self.turns, self.turn_limit) = (own.turns, own.turn_limit);
+        self.aim();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ASKED: Cell<u32> = const { Cell::new(0) };
+        static STOP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn should_stop(_: &Question) -> bool {
+        ASKED.set(ASKED.get() + 1);
+        STOP.get()
+    }
+
+    fn gated() -> Budget {
+        ASKED.set(0);
+        STOP.set(false);
+        let mut b = Budget::unlimited();
+        b.set_gate(Some(Gate {
+            should_stop,
+            id: 1,
+            every: 100,
+        }));
+        b
+    }
+
+    #[test]
+    fn a_loan_is_nobodys_expense() {
+        let mut b = gated();
+        b.begin(1000, 10);
+        b.charge(50).unwrap();
+        b.add_turns(3);
+        let own = b.lend();
+        STOP.set(true);
+        b.charge(5000).unwrap();
+        b.add_turns(5000);
+        b.poll().unwrap();
+        b.give_back(own);
+        STOP.set(false);
+        assert_eq!((ASKED.get(), b.turns(), b.fuel_used()), (0, 3, 5050));
+        // The next question comes as far away as it was, and so does the end.
+        b.charge(50).unwrap();
+        assert_eq!(ASKED.get(), 0);
+        b.charge(1).unwrap();
+        assert_eq!(ASKED.get(), 1);
+        for _ in 0..899 {
+            b.charge(1).unwrap();
+        }
+        assert_eq!(b.charge(1), Err(Trap::OutOfFuel));
+    }
+
+    #[test]
+    fn a_stop_outlasts_a_loan_and_ends_at_the_next_program() {
+        for turns in [u64::MAX, 0] {
+            let mut b = gated();
+            b.begin(u64::MAX, turns);
+            b.turn();
+            STOP.set(true);
+            let why = b.charge(101).unwrap_err();
+            assert_eq!(why, if turns == 0 { Trap::OutOfFuel } else { Trap::Interrupted });
+            let own = b.lend();
+            b.charge(777).unwrap();
+            b.check_stop().unwrap();
+            b.give_back(own);
+            assert_eq!((b.check_stop(), b.charge(1), b.poll()), (Err(why), Err(why), Err(why)));
+            assert!(b.step() && b.step_due() == Err(why));
+            assert!(!b.spend(1) && !b.take(1, 0) && !b.step_ahead(1));
+            assert_eq!(ASKED.get(), 1);
+            STOP.set(false);
+            b.begin(u64::MAX, turns);
+            assert_eq!((b.check_stop(), b.charge(100), b.turns()), (Ok(()), Ok(()), 0));
+            b.charge(1).unwrap();
+            assert_eq!(ASKED.get(), 2);
         }
     }
 }

@@ -727,6 +727,7 @@ impl Vm {
         if (argc >= MANY_ARGS || self.is_eager()) && (code.rest_slot.is_some() || code.args_slot.is_some()) {
             let lists = u64::from(code.rest_slot.is_some()) + u64::from(code.args_slot.is_some());
             self.make_room(lists * list(argc, SLOT_BYTES));
+            self.heap.check_real(lists * (argc * size_of::<Value>()) as u64)?;
         }
         // A rest parameter takes the arguments past the named ones, as an array.
         let rest = if code.rest_slot.is_some() {
@@ -1039,6 +1040,11 @@ impl Vm {
         let want = self.stack.len() + n;
         if want > self.stack_counted || self.is_eager() {
             self.room_beside(v, stack_bytes(want.next_power_of_two()));
+        }
+        if n >= 1024 {
+            // As arguments they are copied a few times: `arguments`, a rest parameter, the list of a built-in.
+            self.heap.budget.more(&mut self.stack, n)?;
+            self.heap.check_real((4 * n * size_of::<Value>()) as u64)?;
         }
         self.stack_room(n)
     }

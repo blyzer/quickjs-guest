@@ -142,6 +142,8 @@ impl Vm {
         self.heap
             .budget
             .charge(Budget::copy_fuel((self.stack.len() - ret_sp) as u64))?;
+        self.heap
+            .check_real(((self.stack.len() - ret_sp) * size_of::<Value>()) as u64)?;
         let f = self.frames.last().expect("a frame is running");
         let state = GenState {
             phase: GenPhase::Start,
@@ -191,6 +193,8 @@ impl Vm {
     #[inline(never)]
     pub(super) fn gen_suspend(&mut self, v: Value, raw: bool) -> R<()> {
         self.room_to_save(v);
+        let values = self.stack.len() - self.frames.last().expect("a frame is running").ret_sp;
+        self.heap.check_real((values * size_of::<Value>()) as u64)?;
         let g = *self.gen_stack.last().expect("a generator is running");
         let f = self.frames.last().expect("a frame is running");
         let Value::Object(fo) = f.callee else {

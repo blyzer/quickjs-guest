@@ -11,9 +11,12 @@ pub const COPY_FUEL_SHIFT: u32 = 4;
 
 mod gate;
 mod meter;
+mod real;
 
 pub use gate::{Gate, Question};
 pub use meter::Meter;
+pub(crate) use real::{grow_list, LOOK_EVERY};
+pub use real::{Room, RoomFor, LARGE};
 
 /// Why execution stopped before producing a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +53,8 @@ pub struct Budget {
     ask_at: u64,
     /// Only rises, through all programs of a machine.
     fuel_used: u64,
-    /// What `step` compares with, never more than `ask_at`. Only `aim` raises it. To set it to 0 is always right: the
-    /// next instruction then looks closer (`step_due`).
+    /// What `step` compares with, never more than `ask_at` or `look_at`. Only `aim` raises it. To set it to 0 is always
+    /// right: the next instruction then looks closer (`step_due`).
     stop: u64,
     /// 0 once the program was stopped for another reason than its fuel, until `begin`.
     fuel_limit: u64,
@@ -75,6 +78,17 @@ pub struct Budget {
     margin: u64,
     /// Bytes in use at which the next collection is due.
     soft_limit: u64,
+    /// The machine's own memory (`budget::real`), and the bytes in use from which on `reserve` has to look closer: the
+    /// limit, or less when there is something to ask.
+    room_for: Option<RoomFor>,
+    mark: u64,
+    /// The fuel after which a program looks how much memory is left. Without `room_for` it never does.
+    look_at: u64,
+    /// Bytes in use after the last collection, and the fuel used then.
+    collected: u64,
+    collected_at: u64,
+    /// See `starve`.
+    starved: bool,
 }
 
 impl Budget {
@@ -96,6 +110,12 @@ impl Budget {
             tight_from: mem_limit.saturating_sub(TIGHT),
             margin: TIGHT,
             soft_limit: u64::MAX,
+            room_for: None,
+            mark: mem_limit,
+            look_at: u64::MAX,
+            collected: 0,
+            collected_at: 0,
+            starved: false,
         }
     }
 
@@ -198,7 +218,10 @@ impl Budget {
         if self.fuel_used > self.fuel_limit {
             return Err(self.over);
         }
-        let due = self.collection_due() || self.fuel_used > self.ask_at;
+        if self.starved {
+            return Err(self.end_starved());
+        }
+        let due = self.has_work() || self.fuel_used > self.ask_at;
         if !due {
             self.aim();
         }
@@ -207,7 +230,17 @@ impl Budget {
 
     /// Set `stop` for the instructions that follow: to the first point where one of them has something to do.
     pub(crate) fn aim(&mut self) {
-        self.stop = if self.collection_due() { 0 } else { self.ask_at };
+        self.stop = if self.collection_due() || self.starved {
+            0
+        } else {
+            self.ask_at.min(self.look_at)
+        };
+    }
+
+    /// Whether there is a collection to make, or a look to take.
+    #[inline]
+    pub(crate) fn has_work(&self) -> bool {
+        self.collection_due() || self.is_look_due()
     }
 
     #[inline]
@@ -268,12 +301,12 @@ impl Budget {
 
     /// Account `bytes` of new heap. Fails without changing anything when the
     /// limit would be crossed.
-    #[inline]
+    #[inline(always)]
     pub fn reserve(&mut self, bytes: u64) -> Result<(), Trap> {
         let next = self.mem_used.saturating_add(bytes);
         let total = next.saturating_add(self.ext_used);
-        if total > self.mem_limit {
-            return Err(Trap::OutOfMemory);
+        if total > self.mark {
+            self.look_closer(total, bytes)?;
         }
         self.mem_used = next;
         if next >= self.soft_limit {
@@ -301,7 +334,7 @@ impl Budget {
     #[inline]
     pub fn check_fits(&self, bytes: u64) -> Result<(), Trap> {
         let total = self.total_used().saturating_add(bytes);
-        if total > self.mem_limit {
+        if total > self.mem_limit || (bytes >= LARGE && !self.is_real(bytes)) {
             Err(Trap::OutOfMemory)
         } else {
             Ok(())
@@ -311,8 +344,8 @@ impl Budget {
     /// Account for `bytes` kept outside the heap until `release_external`.
     pub fn reserve_external(&mut self, bytes: u64) -> Result<(), Trap> {
         let total = self.total_used().saturating_add(bytes);
-        if total > self.mem_limit {
-            return Err(Trap::OutOfMemory);
+        if total > self.mark {
+            self.look_closer(total, bytes)?;
         }
         self.ext_used += bytes;
         self.set_tight();

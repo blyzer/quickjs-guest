@@ -242,6 +242,7 @@ impl<U: Unit> M<'_, U> {
 
     #[inline]
     fn push(&mut self, e: Bt, budget: &mut Budget) -> Result<(), Trap> {
+        budget.one_more(&mut self.stack)?;
         self.stack.push(e);
         if self.stack.len().is_multiple_of(STACK_CHUNK)
             && self.stack.len() / STACK_CHUNK * (STACK_CHUNK_BYTES as usize) > self.reserved as usize

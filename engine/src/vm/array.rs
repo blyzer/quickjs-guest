@@ -391,12 +391,7 @@ pub(super) fn list_push(vm: &mut Vm, list: Handle<Obj>, v: Value) -> R<()> {
     let (bytes, step) = (OBJ_BASE + crate::value::list(n, SLOT_BYTES), list_step(n, SLOT_BYTES));
     let fuel = Budget::alloc_fuel(bytes + step) - Budget::alloc_fuel(bytes);
     vm.heap.budget.charge(fuel)?;
-    vm.heap.budget.reserve(step)?;
-    if let Class::Array { elems, len, .. } = vm.heap.class_mut(list) {
-        elems.push(v);
-        *len = elems.len() as u32;
-    }
-    Ok(())
+    Ok(vm.heap.list_add(list, v, step)?)
 }
 
 /// Run `f` with `bytes` counted for what it keeps outside the heap, and give them back however it ends.

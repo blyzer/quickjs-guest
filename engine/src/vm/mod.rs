@@ -62,7 +62,7 @@ mod render;
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::{Budget, Gate, Trap, TIGHT};
+use crate::budget::{Budget, Gate, RoomFor, Trap, TIGHT};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
@@ -507,6 +507,8 @@ pub struct Watch {
     pub gate: Option<Gate>,
     /// How many loops and calls the program may take (`Budget::begin`).
     pub turns: u64,
+    /// The host's own memory (`Budget::with_memory`).
+    pub room_for: Option<RoomFor>,
 }
 
 impl Default for Watch {
@@ -514,6 +516,7 @@ impl Default for Watch {
         Watch {
             gate: None,
             turns: u64::MAX,
+            room_for: None,
         }
     }
 }
@@ -680,7 +683,10 @@ impl Vm {
 
     /// `run_program` with a host behind it.
     pub fn run_watched(program: steps::Program, limits: Limits, stress: bool, watch: &Watch) -> Report {
-        let budget = Budget::new(limits.fuel, limits.memory);
+        let budget = match watch.room_for {
+            Some(f) => Budget::with_memory(limits.fuel, limits.memory, f),
+            None => Budget::new(limits.fuel, limits.memory),
+        };
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
             Err(t) => {
@@ -759,11 +765,34 @@ impl Vm {
         self.heap.budget.set_gate(gate);
     }
 
+    /// Before another program of a host that keeps the machine: it may use memory up to `limit`. When a program before it
+    /// left too little to start with, or `is_short` says that the last one met a limit, garbage goes first, at nobody's
+    /// expense. If that is not it, this one gets `grace` more bytes: a program that lets go of something is small, but
+    /// not nothing. `Budget::begin` is for its fuel, before or after this.
+    pub fn start_program(&mut self, limit: u64, grace: u64, is_short: bool) {
+        self.heap.set_mem_limit(limit);
+        if is_short || self.heap.budget.is_starved() || self.heap.budget.room() < grace {
+            let own = self.heap.budget.lend();
+            self.collect_now();
+            self.heap.budget.give_back(own);
+            if self.heap.budget.room() < grace {
+                self.heap.set_mem_limit(limit.saturating_add(grace));
+            }
+        }
+    }
+
     pub fn run_source(&mut self, source: &str) -> Outcome {
         if let Some(stopped) = self.fail_cut_off().err().and_then(|e| Vm::stopped(&e)) {
             return stopped;
         }
-        let source: Source = source.chars().collect();
+        let count = source.chars().count();
+        // The text would not fit: `compile_source` finds that too, but only once it is here.
+        if self.heap.check_real(SOURCE_CHAR_BYTES * count as u64).is_err() {
+            return Outcome::Trap(Trap::OutOfMemory);
+        }
+        let mut text = Source::with_capacity(count, 0);
+        text.push_str(source);
+        let source = text;
         let (compiled, decls) = match self.compile_source(source, ParseContext::default(), compile::compile_script) {
             Ok(r) => r,
             Err(compile::CompileError::Syntax(message)) => return Outcome::SyntaxError { message },
@@ -883,10 +912,36 @@ impl Vm {
     #[inline(never)]
     pub(crate) fn attend(&mut self) {
         let _ = self.heap.budget.ask();
-        if self.heap.should_collect() {
+        let wants_memory = self.heap.budget.is_look_due() && self.look_around();
+        if wants_memory || self.heap.should_collect() {
             self.collect();
         }
         self.heap.budget.aim();
+    }
+
+    /// Where the host's memory can run out: see to what an instruction takes without a question, and say whether to
+    /// collect.
+    #[cold]
+    #[inline(never)]
+    fn look_around(&mut self) -> bool {
+        // An instruction pushes without a test. Before the next look here they push so many values at most.
+        const PUSHES: usize = 2 * crate::budget::LOOK_EVERY as usize;
+        fn keep_spare<T>(list: &mut Vec<T>) -> Result<(), Trap> {
+            if list.capacity() >= PUSHES && list.capacity() - list.len() < PUSHES {
+                let twice = list.len();
+                crate::budget::grow_list(list, PUSHES, twice)?;
+            }
+            Ok(())
+        }
+        let spare = keep_spare(&mut self.stack)
+            .and_then(|()| keep_spare(&mut self.temp_roots))
+            .and_then(|()| keep_spare(&mut self.temp_atoms));
+        if spare.is_err() {
+            self.heap.budget.starve();
+            return false;
+        }
+        self.heap.look_at_places();
+        self.heap.budget.look()
     }
 
     /// Run the collector on everything it must keep.
@@ -895,36 +950,57 @@ impl Vm {
         self.numeric_name = None;
         self.shrink_stack();
         self.shrink_handlers();
-        let mut roots: Vec<Value> = Vec::with_capacity(self.stack.len() + self.handlers.len() + 64);
-        roots.extend_from_slice(&self.stack);
-        roots.extend_from_slice(&self.temp_roots);
-        roots.extend(self.gen_stack.iter().map(|g| Value::Object(*g)));
-        roots.extend_from_slice(&self.nt_stack);
-        roots.extend([self.pending_nt, self.lazy_nt]);
+        // The few that are not in a list.
+        let mut few: Vec<Value> = Vec::with_capacity(256);
+        few.extend([self.pending_nt, self.lazy_nt]);
         for f in &self.frames {
-            roots.push(f.this);
-            roots.push(f.callee);
-            roots.extend(f.env.map(Value::Object));
+            few.push(f.this);
+            few.push(f.callee);
+            few.extend(f.env.map(Value::Object));
         }
+        few.push(Value::Object(self.global));
+        few.push(Value::Object(self.global_lex));
+        self.realm.push_roots(&mut few);
+        self.modules.roots(&mut few);
+        few.extend(self.last_match.roots());
         // Handlers opened one inside the other have the same scope as a rule.
         let mut last = None;
+        let mut scopes = 0;
         for h in &self.handlers {
             if h.env != last {
                 last = h.env;
-                roots.extend(last.map(Value::Object));
+                scopes += usize::from(last.is_some());
             }
         }
-        roots.push(Value::Object(self.global));
-        roots.push(Value::Object(self.global_lex));
-        self.realm.push_roots(&mut roots);
-        for j in &self.jobs {
-            roots.extend_from_slice(&[j.a, j.b, j.c, j.d, j.e]);
-        }
-        self.modules.roots(&mut roots);
-        roots.extend(self.last_match.roots());
-        roots.extend(self.kept.iter().map(|&o| Value::Object(o)));
-        roots.extend(self.cleanup_queue.iter().map(|&o| Value::Object(o)));
-        self.heap.collect(&roots, &self.temp_atoms);
+        let count = few.len()
+            + self.stack.len()
+            + self.temp_roots.len()
+            + self.gen_stack.len()
+            + self.nt_stack.len()
+            + scopes
+            + 5 * self.jobs.len()
+            + self.kept.len()
+            + self.cleanup_queue.len();
+        let each_root = |f: &mut dyn FnMut(&Value)| {
+            for list in [&few, &self.stack, &self.temp_roots, &self.nt_stack] {
+                list.iter().for_each(&mut *f);
+            }
+            let mut object = |o: &Handle<Obj>| f(&Value::Object(*o));
+            self.gen_stack.iter().for_each(&mut object);
+            self.kept.iter().for_each(&mut object);
+            self.cleanup_queue.iter().for_each(&mut object);
+            let mut last = None;
+            for h in &self.handlers {
+                if h.env != last {
+                    last = h.env;
+                    last.iter().for_each(&mut object);
+                }
+            }
+            for j in &self.jobs {
+                [j.a, j.b, j.c, j.d, j.e].iter().for_each(&mut *f);
+            }
+        };
+        self.heap.collect_from(count, &each_root, &self.temp_atoms);
         self.queue_dead_registries();
         // One call may have needed a long list; its room is not kept for the next.
         if self.temp_roots.capacity() > 4096 && self.temp_roots.len() < 1024 {

@@ -9,10 +9,11 @@
 use crate::arena::{move_to_room, Arena, Handle};
 use crate::atom::{Atom, AtomTable, ATOM_BASE};
 use crate::bigint::Big;
-use crate::budget::{Budget, Trap};
+use crate::budget::{grow_list, Budget, Trap};
 use crate::chars::{Chars, DetMap, Fnv};
 use crate::shape::{
-    index_keys, key_of, PropFlags, Shape, INDEX_THRESHOLD, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY, SHAPE_TRANSITION,
+    index_keys, key_of, PropFlags, Shape, Transition, INDEX_THRESHOLD, SHAPE_BASE, SHAPE_INDEX_ENTRY, SHAPE_KEY,
+    SHAPE_TRANSITION,
 };
 use crate::value::{
     big_size, list, list_step, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES,
@@ -21,6 +22,7 @@ use crate::value::{
 };
 use crate::vm::props::MAX_DENSE_LEN;
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
+use std::cell::Cell;
 use std::hash::Hasher;
 
 /// The least that has to be taken since the last collection for one that is the last chance (`Heap::has_taken_since`).
@@ -241,7 +243,12 @@ pub struct Heap {
     last_key: Option<(Handle<Str>, Atom)>,
     /// Registries a collection found a dead cell in (see `take_dead_registries`).
     dead_registries: Vec<Handle<Obj>>,
+    /// A list of the running collection could not grow.
+    lost: Cell<bool>,
 }
+
+/// Calls what it is given with every root.
+pub(crate) type EachRoot<'a> = &'a dyn Fn(&mut dyn FnMut(&Value));
 
 /// The index that `n` names, if it is below `len`. Adding 2^52 leaves an integer from 0 to 2^52 in the low bits, and
 /// anything else is not below `len` or not the same number when it is taken off again.
@@ -262,7 +269,7 @@ impl Heap {
         let mut shapes = Arena::new();
         let base = Shape::empty();
         budget.force_reserve(base.size());
-        let empty_shape = shapes.alloc(base, || 0);
+        let empty_shape = shapes.alloc(base, || 0).expect("room for a first shape");
         budget.set_soft_limit(GC_LEAST_GAP.min(budget.mem_limit() / 2));
         Heap {
             budget,
@@ -291,6 +298,7 @@ impl Heap {
             stress: false,
             last_key: None,
             dead_registries: Vec::new(),
+            lost: Cell::new(false),
         }
     }
 
@@ -363,7 +371,12 @@ impl Heap {
         if i >= self.global_cache.len() {
             if i >= self.global_cache.capacity() {
                 let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
-                self.global_cache.reserve_exact(places - self.global_cache.len());
+                let more = places - self.global_cache.len();
+                let bytes = places * size_of::<GlobalSlot>();
+                // It works without the cache as well.
+                if !self.budget.is_real(bytes as u64) || self.global_cache.try_reserve_exact(more).is_err() {
+                    return;
+                }
             }
             let none = GlobalSlot {
                 value: Value::Empty,
@@ -411,6 +424,20 @@ impl Heap {
         self.budget.reserve(bytes)
     }
 
+    /// `made` cost `bytes`, which are given back when there was no memory for it.
+    #[inline(always)]
+    fn paid<T>(&mut self, made: Result<Handle<T>, Trap>, bytes: u64) -> Result<Handle<T>, Trap> {
+        #[cold]
+        #[inline(never)]
+        fn give_back(budget: &mut Budget, bytes: u64) {
+            budget.release(bytes);
+        }
+        if made.is_err() {
+            give_back(&mut self.budget, bytes);
+        }
+        made
+    }
+
     // ---- roots ---------------------------------------------------------
 
     pub fn add_root(&mut self, v: Value) -> RootId {
@@ -442,13 +469,15 @@ impl Heap {
         if chars.len() > MAX_STRING_LEN {
             return Err(Trap::StringTooLong);
         }
-        self.alloc_charge(STR_BASE + chars.mem_size())?;
+        let size = STR_BASE + chars.mem_size();
+        self.alloc_charge(size)?;
         let len = chars.len() as u32;
         let v = Str {
             len,
             repr: StrRepr::Flat(chars),
         };
-        Ok(self.strs.alloc(v, || self.budget.room() / STR_BASE))
+        let h = self.strs.alloc(v, || self.budget.room() / STR_BASE);
+        self.paid(h, size)
     }
 
     pub fn new_str_from(&mut self, s: &str) -> Result<Handle<Str>, Trap> {
@@ -457,10 +486,12 @@ impl Heap {
 
     /// A new `BigInt` cell. The caller has checked the size against `bigint::MAX_BITS`.
     pub fn new_big(&mut self, mut b: Big) -> Result<Handle<Big>, Trap> {
-        self.alloc_charge(big_size(&b))?;
+        let size = big_size(&b);
+        self.alloc_charge(size)?;
         // The difference of two long numbers can be a short one in a long buffer.
         b.shrink();
-        Ok(self.bigs.alloc(b, || self.budget.room() / BIG_BASE))
+        let h = self.bigs.alloc(b, || self.budget.room() / BIG_BASE);
+        self.paid(h, size)
     }
 
     pub fn big(&self, h: Handle<Big>) -> &Big {
@@ -589,7 +620,8 @@ impl Heap {
             len: total as u32,
             repr: StrRepr::Rope { left: a, right: b },
         };
-        Ok(self.strs.alloc(v, || self.budget.room() / STR_BASE))
+        let h = self.strs.alloc(v, || self.budget.room() / STR_BASE);
+        self.paid(h, STR_BASE)
     }
 
     /// `str_eq` of two strings that are both flat.
@@ -736,7 +768,8 @@ impl Heap {
 
     /// A new object with a class payload. The payload's own bytes are charged too.
     pub fn new_object_of(&mut self, proto: Option<Handle<Obj>>, class: Class) -> Result<Handle<Obj>, Trap> {
-        self.alloc_charge(OBJ_BASE + class.extra_size())?;
+        let size = OBJ_BASE + class.extra_size();
+        self.alloc_charge(size)?;
         let v = Obj {
             shape: self.empty_shape,
             slots: Vec::new(),
@@ -745,7 +778,8 @@ impl Heap {
             watch: 0,
             class,
         };
-        Ok(self.objs.alloc(v, || self.budget.room() / OBJ_BASE))
+        let h = self.objs.alloc(v, || self.budget.room() / OBJ_BASE);
+        self.paid(h, size)
     }
 
     /// What `Vm::closure_of` makes of a function that is no generator, in one step: the function, its name and, for a
@@ -772,6 +806,12 @@ impl Heap {
             fuel += Budget::alloc_fuel(OBJ_BASE) + 2;
             bytes += OBJECT;
         }
+        // Places for all of it first: nothing is to fail half way.
+        let two = usize::from(protos.1.is_some()) + 1;
+        let (more_objs, more_strs) = (|| self.budget.room() / OBJ_BASE, || self.budget.room() / STR_BASE);
+        if self.objs.make_places(two, more_objs).is_err() || self.strs.make_places(1, more_strs).is_err() {
+            return None;
+        }
         if !self.budget.take(fuel, bytes) {
             return None;
         }
@@ -784,17 +824,17 @@ impl Heap {
             class,
         };
         let f = object(shape, protos.0, class);
-        let f = self.objs.alloc(f, || self.budget.room() / OBJ_BASE);
+        let f = self.objs.alloc(f, || 0).ok()?;
         let name = Str {
             len: name.len() as u32,
             repr: StrRepr::Flat(name),
         };
-        let name = self.strs.alloc(name, || self.budget.room() / STR_BASE);
+        let name = self.strs.alloc(name, || 0).ok()?;
         self.obj_mut(f).slots.extend_from_slice(&[length, Value::String(name)]);
         if let Some(parent) = protos.1 {
             let mut p = object(prototype, parent, Class::Ordinary);
             p.slots.push(Value::Object(f));
-            let p = self.objs.alloc(p, || self.budget.room() / OBJ_BASE);
+            let p = self.objs.alloc(p, || 0).ok()?;
             self.obj_mut(f).slots.push(Value::Object(p));
         }
         Some(f)
@@ -945,6 +985,10 @@ impl Heap {
     /// Queue a request, charging for it.
     pub fn ag_enqueue(&mut self, h: Handle<Obj>, r: AgReq) -> Result<(), Trap> {
         let n = self.ag(h).expect("an async generator").queue.len();
+        let queue = &mut self.ag_mut(h).expect("an async generator").queue;
+        if n == queue.capacity() && queue.try_reserve(1).is_err() {
+            return Err(Trap::OutOfMemory);
+        }
         self.alloc_charge(list(n + 1, AGREQ_BYTES) - list(n, AGREQ_BYTES))?;
         self.ag_mut(h).expect("an async generator").queue.push_back(r);
         Ok(())
@@ -1202,11 +1246,42 @@ impl Heap {
         }
     }
 
+    /// Memory for `n` more elements of an array, before they are paid for.
+    #[inline]
+    pub(crate) fn make_array_room(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
+        match self.objs.get_mut(h).map(|o| &mut o.class) {
+            Some(Class::Array { elems, .. }) => self.budget.more(elems, n),
+            _ => Ok(()),
+        }
+    }
+
+    /// A list or table of so many bytes is made next, beside what a price says: whether there is memory for it.
+    pub(crate) fn check_real(&self, bytes: u64) -> Result<(), Trap> {
+        if self.budget.is_real(bytes) {
+            Ok(())
+        } else {
+            Err(Trap::OutOfMemory)
+        }
+    }
+
+    /// `f` gets the payload of `h` to make a list in it longer.
+    pub(crate) fn grow_in(
+        &mut self,
+        h: Handle<Obj>,
+        f: impl FnOnce(&Budget, &mut Class) -> Result<(), Trap>,
+    ) -> Result<(), Trap> {
+        match self.objs.get_mut(h) {
+            Some(o) => f(&self.budget, &mut o.class),
+            None => Ok(()),
+        }
+    }
+
     /// Resize the dense part to `n` elements (new ones are holes), charging the difference.
     /// Growing also raises the `length` to cover them; shrinking leaves it alone.
     pub fn array_resize(&mut self, h: Handle<Obj>, n: usize) -> Result<(), Trap> {
         let old = self.array_len(h);
         if n > old {
+            self.make_array_room(h, n - old)?;
             let bytes = list(n, SLOT_BYTES) - list(old, SLOT_BYTES);
             self.budget.charge(Budget::copy_fuel((n - old) as u64))?;
             self.alloc_charge(bytes)?;
@@ -1229,7 +1304,7 @@ impl Heap {
     /// Store element `i` of an array that is not sparse and may take any element, over a hole or an element or right
     /// after the last one, for `fuel` and what the growth costs. False, with nothing done, for any other array or
     /// index, and at a limit.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn array_put(&mut self, h: Handle<Obj>, i: usize, v: Value, fuel: u64) -> bool {
         let Some(o) = self.objs.get_mut(h) else { return false };
         let Class::Array {
@@ -1252,7 +1327,7 @@ impl Heap {
             return true;
         }
         let step = list_step(i, SLOT_BYTES);
-        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+        if self.budget.one_more(elems).is_err() || !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
             return false;
         }
         elems.push(v);
@@ -1261,7 +1336,7 @@ impl Heap {
     }
 
     /// `array_put` at the `length`, when every element before it is in the dense part. Gives the new length.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn array_append(&mut self, h: Handle<Obj>, v: Value, fuel: u64) -> Option<u32> {
         let o = self.objs.get_mut(h)?;
         let Class::Array {
@@ -1278,12 +1353,24 @@ impl Heap {
             return None;
         }
         let step = list_step(n, SLOT_BYTES);
-        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+        if self.budget.one_more(elems).is_err() || !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
             return None;
         }
         elems.push(v);
         *len += 1;
         Some(*len)
+    }
+
+    /// Put `v` after the last element of an array that native code fills, which takes `step` more bytes.
+    #[inline(always)]
+    pub(crate) fn list_add(&mut self, h: Handle<Obj>, v: Value, step: u64) -> Result<(), Trap> {
+        if let Some(Class::Array { elems, len, .. }) = self.objs.get_mut(h).map(|o| &mut o.class) {
+            self.budget.one_more(elems)?;
+            self.budget.reserve(step)?;
+            elems.push(v);
+            *len = elems.len() as u32;
+        }
+        Ok(())
     }
 
     /// Take the last element off an array whose elements are all in the dense part, for `fuel`. `None`, with nothing
@@ -1527,6 +1614,7 @@ impl Heap {
         self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
         self.alloc_charge(size)?;
         let nid = self.shapes.alloc(fresh, || self.budget.room() / SHAPE_BASE);
+        let nid = self.paid(nid, size)?;
         self.objs.get_mut(h).expect("live").shape = nid;
         Ok(())
     }
@@ -1540,6 +1628,11 @@ impl Heap {
             self.make_private(h)?;
             return self.add_property(h, a, v, flags);
         }
+        self.budget.one_more(&mut self.objs.get_mut(h).expect("live").slots)?;
+        self.shapes
+            .get_mut(sid)
+            .expect("live")
+            .make_room(!shared, &self.budget)?;
         if !shared {
             // Private shape: edit in place.
             self.budget.charge(1)?;
@@ -1548,7 +1641,7 @@ impl Heap {
             if sh.must_compact_to_grow() {
                 self.stats.keys_moved += sh.keys.len() as u64;
                 let before = sh.size() + list(slots.len(), SLOT_BYTES);
-                sh.compact(slots);
+                sh.compact(slots)?;
                 self.budget.release(before - sh.size() - list(slots.len(), SLOT_BYTES));
             }
             // Deleted keys that are still there count as well.
@@ -1587,6 +1680,7 @@ impl Heap {
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
             self.alloc_charge(size + SHAPE_TRANSITION + list_step(nkeys, SLOT_BYTES))?;
             let cid = self.shapes.alloc(fresh, || self.budget.room() / SHAPE_BASE);
+            let cid = self.paid(cid, size + SHAPE_TRANSITION + list_step(nkeys, SLOT_BYTES))?;
             self.shapes.get_mut(sid).expect("live").add_transition(a, flags, cid);
             cid
         };
@@ -1618,7 +1712,7 @@ impl Heap {
             slots[idx] = Value::Undefined;
             if sh.delete_key(idx) {
                 self.stats.keys_moved += sh.keys.len() as u64;
-                sh.compact(slots);
+                sh.compact(slots)?;
             }
         } else {
             self.stats.keys_moved += sh.keys.len() as u64;
@@ -1708,9 +1802,10 @@ impl Heap {
         parts: Parts,
         finish: impl FnMut(&mut crate::vm::code::Code),
     ) -> Result<Handle<Unit>, Trap> {
-        self.budget.reserve(parts.bytes())?;
         let more = self.budget.room() / UNIT_BASE;
-        Ok(self.units.add(parts, more, &mut self.atoms, finish))
+        self.units.make_room(&parts, more, &self.budget)?;
+        self.budget.reserve(parts.bytes())?;
+        Ok(self.units.add(parts, &mut self.atoms, finish))
     }
 
     /// Say after a collection for want of room whether there is enough now.
@@ -1781,8 +1876,28 @@ impl Heap {
     #[inline(always)]
     fn reach(&self, work: &mut Vec<Edge>, h: Handle<Obj>) {
         if self.objs.mark(h).is_some() {
-            work.push(Edge::Obj(h));
+            self.add_edge(work, Edge::Obj(h));
         }
+    }
+
+    #[inline(always)]
+    fn add_edge(&self, work: &mut Vec<Edge>, e: Edge) {
+        if self.is_listed(work) {
+            work.push(e);
+        }
+    }
+
+    /// Room for one more in a list of the collector. False when there is no memory: the collection fails then.
+    #[inline(always)]
+    fn is_listed<T>(&self, list: &mut Vec<T>) -> bool {
+        #[cold]
+        #[inline(never)]
+        fn grow<T>(list: &mut Vec<T>, lost: &Cell<bool>) -> bool {
+            let ok = grow_list(list, 1, list.len().max(64)).is_ok();
+            lost.set(lost.get() || !ok);
+            ok
+        }
+        list.len() < list.capacity() || grow(list, &self.lost)
     }
 
     #[inline(always)]
@@ -1799,18 +1914,22 @@ impl Heap {
             ..
         }) = self.strs.mark(h)
         {
-            work.push(Edge::Rope(h));
+            self.add_edge(work, Edge::Rope(h));
         }
     }
 
     #[inline(always)]
     fn reach_unit(&self, work: &mut Vec<Edge>, u: Handle<Unit>) {
-        work.extend(self.units.mark(u).map(Edge::Unit));
+        if let Some(u) = self.units.mark(u) {
+            self.add_edge(work, Edge::Unit(u));
+        }
     }
 
     #[inline(always)]
     fn reach_code(&self, work: &mut Vec<Edge>, place: u32) {
-        work.extend(self.units.mark_code(place).map(Edge::Unit));
+        if let Some(u) = self.units.mark_code(place) {
+            self.add_edge(work, Edge::Unit(u));
+        }
     }
 
     // Called from every arm of the marking loop; a call per value costs real time.
@@ -1867,7 +1986,7 @@ impl Heap {
                     }
                 }
                 Edge::Obj(h) => {
-                    if WAITS {
+                    if WAITS && self.is_listed(reached) {
                         reached.push(h);
                     }
                     if let Some(o) = self.objs.get(h) {
@@ -1937,7 +2056,9 @@ impl Heap {
                                 }
                                 Class::Collection(c) => {
                                     if c.weak {
-                                        weak.colls.push(h);
+                                        if self.is_listed(&mut weak.colls) {
+                                            weak.colls.push(h);
+                                        }
                                     } else {
                                         for e in &c.entries {
                                             self.reach_value(&mut work, &e.key);
@@ -1973,7 +2094,9 @@ impl Heap {
                                     if let Value::Symbol(a) = target {
                                         self.atoms.mark(*a);
                                     }
-                                    weak.refs.push(h);
+                                    if self.is_listed(&mut weak.refs) {
+                                        weak.refs.push(h);
+                                    }
                                 }
                                 Class::Disposables(d) => {
                                     if let Some(to) = d.moved_to {
@@ -1995,7 +2118,9 @@ impl Heap {
                                             }
                                         }
                                     }
-                                    weak.regs.push(h);
+                                    if self.is_listed(&mut weak.regs) {
+                                        weak.regs.push(h);
+                                    }
                                 }
                             }
                     }
@@ -2008,7 +2133,13 @@ impl Heap {
     /// Free everything not reachable from `roots`, `atom_roots`, the persistent
     /// roots or the base shape.
     pub fn collect(&mut self, roots: &[Value], atom_roots: &[Atom]) {
-        let walked = (roots.len() + atom_roots.len()) as u64;
+        self.collect_from(roots.len(), &|f| roots.iter().for_each(f), atom_roots);
+    }
+
+    /// `collect` with `count` roots that `each_root` goes through. It makes no list of them, as there may be no memory
+    /// for one. Where there is none for the lists it does need, it frees nothing, and the program ends with `OutOfMemory`.
+    pub(crate) fn collect_from(&mut self, count: usize, each_root: EachRoot, atom_roots: &[Atom]) {
+        let walked = (count + atom_roots.len()) as u64;
         if self.charge_collection(walked).is_err() {
             // Out of fuel: the next instruction stops the run.
             return;
@@ -2021,9 +2152,7 @@ impl Heap {
         for &u in self.units.running.iter().chain(&self.units.kept) {
             self.reach_unit(&mut work, u);
         }
-        for v in roots {
-            self.reach_value(&mut work, v);
-        }
+        each_root(&mut |v| self.reach_value(&mut work, v));
         for v in self.roots.iter().flatten() {
             self.reach_value(&mut work, v);
         }
@@ -2060,6 +2189,17 @@ impl Heap {
                 break;
             }
         }
+        if self.lost.replace(false) {
+            // Something reached is not marked, so nothing can be freed.
+            self.strs.unmark();
+            self.bigs.unmark();
+            self.objs.unmark();
+            self.shapes.unmark();
+            self.units.unmark();
+            self.atoms.unmark();
+            self.budget.starve();
+            return;
+        }
         if !weak.colls.is_empty() {
             self.clear_dead_weak_entries(&weak.colls);
         }
@@ -2068,23 +2208,21 @@ impl Heap {
         }
         // Transitions are weak: forget the ones whose child did not survive.
         let mut pruned = 0u64;
-        for h in self.shapes.handles() {
-            if !self.shapes.is_marked(h) {
+        for i in 0..self.shapes.slot_count() as usize {
+            let Some(h) = self.shapes.handle_at(i).filter(|&h| self.shapes.is_marked(h)) else {
+                continue;
+            };
+            let dies = |t: &Transition| !self.shapes.is_marked(t.1);
+            if !self.shape(h).transitions.iter().any(dies) {
                 continue;
             }
-            let keep: Vec<_> = match self.shapes.get(h) {
-                Some(sh) => sh
-                    .transitions
-                    .iter()
-                    .filter(|(_, c)| self.shapes.is_marked(*c))
-                    .copied()
-                    .collect(),
-                None => continue,
-            };
-            if let Some(sh) = self.shapes.get_mut(h) {
-                pruned += (sh.transitions.len() - keep.len()) as u64;
-                sh.keep_transitions(keep);
-            }
+            // Out of the shape, so that the marks of the others can be read.
+            let mut keep = std::mem::take(&mut self.shapes.get_mut(h).expect("live").transitions);
+            let before = keep.len();
+            keep.retain(|(_, c)| self.shapes.is_marked(*c));
+            pruned += (before - keep.len()) as u64;
+            keep.shrink_to_fit();
+            self.shapes.get_mut(h).expect("live").set_transitions(keep);
         }
         let (fs, bs) = self.strs.sweep(|s| s.size());
         let (fb, bb) = self.bigs.sweep(big_size);
@@ -2105,6 +2243,7 @@ impl Heap {
         self.stats.freed_bytes += freed;
         self.live = self.budget.mem_used();
         self.budget.start_taking();
+        self.budget.has_collected();
         self.price = self.price_of_collection();
         self.budget
             .set_soft_limit(self.live.saturating_add(self.price.max(GC_LEAST_GAP)));
@@ -2162,6 +2301,19 @@ impl Heap {
             self.budget.set_soft_limit(half_way);
             self.due_early = true;
         }
+    }
+
+    /// Have the next instruction collect if one of the arenas is full and there is no memory to make it larger.
+    pub(crate) fn look_at_places(&mut self) {
+        let b = &self.budget;
+        if self.objs.is_cramped(b) || self.strs.is_cramped(b) || self.shapes.is_cramped(b) || self.bigs.is_cramped(b) {
+            self.budget.cramped();
+        }
+    }
+
+    pub(crate) fn set_mem_limit(&mut self, bytes: u64) {
+        self.budget.set_mem_limit(bytes);
+        self.keep_soft_limit_below_room();
     }
 
     /// Account for `bytes` kept outside the heap. They leave less room, so the next collection may be due
@@ -2236,7 +2388,11 @@ impl Heap {
                     }
                     if !alive {
                         if let (Some(w), Value::Object(k)) = (&mut waiting, e.key) {
-                            w.add(k, e.val);
+                            if self.is_listed(&mut w.values) && w.last.try_reserve(1).is_ok() {
+                                w.add(k, e.val);
+                            } else {
+                                self.lost.set(true);
+                            }
                         }
                         continue;
                     }
@@ -2286,42 +2442,30 @@ impl Heap {
             }
         }
         for &r in fin_regs {
-            let (dead_targets, dead_tokens): (Vec<usize>, Vec<usize>) = match self.objs.get(r) {
+            let mut cells = match self.objs.get_mut(r) {
                 Some(Obj {
                     class: Class::FinReg(f),
                     ..
-                }) => {
-                    let gone = |v: &Value| matches!(v, Value::Object(o) if !self.objs.is_marked(*o));
-                    (
-                        f.cells
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| gone(&c.target))
-                            .map(|(i, _)| i)
-                            .collect(),
-                        f.cells
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| gone(&c.token))
-                            .map(|(i, _)| i)
-                            .collect(),
-                    )
-                }
+                }) => std::mem::take(&mut f.cells),
                 _ => continue,
             };
-            if dead_targets.is_empty() && dead_tokens.is_empty() {
-                continue;
+            let mut any = false;
+            for c in &mut cells {
+                for v in [&mut c.target, &mut c.token] {
+                    if matches!(v, Value::Object(o) if !self.objs.is_marked(*o)) {
+                        *v = Value::Empty;
+                        any = true;
+                    }
+                }
             }
             if let Some(Obj {
                 class: Class::FinReg(f),
                 ..
             }) = self.objs.get_mut(r)
             {
-                for i in dead_targets {
-                    f.cells[i].target = Value::Empty;
-                }
-                for i in dead_tokens {
-                    f.cells[i].token = Value::Empty;
+                f.cells = cells;
+                if !any {
+                    continue;
                 }
                 if !f.queued && f.cells.iter().any(|c| c.is_due()) {
                     f.queued = true;
@@ -2344,29 +2488,29 @@ impl Heap {
     fn clear_dead_weak_entries(&mut self, weak_colls: &[Handle<Obj>]) {
         let (mut freed, mut moved) = (0u64, 0u64);
         for &wc in weak_colls {
-            let dead: Vec<usize> = match self.objs.get(wc) {
+            // Out of the object, so that the marks of the others can be read.
+            let mut entries = match self.objs.get_mut(wc) {
                 Some(Obj {
                     class: Class::Collection(c),
                     ..
-                }) => c
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| matches!(e.key, Value::Object(k) if !self.objs.is_marked(k)))
-                    .map(|(i, _)| i)
-                    .collect(),
+                }) => std::mem::take(&mut c.entries),
                 _ => continue,
             };
+            let mut died = 0;
+            for e in &mut entries {
+                if matches!(e.key, Value::Object(k) if !self.objs.is_marked(k)) {
+                    e.key = Value::Empty;
+                    e.val = Value::Empty;
+                    died += 1;
+                }
+            }
             if let Some(Obj {
                 class: Class::Collection(c),
                 ..
             }) = self.objs.get_mut(wc)
             {
-                for i in dead {
-                    c.entries[i].key = Value::Empty;
-                    c.entries[i].val = Value::Empty;
-                    c.live -= 1;
-                }
+                c.entries = entries;
+                c.live -= died;
                 // Their places go at once, and those of deleted ones, so that what is left in use follows from what is
                 // alive and not from when the collections before this one ran. One whose keys collide waits for the
                 // next key it is given.
@@ -2376,7 +2520,12 @@ impl Heap {
                         .next_power_of_two()
                         .min(c.table.len());
                     let live = c.entries.iter().filter(|e| !e.key.is_empty());
-                    if let Some(table) = Coll::table_for(live.map(|e| e.hash), tlen) {
+                    let table = if self.budget.is_real(4 * tlen as u64) {
+                        Coll::table_for(live.map(|e| e.hash), tlen)
+                    } else {
+                        None
+                    };
+                    if let Some(table) = table {
                         moved += (2 * u64::from(c.live)).saturating_sub(c.entries.len() as u64);
                         let before = c.bytes();
                         c.entries.retain(|e| !e.key.is_empty());

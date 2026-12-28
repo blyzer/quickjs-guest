@@ -560,8 +560,10 @@ impl Vm {
     fn json_record(&mut self, p: &mut P, value: Value, src: RecSrc) -> R<()> {
         self.heap.reserve_external(REC_BYTES)?;
         p.held += REC_BYTES;
+        self.heap.budget.one_more(&mut self.temp_roots)?;
         self.temp_roots.push(value);
         if let Some(r) = &mut p.recs {
+            self.heap.budget.one_more(r)?;
             r.push(Rec { value, src });
         }
         Ok(())
@@ -757,6 +759,7 @@ impl Vm {
         self.heap.budget.release_external(held);
         p.held -= held;
         if let Some(r) = &mut p.recs {
+            self.heap.check_real(((r.len() - mark) * size_of::<Rec>()) as u64)?;
             let items = r.split_off(mark);
             self.json_record(p, v, RecSrc::Array(items))?;
         }
@@ -767,6 +770,9 @@ impl Vm {
     fn json_object_done(&mut self, p: &mut P, obj: Handle<Obj>, mark: usize, names: Vec<u64>) -> R<Value> {
         let v = Value::Object(obj);
         if let Some(r) = &mut p.recs {
+            // The records apart, with the names, and again while they are sorted.
+            self.heap
+                .check_real(((r.len() - mark) * (3 * size_of::<Rec>() + 16)) as u64)?;
             let mut entries: Vec<(u64, Rec)> = names.into_iter().zip(r.split_off(mark)).collect();
             entries.sort_by_key(|e| e.0);
             self.json_record(p, v, RecSrc::Object(entries))?;
@@ -804,7 +810,9 @@ impl Vm {
             // its first position with the last value.
             self.define_data(obj, key, v, PropFlags::DEFAULT)?;
             if p.recs.is_some() {
+                self.heap.budget.one_more(&mut self.temp_atoms)?;
                 self.temp_atoms.push(atom);
+                self.heap.budget.one_more(&mut names)?;
                 names.push(rec_key(key));
             }
             p.skip_ws();

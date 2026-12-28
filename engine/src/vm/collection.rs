@@ -247,6 +247,14 @@ impl Vm {
             (elen, tlen)
         };
         let after = Coll::price(new_elen + 1, new_tlen);
+        self.heap.grow_in(h, |budget, class| match class {
+            Class::Collection(c) => budget.one_more(&mut c.entries),
+            _ => Ok(()),
+        })?;
+        if rebuild {
+            // Last, so that nothing else takes the block.
+            self.heap.check_real(4 * new_tlen as u64)?;
+        }
         if rebuild {
             self.heap.budget.charge(Budget::copy_fuel(elen as u64))?;
         }
@@ -300,6 +308,10 @@ impl Vm {
             Class::Collection(c) => c.entries.len(),
             _ => 0,
         };
+        self.heap.grow_in(h, |budget, class| match class {
+            Class::Collection(c) => budget.one_more(&mut c.entries),
+            _ => Ok(()),
+        })?;
         self.heap.alloc_charge(Coll::price(n + 1, 0) - Coll::price(n, 0))?;
         let Class::Collection(c) = self.heap.class_mut(h) else {
             return Ok(());

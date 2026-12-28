@@ -29,6 +29,15 @@ impl<K: Ord + Clone> Index<K> {
         }
     }
 
+    /// An empty index with a table for `n` items, or nothing where there is no memory for that.
+    pub(crate) fn with_room(n: usize) -> Option<Index<K>> {
+        let len = (2 * n).next_power_of_two().max(16);
+        let mut places = Vec::new();
+        places.try_reserve_exact(len).ok()?;
+        places.resize(len, 0);
+        Some(Index { places, ..Index::new() })
+    }
+
     /// The items put in, those whose key was taken away since included.
     pub fn len(&self) -> usize {
         self.len
@@ -41,6 +50,15 @@ impl<K: Ord + Clone> Index<K> {
     /// Whether one more item makes the table grow, which looks at every item.
     pub fn is_full(&self) -> bool {
         self.ordered.is_none() && 2 * (self.len + 1) > self.places.len()
+    }
+
+    /// The bytes of the table that `insert` makes if this is full, or 0.
+    pub(crate) fn growth(&self) -> u64 {
+        if self.is_full() {
+            4 * (2 * self.places.len() as u64).max(16)
+        } else {
+            0
+        }
     }
 
     /// The number of the item with this key. An item is taken away by giving it a key that is
@@ -125,15 +143,31 @@ impl<K: Ord + Clone> Index<K> {
     /// Start over with these items, whose keys all differ, and room for `spare` more.
     pub fn rebuild<'a>(
         &mut self,
-        items: impl ExactSizeIterator<Item = u32> + Clone,
+        len: usize,
+        items: impl Iterator<Item = u32> + Clone,
         spare: usize,
         item: impl Fn(u32) -> (u32, &'a K) + Copy,
     ) where
         K: 'a,
     {
-        self.len = items.len();
+        self.len = len;
         self.ordered = None;
+        // Without the old table first: there may be no memory for both.
+        self.places = Vec::new();
         self.places = vec![0; (2 * (self.len + spare)).next_power_of_two().max(16)];
+        self.fill(items, item);
+    }
+
+    /// Put these `len` items, whose keys all differ, in an index from `with_room` that has room for them.
+    pub(crate) fn put_all<'a>(
+        &mut self,
+        len: usize,
+        items: impl Iterator<Item = u32> + Clone,
+        item: impl Fn(u32) -> (u32, &'a K) + Copy,
+    ) where
+        K: 'a,
+    {
+        self.len = len;
         self.fill(items, item);
     }
 
@@ -183,7 +217,7 @@ mod tests {
             one_by_one.insert(n, item);
         }
         let mut at_once = Index::new();
-        at_once.rebuild(0..items.len() as u32, 0, item);
+        at_once.rebuild(items.len(), 0..items.len() as u32, 0, item);
         for index in [&one_by_one, &at_once] {
             // Whatever item was found last, in reach or in the ordered map.
             let last = Cell::new(0);
@@ -226,7 +260,7 @@ mod tests {
             let mut keys: Vec<u32> = (0..1000).collect();
             let hash = |k: u32| if k == GONE { 1 } else { k.wrapping_mul(spread) };
             let mut index = Index::new();
-            index.rebuild(0..1000, 200, |n| (hash(keys[n as usize]), &keys[n as usize]));
+            index.rebuild(1000, 0..1000, 200, |n| (hash(keys[n as usize]), &keys[n as usize]));
             assert_eq!(index.ordered.is_some(), spread == 0);
             for k in 0..100 {
                 let n = index.find(hash(k), &k, |n| (hash(keys[n as usize]), &keys[n as usize]));

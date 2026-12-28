@@ -89,6 +89,8 @@ impl Vm {
         self.heap.budget.charge(Budget::read_fuel(n))?;
         // The array of what was decoded is made next to them.
         self.room_beside(v, 4 * n);
+        // The bytes come in a list that doubles.
+        self.heap.check_real(5 * n)?;
         self.heap.reserve_external(3 * n)?;
         let d = decode(&chars.to_units());
         let r = then(self, d);
@@ -175,6 +177,7 @@ impl Vm {
         self.heap.budget.charge(Budget::read_fuel(n))?;
         // The string is made next to them. The array is alive, as `this`.
         self.make_room(7 * n + 512);
+        self.heap.check_real(7 * n + 512)?;
         self.heap.reserve_external(5 * n + 512)?;
         let bytes = match self.heap.class(t.buf) {
             Class::ArrayBuffer(b) => b.data[t.offset..t.offset + t.len].to_vec(),

@@ -568,6 +568,9 @@ impl Vm {
                     }
                     _ => return Err(self.proxy_invariant("ownKeys trap result must contain only strings and symbols")),
                 };
+                if seen_atoms.len() == seen_atoms.capacity() {
+                    self.heap.check_real(4 * 9 * seen_atoms.len() as u64)?;
+                }
                 let fresh = match k {
                     Key::Atom(a) => seen_atoms.insert(a),
                     Key::Index(i) => seen_index.insert(i),
@@ -575,6 +578,7 @@ impl Vm {
                 if !fresh {
                     return Err(self.proxy_invariant("ownKeys trap result contains a duplicate"));
                 }
+                self.heap.budget.one_more(&mut keys)?;
                 keys.push(k);
             }
             Ok(())

@@ -5,6 +5,7 @@
 
 use crate::arena::{move_to_room, Handle};
 use crate::atom::Atom;
+use crate::budget::{Budget, Trap};
 use crate::index::Index;
 use crate::value::Value;
 use std::cell::Cell;
@@ -66,7 +67,7 @@ fn atom_hash(a: Atom) -> u32 {
 
 pub(crate) fn index_keys(keys: &[(Atom, PropFlags)]) -> KeyIndex {
     let mut m = Index::new();
-    m.rebuild(0..keys.len() as u32, 0, key_of(keys));
+    m.rebuild(keys.len(), 0..keys.len() as u32, 0, key_of(keys));
     m
 }
 
@@ -177,18 +178,33 @@ impl Shape {
     }
 
     /// Put `keep`, some of the transitions, in the place of all.
-    pub(crate) fn keep_transitions(&mut self, keep: Vec<Transition>) {
-        if keep.len() < self.transitions.len() {
-            self.transitions = keep;
-            self.wide = None;
-            self.index_transitions();
+    pub(crate) fn set_transitions(&mut self, keep: Vec<Transition>) {
+        self.transitions = keep;
+        self.wide = None;
+        self.index_transitions();
+    }
+
+    /// Memory for one more key of a private shape, or for one more transition.
+    pub(crate) fn make_room(&mut self, key: bool, budget: &Budget) -> Result<(), Trap> {
+        let growth = if key {
+            budget.one_more(&mut self.keys)?;
+            self.index.as_ref().map_or(0, Index::growth)
+        } else {
+            budget.one_more(&mut self.transitions)?;
+            self.wide.as_ref().map_or(0, |w| w.index.growth())
+        };
+        if budget.is_real(growth) {
+            Ok(())
+        } else {
+            Err(Trap::OutOfMemory)
         }
     }
 
     fn index_transitions(&mut self) {
         if self.transitions.len() > INDEX_THRESHOLD {
             let mut index = Index::new();
-            index.rebuild(0..self.transitions.len() as u32, 0, transition_of(&self.transitions));
+            let n = self.transitions.len();
+            index.rebuild(n, 0..n as u32, 0, transition_of(&self.transitions));
             let last = Cell::new(0);
             self.wide = Some(Box::new(Wide { index, last }));
         }
@@ -223,8 +239,15 @@ impl Shape {
     }
 
     /// Take the deleted keys out, and their slots out of `slots`. The new index has room for half
-    /// as many keys again, so that adding and deleting in turn does not compact every time.
-    pub(crate) fn compact(&mut self, slots: &mut Vec<Value>) {
+    /// as many keys again, so that adding and deleting in turn does not compact every time. It is made first: where there
+    /// is no memory for it nothing changes.
+    pub(crate) fn compact(&mut self, slots: &mut Vec<Value>) -> Result<(), Trap> {
+        let n = self.len();
+        let index = if n > INDEX_THRESHOLD {
+            Some(Index::with_room(n + n / 2).ok_or(Trap::OutOfMemory)?)
+        } else {
+            None
+        };
         let mut i = 0;
         slots.retain(|_| {
             i += 1;
@@ -236,12 +259,11 @@ impl Shape {
         move_to_room(&mut self.keys, room);
         move_to_room(slots, room);
         self.dead = 0;
-        self.index = None;
-        if self.keys.len() > INDEX_THRESHOLD {
-            let mut m = Index::new();
-            m.rebuild(0..self.keys.len() as u32, self.keys.len() / 2, key_of(&self.keys));
-            self.index = Some(m);
+        self.index = index;
+        if let Some(m) = &mut self.index {
+            m.put_all(n, 0..n as u32, key_of(&self.keys));
         }
+        Ok(())
     }
 
     /// Bytes in the deterministic cost model. A deleted key counts, like its slot in the object, until `compact`

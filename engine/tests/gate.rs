@@ -5,7 +5,7 @@
 //! The programs of the corpus are too many for every run: some are taken, and all of them with GATE_ALL=1 (in a
 //! release build: about ten minutes). GATE_FILES takes only the files whose name contains it.
 
-use fabric_engine::budget::{Budget, Gate, Question, Trap};
+use fabric_engine::budget::{Budget, Gate, Question, Room, Trap};
 use fabric_engine::lang::{Limits, Outcome, Report};
 use fabric_engine::vm::steps::{Program, Step};
 use fabric_engine::vm::{Vm, Watch};
@@ -38,6 +38,35 @@ fn gate(every: u64, stop_at: u64) -> Option<Gate> {
         id: 7,
         every,
     })
+}
+
+thread_local! {
+    /// How often a host was asked for memory, and how often only whether little is left: that is what a look does.
+    static NEEDS: Cell<u64> = const { Cell::new(0) };
+    static LOOKS: Cell<u64> = const { Cell::new(0) };
+    /// The answer, and the questions for which it is that there is none: from the first on, and so many.
+    static ROOM: Cell<Room> = const { Cell::new(Room::Plenty) };
+    static NONE_AT: Cell<(u64, u64)> = const { Cell::new((u64::MAX, 0)) };
+}
+
+fn room_for(bytes: usize) -> Room {
+    NEEDS.set(NEEDS.get() + 1);
+    LOOKS.set(LOOKS.get() + u64::from(bytes == 0));
+    let (from, n) = NONE_AT.get();
+    if NEEDS.get().checked_sub(from).is_some_and(|k| k < n) {
+        Room::None
+    } else {
+        ROOM.get()
+    }
+}
+
+/// The memory of a host: how much there is, and when there is none.
+fn memory(room: Room, none_at: (u64, u64)) -> Option<fabric_engine::budget::RoomFor> {
+    NEEDS.set(0);
+    LOOKS.set(0);
+    ROOM.set(room);
+    NONE_AT.set(none_at);
+    Some(room_for)
 }
 
 /// Deep recursion takes much of the native stack in a debug build.
@@ -124,7 +153,7 @@ fn a_host_that_lets_go_on_changes_nothing() {
 }
 
 fn going_on() {
-    let (mut runs, mut bad, mut asked) = (0u64, 0, 0u64);
+    let (mut runs, mut bad, mut asked, mut looks) = (0u64, 0, 0u64, 0u64);
     for (name, src) in cases(29) {
         let free = run(&src, LIMITS, Watch::default());
         for every in [0, 1, 7, 100, 10_000] {
@@ -136,6 +165,16 @@ fn going_on() {
             runs += 1;
             bad += u32::from(!same(&name, &free, &gated, &format!("every {every}")));
         }
+        // With a host that has its own memory, and enough of it.
+        let host = Watch {
+            gate: gate(50, NEVER),
+            room_for: memory(Room::Plenty, (NEVER, 0)),
+            ..Watch::default()
+        };
+        let looked = run(&src, LIMITS, host);
+        looks += LOOKS.get();
+        runs += 1;
+        bad += u32::from(!same(&name, &free, &looked, "with real memory"));
         // And under limits that end the program, where the slow ways charge step by step.
         let f = free.fuel_used;
         if f > small() {
@@ -157,14 +196,24 @@ fn going_on() {
         }));
         for limits in limits {
             let free = run(&src, limits, Watch::default());
-            for every in [0, 3] {
-                let gated = run(&src, limits, watch(gate(every, NEVER)));
+            for (every, room_for) in [(0, None), (3, memory(Room::Plenty, (NEVER, 0)))] {
+                let gate = gate(every, NEVER);
+                let gated = run(
+                    &src,
+                    limits,
+                    Watch {
+                        gate,
+                        room_for,
+                        ..Watch::default()
+                    },
+                );
                 runs += 1;
                 bad += u32::from(!same(&name, &free, &gated, &format!("{limits:?} every {every}")));
             }
         }
     }
-    println!("{runs} gated runs, asked {asked} times, {bad} differ");
+    println!("{runs} gated runs, asked {asked} times, {looks} looks, {bad} differ");
+    assert!(looks > 0);
     assert_eq!(bad, 0);
 }
 
@@ -318,7 +367,15 @@ fn a_machine_is_asked_about_only_once_it_exists() {
 fn a_limit_on_turns_goes_before_what_the_host_says() {
     let limited = |turns, stop_at| {
         let gate = gate(Gate::EVERY, stop_at);
-        let r = run("for (;;) {}", LIMITS, Watch { gate, turns });
+        let r = run(
+            "for (;;) {}",
+            LIMITS,
+            Watch {
+                gate,
+                turns,
+                ..Watch::default()
+            },
+        );
         (r.outcome, ASKED.get())
     };
     let (end, asked) = limited(50_000, NEVER);
@@ -335,7 +392,14 @@ fn a_limit_on_turns_goes_before_what_the_host_says() {
 #[test]
 fn a_long_text_is_compiled_under_a_gate() {
     let long = format!("var a = 1; {} a", "a = a + 1; ".repeat(20_000));
-    let r = run(&long, LIMITS, Watch { gate: None, turns: 10 });
+    let r = run(
+        &long,
+        LIMITS,
+        Watch {
+            turns: 10,
+            ..Watch::default()
+        },
+    );
     assert_eq!(r.outcome, value(20_001));
     // `if (0)` keeps it from running, so all the questions are about the compiler.
     let r = run(&format!("if (0) {{ {long} }} 1"), LIMITS, watch(gate(1000, NEVER)));
@@ -357,7 +421,18 @@ fn a_limit_on_turns_is_met_near_where_it_is_set() {
 
 fn turn_limits() {
     let limits = Limits { fuel: NEVER, ..LIMITS };
-    let turned = |src: &str, turns: u64, gate: Option<Gate>| run(src, limits, Watch { gate, turns }).outcome;
+    let turned = |src: &str, turns: u64, gate: Option<Gate>| {
+        run(
+            src,
+            limits,
+            Watch {
+                gate,
+                turns,
+                ..Watch::default()
+            },
+        )
+        .outcome
+    };
     let turns = |n: u64| format!("var i = {n}; while (--i > 0) {{}}; 1");
     for steps in (10_000..=400_000).step_by(if all() { 10_000 } else { 97_500 }) {
         for by in [0, 1, 777, 9_999] {
@@ -411,6 +486,169 @@ fn turn_limits() {
                 Outcome::Trap(Trap::Interrupted),
                 "{src}"
             );
+        }
+    }
+}
+
+/// In 10,000 instructions the gate is asked twice, and there are five looks at the memory: neither takes the place of the
+/// other, and nothing makes more of them.
+#[test]
+fn questions_and_looks_come_as_often_as_they_say() {
+    let mut vm = Vm::new(Budget::with_memory(
+        NEVER,
+        LIMITS.memory,
+        memory(Room::Plenty, (NEVER, 0)).unwrap(),
+    ))
+    .unwrap();
+    // The first is about the memory of the program itself, the second collects and makes nothing that stays.
+    for work in ["i = i + 1 | 0", "s = [i]; i++"] {
+        let src = |n: u32| format!("(function () {{ var i = 0, s; while (i < {n}) {{ {work} }} return i }})()");
+        // What a program costs beside its loop.
+        let mut cost = |n: u32| {
+            vm.set_gate(gate(Gate::EVERY, NEVER));
+            memory(Room::Plenty, (NEVER, 0));
+            vm.heap.budget.begin(NEVER, NEVER);
+            let (fuel, collections) = (vm.heap.budget.fuel_used(), vm.heap.stats.collections);
+            assert_eq!(vm.run_source(&src(n)), value(n));
+            let fuel = vm.heap.budget.fuel_used() - fuel;
+            (fuel, ASKED.get(), LOOKS.get(), vm.heap.stats.collections - collections)
+        };
+        let (few, many) = (cost(1), cost(200_000));
+        let fuel = many.0 - few.0;
+        let (asked, looks) = (many.1 - few.1, many.2 - few.2);
+        assert!(fuel > 400_000, "{fuel}");
+        assert!(
+            asked.abs_diff(fuel / 5_000) <= 1 + fuel / 100_000,
+            "{work}: asked {asked} times in {fuel}"
+        );
+        // What the heap takes between two collections is looked at as well, every 32 KB of it.
+        let of_growth = u64::from(many.3) * 40;
+        let due = fuel / 2_000;
+        assert!(
+            looks + 1 + due / 20 >= due && looks <= due + 1 + of_growth,
+            "{work}: {looks} looks in {fuel}, {} collections",
+            many.3
+        );
+    }
+}
+
+/// Where little memory is left a program collects sooner, and still does the same.
+#[test]
+fn little_memory_changes_the_cost_and_nothing_else() {
+    on_a_big_stack(|| {
+        let (mut runs, mut collections) = (0, 0);
+        for (name, src) in cases(41) {
+            let free = run(&src, LIMITS, Watch::default());
+            if free.fuel_used > 25 * small() {
+                continue;
+            }
+            let room_for = memory(Room::Low, (NEVER, 0));
+            let low = run(
+                &src,
+                LIMITS,
+                Watch {
+                    room_for,
+                    ..Watch::default()
+                },
+            );
+            runs += 1;
+            collections += low.collections - free.collections;
+            // A registry or a weak reference shows when a collection was.
+            if !["WeakRef", "FinalizationRegistry"].iter().any(|w| src.contains(w)) {
+                assert_eq!((free.outcome, free.turns), (low.outcome, low.turns), "{name}");
+            }
+        }
+        println!("{runs} runs, {collections} collections more");
+        assert!(collections > 0);
+    });
+}
+
+/// Where there is none the program ends with `OutOfMemory`, or never needed it, and the next one is all right.
+#[test]
+fn no_memory_ends_the_program_and_not_the_machine() {
+    on_a_big_stack(|| {
+        let (mut runs, mut ended) = (0u32, 0u32);
+        let places = if all() { 24 } else { 5 };
+        for (name, src) in cases(37) {
+            let program = Program::parse(&src).unwrap_or_default();
+            if !program.steps.iter().all(|s| matches!(s, Step::Script(_))) {
+                continue;
+            }
+            let run_with = |none_at: (u64, u64)| {
+                let enough = memory(Room::Plenty, (NEVER, 0)).unwrap();
+                let mut vm = Vm::new(Budget::with_memory(NEVER, LIMITS.memory, enough)).unwrap();
+                memory(Room::Plenty, none_at);
+                vm.heap.budget.begin(20 * small(), NEVER);
+                let outcome = scripts(&mut vm, &program);
+                (vm, outcome, NEEDS.get())
+            };
+            let (_, free, needs) = run_with((NEVER, 0));
+            for at in (1..=needs).step_by((needs / places).max(1) as usize) {
+                for n in [1, NEVER] {
+                    let (mut vm, outcome, _) = run_with((at, n));
+                    runs += 1;
+                    let short = outcome == Outcome::Trap(Trap::OutOfMemory);
+                    ended += u32::from(short);
+                    if n == 1 {
+                        // A retry may have found some, at the price of a collection.
+                        let same = std::mem::discriminant(&outcome) == std::mem::discriminant(&free);
+                        assert!(short || same, "{name} at {at}: {outcome:?}, not {free:?}");
+                    }
+                    vm.heap.verify().unwrap_or_else(|e| panic!("{name} at {at}: {e}"));
+                    memory(Room::Plenty, (NEVER, 0));
+                    vm.set_gate(gate(1, NEVER));
+                    vm.start_program(LIMITS.memory, 32 << 10, true);
+                    assert_eq!(ASKED.get(), 0, "what comes between two programs is not asked about");
+                    vm.heap.budget.begin(NEVER, NEVER);
+                    let next = vm.run_source("var zz = 0; for (var qq = 0; qq < 9; qq++) zz += [qq].length; zz");
+                    assert!(!matches!(next, Outcome::Trap(_)), "after {name} at {at}: {next:?}");
+                }
+            }
+        }
+        println!("{runs} runs, {ended} ended for want of memory");
+        assert!(ended > runs / 20);
+    });
+}
+
+/// Globals can fill all the memory there is. The next program can still let go of them, with or without a gate, a
+/// host's own memory or a limit on turns, and then there is room again.
+#[test]
+fn a_program_can_let_go_of_what_fills_the_memory() {
+    const LIMIT: u64 = 2 << 20;
+    const GRACE: u64 = 32 << 10;
+    for hosted in [false, true] {
+        let room_for = memory(Room::Plenty, (NEVER, 0)).unwrap();
+        let mut vm = Vm::new(if hosted {
+            Budget::with_memory(NEVER, LIMIT, room_for)
+        } else {
+            Budget::new(NEVER, LIMIT)
+        })
+        .unwrap();
+        if hosted {
+            vm.set_gate(gate(1000, NEVER));
+        }
+        let mut next = |src: &str, is_short: bool| {
+            vm.start_program(LIMIT - GRACE, GRACE, is_short);
+            vm.heap.budget.begin(20 * small(), NEVER);
+            let outcome = vm.run_source(src);
+            assert!(vm.heap.budget.total_used() <= LIMIT);
+            outcome
+        };
+        let full = Outcome::Trap(Trap::OutOfMemory);
+        for round in 0..3 {
+            let fill = "var keep = []; for (;;) keep.push([keep.length])";
+            assert_eq!(next(fill, round > 0), full, "{hosted}");
+            // Small programs that let go of nothing live in the grace, one after the other.
+            for _ in 0..20 {
+                assert_eq!(
+                    next("var s = keep.length > 0; [s, 1].length", true),
+                    value(2),
+                    "{hosted}"
+                );
+            }
+            assert_eq!(next("keep = 0", true), value(0), "{hosted}, {round}");
+            let work = "(function () { var a = []; while (a.length < 3000) a.push([a.length]); return a.length })()";
+            assert_eq!(next(work, false), value(3000), "{hosted}, {round}");
         }
     }
 }

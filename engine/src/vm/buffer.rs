@@ -815,6 +815,10 @@ fn ab_resize(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     vm.heap.budget.charge(Budget::copy_fuel(n.min(cur) as u64))?;
     if n > cur {
         vm.make_room((n - cur) as u64);
+        vm.heap.grow_in(o, |budget, class| match class {
+            Class::ArrayBuffer(b) => crate::budget::grow_list(&mut b.data, n - cur, n - cur).and(budget.check_fits(0)),
+            _ => Ok(()),
+        })?;
         vm.heap.alloc_charge(exact(n, 1) - exact(cur, 1))?;
     } else {
         vm.heap.budget.release(exact(cur, 1) - exact(n, 1));
