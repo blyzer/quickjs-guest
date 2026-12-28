@@ -448,6 +448,7 @@ impl Compiler<'_> {
 
     /// The atom of a text that may have lone surrogates.
     fn text_atom(&mut self, c: &Chars) -> CR<Atom> {
+        self.meter.check_host()?;
         let a = self.heap.intern_chars(c)?;
         // Twice, for the list that is made of these and the others.
         self.meter.hold(ATOM_ITEM_BYTES)?;

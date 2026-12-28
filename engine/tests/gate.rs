@@ -414,6 +414,27 @@ fn a_long_text_is_compiled_under_a_gate() {
 
 /// What scripts/properties asks of `qg_set_step_limit`: no program ends before its limit, one that goes 20,000 turns
 /// past it does, and the host is asked at least once for every 10,000 and once more.
+/// Wherever the host says stop, in a compilation too, it is not asked again.
+#[test]
+fn a_stop_is_the_last_question() {
+    let src = "class C { get a() { return 'one' } 'two'() { return 'three' } static 4() { return `five${this}` } }
+        for (var i = 0; i < 3; i++) eval('(function () { return { six: \"seven\" }.six })()') + new C().a";
+    let ends = |every: u64, stop_at: u64| {
+        let mut vm = Vm::new(Budget::unlimited()).unwrap();
+        vm.set_gate(gate(every, stop_at));
+        (vm.run_source(src), ASKED.get())
+    };
+    // Whether two parts of the machine come to ask one after the other depends on the distance.
+    for every in 1..10 {
+        let (free, asked) = ends(every, NEVER);
+        assert!(matches!(free, Outcome::Ok { .. }) && asked > 100, "{free:?}, {asked}");
+        for at in (1..=asked).step_by(if every == 5 { 1 } else { 5 }) {
+            let stop = Outcome::Trap(Trap::Interrupted);
+            assert_eq!(ends(every, at), (stop, at), "every {every}");
+        }
+    }
+}
+
 #[test]
 fn a_limit_on_turns_is_met_near_where_it_is_set() {
     on_a_big_stack(turn_limits);

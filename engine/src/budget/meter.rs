@@ -171,6 +171,16 @@ impl Meter {
         self.stopped().map_or(Ok(()), Err)
     }
 
+    /// Fail if the host said stop. The compiler lets go of some errors of the meter until later, and what it spends of the
+    /// budget meanwhile would ask again. (After a limit it does no harm, and the fuel of a failed compilation shows.)
+    #[inline]
+    pub(crate) fn check_host(&self) -> Result<(), Trap> {
+        match self.stopped() {
+            Some(Trap::Interrupted) => Err(Trap::Interrupted),
+            _ => Ok(()),
+        }
+    }
+
     /// Spend `n` fuel.
     #[inline]
     pub fn step(&self, n: u64) -> Result<(), Trap> {
