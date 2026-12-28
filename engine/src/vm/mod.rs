@@ -13,6 +13,7 @@ mod bigint;
 mod binops;
 mod buffer;
 mod bytes_text;
+mod clock;
 pub mod code;
 mod collection;
 pub mod compile;
@@ -560,8 +561,8 @@ pub struct Vm {
     pub(crate) symbol_registry: symbol::Registry,
     /// `Math.random`'s state: part of the machine, so a run is reproducible.
     pub(crate) rng: [u64; 2],
-    /// The clock `Date.now()` reads (`Vm::set_now`): a field of the machine, so a run repeats.
-    pub(crate) now_ms: f64,
+    /// The clock `Date.now()` reads.
+    pub(crate) clock: clock::Clock,
     pub(crate) native_depth: u32,
     /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
     pub(crate) native_stack: u32,

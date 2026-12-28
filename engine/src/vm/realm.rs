@@ -211,7 +211,7 @@ impl Vm {
             numeric_name: None,
             symbol_registry: Default::default(),
             rng: Vm::default_rng(),
-            now_ms: 0.0,
+            clock: super::clock::Clock::Fixed(0),
             native_depth: 0,
             native_stack: 0,
             last_match: Default::default(),

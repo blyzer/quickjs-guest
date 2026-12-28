@@ -432,7 +432,8 @@ prints the integer part exactly and the fraction with the shortest digits that r
   precision in the differential corpus (`corpus/math.js`, 20 cases).
 - **`Math.random` is deterministic.** It is xorshift128+ seeded from a fixed default, state held in the
   VM, reseedable with `Vm::seed_random`. Two runs of the same program give the same numbers, which is the
-  point; a host that wants entropy seeds it.
+  point; a host that wants entropy seeds it, or has `Vm::seed_random_from_clock` do it from its clock and the
+  number of a session.
 
 **A determinism check that did not check enough, and what it found.** The earlier "native and wasm32
 agree" claim ran only the M0 evaluator, because `jsr` and `determinism.mjs` still drove `lang::run`, not
@@ -1011,7 +1012,10 @@ time value, `NaN` when invalid, no space beyond the object.
 **Two decisions that keep a run reproducible.** The local zone is UTC (no offset, no daylight saving), so
 `getHours` and `getUTCHours` agree and a program gives the same answer on every host; QuickJS, built for the guest,
 behaves the same. The clock is a field of the machine (`Vm::set_now`), starting at 0: `Date.now()` and `new Date()`
-never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run.
+never read the host, so fuel, memory and result repeat exactly. A host that wants real time sets it before a run, or
+gives a function to ask (`Vm::set_clock`), which `src/vm/clock.rs` calls at every reading. Then a run repeats exactly
+if the answers do. Whatever the function answers is taken for a time a `Date` can hold: NaN for 0, and what is out of
+range for the nearest end of it.
 
 **Parsing.** `Date.parse` takes the ISO format strictly (expanded years, `T` or a space, `Z` or an offset with or
 without a colon, `24:00:00`, any number of fraction digits) and then the looser forms QuickJS reads: `Jan 15 2020
