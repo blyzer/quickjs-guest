@@ -3079,3 +3079,19 @@ a collection is in the way. Otherwise it does nothing, and the long way stops wh
 
 One answer changed: a second read of `Infinity` or `NaN` as a named property of a typed array found a property of that name on the prototype.
 It is `undefined` now, as the specification says and as the first read was.
+
+## What a host adds
+
+A machine by itself has the language and nothing else, and answers the same on every run. Its owner can add, each on
+its own:
+
+- `Vm::overflow_text`, the message of the `RangeError` for calls and other recursion nested too deeply.
+- `Vm::set_clock`, a function to ask for the time, and `Vm::seed_random_from_clock` (see `Date` and `Math` above).
+- `Vm::install_host_globals` (`src/vm/host_globals.rs`): `performance` with `now` and `timeOrigin`, `queueMicrotask`,
+  `atob` and `btoa`, with the attributes and answers they have in QuickJS-NG. `performance.now()` is the time since
+  the globals were made, as the clock has it, so it goes back if the clock does. A microtask is a job like those of
+  promises and takes its turn with them. There is no `DOMException`: a character that `atob` or `btoa` cannot take is
+  an `Error` whose own `name`, `message` and `code` are those of the DOM's `InvalidCharacterError`.
+
+A question to the clock costs 16 units of fuel, the text of `atob` and `btoa` is paid for as it is read, and what they
+hold next to the heap counts as memory. `tests/host_globals.rs` has the cases, with a collection wherever one may run.

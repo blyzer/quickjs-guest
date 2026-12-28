@@ -28,6 +28,7 @@ mod from_async;
 mod function;
 mod fuse;
 mod generator;
+mod host_globals;
 mod ic;
 mod import_call;
 mod interp;
@@ -563,6 +564,8 @@ pub struct Vm {
     pub(crate) rng: [u64; 2],
     /// The clock `Date.now()` reads.
     pub(crate) clock: clock::Clock,
+    /// What `performance.now()` counts from.
+    pub(crate) time_origin: f64,
     pub(crate) native_depth: u32,
     /// Native stack in use, as `stack` counts it: the calls of `native_depth` and other recursion.
     pub(crate) native_stack: u32,

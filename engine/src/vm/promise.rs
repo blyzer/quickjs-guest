@@ -41,9 +41,12 @@ pub(super) const F_ANY_ELEM: usize = 10;
 /// Fuel one job costs, on top of what the job's own code costs.
 const JOB_FUEL: u64 = 8;
 
+/// The kind of the job `queueMicrotask` makes.
+const MICROTASK: u8 = 4;
+
 /// A queued job. `kind` 0 and 1 run a reaction on a fulfilled or rejected promise (`a` handler,
 /// `b` the value, `c`/`d`/`e` the capability of the promise `then` made); 2 asks a thenable to
-/// settle a promise (`a` the promise, `b` the thenable, `c` its `then`).
+/// settle a promise (`a` the promise, `b` the thenable, `c` its `then`); `MICROTASK` calls `a`.
 pub(crate) struct Job {
     pub kind: u8,
     pub a: Value,
@@ -94,6 +97,19 @@ impl Vm {
             }
         }
         self.heap.alloc_charge(JOB_BYTES)
+    }
+
+    /// Call `f` in a job of its own.
+    pub(super) fn queue_microtask(&mut self, f: Value) -> R<()> {
+        let u = Value::Undefined;
+        self.enqueue(Job {
+            kind: MICROTASK,
+            a: f,
+            b: u,
+            c: u,
+            d: u,
+            e: u,
+        })
     }
 
     /// Run queued jobs until there are none. A trap (out of fuel or memory) stops the run.
@@ -160,6 +176,11 @@ impl Vm {
                 self.temp_roots.truncate(keep);
                 r
             }
+            // What it throws is lost, as with every job. Its `this` is the global object also in strict code.
+            MICROTASK => match self.call_value(job.a, self.global_this, &[]) {
+                Err(Ex::Throw(_)) | Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
             kind => {
                 let (result, failed) = if job.a.is_undefined() {
                     (job.b, kind == 1)

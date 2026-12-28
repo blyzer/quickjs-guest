@@ -25,7 +25,7 @@ fn time_of(us: f64) -> i64 {
 }
 
 impl Vm {
-    /// Have `Date.now()` and `new Date()` ask `now` for the microseconds since the epoch.
+    /// Have `Date.now()`, `new Date()` and `performance.now()` ask `now` for the microseconds since the epoch.
     pub fn set_clock(&mut self, now: impl FnMut() -> f64 + 'static) {
         self.clock = Clock::Host(Box::new(now));
     }
@@ -45,6 +45,13 @@ impl Vm {
     /// The time as a `Date` has it: whole milliseconds.
     pub(super) fn now_ms(&mut self) -> R<f64> {
         Ok((self.read_clock()? / 1000) as f64)
+    }
+
+    /// The time in milliseconds with the microseconds as a fraction. The two parts are added in this order because
+    /// QuickJS does, which can show in the last bit.
+    pub(super) fn precise_now(&mut self) -> R<f64> {
+        let us = self.read_clock()?;
+        Ok((us / 1000) as f64 + (us % 1000) as f64 / 1000.0)
     }
 
     /// Reseed `Math.random` from the time and the number of the session, so that two sessions differ even if the

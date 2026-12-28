@@ -20,17 +20,17 @@ const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 #[derive(Clone, Copy, PartialEq)]
-enum LastChunk {
+pub(super) enum LastChunk {
     Loose,
     Strict,
     StopBeforePartial,
 }
 
 /// What a decoder produced: how much input it used, the bytes, and the error it stopped at.
-struct Decoded {
+pub(super) struct Decoded {
     read: usize,
-    bytes: Vec<u8>,
-    error: Option<&'static str>,
+    pub(super) bytes: Vec<u8>,
+    pub(super) error: Option<&'static str>,
 }
 
 impl Vm {
@@ -75,7 +75,7 @@ impl Vm {
 
     /// Decode an argument that must already be a string, and hand `then` the result. The units and the
     /// decoded bytes are outside the heap, and counted until `then` returns.
-    fn with_decoded(
+    pub(super) fn with_decoded(
         &mut self,
         v: Value,
         decode: impl FnOnce(&[u16]) -> Decoded,
@@ -238,7 +238,7 @@ fn final_chunk(out: &mut Vec<u8>, bits: u32, n: usize, strict: bool) -> bool {
 }
 
 /// The specification's `FromBase64`, stopping once `max` bytes are decoded.
-fn decode_base64(u: &[u16], url: bool, last: LastChunk, max: usize) -> Decoded {
+pub(super) fn decode_base64(u: &[u16], url: bool, last: LastChunk, max: usize) -> Decoded {
     let mut d = Decoded {
         read: 0,
         bytes: Vec::with_capacity(max.min(u.len() / 4 * 3 + 2)),
@@ -347,26 +347,29 @@ fn set_from_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
 fn to_base64(vm: &mut Vm, this: Value, args: Argv, _: bool) -> R<Value> {
     let h = vm.this_u8(this)?;
     let o = vm.options(vm.arg(args, 0))?;
-    let table = if vm.option_url(o)? { URL } else { STANDARD };
+    let url = vm.option_url(o)?;
     let omit = vm.option(o, "omitPadding")?;
     let omit = vm.to_boolean(omit);
     let t = vm.u8_in_bounds(h)?;
-    vm.encoded(&t, |bytes| {
-        let mut out: Vec<u16> = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-        for c in bytes.chunks(3) {
-            let bits = (c[0] as u32) << 16
-                | (c.get(1).copied().unwrap_or(0) as u32) << 8
-                | c.get(2).copied().unwrap_or(0) as u32;
-            for k in 0..4 {
-                if k <= c.len() {
-                    out.push(table[(bits >> (18 - 6 * k) & 63) as usize] as u16);
-                } else if !omit {
-                    out.push(b'=' as u16);
-                }
+    vm.encoded(&t, |bytes| encode_base64(bytes, url, !omit))
+}
+
+/// The base64 text of `bytes`, with `=` at the end if `pad`.
+pub(super) fn encode_base64<T: From<u8>>(bytes: &[u8], url: bool, pad: bool) -> Vec<T> {
+    let table = if url { URL } else { STANDARD };
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let bits =
+            (c[0] as u32) << 16 | (c.get(1).copied().unwrap_or(0) as u32) << 8 | c.get(2).copied().unwrap_or(0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(T::from(table[(bits >> (18 - 6 * k) & 63) as usize]));
+            } else if pad {
+                out.push(T::from(b'='));
             }
         }
-        out
-    })
+    }
+    out
 }
 
 // ---- hex -------------------------------------------------------------------------------------
