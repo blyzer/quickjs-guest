@@ -1,7 +1,8 @@
 name: module
 
 # Tests of the shipped wasm module: the smoke test, the contract of its interface and the property
-# tests. They run when the module or the tests change.
+# tests. The module of the engine in engine/ has the same interface and takes the same tests. They run
+# when a module or the tests change.
 on:
   workflow_dispatch:
   push:
@@ -10,6 +11,9 @@ on:
       - "src/**"
       - "vendor/**"
       - "scripts/**"
+      - "engine/src/**"
+      - "engine/guest/**"
+      - "engine/Cargo.toml"
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -19,6 +23,9 @@ on:
       - "src/**"
       - "vendor/**"
       - "scripts/**"
+      - "engine/src/**"
+      - "engine/guest/**"
+      - "engine/Cargo.toml"
       - "build.rs"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -62,3 +69,44 @@ jobs:
         run: |
           npm ci --no-audit --no-fund --prefix scripts/properties
           node scripts/properties/properties.mjs
+
+  engine-module:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt -t wasm32-unknown-unknown
+          rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            engine/guest/target
+          key: engine-module-${{ runner.os }}-${{ hashFiles('engine/guest/Cargo.lock') }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Format
+        working-directory: engine/guest
+        run: cargo fmt --check
+      - name: Clippy
+        working-directory: engine/guest
+        run: |
+          cargo clippy --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --features measure -- -D warnings
+      - name: The module of the engine
+        run: scripts/build-engine-wasm.sh
+      - name: Smoke test
+        timeout-minutes: 5
+        run: node scripts/smoke.mjs fabric-engine-guest.wasm
+      - name: Contract of the qg_* interface
+        timeout-minutes: 5
+        run: node scripts/contract/check.mjs fabric-engine-guest.wasm
+      - name: Properties of the module's limits and host boundary
+        timeout-minutes: 10
+        run: |
+          npm ci --no-audit --no-fund --prefix scripts/properties
+          node scripts/properties/properties.mjs fabric-engine-guest.wasm
