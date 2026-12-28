@@ -47,7 +47,7 @@ It needs only the `wasm32-unknown-unknown` Rust standard library. CI builds it a
 - 32 KB of a session's limit are kept for the program after one that filled the rest.
 - Where the host's own linear memory runs out, the program ends with `InternalError: out of memory`. 768 KB of it are kept aside so that this works.
 - A step is a turn of a loop or a call, and a few steps of a regular expression. The default limit is 100 million here too. The count is compared, and `qg_should_interrupt` asked, every 5,000 units of the engine's fuel; long built-in functions ask as well.
-- A host may call the exports from inside an import, for this session or another. `qg_set_*` and `qg_settle` for the session that runs take effect when the import returns, `qg_eval` and `qg_poll` return 2 for it, and `qg_session_free` ends its program. An import must return: one that throws leaves its session unusable.
+- A host may call the exports from inside an import, for this session or another. `qg_set_*` and `qg_settle` for the session that runs take effect when the import returns, `qg_eval` and `qg_poll` return 2 for it, and `qg_session_free` ends its program. An import must return: one that throws leaves its session unusable. Every such throw also leaves some of the stack in use, which all sessions share: after a hundred or two the module makes no new session, and the host has to load it again.
 - Errors have no file or line yet. A stack overflow is a `RangeError` with the words `stack overflow`. There is no `DOMException`, `InternalError`, `SharedArrayBuffer` or `Error.captureStackTrace`.
 
 ## Build
