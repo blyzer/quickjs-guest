@@ -15,8 +15,6 @@ struct Session {
     result: Vec<u8>,
     state: i32,
     limit: u64,
-    /// The last program met a limit.
-    stopped: bool,
 }
 
 #[link(wasm_import_module = "env")]
@@ -104,8 +102,8 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
         result: Vec::new(),
         state: 0,
         limit,
-        stopped: false,
     });
+    s.vm.keep_going();
     SESSIONS.with(|all| {
         let mut all = all.borrow_mut();
         let place = all.iter().position(Option::is_none).unwrap_or_else(|| {
@@ -160,19 +158,20 @@ pub unsafe extern "C" fn qg_eval(id: u32, ptr: *const u8, len: usize, _file: *co
     };
     with(id, -1, |s| {
         s.result = Vec::new();
-        let is_short = std::mem::take(&mut s.stopped) || alloc::room_for(0) != Room::Plenty;
+        let is_short = alloc::room_for(0) != Room::Plenty;
         let fuel = FUEL.load(std::sync::atomic::Ordering::Relaxed);
         s.vm.start_program(s.limit.saturating_sub(GRACE), GRACE, is_short);
         s.vm.heap.budget.begin(fuel, u64::MAX);
-        let (state, text) = match s.vm.run_source(&text) {
+        let outcome = s.vm.run_source(&text);
+        if matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
+            s.vm.recover();
+        }
+        let (state, text) = match outcome {
             Outcome::Ok { value } => (1, value),
             Outcome::Error { name, message } => (2, named(&name, message)),
             Outcome::SyntaxError { message } => (2, named("SyntaxError", message)),
             Outcome::Unsupported { what } => (2, what),
-            Outcome::Trap(t) => {
-                s.stopped = true;
-                (2, t.name().to_string())
-            }
+            Outcome::Trap(t) => (2, t.name().to_string()),
             Outcome::Pending => (0, String::new()),
         };
         s.result = text.into_bytes();
