@@ -562,3 +562,33 @@ fn text_is_paid_for_by_its_length() {
         assert!(fuel(src) > (1 << 20) / 4, "{src}: {}", fuel(src));
     }
 }
+
+#[test]
+fn base64_asks_whether_there_is_memory_for_all_of_it() {
+    use fabric_engine::budget::Room;
+    // Room for the string, and for one of the two texts that `btoa` makes of it.
+    fn room_for(bytes: usize) -> Room {
+        if bytes < 600_000 {
+            Room::Plenty
+        } else {
+            Room::None
+        }
+    }
+    for (src, fits) in [
+        ("btoa('x'.repeat(200000)).length", true),
+        ("btoa('x'.repeat(400000)).length", false),
+        ("atob('YWJj'.repeat(20000)).length", true),
+        ("atob('YWJj'.repeat(50000)).length", false),
+    ] {
+        let outcome = on_test_stack(move || {
+            let mut vm = Vm::new(Budget::with_memory(FUEL, MEMORY, room_for)).unwrap();
+            assert!(vm.install_host_globals().is_ok());
+            vm.run_source(src)
+        });
+        match outcome {
+            Outcome::Ok { .. } if fits => {}
+            Outcome::Trap(Trap::OutOfMemory) if !fits => {}
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+}

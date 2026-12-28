@@ -100,6 +100,8 @@ fn btoa(vm: &mut Vm, _: Value, args: Argv, _: bool) -> R<Value> {
     // The text, and the bytes if they have to be copied, are outside the heap until the string is made.
     let held = (len + if chars.is_wide() { chars.len() } else { 0 }) as u64;
     vm.room_beside(Value::String(text), held + STR_BASE + len as u64);
+    // The string is a copy of the text.
+    vm.heap.check_real(held + len as u64)?;
     vm.heap.reserve_external(held)?;
     let encoded: Vec<u8> = match chars.view() {
         Units::Latin1(b) => encode_base64(b, false, true),
