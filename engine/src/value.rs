@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
+#[repr(u64)]
 pub enum Value {
     Undefined,
     Null,
@@ -673,6 +674,8 @@ pub struct Obj {
     pub slots: Vec<Value>,
     pub proto: Option<Handle<Obj>>,
     pub extensible: bool,
+    /// Which caches a change of its layout ends (`Heap::touch_layout`).
+    pub watch: u8,
     pub class: Class,
 }
 

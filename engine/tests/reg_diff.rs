@@ -145,6 +145,7 @@ fn outcome_key(r: &Report) -> String {
         Outcome::SyntaxError { message } => format!("syntax:{message}"),
         Outcome::Unsupported { what } => format!("unsupported:{what}"),
         Outcome::Trap(t) => format!("trap:{}", t.name()),
+        Outcome::Pending => "pending".into(),
     }
 }
 

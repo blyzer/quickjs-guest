@@ -2,7 +2,7 @@
 //! This is the minimal set the interpreter itself needs; the library grows in
 //! `builtins` as the test262 harness and tests demand it.
 
-use super::{Argv, Atoms, Key, NativeEntry, NativeFn, Realm, Vm, R};
+use super::{Argv, Atoms, Key, NativeEntry, NativeFn, QuickFn, Realm, Vm, R};
 use crate::arena::Handle;
 use crate::budget::{Budget, Trap};
 use crate::chars::Chars;
@@ -132,10 +132,12 @@ impl Vm {
             frames: Vec::new(),
             natives: vec![NativeEntry {
                 lazy: false,
+                quick: None,
                 f: native_noop,
                 ctor: false,
             }],
             global,
+            global_this: Value::Object(global),
             global_lex,
             realm: Realm {
                 sym,
@@ -229,7 +231,6 @@ impl Vm {
             cleanup_queue: std::collections::VecDeque::new(),
             gen_yielded: None,
             ag_yield: false,
-            gcache: Vec::new(),
             #[cfg(feature = "spike")]
             mode: super::reg::mode(),
             #[cfg(feature = "spike")]
@@ -249,7 +250,12 @@ impl Vm {
 
     /// A native function object, defined on `target` under `name` unless `target` is None.
     pub fn native(&mut self, name: &str, len: u32, f: NativeFn, ctor: bool) -> R<Handle<Obj>> {
-        self.natives.push(NativeEntry { f, ctor, lazy: false });
+        self.natives.push(NativeEntry {
+            f,
+            ctor,
+            lazy: false,
+            quick: None,
+        });
         let idx = (self.natives.len() - 1) as u32;
         let o = self
             .heap
@@ -267,6 +273,20 @@ impl Vm {
         let a = self.heap.intern_permanent(name)?;
         self.heap.define(target, a, Value::Object(o), HIDDEN)?;
         Ok(o)
+    }
+
+    /// `method` with a short way for the calls that a script makes.
+    pub(super) fn quick_method(
+        &mut self,
+        target: Handle<Obj>,
+        name: &str,
+        len: u32,
+        f: NativeFn,
+        quick: Option<QuickFn>,
+    ) -> R<()> {
+        self.method(target, name, len, f)?;
+        self.natives.last_mut().expect("just added").quick = quick;
+        Ok(())
     }
 
     /// A global constructor wired to its prototype.

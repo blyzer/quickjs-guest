@@ -376,8 +376,8 @@ pub enum Op {
     GetLocalProp(u32, Atom, u32),
     /// `s++`, `s--`, `++s` or `--s` as a statement, on a local: `GetLocal(s); ToNumeric; Dup;
     /// Inc; SetLocal(s); Pop; Pop` or `GetLocal(s); Inc; SetLocal(s); Pop`. The flag is true
-    /// for an increment.
-    StepLocal(u32, bool),
+    /// for an increment, and the `u8` is how many ops the pattern has after its first.
+    StepLocal(u32, bool, u8),
     /// `GetLocal(a); GetLocal(b); Lt; JumpIfFalse(t)` and friends.
     JNotLL(Bk, u32, u32, Label),
     /// `GetLocal(a); GetLocal(b); op`.
@@ -392,7 +392,55 @@ pub enum Op {
     SetElemPop,
     /// `op; SetLocal(s); Pop` for an arithmetic `op`: `a b ->`, storing `a op b` in the local.
     BinSetLocal(Bk, u32),
+
+    // ---- pairs of the ops above (`fuse::pair`): each part costs what it costs alone. The op does all parts when nothing is
+    // in the way, and else only the first: the next follows it in the code as ever.
+    /// `StepLocal(s, up, rest); Jump(t)`.
+    StepLocalJump(u32, bool, u8, Label),
+    /// `Pop; Jump(t)`.
+    PopJump(Label),
+    /// `Dup; GetProp`: `obj -> obj obj.a`.
+    DupProp(Atom, u32),
+    /// `Dup; GetProp; Swap`: `obj -> obj.a obj`, a method and its `this`.
+    Method(Atom, u32),
+    /// `GetLocal(s); Dup; GetProp`.
+    LocalDupProp(u32, Atom, u32),
+    /// `GetLocal(s); Dup; GetProp; Swap`.
+    LocalMethod(u32, Atom, u32),
+    /// `GetLocal(s); op` for an arithmetic `op`.
+    BinL(Bk, u32),
+    /// `GetLocal(s); JNot(op, t)`.
+    JNotL(Bk, u32, Label),
+    /// `LocalBinL(op, a, b); SetLocalPop(d)`.
+    LocalBinLSet(Bk, u32, u32, u32),
+    /// `ElemL(i); ElemL(j)`.
+    ElemL2(u32, u32),
+    /// `LocalElemL(a, i); ElemL(j)`.
+    LocalElemL2(u32, u32, u32),
+    /// `StrictEq; JumpIfTrue(t)`.
+    JStrictEq(Label),
+    /// `ToNumeric; Dup; Inc` or `Dec`: `x -> x x+1`.
+    PostStep(bool),
+
+    // ---- the same for pairs that begin with the read of a global (`fuse::fuse_globals`).
+    /// `g++`, `g--`, `++g` or `--g` as a statement, on a global: like `StepLocal`. The last is how many places
+    /// follow the first one: a `Pop` in `SetGlobalPop` among them, so there is an op less. With `STEP_KEEPS` the
+    /// old value stays on the stack (`GetGlobal; ToNumeric; Dup; Inc; SetGlobalPop`).
+    StepGlobal(Atom, bool, u8),
+    /// `GetGlobal(a); GetGlobal(b)`.
+    GetGlobal2(Atom, Atom),
+    /// `GetGlobal(f); Undef`: a function to call, and its `this`.
+    GetGlobalUndef(Atom),
+    /// `GetGlobal(a); ElemL(i)`.
+    GetGlobalElemL(Atom, u32),
+    /// `GetGlobal(g); Dup; GetProp(a); Swap`: a method to call, and its `this`.
+    GetGlobalMethod(Atom, Atom, u32),
+    /// `GetGlobal(a); GetGlobal(b); JNot(t)`.
+    JNotGG(Bk, Atom, Atom, Label),
 }
+
+/// The places after a `StepGlobal` that leaves the old value.
+pub const STEP_KEEPS: u8 = 5;
 
 /// The binary operators the fused stack ops (and the spike's register ops) specialize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

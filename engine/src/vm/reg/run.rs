@@ -364,7 +364,7 @@ impl Vm {
                         // arguments (a stack-machine caller never leaves anything there), so a
                         // stale value would otherwise read as an initialized local.
                         self.stack.truncate(f_idx + 2 + argc as usize);
-                        if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, false) {
+                        if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),
                                 Err(e) => Err(e),
@@ -391,7 +391,7 @@ impl Vm {
                     if let Some((ci, env)) = cls {
                         self.frames.last_mut().expect("a frame").pc = pc;
                         self.stack.truncate(f_idx + 2 + argc as usize);
-                        if let Err(e) = self.push_frame(f_idx, argc as usize, ci, env, true) {
+                        if let Err(e) = self.push_frame_full(f_idx, argc as usize, ci, env, true) {
                             return match self.unwind(e, entry) {
                                 Ok(()) => Ok(None),
                                 Err(e) => Err(e),

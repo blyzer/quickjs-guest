@@ -56,7 +56,7 @@ mod with;
 pub use interp::reg;
 mod object;
 mod ops;
-mod props;
+pub(crate) mod props;
 mod realm;
 mod render;
 
@@ -144,7 +144,13 @@ pub(crate) struct NativeEntry {
     pub ctor: bool,
     /// Reads `new.target.prototype` itself, after it has checked its arguments (`Vm::take_new_target`).
     pub lazy: bool,
+    /// The short way of a call that needs neither a conversion nor a collection.
+    pub quick: Option<QuickFn>,
 }
+
+/// The whole of a call without `new`, whose callee, `this` and this many arguments are on top of the stack. `None` if
+/// nothing was done, and `NativeEntry::f` has to be called.
+pub(crate) type QuickFn = fn(&mut Vm, usize) -> Option<Value>;
 
 #[derive(Clone, Copy)]
 pub struct Atoms {
@@ -506,6 +512,8 @@ pub struct Vm {
     pub(crate) frames: Vec<Frame>,
     pub(crate) natives: Vec<NativeEntry>,
     pub global: Handle<Obj>,
+    /// The same as a value: the `this` of a plain call.
+    pub(crate) global_this: Value,
     /// Top-level `let` and `const`, as properties of a hidden object.
     pub(crate) global_lex: Handle<Obj>,
     pub realm: Realm,
@@ -565,8 +573,6 @@ pub struct Vm {
     /// The body that just suspended did it with `YieldAsync` (a `yield` of an async generator),
     /// not with an `await`.
     pub(crate) ag_yield: bool,
-    /// Slot positions of global names, valid while `heap.layout_epoch` matches.
-    pub(crate) gcache: Vec<GlobalSlot>,
     #[cfg(feature = "spike")]
     pub(crate) mode: reg::Mode,
     /// Instructions dispatched (stack and register), for the spike's report.
@@ -583,31 +589,10 @@ pub struct Vm {
     pub(crate) modules: module::Modules,
 }
 
-/// Where a global name was last found: `which` 1 is the global object, 2 the
-/// lexical table, 0 means no entry.
-#[derive(Clone, Copy)]
-pub(crate) struct GlobalSlot {
-    pub epoch: u32,
-    pub idx: u32,
-    pub which: u8,
-    pub writable: bool,
-}
-
-impl GlobalSlot {
-    pub const NONE: GlobalSlot = GlobalSlot {
-        epoch: 0,
-        idx: 0,
-        which: 0,
-        writable: false,
-    };
-}
-
 /// What compiled code and source text cost in the memory model, with the prices in `units.rs`. Constants on
 /// purpose (see `units::code_bytes`); a test checks they are not under-estimates on the host.
 pub const CODE_OP_BYTES: u64 = 16;
 pub const CODE_BASE_BYTES: u64 = 256;
-/// The most places of `Vm::gcache`: programs with more names are rare, and the others are found without it.
-pub(crate) const GLOBAL_SLOTS: usize = 1 << 16;
 /// The jump table of a `finally`, and one entry of it.
 pub const FIN_TABLE_BYTES: u64 = 24 + BLOCK;
 pub const FIN_ACTION_BYTES: u64 = 24;
@@ -1315,8 +1300,8 @@ mod cost_tests {
             code <= CODE_BASE_BYTES,
             "Code is {code} bytes, the constant is {CODE_BASE_BYTES}"
         );
-        // What the comment in `remember_global` says.
-        assert!(std::mem::size_of::<GlobalSlot>() * GLOBAL_SLOTS <= 768 << 10);
+        // What the comment in `Heap::remember_global` says.
+        assert!(size_of::<crate::heap::GlobalSlot>() * crate::heap::GLOBAL_SLOTS <= 768 << 10);
         assert!(std::mem::size_of::<Chars>() as u64 <= units::CODE_STR_BYTES);
         // Its slot, the text's box, and what the allocator adds to four lists.
         let unit = Arena::<Unit>::SLOT as u64 + block::<[usize; 5]>() + 4 * BLOCK;

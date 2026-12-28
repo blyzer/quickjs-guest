@@ -2504,8 +2504,8 @@ up to 1.44 times the limit they needed before.
 
 The indexes beside the arenas follow what is alive: the one of the atoms and those of the transitions are made anew by the collection that
 frees one of theirs, and those of large objects when more keys are deleted than left. Until
-then the deleted keys count. The cache of globals does not count: it has 12 bytes for each
-place in the table of atoms up to the last global that was used, for 65,536 places (768 KB) at most.
+then the deleted keys count. The cache of globals does not count: it has 24 bytes for each
+place in the table of atoms up to the last global that was used, for 32,768 places (768 KB) at most.
 
 ## What native code holds
 
@@ -3051,3 +3051,27 @@ the other 7 need a second realm.
 `corpus/using.js` has what QuickJS agrees with, and `tests/using.rs` the rest. QuickJS waits one turn of the job queue more than the
 specification after an `await using` of `null` alone, and its `Iterator.prototype[Symbol.dispose]` returns what `return` returned, not
 `undefined`.
+
+## Speed: the loop, calls, caches and short ways
+
+The 14 workloads went from 1.31x QuickJS to 0.90x in instructions, and from 1.50x to 0.88x in time on wasm32
+(`docs/vs-quickjs.md`). Fuel, peak memory, collections and the heap fingerprint of a program are what they were, under any limit.
+That is the rule for all of this: a shorter way does the whole step only when neither the fuel limit, nor the memory limit, nor
+a collection is in the way. Otherwise it does nothing, and the long way stops where it always did.
+
+- **One comparison per op.** The charge of an op and the question whether a collection is due are one test against `Budget::stop`,
+  which is 0 from the moment a closer look is needed.
+- **An op may do the next ones too** (`vm/fuse.rs`), for the fuel they cost together. The operand stack that other code sees is the
+  same: a getter that such an op calls has its frame at the same height, as the height counts when the stack grows.
+- **Property caches** (`vm/ic.rs`) remember the last two shapes of a site, a value found on the prototype chain, a method of a string,
+  number or boolean, and a write that adds a property. The objects of a cached chain are watched: a change of their keys, flags or
+  prototype moves `Heap::chain_epoch`, which ends all such entries. In the last epoch nothing is cached that depends on it.
+- **Globals.** The cache of globals has a copy of the value. Every write to a slot of the global object goes through the few functions
+  of `heap.rs` that write the copy as well, and a new, deleted or redefined key makes all entries stale.
+- **Calls and closures.** A plain call pushes its frame on a short path, and so does a callback that is a script function. A new
+  function gets its shape, slots and prototype object in one step.
+- **Built-ins with a short way**: `push` and `pop` of one value on a plain dense array, `charCodeAt`, and `Math.floor`, `ceil`,
+  `round`, `trunc`, `abs`, `sqrt`, `max` and `min` of numbers.
+
+One answer changed: a second read of `Infinity` or `NaN` as a named property of a typed array found a property of that name on the prototype.
+It is `undefined` now, as the specification says and as the first read was.

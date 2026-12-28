@@ -16,9 +16,10 @@ use crate::shape::{
 };
 use crate::value::{
     big_size, list, list_step, AgData, AgReq, Class, Coll, GenPhase, GenState, Obj, Str, StrRepr, Value, AGREQ_BYTES,
-    AG_BYTES, BIG_BASE, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN, OBJ_BASE,
-    REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
+    AG_BYTES, BIG_BASE, BLOCK, COLL_ENTRY_BYTES, COLL_SLOT_BYTES, FIN_CELL_BYTES, HANDLER_BYTES, MAX_STRING_LEN,
+    OBJ_BASE, REACTION_BYTES, RESOURCE_BYTES, ROPE_THRESHOLD, SLOT_BYTES, STR_BASE,
 };
+use crate::vm::props::MAX_DENSE_LEN;
 use crate::vm::units::{Parts, Unit, Units, UNIT_BASE};
 use std::hash::Hasher;
 
@@ -144,8 +145,54 @@ pub(crate) fn shrink_spare<T>(list: &mut Vec<T>) {
     }
 }
 
+/// `Obj::watch`: the object holds global names, or was found on a prototype chain.
+const WATCH_GLOBAL: u8 = 1;
+const WATCH_CHAIN: u8 = 2;
+
+/// Places of `Heap::added`: 5 KB in all, which do not count as memory.
+const ADDED: usize = 256;
+
+/// The transition `key`, with `PropFlags::DEFAULT`, of the shape `from` leads to `to`.
+#[derive(Clone, Copy)]
+struct Added {
+    from: Handle<Shape>,
+    key: Atom,
+    to: Handle<Shape>,
+}
+
+impl Added {
+    const NONE: Added = Added {
+        from: Handle::NONE,
+        key: Atom::NONE,
+        to: Handle::NONE,
+    };
+
+    #[inline(always)]
+    fn place(from: Handle<Shape>, key: Atom) -> usize {
+        (from.index().wrapping_mul(31) ^ key.id()) as usize % ADDED
+    }
+}
+
 /// The getter and setter of an accessor property.
 pub type AccessorPair = (Option<Handle<Obj>>, Option<Handle<Obj>>);
+
+/// The most places of `Heap::global_cache`: programs with more names are rare, and the others are found without it.
+pub(crate) const GLOBAL_SLOTS: usize = 1 << 15;
+
+/// What `Heap::global_cache` knows of the global that an atom names: a copy of its value, and where the value itself is.
+/// It holds while `epoch` is `Heap::layout_epoch`: a key that is added, deleted or gets other flags changes that, and
+/// every other write to a slot of the two objects writes the copy as well (`Heap::note_global`).
+#[derive(Clone, Copy)]
+pub(crate) struct GlobalSlot {
+    value: Value,
+    epoch: u32,
+    /// The slot times four, and `GLOBAL_LEXICAL` and `GLOBAL_WRITABLE`.
+    place: u32,
+}
+
+/// The binding is in the global lexical table.
+const GLOBAL_LEXICAL: u32 = 1;
+const GLOBAL_WRITABLE: u32 = 2;
 
 pub struct Heap {
     pub budget: Budget,
@@ -158,14 +205,25 @@ pub struct Heap {
     pub units: Units,
     /// Bumped whenever the property layout (keys, order or flags) of a watched
     /// object changes, so a cache of slot positions can tell it is stale.
-    pub layout_epoch: u32,
-    watched: [Option<Handle<Obj>>; 2],
+    layout_epoch: u32,
+    /// The same for the objects that property caches found on a prototype chain (`watch_chain`), and for the
+    /// chain itself. It stops at the last number, with which nothing is cached.
+    pub chain_epoch: u32,
+    /// Shapes that a plain property was lately added to, and what they became (`next_shape`).
+    added: Box<[Added; ADDED]>,
+    /// The shapes of a new function without a `prototype` and with one, and of that object, if they are known
+    /// (`new_function`). Forgotten by every collection.
+    fn_shapes: [Handle<Shape>; 3],
+    /// The globals that were used last, by the number of their atom.
+    global_cache: Vec<GlobalSlot>,
+    /// The global object took a shape that other objects had before it, so a cached write may not know that the
+    /// shape is the global object's: no global has a copy any more.
+    no_copies: bool,
+    watched: [Handle<Obj>; 2],
     roots: Vec<Option<Value>>,
     free_roots: Vec<u32>,
     empty_shape: Handle<Shape>,
     pub stats: GcStats,
-    /// Bytes in use at which the next collection is due.
-    soft_limit: u64,
     /// Bytes in use when the last collection ended.
     live: u64,
     /// Bytes to allocate until the next collection has paid for itself (`price_of_collection`).
@@ -185,13 +243,27 @@ pub struct Heap {
     dead_registries: Vec<Handle<Obj>>,
 }
 
+/// The index that `n` names, if it is below `len`. Adding 2^52 leaves an integer from 0 to 2^52 in the low bits, and
+/// anything else is not below `len` or not the same number when it is taken off again.
+#[inline(always)]
+fn index_below(n: f64, len: usize) -> Option<usize> {
+    const TWO_52: f64 = 4_503_599_627_370_496.0;
+    let sum = n + TWO_52;
+    let i = sum.to_bits() ^ TWO_52.to_bits();
+    if i < len as u64 && sum - TWO_52 == n {
+        Some(i as usize)
+    } else {
+        None
+    }
+}
+
 impl Heap {
     pub fn new(mut budget: Budget) -> Heap {
         let mut shapes = Arena::new();
         let base = Shape::empty();
         budget.force_reserve(base.size());
         let empty_shape = shapes.alloc(base, || 0);
-        let soft_limit = GC_LEAST_GAP.min(budget.mem_limit() / 2);
+        budget.set_soft_limit(GC_LEAST_GAP.min(budget.mem_limit() / 2));
         Heap {
             budget,
             strs: Arena::new(),
@@ -201,12 +273,16 @@ impl Heap {
             atoms: AtomTable::new(),
             units: Units::default(),
             layout_epoch: 1,
-            watched: [None, None],
+            chain_epoch: 1,
+            added: Box::new([Added::NONE; ADDED]),
+            fn_shapes: [Handle::NONE; 3],
+            global_cache: Vec::new(),
+            no_copies: false,
+            watched: [Handle::NONE; 2],
             roots: Vec::new(),
             free_roots: Vec::new(),
             empty_shape,
             stats: GcStats::default(),
-            soft_limit,
             live: 0,
             price: 0,
             due_early: false,
@@ -221,15 +297,113 @@ impl Heap {
     /// Track layout changes of these two objects (the global object and the
     /// global lexical table) in `layout_epoch`.
     pub fn watch_layout(&mut self, a: Handle<Obj>, b: Handle<Obj>) {
-        self.watched = [Some(a), Some(b)];
-        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        for h in [a, b] {
+            self.obj_mut(h).watch |= WATCH_GLOBAL;
+        }
+        self.watched = [a, b];
+        self.touch_layout(a);
+    }
+
+    /// Track changes of the layout and the prototype of `h` in `chain_epoch`.
+    pub(crate) fn watch_chain(&mut self, h: Handle<Obj>) {
+        self.obj_mut(h).watch |= WATCH_CHAIN;
     }
 
     #[inline]
     fn touch_layout(&mut self, h: Handle<Obj>) {
-        if self.watched[0] == Some(h) || self.watched[1] == Some(h) {
-            self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        let watch = self.obj(h).watch;
+        if watch != 0 {
+            self.layout_changed(watch);
         }
+    }
+
+    /// The value of the global `a`, if the cache knows it.
+    #[inline(always)]
+    pub(crate) fn cached_global(&self, a: Atom) -> Option<&Value> {
+        match self.global_cache.get(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch => Some(&e.value),
+            _ => None,
+        }
+    }
+
+    /// Write the global `a`. False when the cache does not know it, or knows that it is read-only.
+    #[inline(always)]
+    pub(crate) fn set_cached_global(&mut self, a: Atom, v: Value) -> bool {
+        match self.global_cache.get_mut(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch && e.place & GLOBAL_WRITABLE != 0 => {
+                let h = self.watched[(e.place & GLOBAL_LEXICAL) as usize];
+                self.objs.get_mut(h).expect("live").slots[(e.place >> 2) as usize] = v;
+                e.value = v;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `cached_global(a)` when it is a number that can be written.
+    #[inline(always)]
+    pub(crate) fn cached_number(&self, a: Atom) -> Option<f64> {
+        match self.global_cache.get(a.id() as usize) {
+            Some(e) if e.epoch == self.layout_epoch && e.place & GLOBAL_WRITABLE != 0 => match e.value {
+                Value::Number(n) => Some(n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Remember the global `a`: the data property at `idx` of a watched object, and not in its temporal dead zone.
+    pub(crate) fn remember_global(&mut self, a: Atom, lexical: bool, idx: usize, writable: bool) {
+        let i = a.id() as usize;
+        // The cache does not count as memory: how far it reaches depends on the free places in the table of names, and
+        // so on the limit. It has 24 bytes for a place of the table, 768 KB at most.
+        if i >= GLOBAL_SLOTS || self.no_copies || idx > (u32::MAX >> 2) as usize {
+            return;
+        }
+        if i >= self.global_cache.len() {
+            if i >= self.global_cache.capacity() {
+                let places = (2 * i).clamp(i + 1, GLOBAL_SLOTS);
+                self.global_cache.reserve_exact(places - self.global_cache.len());
+            }
+            let none = GlobalSlot {
+                value: Value::Empty,
+                epoch: 0,
+                place: 0,
+            };
+            self.global_cache.resize(i + 1, none);
+        }
+        let h = self.watched[lexical as usize];
+        let place =
+            (idx as u32) << 2 | if lexical { GLOBAL_LEXICAL } else { 0 } | if writable { GLOBAL_WRITABLE } else { 0 };
+        self.global_cache[i] = GlobalSlot {
+            value: self.slot(h, idx),
+            epoch: self.layout_epoch,
+            place,
+        };
+    }
+
+    /// `v` was written over the property `a` of `h`: when that is a global, the cache may have a copy.
+    #[inline]
+    fn note_global(&mut self, h: Handle<Obj>, a: Atom, v: Value) {
+        if h == self.watched[0] || h == self.watched[1] {
+            if let Some(e) = self.global_cache.get_mut(a.id() as usize) {
+                if self.watched[(e.place & GLOBAL_LEXICAL) as usize] == h {
+                    e.value = v;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn layout_changed(&mut self, watch: u8) {
+        if watch & WATCH_GLOBAL != 0 {
+            self.layout_epoch = self.layout_epoch.checked_add(1).unwrap_or_else(|| {
+                self.global_cache.clear();
+                1
+            });
+        }
+        self.chain_epoch = self.chain_epoch.saturating_add(u32::from(watch & WATCH_CHAIN != 0));
     }
 
     pub(crate) fn alloc_charge(&mut self, bytes: u64) -> Result<(), Trap> {
@@ -568,12 +742,80 @@ impl Heap {
             slots: Vec::new(),
             proto,
             extensible: true,
+            watch: 0,
             class,
         };
         Ok(self.objs.alloc(v, || self.budget.room() / OBJ_BASE))
     }
 
-    fn obj(&self, h: Handle<Obj>) -> &Obj {
+    /// What `Vm::closure_of` makes of a function that is no generator, in one step: the function, its name and, for a
+    /// constructor (`protos.1`), its `prototype`. `None`, and nothing done, if a shape is not known or a limit is near.
+    #[inline]
+    pub(crate) fn new_function(
+        &mut self,
+        protos: (Handle<Obj>, Option<Handle<Obj>>),
+        class: Class,
+        length: Value,
+        name: Chars,
+    ) -> Option<Handle<Obj>> {
+        let [method, function, prototype] = self.fn_shapes;
+        let shape = if protos.1.is_some() { function } else { method };
+        if shape == Handle::NONE {
+            return None;
+        }
+        // An object, its first property and one more, and the name.
+        const OBJECT: u64 = OBJ_BASE + BLOCK + 4 * SLOT_BYTES;
+        let name_bytes = STR_BASE + name.mem_size();
+        let mut fuel = Budget::alloc_fuel(OBJ_BASE) + 2 + Budget::alloc_fuel(name_bytes);
+        let mut bytes = OBJECT + name_bytes;
+        if protos.1.is_some() {
+            fuel += Budget::alloc_fuel(OBJ_BASE) + 2;
+            bytes += OBJECT;
+        }
+        if !self.budget.take(fuel, bytes) {
+            return None;
+        }
+        let object = |shape, proto, class| Obj {
+            shape,
+            slots: Vec::with_capacity(4),
+            proto: Some(proto),
+            extensible: true,
+            watch: 0,
+            class,
+        };
+        let f = object(shape, protos.0, class);
+        let f = self.objs.alloc(f, || self.budget.room() / OBJ_BASE);
+        let name = Str {
+            len: name.len() as u32,
+            repr: StrRepr::Flat(name),
+        };
+        let name = self.strs.alloc(name, || self.budget.room() / STR_BASE);
+        self.obj_mut(f).slots.extend_from_slice(&[length, Value::String(name)]);
+        if let Some(parent) = protos.1 {
+            let mut p = object(prototype, parent, Class::Ordinary);
+            p.slots.push(Value::Object(f));
+            let p = self.objs.alloc(p, || self.budget.room() / OBJ_BASE);
+            self.obj_mut(f).slots.push(Value::Object(p));
+        }
+        Some(f)
+    }
+
+    /// Remember the shapes of `f`, which `Vm::closure_of` has just made for a function that is no generator.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn remember_function(&mut self, f: Handle<Obj>, prototype: Atom) {
+        let shape = self.obj(f).shape;
+        match self.get_own(f, prototype) {
+            Some((Value::Object(p), _)) => {
+                self.fn_shapes[1] = shape;
+                self.fn_shapes[2] = self.obj(p).shape;
+            }
+            _ => self.fn_shapes[0] = shape,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn obj(&self, h: Handle<Obj>) -> &Obj {
         self.objs.get(h).unwrap_or_else(|| panic!("stale object handle {h:?}"))
     }
 
@@ -636,7 +878,8 @@ impl Heap {
         self.budget.release(old - new);
         if let Some(out) = &mut self.frames_out {
             *out += old - new;
-            self.soft_limit = self.soft_limit.saturating_sub(old - new);
+            let limit = self.budget.soft_limit().saturating_sub(old - new);
+            self.budget.set_soft_limit(limit);
         }
         st
     }
@@ -657,7 +900,7 @@ impl Heap {
             if let Some(out) = &mut self.frames_out {
                 let back = (new - old).min(*out);
                 *out -= back;
-                self.soft_limit += back;
+                self.budget.set_soft_limit(self.budget.soft_limit() + back);
             }
         }
         let Class::Generator(b) = &mut self.obj_mut(h).class else {
@@ -733,6 +976,7 @@ impl Heap {
     }
 
     pub fn set_proto(&mut self, h: Handle<Obj>, proto: Option<Handle<Obj>>) {
+        self.touch_layout(h);
         self.obj_mut(h).proto = proto;
     }
 
@@ -826,6 +1070,13 @@ impl Heap {
         matches!(&self.obj(h).class, Class::Array { sparse: true, .. })
     }
 
+    /// Whether `h` is an array without a single element, and `proto` its prototype: one lookup.
+    #[inline(always)]
+    pub(crate) fn is_bare_array_under(&self, h: Handle<Obj>, proto: Handle<Obj>) -> bool {
+        let o = self.obj(h);
+        matches!(&o.class, Class::Array { elems, sparse: false, .. } if elems.is_empty()) && o.proto == Some(proto)
+    }
+
     pub fn array_len_ro(&self, h: Handle<Obj>) -> bool {
         matches!(&self.obj(h).class, Class::Array { len_ro: true, .. })
     }
@@ -860,26 +1111,65 @@ impl Heap {
         }
     }
 
-    /// Overwrite the dense element `i` of an array when it is present (not a hole): one lookup
-    /// of the object. Charges the one object visited (as `get_obj` would) before the write, so a
-    /// run that runs out of fuel there has not changed the element. False, with nothing charged
-    /// or written, for anything else.
-    #[inline]
-    pub fn array_replace_present(&mut self, h: Handle<Obj>, i: usize, v: Value) -> Result<bool, Trap> {
-        let o = self
-            .objs
-            .get_mut(h)
-            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
-        if let Class::Array { elems, .. } = &mut o.class {
-            if let Some(slot) = elems.get_mut(i) {
-                if !slot.is_empty() {
-                    self.budget.charge(1)?;
-                    *slot = v;
-                    return Ok(true);
+    /// The dense element of an array that `k` names, or `Empty` where the slow way has to look: a hole, any other
+    /// index or object. The caller charges for the one object visited, as `get_obj` would.
+    #[inline(always)]
+    pub(crate) fn elem_hit(&self, base: &Value, k: &Value) -> Value {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if let Some(Obj {
+                class: Class::Array { elems, .. },
+                ..
+            }) = self.objs.get(*h)
+            {
+                if let Some(v) = index_below(*n, elems.len()).and_then(|i| elems.get(i)) {
+                    return *v;
                 }
             }
         }
-        Ok(false)
+        Value::Empty
+    }
+
+    /// Store `v` in the dense element that `k` names when it is present, for the same charge. False, with nothing
+    /// charged or written, where the slow way has to look.
+    #[inline(always)]
+    pub(crate) fn elem_store(&mut self, base: &Value, k: &Value, v: &Value) -> bool {
+        if let (Value::Object(h), Value::Number(n)) = (base, k) {
+            if let Some(Obj {
+                class: Class::Array { elems, .. },
+                ..
+            }) = self.objs.get_mut(*h)
+            {
+                if let Some(slot) = index_below(*n, elems.len()).and_then(|i| elems.get_mut(i)) {
+                    if !slot.is_empty() && self.budget.spend(1) {
+                        *slot = *v;
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// The object of `h`, if there is one: a stale handle is for the slow way to complain about.
+    #[inline(always)]
+    pub(crate) fn live(&self, h: Handle<Obj>) -> Option<&Obj> {
+        self.objs.get(h)
+    }
+
+    /// Store `v` in slot `slot` of an object of shape `sh`, for one unit for the object and one for the store. False,
+    /// with nothing charged or written, for any other object and without the fuel.
+    #[inline(always)]
+    pub(crate) fn slot_store(&mut self, h: Handle<Obj>, sh: Handle<Shape>, slot: u32, v: &Value) -> bool {
+        match self.objs.get_mut(h) {
+            Some(o) if o.shape == sh => match o.slots.get_mut(slot as usize) {
+                Some(s) if self.budget.spend(2) => {
+                    *s = *v;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     pub fn array_get(&self, h: Handle<Obj>, i: usize) -> Value {
@@ -932,6 +1222,101 @@ impl Heap {
             if n > *len as usize {
                 *len = n as u32;
             }
+        }
+        Ok(())
+    }
+
+    /// Store element `i` of an array that is not sparse and may take any element, over a hole or an element or right
+    /// after the last one, for `fuel` and what the growth costs. False, with nothing done, for any other array or
+    /// index, and at a limit.
+    #[inline]
+    pub(crate) fn array_put(&mut self, h: Handle<Obj>, i: usize, v: Value, fuel: u64) -> bool {
+        let Some(o) = self.objs.get_mut(h) else { return false };
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return false;
+        };
+        if !o.extensible || i > elems.len() || i >= MAX_DENSE_LEN {
+            return false;
+        }
+        if i < elems.len() {
+            if !self.budget.take(fuel, 0) {
+                return false;
+            }
+            elems[i] = v;
+            return true;
+        }
+        let step = list_step(i, SLOT_BYTES);
+        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+            return false;
+        }
+        elems.push(v);
+        *len = (*len).max(i as u32 + 1);
+        true
+    }
+
+    /// `array_put` at the `length`, when every element before it is in the dense part. Gives the new length.
+    #[inline]
+    pub(crate) fn array_append(&mut self, h: Handle<Obj>, v: Value, fuel: u64) -> Option<u32> {
+        let o = self.objs.get_mut(h)?;
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return None;
+        };
+        let n = elems.len();
+        if !o.extensible || n != *len as usize || n >= MAX_DENSE_LEN {
+            return None;
+        }
+        let step = list_step(n, SLOT_BYTES);
+        if !self.budget.take(fuel + Budget::alloc_fuel(step), step) {
+            return None;
+        }
+        elems.push(v);
+        *len += 1;
+        Some(*len)
+    }
+
+    /// Take the last element off an array whose elements are all in the dense part, for `fuel`. `None`, with nothing
+    /// done, for any other array, an empty one, a hole at the end, and at the limit.
+    #[inline]
+    pub(crate) fn array_take_last(&mut self, h: Handle<Obj>, fuel: u64) -> Option<Value> {
+        let o = self.objs.get_mut(h)?;
+        let Class::Array {
+            elems,
+            len,
+            sparse: false,
+            len_ro: false,
+        } = &mut o.class
+        else {
+            return None;
+        };
+        let v = *elems.last()?;
+        if !o.extensible || elems.len() != *len as usize || v.is_empty() || !self.budget.take(fuel, 0) {
+            return None;
+        }
+        elems.pop();
+        *len -= 1;
+        shrink_spare(elems);
+        self.budget.release(list_step(elems.len(), SLOT_BYTES));
+        Some(v)
+    }
+
+    /// `array_set` of the element after the last one.
+    #[inline(never)]
+    pub(crate) fn array_push(&mut self, h: Handle<Obj>, v: Value) -> Result<(), Trap> {
+        if self.array_append(h, v, 0).is_none() {
+            let n = self.array_len(h);
+            self.array_set(h, n, v)?;
         }
         Ok(())
     }
@@ -1001,9 +1386,59 @@ impl Heap {
         self.obj(h).slots[idx]
     }
 
+    /// The property is no global, or `remember_global` follows: a copy of the value stays as it is.
     #[inline]
     pub fn set_slot(&mut self, h: Handle<Obj>, idx: usize, v: Value) {
         self.objs.get_mut(h).expect("live").slots[idx] = v;
+    }
+
+    /// The shape that adding the plain property `a` gives an object of the shape `from`, if that is known. An entry is
+    /// a transition of `from`, a shared shape without `a`. Transitions only go in a collection, which forgets them all.
+    #[inline(always)]
+    pub(crate) fn next_shape(&self, from: Handle<Shape>, a: Atom) -> Option<Handle<Shape>> {
+        let e = &self.added[Added::place(from, a)];
+        (e.from == from && e.key == a).then_some(e.to)
+    }
+
+    /// `define` has just added the plain property `a`, by this atom, to an object that had the shape `from`.
+    pub(crate) fn remember_added(&mut self, from: Handle<Shape>, a: Atom, h: Handle<Obj>) {
+        let to = self.obj(h).shape;
+        let known = |s: &Shape| s.shared && s.find_transition(a, PropFlags::DEFAULT) == Some(to);
+        // The name of an index is not the key it is given as.
+        let is_index = self.atoms.chars(a).array_index().is_some();
+        if self.shapes.get(from).is_some_and(known) && !is_index {
+            self.added[Added::place(from, a)] = Added { from, key: a, to };
+        }
+    }
+
+    /// What `add_property` does with a known shape.
+    #[inline(always)]
+    pub(crate) fn add_known(&mut self, h: Handle<Obj>, to: Handle<Shape>, v: Value) -> Result<(), Trap> {
+        let o = self
+            .objs
+            .get_mut(h)
+            .unwrap_or_else(|| panic!("stale object handle {h:?}"));
+        let step = list_step(o.slots.len(), SLOT_BYTES);
+        if step != 0 {
+            self.budget.reserve(step)?;
+        }
+        if o.slots.capacity() == 0 {
+            o.slots = Vec::with_capacity(4);
+        }
+        o.shape = to;
+        o.slots.push(v);
+        let watch = o.watch;
+        if watch != 0 {
+            self.layout_changed(watch);
+        }
+        Ok(())
+    }
+
+    /// `set_slot` for the property `a` of an object that may be the global object.
+    #[inline(never)]
+    pub(crate) fn set_slot_and_copy(&mut self, h: Handle<Obj>, a: Atom, idx: usize, v: Value) {
+        self.set_slot(h, idx, v);
+        self.note_global(h, a, v);
     }
 
     /// True when the object has no own properties at all.
@@ -1038,6 +1473,7 @@ impl Heap {
                 return Ok(SetResult::ReadOnly);
             }
             self.set_slot(h, idx, v);
+            self.note_global(h, a, v);
             return Ok(SetResult::Done);
         }
         let mut cur = self.obj(h).proto;
@@ -1064,6 +1500,7 @@ impl Heap {
             if old == flags {
                 let idx = self.shape(self.obj(h).shape).find(a).expect("own key");
                 self.objs.get_mut(h).expect("live").slots[idx] = v;
+                self.note_global(h, a, v);
                 return Ok(());
             }
             // Changing flags: give the object a private shape and edit it.
@@ -1133,14 +1570,19 @@ impl Heap {
             slots.push(v);
             return Ok(());
         }
+        let global = h == self.watched[0];
         let child = if let Some(c) = self.shape(sid).find_transition(a, flags) {
             self.budget.reserve(list_step(nkeys, SLOT_BYTES))?;
+            if global && !self.shape(c).global {
+                self.no_copies = true;
+            }
             c
         } else {
             let mut keys = Vec::with_capacity(nkeys + 1);
             keys.extend_from_slice(&self.shape(sid).keys);
             keys.push((a, flags));
-            let fresh = Shape::with_keys(keys, Some(sid), true);
+            let mut fresh = Shape::with_keys(keys, Some(sid), true);
+            fresh.global = global;
             let size = fresh.size();
             self.budget.charge(Budget::copy_fuel(fresh.keys.len() as u64))?;
             self.alloc_charge(size + SHAPE_TRANSITION + list_step(nkeys, SLOT_BYTES))?;
@@ -1254,7 +1696,7 @@ impl Heap {
     pub fn stress_gc(&mut self) {
         self.stress = true;
         self.budget.always_tight();
-        self.soft_limit = 0;
+        self.budget.set_soft_limit(0);
         self.atoms.never_reuse();
         self.units.never_reuse();
     }
@@ -1284,7 +1726,7 @@ impl Heap {
         if bytes <= room && !self.stress {
             let spare = room - bytes;
             let due = used + bytes + (spare / 2).max(GC_LEAST_GAIN).min(spare);
-            self.soft_limit = self.soft_limit.max(due);
+            self.budget.set_soft_limit(self.budget.soft_limit().max(due));
         }
     }
 
@@ -1332,7 +1774,7 @@ impl Heap {
 
     /// Whether to collect now: a test for every instruction.
     pub fn should_collect(&self) -> bool {
-        self.budget.mem_used() >= self.soft_limit
+        self.budget.collection_due()
     }
 
     /// Mark an object that something reached refers to.
@@ -1572,6 +2014,8 @@ impl Heap {
             return;
         }
         self.last_key = None;
+        *self.added = [Added::NONE; ADDED];
+        self.fn_shapes = [Handle::NONE; 3];
         let mut work: Vec<Edge> = Vec::new();
         self.reach_shape(self.empty_shape);
         for &u in self.units.running.iter().chain(&self.units.kept) {
@@ -1662,13 +2106,14 @@ impl Heap {
         self.live = self.budget.mem_used();
         self.budget.start_taking();
         self.price = self.price_of_collection();
-        self.soft_limit = self.live.saturating_add(self.price.max(GC_LEAST_GAP));
+        self.budget
+            .set_soft_limit(self.live.saturating_add(self.price.max(GC_LEAST_GAP)));
         self.due_early = false;
         self.short = false;
         self.frames_out = None;
         self.keep_soft_limit_below_room();
         if self.stress {
-            self.soft_limit = 0;
+            self.budget.set_soft_limit(0);
         }
     }
 
@@ -1713,8 +2158,8 @@ impl Heap {
     fn keep_soft_limit_below_room(&mut self) {
         let (used, room) = (self.budget.mem_used(), self.budget.room());
         let half_way = used + room.div_ceil(2);
-        if room > 0 && half_way < self.soft_limit {
-            self.soft_limit = half_way;
+        if room > 0 && half_way < self.budget.soft_limit() {
+            self.budget.set_soft_limit(half_way);
             self.due_early = true;
         }
     }
@@ -2094,6 +2539,17 @@ impl Heap {
             }
             if o.slots.len() != self.shape(o.shape).keys.len() {
                 return Err(format!("object {hd:?} slots and shape disagree"));
+            }
+        }
+        for (i, e) in self.global_cache.iter().enumerate() {
+            if e.epoch == self.layout_epoch {
+                let v = self.slot(
+                    self.watched[(e.place & GLOBAL_LEXICAL) as usize],
+                    (e.place >> 2) as usize,
+                );
+                if v.is_empty() || format!("{v:?}") != format!("{:?}", e.value) {
+                    return Err(format!("the global of atom {i} is {v:?}, and its copy {:?}", e.value));
+                }
             }
         }
         for (hd, sh) in self.shapes.iter() {
