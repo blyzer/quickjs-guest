@@ -49,8 +49,8 @@ fn sessions<T>(f: impl FnOnce(&Sessions) -> T) -> T {
     SESSIONS.with(f)
 }
 
-/// The host behind the imports. It may call the exports before it returns: `Sessions` is made for that, and nothing here
-/// holds on to anything meanwhile.
+/// The host behind the imports. It may call the exports before it returns: `Sessions` is made for that, and nothing
+/// here holds on to anything meanwhile.
 struct Env {
     session: u32,
 }
@@ -72,7 +72,7 @@ impl Host for Env {
 
     fn sync(&mut self, op: &str, arg: &str, out: &mut [u8]) -> i32 {
         let at = if out.is_empty() { null_mut() } else { out.as_mut_ptr() };
-        // SAFETY: as above, and the host writes no more than `out.len()` bytes to `out`, which is there and nobody else's.
+        // SAFETY: as above, and the host writes no more than `out.len()` bytes to `out`, which nobody else has.
         unsafe {
             qg_host_sync(
                 self.session,
@@ -98,8 +98,11 @@ impl Host for Env {
 }
 
 fn should_stop(q: &Question) -> bool {
+    let calls = alloc::calls();
     // SAFETY: a number goes there and another comes back.
-    sessions(|s| s.should_stop(q, || unsafe { qg_should_interrupt(q.id) } != 0))
+    let stop = sessions(|s| s.should_stop(q, || unsafe { qg_should_interrupt(q.id) } != 0));
+    q.used_memory.set(calls != alloc::calls());
+    stop
 }
 
 /// The bytes a host names. A null pointer is none, whatever the length says. `None` if they are not all in memory.
@@ -117,6 +120,12 @@ unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
 }
 
 const PAGE: usize = 64 * 1024;
+
+/// Do what may run a script, with memory kept aside for it.
+fn begin<T>(f: impl FnOnce(&Sessions) -> T) -> T {
+    alloc::begin();
+    sessions(f)
+}
 
 fn done(yes: bool) -> i32 {
     if yes {
@@ -169,6 +178,7 @@ pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
         fuel: measure::fuel(),
         ..Options::default()
     };
+    alloc::count_call();
     sessions(|s| s.open(|session| Box::new(Env { session }), options))
 }
 
@@ -208,7 +218,7 @@ pub unsafe extern "C" fn qg_set_json(
     json_len: usize,
 ) -> i32 {
     let texts = bytes(name, name_len).zip(bytes(json, json_len));
-    done(texts.is_some_and(|(name, json)| sessions(|s| s.set_json(id, name, json))))
+    done(texts.is_some_and(|(name, json)| begin(|s| s.set_json(id, name, json))))
 }
 
 /// Give a global a number. -1 if that fails.
@@ -217,7 +227,7 @@ pub unsafe extern "C" fn qg_set_json(
 /// The name is not changed meanwhile.
 #[no_mangle]
 pub unsafe extern "C" fn qg_set_f64(id: u32, name: *const u8, name_len: usize, value: f64) -> i32 {
-    done(bytes(name, name_len).is_some_and(|name| sessions(|s| s.set_f64(id, name, value))))
+    done(bytes(name, name_len).is_some_and(|name| begin(|s| s.set_f64(id, name, value))))
 }
 
 // ---- programs ------------------------------------------------------------------------------
@@ -246,7 +256,7 @@ fn run(
     file: Option<&[u8]>,
     eval: impl FnOnce(&Sessions, u32, &[u8], &[u8]) -> State,
 ) -> i32 {
-    sessions(|s| match source {
+    begin(|s| match source {
         Some(source) => eval(s, id, source, file.unwrap_or_default()),
         None => s.reject(id, NO_SOURCE),
     }) as i32
@@ -255,7 +265,7 @@ fn run(
 /// Run the jobs of a program that waits, and say how it is.
 #[no_mangle]
 pub extern "C" fn qg_poll(id: u32) -> i32 {
-    sessions(|s| s.poll(id)) as i32
+    begin(|s| s.poll(id)) as i32
 }
 
 /// Settle the promise of a `hostCall`. -1 if there is no such session, or the texts are not in memory.
@@ -273,7 +283,7 @@ pub unsafe extern "C" fn qg_settle(
     extra_len: usize,
 ) -> i32 {
     let texts = bytes(payload, len).zip(bytes(extra, extra_len));
-    done(texts.is_some_and(|(payload, extra)| sessions(|s| s.settle(id, promise, kind, payload, extra))))
+    done(texts.is_some_and(|(payload, extra)| begin(|s| s.settle(id, promise, kind, payload, extra))))
 }
 
 // ---- results -------------------------------------------------------------------------------

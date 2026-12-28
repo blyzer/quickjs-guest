@@ -55,13 +55,14 @@ const seen = {
 const placed = (name) => seen[name.slice("inside ".length).split("/")[0]];
 reenter("run the same session", "refused with 2; the program goes on as if nothing was asked", (g) => {
   const c = { entry: "qg_eval_c" };
-  g.event(`[eval -> ${g.raw.eval("print('no')")}, eval_c -> ${g.raw.eval("print('no')", c)}, poll -> ${g.raw.poll()}]`);
+  g.event(`[eval -> ${g.raw.eval("print('no')")}, eval_c -> ${g.raw.eval("print('no')", c)}, poll -> ${g.raw.poll()}, `
+    + `result -> ${[g.wasm.qg_result_kind(g.s), g.wasm.qg_result_len(g.s), g.wasm.qg_result_ptr(g.s)]}]`);
 }, {
   define(name, note, run) {
     const [before, after] = placed(name);
     const written = after && `${after} ; sync@1("trigger", "", cap=10) -> 10`;
     add(name, note, [
-      `run | 1 | json | "\\"end\\"" | ${before}[eval -> 2, eval_c -> 2, poll -> 2]${written} ; print@1("after") ; print@1("job")`,
+      `run | 1 | json | "\\"end\\"" | ${before}[eval -> 2, eval_c -> 2, poll -> 2, result -> 0,0,0]${written} ; print@1("after") ; print@1("job")`,
       'next | 1 | json | "\\"object\\""',
     ], run);
   },
