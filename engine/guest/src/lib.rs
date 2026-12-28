@@ -1,240 +1,318 @@
-//! The engine behind the exports of the shipped module (`../../src/lib.rs`): the part that decides about memory.
+//! The `qg_*` interface of the shipped module (`../../../src/lib.rs`) on the engine: the same exports and imports, so a
+//! host can load either file. What they do is `fabric_engine::session`; here are only the numbers and pointers of the
+//! boundary. `scripts/contract` holds both modules to the same answers.
+//!
+//! This crate has the only unsafe code of the engine, in this file and in `alloc.rs`.
 mod alloc;
+#[cfg(feature = "measure")]
+mod measure;
 
-use fabric_engine::budget::{Budget, Gate, Question, Room};
-use fabric_engine::lang::Outcome;
-use fabric_engine::vm::Vm;
-use std::borrow::Cow;
-use std::cell::RefCell;
+use fabric_engine::budget::{Gate, Question};
+use fabric_engine::session::{Kind, Options, Sessions, State};
+use fabric_engine::vm::host::Host;
+use std::ptr::null_mut;
 
-/// Part of the limit of a session that a program only gets when the ones before it have filled the rest.
-const GRACE: u64 = 32 * 1024;
-
-struct Session {
-    vm: Vm,
-    result: Vec<u8>,
-    state: i32,
-    limit: u64,
-}
+/// What `qg_last_engine` answers. 2 is QuickJS, the engine of the shipped module.
+const ENGINE: i32 = 3;
+/// The error of a program whose text is not in memory.
+const NO_SOURCE: &str = "the source is not in memory";
 
 #[link(wasm_import_module = "env")]
 extern "C" {
+    fn qg_host_call(
+        session: u32,
+        promise: u32,
+        reference: *const u8,
+        reference_len: usize,
+        args: *const u8,
+        args_len: usize,
+    );
+    fn qg_host_sync(
+        session: u32,
+        op: *const u8,
+        op_len: usize,
+        arg: *const u8,
+        arg_len: usize,
+        out: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn qg_host_print(session: u32, line: *const u8, line_len: usize);
     fn qg_should_interrupt(session: u32) -> i32;
+    fn qg_now_us() -> f64;
+}
+
+thread_local! {
+    static SESSIONS: Sessions = Sessions::default();
+}
+
+fn sessions<T>(f: impl FnOnce(&Sessions) -> T) -> T {
+    SESSIONS.with(f)
+}
+
+/// The host behind the imports. It may call the exports before it returns: `Sessions` is made for that, and nothing here
+/// holds on to anything meanwhile.
+struct Env {
+    session: u32,
+}
+
+impl Host for Env {
+    fn call(&mut self, promise: u32, reference: &str, args: &str) {
+        // SAFETY: both texts stay where they are until the call returns. The host only reads them.
+        unsafe {
+            qg_host_call(
+                self.session,
+                promise,
+                reference.as_ptr(),
+                reference.len(),
+                args.as_ptr(),
+                args.len(),
+            )
+        }
+    }
+
+    fn sync(&mut self, op: &str, arg: &str, out: &mut [u8]) -> i32 {
+        let at = if out.is_empty() { null_mut() } else { out.as_mut_ptr() };
+        // SAFETY: as above, and the host writes no more than `out.len()` bytes to `out`, which is there and nobody else's.
+        unsafe {
+            qg_host_sync(
+                self.session,
+                op.as_ptr(),
+                op.len(),
+                arg.as_ptr(),
+                arg.len(),
+                at,
+                out.len(),
+            )
+        }
+    }
+
+    fn print(&mut self, line: &str) {
+        // SAFETY: as in `call`.
+        unsafe { qg_host_print(self.session, line.as_ptr(), line.len()) }
+    }
+
+    fn now_us(&mut self) -> f64 {
+        // SAFETY: only a number comes back.
+        unsafe { qg_now_us() }
+    }
 }
 
 fn should_stop(q: &Question) -> bool {
     // SAFETY: a number goes there and another comes back.
-    unsafe { qg_should_interrupt(q.id) != 0 }
+    sessions(|s| s.should_stop(q, || unsafe { qg_should_interrupt(q.id) } != 0))
 }
 
-/// The fuel of a program. The step limits of the shipped module are not part of this prototype.
-static FUEL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 52);
-
-thread_local! {
-    static SESSIONS: RefCell<Vec<Option<Box<Session>>>> = const { RefCell::new(Vec::new()) };
+/// The bytes a host names. A null pointer is none, whatever the length says. `None` if they are not all in memory.
+///
+/// # Safety
+/// The host wrote them there and leaves them alone until the export returns.
+unsafe fn bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() || len == 0 {
+        return Some(&[]);
+    }
+    let end = (ptr as usize).checked_add(len)?;
+    // Compared in pages: the bytes of a whole memory of 4 GiB are one more than a `usize` has.
+    let is_there = (end - 1) / PAGE < core::arch::wasm32::memory_size::<0>() && len <= isize::MAX as usize;
+    is_there.then(|| std::slice::from_raw_parts(ptr, len))
 }
 
-fn with<T>(id: u32, none: T, f: impl FnOnce(&mut Session) -> T) -> T {
-    SESSIONS.with(|s| match s.borrow_mut().get_mut((id as usize).wrapping_sub(1)) {
-        Some(Some(s)) => f(s),
-        _ => none,
+const PAGE: usize = 64 * 1024;
+
+fn done(yes: bool) -> i32 {
+    if yes {
+        0
+    } else {
+        -1
+    }
+}
+
+// ---- memory --------------------------------------------------------------------------------
+
+/// A block of `len` bytes for the host, or null if there is none.
+#[no_mangle]
+pub extern "C" fn qg_alloc(len: usize) -> *mut u8 {
+    alloc::for_host(len)
+}
+
+/// Give back a block.
+///
+/// # Safety
+/// It is null, or came from `qg_alloc(len)` and was not given back yet.
+#[no_mangle]
+pub unsafe extern "C" fn qg_dealloc(ptr: *mut u8, len: usize) {
+    alloc::from_host(ptr, len);
+}
+
+/// The memory that all sessions count: 0 without one.
+#[no_mangle]
+pub extern "C" fn qg_heap_used() -> usize {
+    sessions(|s| s.used() as usize)
+}
+
+// ---- sessions ------------------------------------------------------------------------------
+
+/// Make a session that may use `memory_limit` bytes, or any number of them if that is 0. 0 if there is no room for one.
+#[no_mangle]
+pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
+    let options = Options {
+        memory: match memory_limit {
+            0 => u64::MAX,
+            n => u64::from(n),
+        },
+        gate: Some(Gate {
+            should_stop,
+            id: 0,
+            every: Gate::EVERY,
+        }),
+        room_for: Some(alloc::room_for),
+        #[cfg(feature = "measure")]
+        fuel: measure::fuel(),
+        ..Options::default()
+    };
+    sessions(|s| s.open(|session| Box::new(Env { session }), options))
+}
+
+/// Let go of a session. One that runs, because the host was called from it, ends when the host returns.
+#[no_mangle]
+pub extern "C" fn qg_session_free(id: u32) {
+    sessions(|s| s.free(id));
+}
+
+/// Set how many loops and calls each program may take, 0 for any number. -1 if there is no such session.
+#[no_mangle]
+pub extern "C" fn qg_set_step_limit(id: u32, steps: u32) -> i32 {
+    let turns = (steps != 0).then_some(u64::from(steps));
+    done(sessions(|s| s.set_turns(id, turns)))
+}
+
+/// The engine that runs programs of this session, 0 before the first.
+#[no_mangle]
+pub extern "C" fn qg_last_engine(id: u32) -> i32 {
+    if sessions(|s| s.began(id)) {
+        ENGINE
+    } else {
+        0
+    }
+}
+
+/// Give a global the value of a JSON text. -1 if that fails.
+///
+/// # Safety
+/// The two texts are not changed meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn qg_set_json(
+    id: u32,
+    name: *const u8,
+    name_len: usize,
+    json: *const u8,
+    json_len: usize,
+) -> i32 {
+    let texts = bytes(name, name_len).zip(bytes(json, json_len));
+    done(texts.is_some_and(|(name, json)| sessions(|s| s.set_json(id, name, json))))
+}
+
+/// Give a global a number. -1 if that fails.
+///
+/// # Safety
+/// The name is not changed meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn qg_set_f64(id: u32, name: *const u8, name_len: usize, value: f64) -> i32 {
+    done(bytes(name, name_len).is_some_and(|name| sessions(|s| s.set_f64(id, name, value))))
+}
+
+// ---- programs ------------------------------------------------------------------------------
+
+/// Run a program: 0 if it waits for a promise, 1 if it is done, 2 if it failed.
+///
+/// # Safety
+/// The two texts are not changed meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn qg_eval(id: u32, source: *const u8, len: usize, file: *const u8, file_len: usize) -> i32 {
+    run(id, bytes(source, len), bytes(file, file_len), Sessions::eval)
+}
+
+/// The same for a program whose value is never waited for.
+///
+/// # Safety
+/// The two texts are not changed meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn qg_eval_c(id: u32, source: *const u8, len: usize, file: *const u8, file_len: usize) -> i32 {
+    run(id, bytes(source, len), bytes(file, file_len), Sessions::eval_now)
+}
+
+fn run(
+    id: u32,
+    source: Option<&[u8]>,
+    file: Option<&[u8]>,
+    eval: impl FnOnce(&Sessions, u32, &[u8], &[u8]) -> State,
+) -> i32 {
+    sessions(|s| match source {
+        Some(source) => eval(s, id, source, file.unwrap_or_default()),
+        None => s.reject(id, NO_SOURCE),
+    }) as i32
+}
+
+/// Run the jobs of a program that waits, and say how it is.
+#[no_mangle]
+pub extern "C" fn qg_poll(id: u32) -> i32 {
+    sessions(|s| s.poll(id)) as i32
+}
+
+/// Settle the promise of a `hostCall`. -1 if there is no such session, or the texts are not in memory.
+///
+/// # Safety
+/// The two texts are not changed meanwhile.
+#[no_mangle]
+pub unsafe extern "C" fn qg_settle(
+    id: u32,
+    promise: u32,
+    kind: i32,
+    payload: *const u8,
+    len: usize,
+    extra: *const u8,
+    extra_len: usize,
+) -> i32 {
+    let texts = bytes(payload, len).zip(bytes(extra, extra_len));
+    done(texts.is_some_and(|(payload, extra)| sessions(|s| s.settle(id, promise, kind, payload, extra))))
+}
+
+// ---- results -------------------------------------------------------------------------------
+
+/// What the result is: 0 undefined, 1 JSON, 2 the text of an error.
+#[no_mangle]
+pub extern "C" fn qg_result_kind(id: u32) -> i32 {
+    sessions(|s| s.result(id, |kind: Kind, _| kind as i32))
+}
+
+/// Where its bytes are, until something else is asked of the session. Null if there are none.
+#[no_mangle]
+pub extern "C" fn qg_result_ptr(id: u32) -> *const u8 {
+    sessions(|s| {
+        s.result(id, |_, text| match text {
+            [] => std::ptr::null(),
+            text => text.as_ptr(),
+        })
     })
 }
 
 #[no_mangle]
-pub extern "C" fn qg_alloc(len: usize) -> *mut u8 {
-    let mut v: Vec<u8> = Vec::new();
-    if v.try_reserve_exact(len.max(1)).is_err() {
-        return std::ptr::null_mut();
-    }
-    std::mem::ManuallyDrop::new(v).as_mut_ptr()
+pub extern "C" fn qg_result_len(id: u32) -> usize {
+    sessions(|s| s.result(id, |_, text| text.len()))
 }
 
-/// # Safety
-/// `ptr` came from `qg_alloc(len)`, or is null.
-#[no_mangle]
-pub unsafe extern "C" fn qg_dealloc(ptr: *mut u8, len: usize) {
-    if !ptr.is_null() {
-        drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
-    }
-}
+// ---- for the smoke test --------------------------------------------------------------------
 
+/// Whether blocks can be had, grown and given back.
 #[no_mangle]
 pub extern "C" fn qg_alloc_roundtrip() -> i32 {
     let mut v = vec![0xabu8; 64];
     v.reserve_exact(256);
     let v = std::hint::black_box(v);
-    (v[63] == 0xab && v.capacity() >= 320) as i32
+    (v.iter().all(|&b| b == 0xab) && v.capacity() >= 320) as i32
 }
 
+/// The shipped module tests its C library here. This one has none.
 #[no_mangle]
 pub extern "C" fn qg_libc_probe() -> i32 {
     1
-}
-
-/// The memory that the sessions count: 0 without one.
-#[no_mangle]
-pub extern "C" fn qg_heap_used() -> usize {
-    SESSIONS.with(|s| {
-        s.borrow()
-            .iter()
-            .flatten()
-            .map(|s| s.vm.heap.budget.total_used() as usize)
-            .sum()
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn qg_session_new(memory_limit: u32) -> u32 {
-    let limit = if memory_limit == 0 {
-        u64::MAX
-    } else {
-        u64::from(memory_limit)
-    };
-    if alloc::room_for(0) == Room::None {
-        return 0;
-    }
-    let Ok(vm) = Vm::new(Budget::with_memory(u64::MAX, limit, alloc::room_for)) else {
-        return 0;
-    };
-    let mut s = Box::new(Session {
-        vm,
-        result: Vec::new(),
-        state: 0,
-        limit,
-    });
-    s.vm.keep_going();
-    SESSIONS.with(|all| {
-        let mut all = all.borrow_mut();
-        let place = all.iter().position(Option::is_none).unwrap_or_else(|| {
-            all.push(None);
-            all.len() - 1
-        });
-        let id = place as u32 + 1;
-        s.vm.set_gate(Some(Gate {
-            should_stop,
-            id,
-            every: Gate::EVERY,
-        }));
-        all[place] = Some(s);
-        id
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn qg_session_free(id: u32) {
-    let gone = SESSIONS.with(|s| {
-        let mut all = s.borrow_mut();
-        let gone = all.get_mut((id as usize).wrapping_sub(1)).and_then(Option::take);
-        if all.iter().all(Option::is_none) {
-            *all = Vec::new();
-        }
-        gone
-    });
-    drop(gone);
-}
-
-const OUT_OF_MEMORY: i32 = -1;
-
-/// `name: message` in the storage of `message`, which can be large; without the name if there is no memory to add it.
-fn named(name: &str, mut message: String) -> String {
-    if message.try_reserve_exact(name.len() + 2).is_ok() {
-        message.insert_str(0, ": ");
-        message.insert_str(0, name);
-    }
-    message
-}
-
-/// # Safety
-/// `ptr` and `len` name a text in memory.
-#[no_mangle]
-pub unsafe extern "C" fn qg_eval(id: u32, ptr: *const u8, len: usize, _file: *const u8, _file_len: usize) -> i32 {
-    let bytes = std::slice::from_raw_parts(ptr, len);
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => Cow::Borrowed(text),
-        // Each bad byte becomes three, in a text that doubles.
-        Err(_) if alloc::room_for(6 * len) == Room::None => return OUT_OF_MEMORY,
-        Err(_) => String::from_utf8_lossy(bytes),
-    };
-    with(id, -1, |s| {
-        s.result = Vec::new();
-        let is_short = alloc::room_for(0) != Room::Plenty;
-        let fuel = FUEL.load(std::sync::atomic::Ordering::Relaxed);
-        s.vm.start_program(s.limit.saturating_sub(GRACE), GRACE, is_short);
-        s.vm.heap.budget.begin(fuel, u64::MAX);
-        let outcome = s.vm.run_source(&text);
-        if matches!(outcome, Outcome::Trap(_) | Outcome::Unsupported { .. }) {
-            s.vm.recover();
-        }
-        let (state, text) = match outcome {
-            Outcome::Ok { value } => (1, value),
-            Outcome::Error { name, message } => (2, named(&name, message)),
-            Outcome::SyntaxError { message } => (2, named("SyntaxError", message)),
-            Outcome::Unsupported { what } => (2, what),
-            Outcome::Trap(t) => (2, t.name().to_string()),
-            Outcome::Pending => (0, String::new()),
-        };
-        s.result = text.into_bytes();
-        s.state = state;
-        state
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn qg_result_kind(id: u32) -> i32 {
-    with(id, 0, |s| s.state)
-}
-#[no_mangle]
-pub extern "C" fn qg_result_ptr(id: u32) -> *const u8 {
-    with(id, std::ptr::null(), |s| s.result.as_ptr())
-}
-#[no_mangle]
-pub extern "C" fn qg_result_len(id: u32) -> usize {
-    with(id, 0, |s| s.result.len())
-}
-
-#[cfg(feature = "measure")]
-mod measure {
-    use super::*;
-    use std::sync::atomic::Ordering::Relaxed;
-
-    #[no_mangle]
-    pub extern "C" fn m_live() -> usize {
-        alloc::count::LIVE.load(Relaxed)
-    }
-    /// The most that was live since the last call.
-    #[no_mangle]
-    pub extern "C" fn m_peak() -> usize {
-        alloc::count::PEAK.swap(alloc::count::LIVE.load(Relaxed), Relaxed)
-    }
-    #[no_mangle]
-    pub extern "C" fn m_largest() -> usize {
-        alloc::count::LARGEST.swap(0, Relaxed)
-    }
-    /// How often the kept block was opened.
-    #[no_mangle]
-    pub extern "C" fn m_opened() -> usize {
-        alloc::count::OPENED.load(Relaxed)
-    }
-    #[no_mangle]
-    pub extern "C" fn m_counted(id: u32) -> f64 {
-        with(id, 0.0, |s| s.vm.heap.budget.total_used() as f64)
-    }
-    #[no_mangle]
-    pub extern "C" fn m_counted_peak(id: u32) -> f64 {
-        with(id, 0.0, |s| s.vm.heap.budget.mem_peak() as f64)
-    }
-    #[no_mangle]
-    pub extern "C" fn m_fuel(id: u32) -> f64 {
-        with(id, 0.0, |s| s.vm.heap.budget.fuel_used() as f64)
-    }
-    /// The fuel of each program after this.
-    #[no_mangle]
-    pub extern "C" fn m_set_fuel(fuel: f64) {
-        FUEL.store(fuel as u64, Relaxed);
-    }
-    #[no_mangle]
-    pub extern "C" fn m_vm_size() -> usize {
-        std::mem::size_of::<Vm>()
-    }
 }

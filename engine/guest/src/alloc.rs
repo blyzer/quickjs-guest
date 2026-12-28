@@ -83,6 +83,35 @@ pub fn room_for(bytes: usize) -> Room {
     }
 }
 
+fn host_layout(len: usize) -> Option<Layout> {
+    Layout::from_size_align(len.max(1), 1).ok()
+}
+
+/// A block for the host, or null. It does not come out of the kept block, and leaves that alone: the host learns that
+/// there is no memory, and the programs can go on.
+pub fn for_host(len: usize) -> *mut u8 {
+    match host_layout(len) {
+        // SAFETY: the size is not 0.
+        Some(l) if keep() => unsafe {
+            let p = System.alloc(l);
+            count::took(p, l.size());
+            p
+        },
+        _ => null_mut(),
+    }
+}
+
+/// Take a block back from the host.
+///
+/// # Safety
+/// `p` is null or came from `for_host(len)`.
+pub unsafe fn from_host(p: *mut u8, len: usize) {
+    if let (false, Some(l)) = (p.is_null(), host_layout(len)) {
+        count::gave(l.size());
+        System.dealloc(p, l);
+    }
+}
+
 // SAFETY: every block comes from the system's allocator and goes back to it as it came.
 unsafe impl GlobalAlloc for Guarded {
     #[inline]

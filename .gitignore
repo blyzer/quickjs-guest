@@ -1,5 +1,6 @@
 /target/
 /fabric-guest.wasm
+/fabric-engine-guest.wasm
 /engine/target/
 /engine/probe/target/
 /engine/guest/target/

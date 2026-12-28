@@ -4,7 +4,7 @@ version = "0.0.1"
 edition = "2021"
 publish = false
 license = "MIT"
-description = "The engine behind the qg_* exports of the shipped module. Prototype."
+description = "The qg_* interface of the shipped module on the engine: fabric-engine-guest.wasm."
 
 [workspace]
 
