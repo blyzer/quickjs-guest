@@ -1,0 +1,1379 @@
+# The answers of the shipped module. Written by check.mjs --record; the notes are in cases/.
+
+## module/imports
+list | - | - | env.memory:memory env.qg_host_call:function env.qg_host_print:function env.qg_host_sync:function env.qg_now_us:function env.qg_should_interrupt:function
+
+## module/exports
+list | - | - | qg_alloc:function qg_alloc_roundtrip:function qg_dealloc:function qg_eval:function qg_eval_c:function qg_heap_used:function qg_last_engine:function qg_libc_probe:function qg_poll:function qg_result_kind:function qg_result_len:function qg_result_ptr:function qg_session_free:function qg_session_new:function qg_set_f64:function qg_set_json:function qg_set_step_limit:function qg_settle:function
+
+## module/arity
+list | - | - | qg_alloc/1 qg_alloc_roundtrip/0 qg_dealloc/2 qg_eval/5 qg_eval_c/5 qg_heap_used/0 qg_last_engine/1 qg_libc_probe/0 qg_poll/1 qg_result_kind/1 qg_result_len/1 qg_result_ptr/1 qg_session_free/1 qg_session_new/1 qg_set_f64/4 qg_set_json/5 qg_set_step_limit/2 qg_settle/7
+
+## module/probes
+libc_probe | 1
+alloc_roundtrip | 1
+heap_used | 0
+
+## module/alloc
+alloc | true true | - | heap_used 0
+
+## module/alloc too much
+alloc 1073741824 | 0
+alloc 2147483647 | 0
+
+## result/nothing
+run | 1 | undefined | ""
+
+## result/undefined
+run | 1 | undefined | ""
+
+## result/null
+run | 1 | json | "null"
+
+## result/true
+run | 1 | json | "true"
+
+## result/number
+run | 1 | json | "1.5"
+
+## result/negative zero
+run | 1 | json | "0"
+
+## result/large number
+run | 1 | json | "1e+21"
+
+## result/NaN
+run | 1 | json | "null"
+
+## result/Infinity
+run | 1 | json | "null"
+
+## result/string
+run | 1 | json | "\"a\\\"\\\\\\n\\u0001\u007f\u00e9\u2028\ud83d\ude00\""
+
+## result/empty string
+run | 1 | json | "\"\""
+
+## result/function
+run | 1 | undefined | ""
+
+## result/function declaration
+run | 1 | undefined | ""
+
+## result/symbol
+run | 1 | undefined | ""
+
+## result/class
+run | 1 | undefined | ""
+
+## result/array of what JSON drops
+run | 1 | json | "[null,null,null,null,null,1]"
+
+## result/object with what JSON drops
+run | 1 | json | "{\"d\":null,\"e\":1}"
+
+## result/key order
+run | 1 | json | "{\"1\":0,\"2\":0,\"b\":1,\"a\":2,\"\u00e9\":3}"
+
+## result/Date
+run | 1 | json | "\"1970-01-01T00:00:00.000Z\""
+
+## result/invalid Date
+run | 1 | json | "null"
+
+## result/RegExp
+run | 1 | json | "{}"
+
+## result/Map
+run | 1 | json | "{}"
+
+## result/Error object
+run | 1 | json | "{}"
+
+## result/wrappers
+run | 1 | json | "[3,\"s\",false,{}]"
+
+## result/typed array
+run | 1 | json | "{\"0\":1,\"1\":2}"
+
+## result/Proxy of an array
+run | 1 | json | "[1,2]"
+
+## result/toJSON
+run | 1 | json | "[\"key\",\"\"]"
+
+## result/toJSON undefined
+run | 1 | undefined | ""
+
+## result/toJSON on a prototype
+run | 1 | json | "[\"big 5\"]"
+
+## result/toJSON is not asked of a number
+run | 1 | json | "5"
+
+## result/getter
+run | 1 | json | "{\"a\":7}"
+
+## result/replaced JSON.stringify is not used
+run | 1 | json | "{\"a\":1}"
+
+## result/statement value
+run | 1 | json | "5"
+
+## result/loop value
+run | 1 | json | "4"
+
+## result/let gives nothing
+run | 1 | undefined | ""
+
+## result/var after a value
+run | 1 | json | "6"
+
+## result/try value
+run | 1 | json | "1"
+
+## result/this is the global object
+run | 1 | json | "true"
+
+## result/sloppy mode
+run | 1 | json | "true"
+
+## result/lone surrogate
+run | 1 | json | "\"a\\ud800b\""
+
+## result/lone surrogate key
+run | 1 | json | "{\"\\udc00\":\"\\ud83d\"}"
+
+## result/surrogate pair in halves
+run | 1 | json | "\"\ud83d\ude00\""
+
+## result/NUL
+run | 1 | json | "\"a\\u0000b\""
+
+## result/jobs run after the value is taken
+run | 1 | json | "{\"a\":1}"
+
+## result fails/BigInt
+run | 2 | text | "TypeError: ~"
+
+## result fails/BigInt inside
+run | 2 | text | "TypeError: ~"
+
+## result fails/cyclic
+run | 2 | text | "TypeError: ~"
+
+## result fails/cyclic array
+run | 2 | text | "TypeError: ~"
+
+## result fails/toJSON throws
+run | 2 | text | "RangeError: own words"
+
+## result fails/getter throws a string
+run | 2 | text | "bad"
+
+## result fails/revoked Proxy
+run | 2 | text | "TypeError: ~"
+
+## promise/resolved
+run | 0>1 | json | "{\"a\":1}"
+
+## promise/resolved with nothing
+run | 0>1 | undefined | ""
+
+## promise/resolved with a function
+run | 0>1 | undefined | ""
+
+## promise/async function call
+run | 0>1 | json | "\"late\""
+
+## promise/async function itself
+run | 1 | undefined | ""
+
+## promise/never settled
+run | 0>0>0>0 | undefined | ""
+
+## promise/of a promise
+run | 0>1 | json | "3"
+
+## promise/resolved with a thenable
+run | 0>1 | json | "8"
+
+## promise/subclass
+run | 0>1 | json | "4"
+
+## promise/array of promises
+run | 1 | json | "[{}]"
+
+## promise/thenable is not a promise
+run | 1 | json | "{}"
+
+## promise/thenable with data
+run | 1 | json | "{\"a\":1}"
+
+## promise/Proxy of a promise
+run | 1 | json | "{}"
+
+## promise/value is read after all jobs
+run | 0>1 | json | "{\"a\":2}"
+
+## promise/generator
+run | 1 | json | "{}"
+
+## promise/replaced then is not called
+run | 0>1 | json | "1"
+
+## promise/unhandled rejection of another promise is silent
+run | 1 | json | "5"
+
+## promise rejects/Error
+run | 0>2 | text | "Error: boom"
+
+## promise rejects/string
+run | 0>2 | text | "plain"
+
+## promise rejects/empty string
+run | 0>2 | text | "Error"
+
+## promise rejects/undefined
+run | 0>2 | text | "undefined"
+
+## promise rejects/null
+run | 0>2 | text | "null"
+
+## promise rejects/object
+run | 0>2 | text | "[object Object]"
+
+## promise rejects/value that is not JSON
+run | 0>2 | text | "TypeError: ~"
+
+## error text/string
+run | 2 | text | "plain text"
+
+## error text/empty string
+run | 2 | text | "Error"
+
+## error text/number
+run | 2 | text | "42"
+
+## error text/undefined
+run | 2 | text | "undefined"
+
+## error text/null
+run | 2 | text | "null"
+
+## error text/object
+run | 2 | text | "[object Object]"
+
+## error text/array
+run | 2 | text | "1,2,3"
+
+## error text/BigInt
+run | 2 | text | "7"
+
+## error text/symbol
+run | 2 | text | "Error"
+
+## error text/function
+run | 2 | text | "function f() { }"
+
+## error text/object with toString
+run | 2 | text | "mine"
+
+## error text/object with toString that throws
+run | 2 | text | "Error"
+
+## error text/object without a prototype
+run | 2 | text | "Error"
+
+## error text/object with a stack
+run | 2 | text | "text\nmy stack"
+
+## error text/stack that has the text
+run | 2 | text | "text: my stack"
+
+## error text/stack with an empty text
+run | 2 | text | "only stack"
+
+## error text/stack that is no string
+run | 2 | text | "text"
+
+## error text/stack getter that throws
+run | 2 | text | "text"
+
+## error text/text that ends in a newline
+run | 2 | text | "text\nmy stack"
+
+## error text/NUL
+run | 2 | text | "x\u0000z"
+
+## error text/place
+thrown | 2 | text | f.js:2: true
+thrown by the engine | 2 | text | f.js:3: true
+syntax | 2 | text | f.js:2: true
+
+## syntax error/nothing runs
+eval | 2 | text | "SyntaxError: ~"
+eval | 1 | json | "\"undefined\""
+
+## source/byte order mark
+run | 1 | json | "7"
+
+## source/hashbang
+run | 1 | json | "8"
+
+## source/HTML comment
+run | 1 | json | "9"
+
+## source/non-ASCII name
+run | 1 | json | "1"
+
+## source/emoji in a string
+run | 1 | json | "2"
+
+## source/NUL in a string
+run | 1 | json | "3"
+
+## source/NUL in a comment
+run | 1 | json | "5"
+
+## source/CRLF
+run | 1 | json | "3"
+
+## source/null pointer
+eval(0, 0) | 1 | undefined | ""
+eval(0, 10) | 1 | undefined | ""
+
+## source/bytes after the length are not read
+eval, 5 bytes | 1 | json | "3"
+
+## hostCall arguments/none
+run | 1 | json | "0" | call@1#0("", "{}")
+
+## hostCall arguments/one
+run | 1 | json | "0" | call@1#0("a.b", "{}")
+
+## hostCall arguments/two
+run | 1 | json | "0" | call@1#0("r", "{\"x\":[1,\"\u00e9\"]}")
+
+## hostCall arguments/three
+run | 1 | json | "0" | call@1#0("r", "1")
+
+## hostCall arguments/undefined
+run | 1 | json | "0" | call@1#0("r", "{}")
+
+## hostCall arguments/null
+run | 1 | json | "0" | call@1#0("r", "null")
+
+## hostCall arguments/string
+run | 1 | json | "0" | call@1#0("r", "\"s\"")
+
+## hostCall arguments/NaN
+run | 1 | json | "0" | call@1#0("r", "null")
+
+## hostCall arguments/function
+run | 1 | json | "0" | call@1#0("r", "{}")
+
+## hostCall arguments/symbol
+run | 1 | json | "0" | call@1#0("r", "{}")
+
+## hostCall arguments/toJSON
+run | 1 | json | "0" | call@1#0("r", "[1]")
+
+## hostCall arguments/lone surrogate
+run | 1 | json | "0" | call@1#0("r", "\"\\ud800\"")
+
+## hostCall arguments/reference undefined
+run | 1 | json | "0" | call@1#0("undefined", "{}")
+
+## hostCall arguments/reference object
+run | 1 | json | "0" | call@1#0("obj", "{}")
+
+## hostCall arguments/reference with NUL
+run | 1 | json | "0" | call@1#0("a\u0000b", "{}")
+
+## hostCall arguments/reference emoji
+run | 1 | json | "0" | call@1#0("\ud83d\ude00", "{}")
+
+## hostCall throws/BigInt
+run | 1 | json | "[\"Error\",true,\"TypeError: ~\"]"
+
+## hostCall throws/cyclic
+run | 1 | json | "[\"Error\",\"TypeError: ~\"]"
+
+## hostCall throws/getter throws
+run | 1 | json | "[\"Error\",\"RangeError: own words\"]"
+
+## hostCall throws/getter throws a string
+run | 1 | json | "[\"Error\",\"text\"]"
+
+## hostCall throws/getter throws undefined
+run | 1 | json | "[\"Error\",\"undefined\"]"
+
+## hostCall/order of effects
+run | 1 | json | "0" | call@1#0("inner", "{}") ; print@1("ref") ; print@1("arg") ; call@1#1("outer", "{\"a\":1}") ; call@1#2("next", "{}")
+eval | 1 | json | "0" | call@1#3("later program", "{}")
+
+## hostCall/order against jobs
+eval | 0 | undefined | "" | call@1#0("a", "{}") ; print@1("sync")
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "1" | print@1("job") ; print@1("answer 1")
+poll | 1 | json | "1"
+
+## hostCall/the result is a promise
+eval | 1 | json | "[true,true,\"function\",0]" | call@1#0("a", "{}")
+eval | 1 | json | "true" | call@1#1("b", "{}")
+
+## hostCall/as the value
+eval | 0 | undefined | "" | call@1#0("a", "{}")
+poll | 0 | undefined | ""
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "{\"r\":[1]}"
+
+## hostCall/many at once
+eval | 0 | undefined | "" | call@1#0("c1", "{}") ; call@1#1("c2", "{}") ; call@1#2("c3", "{}")
+settle#2 kind=1 | 0 | undefined | ""
+settle#0 kind=1 | 0 | undefined | ""
+settle#1 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[[3,1,2],[10,20,30]]"
+
+## settle/kind 0
+settle#0 kind=0 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"undefined\",null]"
+
+## settle/kind 0 ignores the payload
+settle#0 kind=0 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"undefined\",null]"
+
+## settle/kind 1 object
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"object\",{\"a\":[1,\"\u00e9\"]}]"
+
+## settle/kind 1 with a then key
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"object\",{\"then\":1}]"
+
+## settle/kind 1 with __proto__
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"object\",{\"__proto__\":{\"x\":1}}]"
+
+## settle/kind 1 spaces
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"number\",1]"
+
+## settle/kind 2
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"went wrong\",false,null,true,null]"
+
+## settle/kind 2 empty
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"\",false,null,true,null]"
+
+## settle/kind 2 ignores the extra
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"m\",false,null,true,null]"
+
+## settle/kind 2 bad UTF-8
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"a\ufffdb\",false,null,true,null]"
+
+## settle/kind 2 NUL
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"a\\u0000b\",false,null,true,null]"
+
+## settle/kind 3
+settle#0 kind=3 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"went wrong\",true,{\"code\":7},true,{\"value\":{\"code\":7},\"writable\":true,\"enumerable\":true,\"configurable\":true}]"
+
+## settle/kind 3 null cause
+settle#0 kind=3 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"m\",true,null,true,{\"value\":null,\"writable\":true,\"enumerable\":true,\"configurable\":true}]"
+
+## settle/kind 4
+settle#0 kind=4 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"unknown host settlement\",false,null,true,null]"
+
+## settle/kind -1
+settle#0 kind=-1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"unknown host settlement\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 text
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 empty
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 trailing
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 NUL
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 not strict JSON
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 comma
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 bad UTF-8
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"SyntaxError: ~\",false,null,true,null]"
+
+## settle, bad JSON/kind 1 lone surrogate escape
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[\"ok\",\"string\",\"\\ud800\"]"
+
+## settle, bad JSON/kind 3 bad cause
+settle#0 kind=3 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"m\",false,null,true,null]"
+
+## settle, bad JSON/kind 3 no cause
+settle#0 kind=3 | 0 | undefined | ""
+poll | 1 | json | "[\"no\",\"Error\",\"m\",false,null,true,null]"
+
+## settle/error text of kind 2
+eval | 0 | undefined | "" | call@1#0("w", "{}")
+settle#0 kind=2 | 0 | undefined | ""
+poll | 2 | text | "Error: refused"
+
+## settle/second time and unknown id
+eval | 0 | undefined | "" | call@1#0("w", "{}")
+settle#5 kind=1 | 0 | undefined | ""
+settle#4294967295 kind=1 | 0 | undefined | ""
+settle#0 kind=1 | 0 | undefined | ""
+settle#0 kind=1 | 0 | undefined | ""
+settle#0 kind=2 | 0 | undefined | ""
+poll | 1 | json | "1"
+
+## settle/continuations wait for a poll
+eval | 0 | undefined | "" | call@1#0("w", "{}")
+settle#0 kind=0 | 0 | undefined | ""
+poll | 1 | undefined | "" | print@1("continued")
+
+## settle/before the first poll
+eval | 0 | undefined | "" | call@1#0("a", "{}")
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "[1,2]"
+
+## settle/after the program ended
+eval | 1 | json | "\"ended\"" | call@1#0("w", "{}")
+settle#0 kind=1 | 0 | json | "\"ended\""
+poll | 1 | json | "\"ended\""
+eval | 1 | json | "\"next\"" | print@1("next") ; print@1("continued 4")
+
+## settle/of an earlier program
+eval | 1 | json | "0" | call@1#0("w", "{}")
+eval | 1 | json | "\"none\""
+settle#0 kind=1 | 0 | json | "\"none\""
+eval | 1 | json | "\"none\""
+eval | 1 | json | "\"yes\""
+
+## settle/of a program that threw
+eval | 2 | text | "own" | call@1#0("w", "{}")
+settle#0 kind=1 | 0 | text | "own"
+eval | 1 | json | "2"
+eval | 1 | json | "[5]"
+
+## settle/after a step limit
+eval | 2 | text | "instruction budget exceeded" | call@1#0("w", "{}")
+settle#0 kind=1 | 0 | text | "instruction budget exceeded"
+eval | 1 | json | "2"
+eval | 1 | json | "[]"
+eval | 1 | json | "[]"
+
+## settle/after a step limit, a continuation that never ends
+eval | 2 | text | "instruction budget exceeded" | call@1#0("w", "{}")
+settle#0 kind=1 | 0 | text | "instruction budget exceeded"
+eval | 1 | json | "2"
+eval | 1 | json | "[]"
+eval | 1 | json | "[]"
+
+## settle/after a step limit in a job of a waiting program
+eval | 0 | undefined | "" | call@1#0("w", "{}")
+poll | 2 | text | "instruction budget exceeded"
+settle#0 kind=0 | 0 | text | "instruction budget exceeded"
+poll | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "2"
+eval | 1 | json | "[]"
+
+## settle/a limit met inside it
+eval | 1 | json | "1000" | call@1#0("w", "{}")
+settle#0 kind=1 | 0 | json | "1000"
+poll | 1 | json | "1000"
+eval | 1 | json | "true"
+eval | 1 | json | "2"
+
+## hostSync/none
+run | 1 | json | "\"ok:\"" | sync@1("", "", cap=0) -> 3 ; sync@1("", "", cap=3) -> 3
+
+## hostSync/one
+run | 1 | json | "\"ok:op\"" | sync@1("op", "", cap=0) -> 5 ; sync@1("op", "", cap=5) -> 5
+
+## hostSync/two
+run | 1 | json | "\"ok:op\"" | sync@1("op", "arg", cap=0) -> 5 ; sync@1("op", "arg", cap=5) -> 5
+
+## hostSync/three
+run | 1 | json | "\"ok:op\"" | sync@1("op", "arg", cap=0) -> 5 ; sync@1("op", "arg", cap=5) -> 5
+
+## hostSync/not strings
+run | 1 | json | "\"ok:1\"" | sync@1("1", "[object Object]", cap=0) -> 4 ; sync@1("1", "[object Object]", cap=4) -> 4
+
+## hostSync/undefined
+run | 1 | json | "\"ok:undefined\"" | sync@1("undefined", "undefined", cap=0) -> 12 ; sync@1("undefined", "undefined", cap=12) -> 12
+
+## hostSync/null
+run | 1 | json | "\"ok:op\"" | sync@1("op", "null", cap=0) -> 5 ; sync@1("op", "null", cap=5) -> 5
+
+## hostSync/order
+run | 1 | json | "\"ok:o\"" | print@1("op") ; print@1("arg") ; sync@1("o", "a", cap=0) -> 4 ; sync@1("o", "a", cap=4) -> 4
+
+## hostSync/NUL
+run | 1 | json | "\"ok:a\\u0000b\"" | sync@1("a\u0000b", "c\u0000d", cap=0) -> 6 ; sync@1("a\u0000b", "c\u0000d", cap=6) -> 6
+
+## hostSync/UTF-8
+run | 1 | json | "\"ok:\u00e9\ud83d\ude00\"" | sync@1("\u00e9\ud83d\ude00", "\u00fc", cap=0) -> 9 ; sync@1("\u00e9\ud83d\ude00", "\u00fc", cap=9) -> 9
+
+## hostSync/result type
+run | 1 | json | "\"string\"" | sync@1("x", "", cap=0) -> 4 ; sync@1("x", "", cap=4) -> 4
+
+## hostSync answer/size 0
+run | 1 | json | "\"\"" | sync@1("x", "", cap=0) -> 0
+
+## hostSync answer/size -1
+run | 1 | json | "\"\"" | sync@1("x", "", cap=0) -> -1
+
+## hostSync answer/second shorter
+run | 1 | json | "\"abc\"" | sync@1("x", "", cap=0) -> 5 ; sync@1("x", "", cap=5) -> 3
+
+## hostSync answer/second zero
+run | 1 | json | "\"\"" | sync@1("x", "", cap=0) -> 5 ; sync@1("x", "", cap=5) -> 0
+
+## hostSync answer/second negative
+run | 1 | json | "\"\"" | sync@1("x", "", cap=0) -> 5 ; sync@1("x", "", cap=5) -> -1
+
+## hostSync answer/second longer is cut
+run | 1 | json | "\"abc\"" | sync@1("x", "", cap=0) -> 3 ; sync@1("x", "", cap=3) -> 6
+
+## hostSync answer/bytes not written are NUL
+run | 1 | json | "\"\\u0000\\u0000\\u0000\"" | sync@1("x", "", cap=0) -> 3 ; sync@1("x", "", cap=3) -> 3
+
+## hostSync answer/NUL
+run | 1 | json | "3" | sync@1("x", "", cap=0) -> 3 ; sync@1("x", "", cap=3) -> 3
+
+## hostSync answer/emoji
+run | 1 | json | "[\"\ud83d\ude00\",2]" | sync@1("x", "", cap=0) -> 4 ; sync@1("x", "", cap=4) -> 4
+
+## hostSync answer/byte order mark is kept
+run | 1 | json | "65279" | sync@1("x", "", cap=0) -> 4 ; sync@1("x", "", cap=4) -> 4
+
+## hostSync answer/100,000 bytes
+run | 1 | json | "100000" | sync@1("x", "", cap=0) -> 100000 ; sync@1("x", "", cap=100000) -> 100000
+
+## hostSync/answer over the heap cap
+eval | 2 | text | "InternalError: out of memory" | sync@1("big", "", cap=0) -> 4194304 ; sync@1("big", "", cap=4194304) -> 4194304
+eval | 1 | json | "\"ok:small\"" | sync@1("small", "", cap=0) -> 8 ; sync@1("small", "", cap=8) -> 8
+
+## print/none
+run | 1 | undefined | "" | print@1("")
+
+## print/strings
+run | 1 | undefined | "" | print@1("a  b")
+
+## print/empty
+run | 1 | undefined | "" | print@1("")
+
+## print/numbers
+run | 1 | undefined | "" | print@1("1 0 1.5 1e+21")
+
+## print/NaN and Infinity are null
+run | 1 | undefined | "" | print@1("null null")
+
+## print/undefined and null
+run | 1 | undefined | "" | print@1("undefined null true")
+
+## print/BigInt
+run | 1 | undefined | "" | print@1("10")
+
+## print/function
+run | 1 | undefined | "" | print@1("function f(a) { return a }")
+
+## print/builtin function
+run | 1 | undefined | "" | print@1("function max() {\n    [native code]\n}")
+
+## print/object
+run | 1 | undefined | "" | print@1("{\"a\":[1,\"x\"]}")
+
+## print/nested string
+run | 1 | undefined | "" | print@1("[\"q\\\"\"]")
+
+## print/toJSON
+run | 1 | undefined | "" | print@1("\"j\"")
+
+## print/toJSON undefined
+run | 1 | undefined | "" | print@1("s")
+
+## print/Date
+run | 1 | undefined | "" | print@1("\"1970-01-01T00:00:00.000Z\"")
+
+## print/wrapper
+run | 1 | undefined | "" | print@1("\"w\"")
+
+## print/Map
+run | 1 | undefined | "" | print@1("{}")
+
+## print/promise
+run | 1 | undefined | "" | print@1("{}")
+
+## print/cyclic
+run | 1 | undefined | "" | print@1("[object Object]")
+
+## print/array holding BigInt
+run | 1 | undefined | "" | print@1("1,2")
+
+## print/toJSON throws
+run | 1 | undefined | "" | print@1("fallback")
+
+## print/NUL
+run | 1 | undefined | "" | print@1("a\u0000b")
+
+## print/emoji
+run | 1 | undefined | "" | print@1("\ud83d\ude00\u00e9")
+
+## print/order
+run | 1 | undefined | "" | print@1("inner") ; print@1("1 2")
+
+## print/returns undefined
+run | 1 | json | "\"undefined\"" | print@1("x")
+
+## print/in a job
+run | 1 | undefined | "" | print@1("sync") ; print@1("job")
+
+## host functions/descriptors
+run | 1 | json | "[[\"hostCall\",true,true,true,\"function\"],[\"hostSync\",true,true,true,\"function\"],[\"print\",true,true,true,\"function\"]]"
+
+## host functions/enumerable globals
+run | 1 | json | "[\"performance\",\"hostCall\",\"hostSync\",\"print\"]"
+
+## host functions/name and length
+run | 1 | json | "[[\"hostCall\",2],[\"hostSync\",2],[\"print\",1]]"
+
+## host functions/shape
+run | 1 | json | "[[true,false,\"length,name\"],[true,false,\"length,name\"],[true,false,\"length,name\"]]"
+
+## host functions/delete
+run | 1 | json | "[true,\"undefined\"]" | print@1("kept")
+
+## host functions/replace
+run | 1 | json | "\"mine ok:a\"" | sync@1("a", "", cap=0) -> 4 ; sync@1("a", "", cap=4) -> 4
+
+## host functions/var of the same name keeps it
+run | 1 | json | "\"function\""
+
+## host functions/let of the same name
+run | 1 | json | "5"
+
+## host functions/const of the same name
+run | 1 | json | "6"
+
+## host functions/this is not used
+run | 1 | json | "[\"ok:a\",\"ok:b\",\"ok:c\"]" | sync@1("a", "", cap=0) -> 4 ; sync@1("a", "", cap=4) -> 4 ; sync@1("b", "", cap=0) -> 4 ; sync@1("b", "", cap=4) -> 4 ; sync@1("c", "", cap=0) -> 4 ; sync@1("c", "", cap=4) -> 4
+
+## host functions/not a constructor
+run | 1 | json | "[\"TypeError\",\"TypeError\",\"TypeError\"]"
+
+## host functions/the same each time
+run | 1 | json | "true"
+
+## globals/not provided
+run | 1 | json | "[]"
+
+## globals/beyond the language
+run | 1 | json | "[\"DOMException\",\"InternalError\",\"SharedArrayBuffer\",\"Error.captureStackTrace\"]"
+
+## globals/descriptors
+run | 1 | json | "[[\"queueMicrotask\",true,false,true,\"function\"],[\"performance\",true,true,true,\"object\"],[\"atob\",true,false,true,\"function\"],[\"btoa\",true,false,true,\"function\"]]"
+
+## globals/name and length
+run | 1 | json | "[[\"queueMicrotask\",1],[\"now\",0],[\"atob\",1],[\"btoa\",1]]"
+
+## globals/queueMicrotask
+run | 1 | json | "1" | print@1("sync") ; print@1("one") ; print@1("two")
+
+## globals/queueMicrotask of no function
+run | 1 | json | "\"TypeError\""
+
+## globals/btoa and atob
+run | 1 | json | "[\"Yf9i\",255,\"\",\"a\"]"
+
+## globals/btoa and atob refuse
+run | 1 | json | "[[\"InvalidCharacterError\",true],[\"InvalidCharacterError\",true]]"
+
+## environment/Date.now
+run | 1 | json | "1700000000123"
+
+## environment/time zone
+run | 1 | json | "[0,\"2020-01-01T00:00:00.000Z\",\"Thu Jan 01 1970 00:00:00 GMT+0000\"]"
+
+## environment/dynamic import rejects
+run | 0>1 | json | "[\"rejected\",\"ReferenceError\"]"
+
+## environment/eval and Function work
+run | 1 | json | "[2,8]"
+
+## environment/clock
+eval | 1 | json | "[1700000000123,1700000000123,\"2023-11-14T22:13:20.123Z\",\"Tue Nov 14 2023 22:13:20 GMT+0000\"]"
+eval | 1 | json | "[1700000005123,5000]"
+eval | 1 | json | "\"moved\""
+eval | 1 | json | "\"moved\""
+eval | 1 | json | "\"moved\""
+
+## environment/Math.random
+another session | true
+another time | true
+the same again | true
+
+## set/new name
+set_json | 0 | undefined | ""
+eval | 1 | json | "[{\"a\":[1,null,\"\u00e9\"]},true,true,true]"
+set_f64 | 0 | json | "[{\"a\":[1,null,\"\u00e9\"]},true,true,true]"
+eval | 1 | json | "[1.5,true,true,true]"
+eval | 1 | json | "true"
+set_json | 0 | json | "true"
+eval | 1 | json | "4"
+eval | 1 | json | "[4,3]"
+
+## set/numbers
+set_f64 | 0 | undefined | ""
+set_f64 | 0 | undefined | ""
+set_f64 | 0 | undefined | ""
+set_f64 | 0 | undefined | ""
+eval | 1 | json | "[\"NaN\",\"-Infinity\",true,7,true]"
+
+## set/let of the same name
+eval | 1 | json | "0"
+set_json | 0 | json | "0"
+set_f64 | 0 | json | "0"
+eval | 1 | json | "[\"let\",9]"
+
+## set/var and function of the same name
+eval | 1 | undefined | ""
+set_json | 0 | undefined | ""
+set_json | 0 | undefined | ""
+eval | 1 | json | "[2,3]"
+
+## set/names
+set_json | 0 | undefined | ""
+set_json | 0 | undefined | ""
+set_json | 0 | undefined | ""
+set_json | 0 | undefined | ""
+set_json | 0 | undefined | ""
+eval | 1 | json | "[1,1,1,1,1]"
+
+## set/name with a NUL
+eval | 1 | json | "5"
+set_f64 | -1 | json | "5"
+set_json | -1 | text | "global name is not a C string"
+poll | 2 | text | "global name is not a C string"
+eval | 1 | json | "6"
+
+## set/bad JSON
+set_json | 0 | undefined | ""
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+set_json | -1 | text | "SyntaxError: ~"
+poll | 2 | text | "SyntaxError: ~"
+eval | 1 | json | "1"
+
+## set/while a program waits
+eval | 0 | undefined | "" | call@1#0("w", "{}")
+set_json | 0 | undefined | ""
+set_f64 | 0 | undefined | ""
+settle#0 kind=0 | 0 | undefined | ""
+poll | 1 | json | "[7]"
+
+## set/null pointers
+f64 | 0 | undefined | ""
+eval | 1 | json | "3"
+set_json | -1 | text | "SyntaxError: ~"
+
+## session/before a program
+new | 1 | undefined | ""
+last_engine | 0
+poll | 2 | text | "guest produced no result"
+poll | 2 | text | "guest produced no result"
+eval | 1 | json | "3"
+last_engine | 2
+
+## session/poll again
+eval | 1 | json | "\"r\""
+poll | 1 | json | "\"r\""
+poll | 1 | json | "\"r\""
+eval | 2 | text | "e"
+poll | 2 | text | "e"
+poll | 2 | text | "e"
+run | 0>1 | json | "1"
+poll | 1 | json | "1"
+
+## session/pending shows nothing
+eval | 1 | json | "\"old\""
+eval | 0 | undefined | ""
+poll | 0 | undefined | ""
+
+## session/jobs of a pending program
+eval | 0 | undefined | "" | print@1("sync")
+poll | 1 | undefined | "" | print@1("job")
+
+## session/eval while pending
+eval | 0 | undefined | "" | print@1("one")
+eval | 1 | json | "2" | print@1("two") ; print@1("job of one") ; print@1("job of two")
+poll | 1 | json | "2"
+
+## session/eval while a host call waits
+eval | 0 | undefined | "" | call@1#0("a", "{}")
+eval | 0 | undefined | "" | call@1#1("b", "{}")
+settle#0 kind=1 | 0 | undefined | ""
+poll | 0 | undefined | "" | print@1("one 1")
+settle#1 kind=1 | 0 | undefined | ""
+poll | 1 | json | "\"two\"" | print@1("two 2")
+
+## session/failed program runs its jobs
+eval | 2 | text | "gone" | print@1("job")
+eval | 1 | json | "\"fine\""
+
+## session/bindings persist
+eval | 2 | text | "x"
+eval | 1 | json | "[1,2,3,\"function\",5]"
+eval | 2 | text | "SyntaxError: ~"
+eval | 2 | text | "SyntaxError: ~"
+eval | 2 | text | "TypeError: ~"
+
+## eval_c
+eval_c | 1 | json | "{}" | print@1("1")
+eval_c | 1 | json | "{}" | call@1#0("w", "{}")
+poll | 1 | json | "{}"
+eval_c | 2 | text | "Error: m"
+last_engine | 2
+
+## sessions/several
+ids | 1 2 3
+eval | 0 | undefined | "" | print@1("a") ; call@1#0("a", "{}")
+eval | 0 | undefined | "" | print@2("undefined") ; call@2#0("b", "{}")
+eval | 1 | json | "\"undefined\""
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "\"for b\""
+poll | 0 | undefined | ""
+settle#0 kind=1 | 0 | undefined | ""
+poll | 1 | json | "\"for a\""
+b still | - | json | "\"for b\""
+eval | 1 | json | "\"a\""
+a freed id is used again | 2
+eval | 1 | json | "\"undefined\""
+eval | 1 | json | "0" | call@2#0("first", "{}")
+
+## sessions/jobs
+eval | 0 | undefined | ""
+eval | 0 | undefined | ""
+poll | 1 | undefined | "" | print@2("job of 2")
+poll | 1 | undefined | "" | print@1("job of 1")
+
+## sessions/free all
+eval | 0 | undefined | "" | call@1#0("a", "{}")
+eval | 0 | undefined | ""
+heap_used | 0
+
+## no session/freed
+result | - | text | ""
+eval | 2
+eval_c | 2
+poll | 2
+settle | -1
+set_json | -1
+set_json bad | -1
+set_f64 | -1
+set_step_limit | -1
+last_engine | 0
+result_ptr | 0
+result_len | 0
+session_free | nothing
+
+## no session/0
+result | - | text | ""
+eval | 2
+eval_c | 2
+poll | 2
+settle | -1
+set_json | -1
+set_json bad | -1
+set_f64 | -1
+set_step_limit | -1
+last_engine | 0
+result_ptr | 0
+result_len | 0
+session_free | nothing
+
+## no session/99
+result | - | text | ""
+eval | 2
+eval_c | 2
+poll | 2
+settle | -1
+set_json | -1
+set_json bad | -1
+set_f64 | -1
+set_step_limit | -1
+last_engine | 0
+result_ptr | 0
+result_len | 0
+session_free | nothing
+
+## no session/-1
+result | - | text | ""
+eval | 2
+eval_c | 2
+poll | 2
+settle | -1
+set_json | -1
+set_json bad | -1
+set_f64 | -1
+set_step_limit | -1
+last_engine | 0
+result_ptr | 0
+result_len | 0
+session_free | nothing
+
+## inside host_call/settle an open promise
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open answered yes")
+next | 1 | json | "\"object\""
+
+## inside host_sync/settle an open promise
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job") ; print@1("open answered yes")
+next | 1 | json | "\"object\""
+
+## inside host_print/settle an open promise
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open answered yes")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/settle an open promise
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open answered yes")
+next | 1 | json | "\"object\""
+
+## inside host_call/settle with an error
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open refused no")
+next | 1 | json | "\"object\""
+
+## inside host_sync/settle with an error
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job") ; print@1("open refused no")
+next | 1 | json | "\"object\""
+
+## inside host_print/settle with an error
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open refused no")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/settle with an error
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; print@1("after") ; print@1("job") ; print@1("open refused no")
+next | 1 | json | "\"object\""
+
+## inside host_call/settle an unknown id
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [settle -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_sync/settle an unknown id
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/settle an unknown id
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [settle -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/settle an unknown id
+run | 1 | json | "\"end\"" | print@1("before") ; [settle -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_call/settle the same promise
+eval | 0 | undefined | "" | call@1#0("a", "{}") ; [settle -> 0]
+poll | 1 | json | "5" | print@1("got 5") ; call@1#1("b", "{}") ; [settle -> 0]
+
+## inside host_call/refuse the same promise
+eval | 0 | undefined | "" | call@1#0("a", "{}") ; [settle -> 0]
+poll | 1 | json | "\"no\""
+
+## inside host_call/set values
+run | 1 | json | "[[1],2]" | print@1("before") ; call@1#1("trigger", "{}") ; [set_json -> 0, set_f64 -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_sync/set values
+run | 1 | json | "[[1],2]" | print@1("before") ; [set_json -> 0, set_f64 -> 0] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/set values
+run | 1 | json | "[[1],2]" | print@1("before") ; print@1("trigger") ; [set_json -> 0, set_f64 -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/set values
+run | 1 | json | "[[1],2]" | print@1("before") ; [set_json -> 0, set_f64 -> 0] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_call/refused values
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [set_json -> -1, set_f64 -> -1] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_sync/refused values
+run | 1 | json | "\"end\"" | print@1("before") ; [set_json -> -1, set_f64 -> -1] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/refused values
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [set_json -> -1, set_f64 -> -1] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/refused values
+run | 1 | json | "\"end\"" | print@1("before") ; [set_json -> -1, set_f64 -> -1] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_call/values and answers in order
+eval | 1 | json | "2" | call@1#0("a", "{}") ; print@1("2") ; print@1("answer 2")
+eval | 1 | json | "2"
+
+## inside host_call/read the result
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [result -> -, kind undefined, ""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_sync/read the result
+run | 1 | json | "\"end\"" | print@1("before") ; [result -> -, kind undefined, ""] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/read the result
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [result -> -, kind undefined, ""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/read the result
+run | 1 | json | "\"end\"" | print@1("before") ; [result -> -, kind undefined, ""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_call/another session
+run | 1 | json | "\"end\"" | print@1("before") ; call@1#1("trigger", "{}") ; [session 2, eval -> 1 "\"in b\""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_sync/another session
+run | 1 | json | "\"end\"" | print@1("before") ; [session 2, eval -> 1 "\"in b\""] ; sync@1("trigger", "", cap=0) -> 10 ; sync@1("trigger", "", cap=10) -> 10 ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/another session
+run | 1 | json | "\"end\"" | print@1("before") ; print@1("trigger") ; [session 2, eval -> 1 "\"in b\""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside should_interrupt/another session
+run | 1 | json | "\"end\"" | print@1("before") ; [session 2, eval -> 1 "\"in b\""] ; print@1("after") ; print@1("job")
+next | 1 | json | "\"object\""
+
+## inside host_print/another session, from deep in a program
+eval | 1 | json | "true"
+eval | 1 | json | "1" | print@1("deep") ; [inner -> 1 "3"]
+eval | 1 | json | "2"
+
+## inside should_interrupt/another session, from deep in a program
+eval | 1 | json | "true"
+eval | 1 | json | "1" | print@1("deep") ; [inner -> 1 "3"]
+eval | 1 | json | "2"
+
+## stop/first check
+eval | 2 | text | "interrupted" | check
+eval | 2 | text | "own error" | check
+eval | 0 | undefined | ""
+poll | 2 | text | "interrupted" | check
+
+## stop/how often asked
+eval | 1 | json | "1" | check
+eval | 1 | json | "1" | check ; print@1("j1") ; check ; print@1("j2") ; check
+eval | 0 | undefined | ""
+poll | 1 | json | "1" | check
+poll | 1 | json | "1"
+
+## stop/in the program
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"number\"" | print@1("next")
+
+## stop/try and finally
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/in a job
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/in a promise result
+run | 0>2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/in the text of the result
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/in the arguments of hostCall
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/step limit, in the program
+run | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/step limit, try and finally
+run | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/step limit, in hostCall
+run | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/step limit, jobs left behind
+run | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/step limit, qg_eval_c
+run | 2 | text | "instruction budget exceeded"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/said once, in a promise nobody waits for
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/said once, while the program waits
+run | 0>2 | text | "interrupted" | call@1#0("x", "{}")
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/in an async function, with a catch
+run | 2 | text | "interrupted"
+eval | 1 | json | "\"undefined\"" | print@1("next")
+
+## stop/a stop in the jobs of a program that threw
+eval | 2 | text | "own xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" (1004 bytes) | print@1("job")
+poll | 2 | text | "own xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" (1004 bytes)
+eval | 1 | json | "2" | print@1("next")
+eval | 1 | json | "1000"
+
+## stop/a step limit in the jobs of a program that threw
+eval | 2 | text | "own xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" (1004 bytes) | print@1("job")
+poll | 2 | text | "own xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" (1004 bytes)
+eval | 1 | json | "2" | print@1("next")
+eval | 1 | json | "1000"
+
+## stop/any answer but 0 stops
+eval | 2 | text | "interrupted"
+eval | 2 | text | "interrupted"
+eval | 2 | text | "interrupted"
+
+## step limit/values
+set 60000 | 0
+eval | 1 | json | "\"under\""
+eval | 1 | json | "\"under\""
+eval | 2 | text | "instruction budget exceeded"
+set 0 | 0
+eval | 1 | json | "\"under\""
+eval | 1 | json | "\"under\""
+eval | 1 | json | "\"over\""
+set 60000 | 0
+eval | 1 | json | "\"under\""
+eval | 1 | json | "\"under\""
+eval | 2 | text | "instruction budget exceeded"
+
+## step limit/settle starts it afresh, poll does not
+eval | 0 | undefined | "" | call@1#0("a", "{}")
+settle#0 kind=0 | 0 | undefined | ""
+poll | 1 | json | "\"fits\""
+run | 0>2 | text | "instruction budget exceeded"
+
+## jobs/200,000
+eval 199999 | 1 | json | "\"done\""
+eval | 1 | json | "199999"
+eval | 1 | json | "199999"
+eval 200000 | 2 | text | "interrupted"
+eval | 1 | json | "200000"
+eval | 1 | json | "200000"
+eval 200001 | 2 | text | "interrupted"
+eval | 1 | json | "200000"
+eval | 1 | json | "200001"
+
+## jobs/200,000 before a pending result
+eval | 0 | undefined | ""
+poll | 2 | text | "interrupted"
+poll | 2 | text | "interrupted"
+eval | 1 | json | "200001"
+
+## jobs/150,000 at once
+eval | 1 | json | "\"queued\""
+eval | 1 | json | "150000"
+
+## stack overflow/uncaught, first line
+run | 2 | text | "InternalError: stack overflow"
+
+## stack overflow/caught
+run | 1 | json | "[\"stack overflow\",true]"
+
+## stack overflow/finally runs
+run | 1 | json | "1" | print@1("finally")
+
+## stack overflow/builtin callback
+run | 1 | json | "\"stack overflow\""
+
+## stack overflow/getter
+run | 1 | json | "\"stack overflow\""
+
+## stack overflow/toJSON in the result
+run | 2 | text | "InternalError: stack overflow"
+
+## stack overflow/in a job
+run | 1 | json | "1" | print@1("stack overflow")
+
+## stack overflow/rejection
+run | 0>2 | text | "stack overflow"
+
+## stack overflow/session goes on
+eval | 1 | json | "3"
+eval | 1 | json | "2"
+
+## out of memory/one large block
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/a growing local array
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/a long string
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/large array
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/in a promise executor
+run | 0>2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/not caught
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "2"
+
+## out of memory/a global that holds the memory
+run | 2 | text | "InternalError: out of memory"
+next | 1 | json | "\"cleared\""
+next | 1 | json | "1000"
+
+## out of memory/cap 0
+eval | 1 | json | "1000000"
+
+## out of memory/repeated results
+50 programs | failed 0
+eval | 1 | json | "2"
+
+## out of memory/repeated programs
+200 programs | failed 0 | json | "10000"
