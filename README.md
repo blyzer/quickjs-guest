@@ -27,7 +27,28 @@ A program that QuickJS runs may take about 100 million steps and then fails with
 
 ## The Rust engine (in progress)
 
-`engine/` is the start of a Rust JavaScript engine meant to replace QuickJS: an arena heap with a precise collector, interned atoms, ropes, shapes, and exact deterministic fuel and memory accounting, plus a test262 runner, a differential runner against QuickJS, and benchmarks. It is a separate Cargo workspace and the module above does not use it yet. It is slower and larger than QuickJS-NG today, and uses more memory: [`docs/vs-quickjs.md`](docs/vs-quickjs.md) has the measurements. What it has instead is the same result, fuel and memory use on the platforms CI checks (x86-64, arm64, wasm32 and wasm64), an exact fuel limit, and no `unsafe` code of its own. See [`engine/README.md`](engine/README.md) and [`docs/engine-plan.md`](docs/engine-plan.md).
+`engine/` is the start of a Rust JavaScript engine meant to replace QuickJS: an arena heap with a precise collector, interned atoms, ropes, shapes, and exact deterministic fuel and memory accounting, plus a test262 runner, a differential runner against QuickJS, and benchmarks. It is a separate Cargo workspace and the module above does not use it; the next section is about a second module that does. It is slower and larger than QuickJS-NG today, and uses more memory: [`docs/vs-quickjs.md`](docs/vs-quickjs.md) has the measurements. What it has instead is the same result, fuel and memory use on the platforms CI checks (x86-64, arm64, wasm32 and wasm64), an exact fuel limit, and no `unsafe` code of its own. See [`engine/README.md`](engine/README.md) and [`docs/engine-plan.md`](docs/engine-plan.md).
+
+## A second module on the Rust engine (not shipped)
+
+`engine/guest` serves the same `qg_*` interface from the Rust engine: the same exports, the same imports, the same status numbers. It is there to be tried and compared. `fabric-guest.wasm` is still the product.
+
+```sh
+scripts/build-engine-wasm.sh    # writes fabric-engine-guest.wasm at the repository root
+node scripts/smoke.mjs fabric-engine-guest.wasm
+node scripts/contract/check.mjs fabric-engine-guest.wasm
+```
+
+It needs only the `wasm32-unknown-unknown` Rust standard library. CI builds it and runs the module's smoke, property and contract tests on it. `scripts/contract` has the answers of the shipped module to 350 small cases; the 12 that this module answers differently are listed with a reason in `scripts/contract/engine-3.txt`. What a host notices:
+
+- `qg_last_engine` returns 3 once a program has run. The file is about 2.8 times as large.
+- A program needs more memory. On the 20 benchmark programs the least limit of a session that works is 1.4 to 3.8 times that of the shipped module, and 17 times for one of them (`docs/substitution-case.md`).
+- A program that is stopped, by the step limit, the memory limit or `qg_should_interrupt`, reports that at once, also when it waits for a promise. Its script cannot catch it, and the jobs it left are dropped.
+- 32 KB of a session's limit are kept for the program after one that filled the rest.
+- Where the host's own linear memory runs out, the program ends with `InternalError: out of memory`. 768 KB of it are kept aside so that this works.
+- A step is a turn of a loop or a call, and a few steps of a regular expression. The default limit is 100 million here too. The count is compared, and `qg_should_interrupt` asked, every 5,000 units of the engine's fuel; long built-in functions ask as well.
+- A host may call the exports from inside an import, for this session or another. `qg_set_*` and `qg_settle` for the session that runs take effect when the import returns, `qg_eval` and `qg_poll` return 2 for it, and `qg_session_free` ends its program. An import must return: one that throws leaves its session unusable.
+- Errors have no file or line yet. A stack overflow is a `RangeError` with the words `stack overflow`. There is no `DOMException`, `InternalError`, `SharedArrayBuffer` or `Error.captureStackTrace`.
 
 ## Build
 

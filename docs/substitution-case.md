@@ -3,14 +3,14 @@
 For the owner of omp-fabric, who has to decide whether `engine/` should replace QuickJS-NG in
 `fabric-guest.wasm`. omp-fabric does not load that module today: see "What omp-fabric runs today".
 Unless a section says otherwise, every number is in `docs/vs-quickjs.md` (the two newest sections) with
-the commands that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed, and speed on 28 December. QuickJS here means QuickJS-NG.
+the commands that produced it. Measured on 27 December 2026, after PR #62; size measured again after the module's Rust front end was removed, and speed on 28 December. The module of the engine (gate 0) was built and measured on 28 December as well. QuickJS here means QuickJS-NG.
 
 ## The answer today
 
-**Not yet.** The engine has no host interface: `hostCall`, `hostSync` and the module's `qg_*` exports are
-not built for it, so it cannot take QuickJS's place in the module at all. Beyond that, its wasm module is
-larger than the size bar allows, it needs 2.2 to 2.6 times QuickJS's memory, it lacks features QuickJS has,
-snapshots are not built, and the speed bar has not been measured on a quiet machine.
+**Not yet.** The engine now serves the module's `qg_*` interface, as a second module that is not shipped
+(`scripts/build-engine-wasm.sh`), and passes the module's smoke, property and contract tests: see "The module on the
+engine". But its wasm module is larger than the size bar allows, it needs 2.2 to 2.6 times QuickJS's memory, it lacks
+features QuickJS has, snapshots are not built, and the speed bar has not been measured on a quiet machine.
 
 ## What omp-fabric runs today
 
@@ -86,7 +86,7 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
 
 | Blocker | Evidence | What it takes |
 |---|---|---|
-| **No host interface** | The engine's only wasm exports are test probes. `docs/engine-plan.md` keeps the current `qg_*` exports and makes `hostCall` and `hostSync` journaled effects | Build it, run the module's own tests against it, then measure size and speed again |
+| **A host's session limits** | A program needs 1.4 to 3.8 times the session limit it needs today, one of them 17 times, and nobody has run the second module in a real host yet | Try it with a host and its own limits; errors have no file or line yet |
 | **Missing features** | `Atomics`, `SharedArrayBuffer`, more than one realm, `caller`, text and bytes imports: none pass | Build them, or decide which omp-fabric does not need |
 | **Size** | 3.08 MB against 1.10 MB raw | Find what takes the space, or change the bar deliberately |
 | **Memory** | 2.22x total linear memory on 14 programs and 2.58x on the 6 library programs; `string-scan` 7.9x, `text-processing` 3.4x, `tokenizer` 3.2x | Ropes for string concatenation, then measure the host footprint again |
@@ -96,16 +96,58 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
 ## Gates for deciding to switch
 
 0. The engine serves the module's `qg_*` interface, with `hostCall` and `hostSync`, and passes the
-   module's smoke and property tests.
+   module's smoke and property tests. **Met** on 28 December 2026: see the next section.
 1. test262 pass rate at or above QuickJS's on the same revision and rules, with module tests included
    and every gap listed (today 87.55% against 88.98% with every feature).
 2. Geometric mean at or below 2.0x and no program above 3.0x, on a quiet machine, on `bench/workloads`
-   and `bench/library` together (today 0.95x and 1.78x on a shared machine).
+   and `bench/library` together (today 0.95x and 1.78x on a shared machine; as modules 1.02x and 1.99x).
 3. Total linear memory at or below 1.5x QuickJS (today 2.22x).
 4. Wasm size at or below 1.5x QuickJS (today 2.80x raw).
 5. Determinism, exact fuel and `forbid(unsafe_code)` checks stay green, and no open finding of the
    review of limits and rooting.
 6. A snapshot round trip works on a booted realm, if the owner counts snapshots as a reason to switch.
+
+## The module on the engine (gate 0)
+
+`engine/guest` builds `fabric-engine-guest.wasm`, with the exports and imports of `fabric-guest.wasm`. Node 22:
+
+* `scripts/smoke.mjs` passes, and so do the nine properties of `scripts/properties`, with 100 and with 1,000 runs each.
+* `scripts/contract` has 350 cases whose answers were recorded from the shipped module. 338 are the same. The other 12 are listed
+  with a reason in `scripts/contract/engine-3.txt`, and 33 more cases say what only this module promises. CI runs all of it.
+* Random hostile programs, with a host that settles, sets values, runs and frees sessions from inside every import, at session limits of
+  8, 16 and 64 MB and memories of 14 to 64 MB: about 780,000 programs, 830,000 more inside of them, and no instance trapped.
+* The file has 3,096,951 bytes with Rust 1.101, 984,707 with gzip: 2.82 times the shipped one.
+
+The least memory limit of a session at which each benchmark program still gives its result, in KiB, and the time with plenty of memory, in
+milliseconds (medians of 9 runs, and of three such measurements, taking turns on the shared machine; `node engine/tools/modules.mjs fabric-guest.wasm
+fabric-engine-guest.wasm`):
+
+| Program | shipped, KiB | engine, KiB | ratio | shipped, ms | engine, ms | ratio |
+|---|---|---|---|---|---|---|
+| array-pipeline | 1,556 | 3,046 | 1.96 | 28.2 | 30.6 | 1.15 |
+| binary-trees | 4,801 | 12,321 | 2.57 | 93.8 | 100.5 | 1.07 |
+| closures | 166 | 570 | 3.43 | 40.8 | 41.6 | 1.06 |
+| interpreter | 169 | 618 | 3.66 | 69.9 | 60.2 | 0.86 |
+| matmul | 261 | 743 | 2.85 | 19.2 | 11.2 | 0.58 |
+| nbody | 165 | 628 | 3.81 | 115.2 | 95.4 | 0.83 |
+| objects-oop | 1,788 | 4,456 | 2.49 | 44.0 | 47.0 | 1.05 |
+| quicksort | 478 | 1,015 | 2.12 | 46.0 | 32.8 | 0.70 |
+| sieve | 3,803 | 6,794 | 1.79 | 78.0 | 69.3 | 0.87 |
+| string-scan | 221 | 3,717 | 16.82 | 21.1 | 17.7 | 0.84 |
+| string-sort | 1,125 | 1,762 | 1.57 | 11.3 | 11.5 | 1.02 |
+| text-processing | 4,759 | 8,896 | 1.87 | 23.2 | 33.6 | 1.48 |
+| tokenizer | 535 | 1,777 | 3.32 | 33.5 | 32.3 | 0.97 |
+| word-count | 344 | 869 | 2.53 | 31.8 | 31.9 | 1.01 |
+| async-await | 166 | 580 | 3.49 | 87.8 | 94.4 | 1.02 |
+| classes | 216 | 679 | 3.14 | 25.2 | 35.7 | 1.42 |
+| json-roundtrip | 415 | 916 | 2.21 | 66.2 | 47.3 | 0.72 |
+| promise-chain | 1,095 | 1,530 | 1.40 | 152.4 | 191.8 | 1.25 |
+| regexp-replace | 788 | 1,464 | 1.86 | 54.8 | 109.0 | 1.99 |
+| regexp-scan | 431 | 1,594 | 3.70 | 83.7 | 107.5 | 1.30 |
+| geometric mean | | | 2.75 | | | 1.02 |
+
+An empty session is most of the least limit of the small programs: the engine counts about 570 KiB for one. `string-scan` reads
+a string that it has put together piece by piece, and the engine keeps the pieces until then.
 
 ## Decision for the owner
 
@@ -116,7 +158,7 @@ bun engine/bench/omp-fabric/replay.mjs /tmp/records.jsonl /tmp/omp fabric-guest.
   know of no interface for either in `quickjs-emscripten`), or a context prepared before the call arrives.
   The most there is to gain is a few milliseconds a call. None of this has been tried.
 * **Keep QuickJS in production and finish the engine behind the gates above:** supported. The language
-  work is mostly done; the host interface, size and memory are not.
+  work is mostly done and the host interface is built; size and memory are not where they have to be.
 * **Stop:** supported only if determinism, metering and `unsafe`-free code are not worth the remaining
   cost to the product.
 

@@ -3095,3 +3095,30 @@ its own:
 
 A question to the clock costs 16 units of fuel, the text of `atob` and `btoa` is paid for as it is read, and what they
 hold next to the heap counts as memory. `tests/host_globals.rs` has the cases, with a collection wherever one may run.
+
+## Stops, sessions and a module for hosts
+
+`engine/guest` serves the `qg_*` interface of `src/lib.rs` from this engine, as a second module that is not shipped. Without a host nothing
+changed: results, fuel, peak memory and collections of every program are what they were.
+
+- **The gate** (`budget/gate.rs`). A host can be asked every 5,000 units of fuel whether to stop, in natives and in the compiler as
+  well. The same place compares the count of *turns*, loops and calls, with its limit: that is the step limit of the module. The
+  instruction loop pays nothing for either, as the gate is one more point where it stops to look closer.
+- **After a stop** (`vm/recover.rs`) the machine goes on. A stop leaves native code at any point, so `Vm::recover` empties what only the
+  running program had, rejects the promises that nobody will settle any more, drops the jobs, and collects. It needs no memory, runs no
+  script and asks nobody. 32 KB of the limit are given only to a program that finds the rest full, so it can let go of something.
+- **Memory that is really there** (`budget/real.rs`). The limit is about counted bytes. A host whose own memory can end before that is
+  asked before anything of 32 KB or more is made, and every 32 KB as the heap grows; without memory the program ends with `OutOfMemory`.
+  What is smaller comes out of a block that the allocator of the module keeps aside. A host that is asked something can use memory
+  itself, so what was there before a question is asked about once more after it.
+- **Sessions** (`session.rs`, `vm/host.rs`) are the interface without the pointers: programs one after another, their results, the
+  promises of `hostCall`, `hostSync`, `print`. A session that runs is out of the table, so nothing can reach it. What the host does to
+  it from inside a function waits in one inbox, in order, until the function returns. All sessions share one native stack, whose depth is
+  told to the host before each call and where a session inside another begins to count.
+- **`engine/guest`** has the numbers and pointers, and with its allocator and the probe the only `unsafe` code. It is built with a stack
+  of 1 MiB. A text that does not lie in memory is refused.
+
+How it is tested: `tests/gate.rs`, `tests/recover.rs`, `tests/stops.rs` (a small run of `examples/stopfuzz`, which stops programs anywhere
+and looks at the whole machine after it), `tests/host/`, and the module's own smoke, property and contract tests in `scripts/`, which
+take the path of a module. `node tools/modules.mjs A.wasm B.wasm` compares the least memory limits and the times of two modules;
+`docs/substitution-case.md` has the numbers.
