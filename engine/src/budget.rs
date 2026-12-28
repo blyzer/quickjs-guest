@@ -9,8 +9,10 @@ pub const ALLOC_FUEL_SHIFT: u32 = 6;
 /// Fuel charged for copying or scanning `n` units of text or properties.
 pub const COPY_FUEL_SHIFT: u32 = 4;
 
+mod gate;
 mod meter;
 
+pub use gate::{Gate, Question};
 pub use meter::Meter;
 
 /// Why execution stopped before producing a value.
@@ -21,6 +23,8 @@ pub enum Trap {
     /// Source nesting or call depth beyond the configured counter.
     TooDeep,
     StringTooLong,
+    /// The host said stop (`Gate`).
+    Interrupted,
 }
 
 impl Trap {
@@ -30,6 +34,7 @@ impl Trap {
             Trap::OutOfMemory => "OutOfMemory",
             Trap::TooDeep => "TooDeep",
             Trap::StringTooLong => "StringTooLong",
+            Trap::Interrupted => "Interrupted",
         }
     }
 }
@@ -40,10 +45,22 @@ pub(crate) const TIGHT: u64 = 4096;
 /// Fuel and heap limits plus the counters that enforce them.
 #[derive(Clone, Debug)]
 pub struct Budget {
-    fuel_limit: u64,
+    /// What every charge compares with: the fuel at which the gate is asked next, or the limit if that comes first.
+    /// Whatever needs more goes to `ask`.
+    ask_at: u64,
+    /// Only rises, through all programs of a machine.
     fuel_used: u64,
-    /// What `step` compares with: the fuel limit, or 0 when it has to look closer (`step_due`).
+    /// What `step` compares with, never more than `ask_at`. Only `aim` raises it. To set it to 0 is always right: the
+    /// next instruction then looks closer (`step_due`).
     stop: u64,
+    /// 0 once the program was stopped for another reason than its fuel, until `begin`.
+    fuel_limit: u64,
+    /// What a charge over `fuel_limit` is told.
+    over: Trap,
+    gate: Option<Gate>,
+    /// Loops and calls (`turn`), and how many there may be. Compared only at the gate.
+    turns: u64,
+    turn_limit: u64,
     mem_limit: u64,
     mem_used: u64,
     /// The least `mem_used` was since `start_taking`.
@@ -63,9 +80,14 @@ pub struct Budget {
 impl Budget {
     pub fn new(fuel_limit: u64, mem_limit: u64) -> Budget {
         Budget {
-            fuel_limit,
+            ask_at: fuel_limit,
             fuel_used: 0,
             stop: 0,
+            fuel_limit,
+            over: Trap::OutOfFuel,
+            gate: None,
+            turns: 0,
+            turn_limit: u64::MAX,
             mem_limit,
             mem_used: 0,
             mem_low: 0,
@@ -86,8 +108,18 @@ impl Budget {
     #[inline]
     pub fn charge(&mut self, n: u64) -> Result<(), Trap> {
         self.fuel_used = self.fuel_used.saturating_add(n);
+        if self.fuel_used > self.ask_at {
+            self.ask()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `charge` without a question: whoever is due to be asked is so at the next charge.
+    pub(crate) fn charge_unasked(&mut self, n: u64) -> Result<(), Trap> {
+        self.fuel_used = self.fuel_used.saturating_add(n);
         if self.fuel_used > self.fuel_limit {
-            Err(Trap::OutOfFuel)
+            Err(self.over)
         } else {
             Ok(())
         }
@@ -97,12 +129,22 @@ impl Budget {
     #[inline]
     pub fn charge_each(&mut self, n: u64) -> Result<(), Trap> {
         let used = self.fuel_used.saturating_add(n);
-        if used > self.fuel_limit {
-            self.fuel_used = self.fuel_used.max(self.fuel_limit).saturating_add(1);
-            return Err(Trap::OutOfFuel);
+        if used > self.ask_at {
+            return self.ask_each(used);
         }
         self.fuel_used = used;
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ask_each(&mut self, used: u64) -> Result<(), Trap> {
+        self.fuel_used = if used > self.fuel_limit {
+            self.fuel_used.max(self.fuel_limit).saturating_add(1)
+        } else {
+            used
+        };
+        self.ask()
     }
 
     /// Spend one fuel: the dispatch loop's charge for every instruction. The counter cannot
@@ -111,26 +153,27 @@ impl Budget {
     #[inline(always)]
     pub fn charge_one(&mut self) -> Result<(), Trap> {
         self.fuel_used = self.fuel_used.wrapping_add(1);
-        if self.fuel_used > self.fuel_limit {
-            Err(Trap::OutOfFuel)
+        if self.fuel_used > self.ask_at {
+            self.ask()
         } else {
             Ok(())
         }
     }
 
-    /// Spend `n` fuel if that much is left. The caller that is told no goes the slow way, which charges the same and fails.
+    /// Spend `n` fuel if that much is left before the next question. The caller that is told no goes the slow way, which
+    /// charges the same, asks, and fails or goes on: both ways must do the same.
     #[inline(always)]
     pub(crate) fn spend(&mut self, n: u64) -> bool {
         let used = self.fuel_used.wrapping_add(n);
-        let fits = used <= self.fuel_limit;
+        let fits = used <= self.ask_at;
         if fits {
             self.fuel_used = used;
         }
         fits
     }
 
-    /// The dispatch loop's charge for every instruction, `charge_one` with the question whether a collection is due in the
-    /// same comparison. On `true` the caller asks `step_due`: `stop` is 0 from the moment one of them can be so.
+    /// The dispatch loop's charge for every instruction, `charge_one` with everything else that can be due in the same
+    /// comparison. On `true` the caller asks `step_due`.
     #[inline(always)]
     pub(crate) fn step(&mut self) -> bool {
         self.fuel_used = self.fuel_used.wrapping_add(1);
@@ -149,16 +192,22 @@ impl Budget {
         fits
     }
 
-    /// After a `step` that said so: out of fuel, or whether to collect now.
+    /// After a `step` that said so: whether the program is over, or there is something to do before the instruction
+    /// (`Vm::attend`). It must not ask the gate itself: a call to the host in here costs the instruction loop 1 to 2%.
     pub(crate) fn step_due(&mut self) -> Result<bool, Trap> {
         if self.fuel_used > self.fuel_limit {
-            return Err(Trap::OutOfFuel);
+            return Err(self.over);
         }
-        let due = self.collection_due();
+        let due = self.collection_due() || self.fuel_used > self.ask_at;
         if !due {
-            self.stop = self.fuel_limit;
+            self.aim();
         }
         Ok(due)
+    }
+
+    /// Set `stop` for the instructions that follow: to the first point where one of them has something to do.
+    pub(crate) fn aim(&mut self) {
+        self.stop = if self.collection_due() { 0 } else { self.ask_at };
     }
 
     #[inline]
@@ -237,10 +286,11 @@ impl Budget {
     }
 
     /// Spend `fuel` and account `bytes` at once for several steps that do so one after the other. False, and nothing
-    /// done, if one of them would fail: the caller then goes the way that charges step by step and stops where that stops.
+    /// done, if one of them would fail or ask the gate: the caller then goes the way that charges step by step and stops
+    /// where that stops.
     #[inline]
     pub(crate) fn take(&mut self, fuel: u64, bytes: u64) -> bool {
-        self.fuel_limit.saturating_sub(self.fuel_used) >= fuel && self.reserve(bytes).is_ok() && {
+        self.ask_at.saturating_sub(self.fuel_used) >= fuel && self.reserve(bytes).is_ok() && {
             self.fuel_used += fuel;
             true
         }

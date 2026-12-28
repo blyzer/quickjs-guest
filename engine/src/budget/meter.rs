@@ -1,6 +1,6 @@
 //! The allowance of a compilation, and what it counts.
 
-use super::{Budget, Trap};
+use super::{Budget, Gate, Question, Trap};
 use crate::stack;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -11,9 +11,18 @@ impl Budget {
     pub fn open_meter(&self) -> Meter {
         let m = Meter::unlimited();
         m.0.counted.set(true);
-        m.0.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
+        self.lend_fuel(&m.0);
         m.0.room.set(self.room());
         m
+    }
+
+    /// What `m` may spend before it has to ask, and at all.
+    fn lend_fuel(&self, m: &MeterState) {
+        m.used_before.set(self.fuel_used);
+        m.fuel_left.set(self.ask_at.saturating_sub(self.fuel_used));
+        m.limit_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
+        m.gate.set(self.gate);
+        m.over.set(self.over);
     }
 
     /// Bring the budget up to date with `m`: its fuel is spent here, and what it holds counts as
@@ -30,8 +39,15 @@ impl Budget {
         s.settled.set(s.held.get());
         s.peak.set(s.held.get());
         s.room.set(self.mem_limit.saturating_sub(base));
+        // The meter may have asked the gate in the meantime.
+        if s.stopped.get() == Some(Trap::Interrupted) {
+            self.halt(Trap::Interrupted);
+        } else {
+            let next = self.fuel_used.saturating_add(s.fuel_left.get());
+            self.ask_at = self.ask_at.max(next.min(self.fuel_limit));
+        }
         let spent = self.charge(s.fuel.replace(0));
-        s.fuel_left.set(self.fuel_limit.saturating_sub(self.fuel_used));
+        self.lend_fuel(s);
         spent?;
         match s.stopped.get() {
             Some(t) => Err(t),
@@ -63,9 +79,14 @@ pub struct Meter(Rc<MeterState>);
 
 #[derive(Debug)]
 struct MeterState {
-    /// Spent since the last settlement, and what was left then.
+    /// Spent since the last settlement, how much of it there may be before the gate is asked, and at all.
     fuel: Cell<u64>,
     fuel_left: Cell<u64>,
+    limit_left: Cell<u64>,
+    /// As in the budget, with the fuel it had used at the last settlement.
+    gate: Cell<Option<Gate>>,
+    over: Cell<Trap>,
+    used_before: Cell<u64>,
     /// Bytes held now, the part of them the budget knows, the most there may be, and the most there
     /// were since the last settlement.
     held: Cell<u64>,
@@ -85,6 +106,10 @@ impl Meter {
         Meter(Rc::new(MeterState {
             fuel: Cell::new(0),
             fuel_left: Cell::new(u64::MAX),
+            limit_left: Cell::new(u64::MAX),
+            gate: Cell::new(None),
+            over: Cell::new(Trap::OutOfFuel),
+            used_before: Cell::new(0),
             held: Cell::new(0),
             settled: Cell::new(0),
             room: Cell::new(u64::MAX),
@@ -143,10 +168,37 @@ impl Meter {
         let s = &*self.0;
         let used = s.fuel.get().saturating_add(n);
         s.fuel.set(used);
-        if used > s.fuel_left.get() && s.stopped.get().is_none() {
-            s.stopped.set(Some(Trap::OutOfFuel));
+        if used > s.fuel_left.get() {
+            self.ask();
         }
         self.check()
+    }
+
+    /// `Budget::ask` for what the meter has spent.
+    #[cold]
+    #[inline(never)]
+    fn ask(&self) {
+        let s = &*self.0;
+        let used = s.fuel.get();
+        if used > s.limit_left.get() {
+            s.stopped.set(Some(s.over.get()));
+            return;
+        }
+        let gate = s.gate.get();
+        let stop = gate.is_some_and(|g| {
+            (g.should_stop)(&Question {
+                id: g.id,
+                fuel_used: s.used_before.get().saturating_add(used),
+                room: s.room.get().saturating_sub(s.held.get()),
+            })
+        });
+        if stop {
+            s.stopped.set(Some(Trap::Interrupted));
+        } else {
+            // Without a gate it is the turns that are compared there, and a compilation takes none.
+            let every = gate.map_or(Gate::EVERY, |g| g.every);
+            s.fuel_left.set(used.saturating_add(every).min(s.limit_left.get()));
+        }
     }
 
     /// Count `bytes` more, before they are allocated.

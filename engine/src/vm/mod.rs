@@ -62,7 +62,7 @@ mod render;
 
 use crate::arena::Handle;
 use crate::atom::Atom;
-use crate::budget::{Budget, Trap, TIGHT};
+use crate::budget::{Budget, Gate, Trap, TIGHT};
 use crate::chars::Chars;
 use crate::heap::Heap;
 use crate::lang::{Limits, Outcome, Report};
@@ -501,6 +501,23 @@ pub(crate) struct KeyMark {
     bytes: u64,
 }
 
+/// What a run is told of the host behind it (`Vm::run_watched`): by default nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Watch {
+    pub gate: Option<Gate>,
+    /// How many loops and calls the program may take (`Budget::begin`).
+    pub turns: u64,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch {
+            gate: None,
+            turns: u64::MAX,
+        }
+    }
+}
+
 pub struct Vm {
     pub heap: Heap,
     pub(crate) stack: Vec<Value>,
@@ -658,6 +675,11 @@ impl Vm {
 
     /// Run the steps of a program, as `run_steps_with` does for scripts, on a machine with its modules.
     pub fn run_program(program: steps::Program, limits: Limits, stress: bool) -> Report {
+        Vm::run_watched(program, limits, stress, &Watch::default())
+    }
+
+    /// `run_program` with a host behind it.
+    pub fn run_watched(program: steps::Program, limits: Limits, stress: bool, watch: &Watch) -> Report {
         let budget = Budget::new(limits.fuel, limits.memory);
         let mut vm = match Vm::new(budget) {
             Ok(vm) => vm,
@@ -668,9 +690,14 @@ impl Vm {
                     mem_peak: 0,
                     collections: 0,
                     fingerprint: 0,
+                    turns: 0,
                 }
             }
         };
+        // `limits.fuel` is that of the whole run, the making of the machine included.
+        let left = limits.fuel.saturating_sub(vm.heap.budget.fuel_used());
+        vm.heap.budget.begin(left, watch.turns);
+        vm.set_gate(watch.gate);
         if stress {
             vm.heap.stress_gc();
         }
@@ -723,7 +750,13 @@ impl Vm {
             mem_peak: vm.heap.budget.mem_peak(),
             collections: vm.heap.stats.collections,
             fingerprint: vm.heap.fingerprint(),
+            turns: vm.heap.budget.turns(),
         }
+    }
+
+    /// Ask `gate` now and then from here on whether to stop. A program that it lets go on does not change by it.
+    pub fn set_gate(&mut self, gate: Option<Gate>) {
+        self.heap.budget.set_gate(gate);
     }
 
     pub fn run_source(&mut self, source: &str) -> Outcome {
@@ -843,6 +876,17 @@ impl Vm {
     fn exec_module(&mut self, compiled: text::Compiled) -> R<Value> {
         let module = self.running_module();
         self.with_loaded(compiled, module, None, |vm, unit| vm.run_unit(unit, None))
+    }
+
+    /// What `Budget::step_due` found to do before the next instruction. If the host says stop, that instruction is
+    /// the last (see `Budget::check_stop`).
+    #[inline(never)]
+    pub(crate) fn attend(&mut self) {
+        let _ = self.heap.budget.ask();
+        if self.heap.should_collect() {
+            self.collect();
+        }
+        self.heap.budget.aim();
     }
 
     /// Run the collector on everything it must keep.

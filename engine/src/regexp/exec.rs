@@ -17,6 +17,9 @@ pub const UNSET: u32 = u32::MAX;
 const STACK_CHUNK: usize = 1024;
 const STACK_CHUNK_BYTES: u64 = 16 * STACK_CHUNK as u64;
 const FUEL_CHUNK: u64 = 128;
+/// A match takes turns as well (`Budget::turns`), or a pattern that goes back for ever would not end by them. QuickJS
+/// counts one each time its matcher goes back; for nested loops that is after five steps of ours or more.
+const STEPS_PER_TURN: u64 = 5;
 /// Bytes of a capture slot or a counter.
 const SLOT_BYTES: u64 = 4;
 /// Slots, or entries of the backtrack stack, that are set or moved for one step.
@@ -356,6 +359,7 @@ impl<U: Unit> M<'_, U> {
                 // All of it: one instruction can take many steps, and the limit has to see them.
                 let due = due - due % FUEL_CHUNK;
                 budget.charge(due)?;
+                budget.add_turns(due / STEPS_PER_TURN);
                 self.charged += due;
             }
             let ok = match prog.insts[pc] {

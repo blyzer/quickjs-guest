@@ -426,6 +426,7 @@ impl Vm {
     /// the frame stack can take: the `next`, `return` or `throw` of a generator, or a bound script
     /// function.
     fn call_at(&mut self, f_idx: usize, argc: usize, construct: Option<Value>) -> R<Value> {
+        self.heap.budget.turn();
         let callee = self.stack[f_idx];
         let Value::Object(h) = callee else {
             return Err(self.not_callable(callee));
@@ -505,6 +506,7 @@ impl Vm {
     /// `call_at` for a callee that is no script function, from the interpreter loop.
     #[inline(never)]
     fn call_built_in(&mut self, f_idx: usize, argc: usize) -> R<Value> {
+        self.heap.budget.turn();
         if let Value::Object(h) = self.stack[f_idx] {
             if let Class::Native(i) = self.heap.class(h) {
                 let i = *i;
@@ -746,6 +748,7 @@ impl Vm {
     /// Push the frame for a call whose callee, `this` and arguments are on the stack. What most calls need is here.
     #[inline(never)]
     fn push_frame(&mut self, f_idx: usize, argc: usize, code_idx: u32, env: Option<Handle<Obj>>) -> R<()> {
+        self.heap.budget.turn();
         let code = self.heap.units.code(code_idx);
         let (np, nslots) = (code.nparams as usize, code.nlocals as usize);
         let values = &self.stack[f_idx..];
@@ -1529,7 +1532,7 @@ impl Vm {
                 }
                 if self.heap.budget.step() && tri!(self.heap.budget.step_due().map_err(Ex::from)) {
                     self.frames.last_mut().expect("a frame").pc = pc;
-                    self.collect();
+                    self.attend();
                 }
                 let op = &this_code.ops[pc];
                 #[cfg(feature = "spike_count")]
@@ -2096,7 +2099,10 @@ impl Vm {
                     }
 
                     // ---- control
-                    Op::Jump(t) => pc = t as usize,
+                    Op::Jump(t) => {
+                        self.heap.budget.turn();
+                        pc = t as usize
+                    }
                     Op::JumpIfFalse(t) => {
                         let v = pop!();
                         if !self.to_boolean(v) {
@@ -2106,6 +2112,7 @@ impl Vm {
                     Op::JumpIfTrue(t) => {
                         let v = pop!();
                         if self.to_boolean(v) {
+                            self.heap.budget.turn();
                             pc = t as usize;
                         }
                     }
@@ -2458,6 +2465,7 @@ impl Vm {
                             }
                         }
                         if self.heap.budget.step_ahead(1) {
+                            self.heap.budget.turn();
                             pc = t as usize;
                         } else {
                             pc += rest as usize;
@@ -2466,6 +2474,7 @@ impl Vm {
                     Op::PopJump(t) => {
                         pop!();
                         if self.heap.budget.step_ahead(1) {
+                            self.heap.budget.turn();
                             pc = t as usize;
                         }
                     }
@@ -2585,7 +2594,12 @@ impl Vm {
                             if self.heap.budget.step_ahead(1) {
                                 let n = self.stack.len();
                                 self.stack.truncate(n - 2);
-                                pc = if x == y { t as usize } else { pc + 1 };
+                                pc = if x == y {
+                                    self.heap.budget.turn();
+                                    t as usize
+                                } else {
+                                    pc + 1
+                                };
                                 continue;
                             }
                         }

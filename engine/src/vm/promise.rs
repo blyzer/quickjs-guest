@@ -108,6 +108,7 @@ impl Vm {
             } else if let Some(reg) = self.cleanup_queue.pop_front() {
                 self.run_cleanup(reg)?;
             } else {
+                self.heap.budget.check_stop()?;
                 return Ok(());
             }
             self.clear_kept();

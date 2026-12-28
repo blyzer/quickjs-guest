@@ -2181,12 +2181,12 @@ impl Heap {
             return Ok(());
         }
         self.budget
-            .charge(roots.saturating_sub(GC_FREE_ROOTS) / GC_ROOTS_PER_FUEL)?;
+            .charge_unasked(roots.saturating_sub(GC_FREE_ROOTS) / GC_ROOTS_PER_FUEL)?;
         let free: u64 = self.free_bytes().iter().sum();
         if free > self.price {
             let slots = self.free_slots().iter().sum::<u64>() / GC_FREE_SLOTS_PER_FUEL;
             self.budget
-                .charge((slots as u128 * (free - self.price) as u128 / free as u128) as u64)?;
+                .charge_unasked((slots as u128 * (free - self.price) as u128 / free as u128) as u64)?;
         }
         let missing = (self.live + self.price).saturating_sub(self.budget.mem_used());
         if missing == 0 || !self.due_early {
@@ -2203,7 +2203,7 @@ impl Heap {
         let values: u64 = self.objs.iter().map(|(_, o)| 2 + o.values() as u64).sum();
         let work = GC_SLOT_FUEL * slots.iter().sum::<u64>() + values / GC_VALUES_PER_FUEL;
         self.budget
-            .charge((work as u128 * missing as u128 / self.price.max(1) as u128) as u64)
+            .charge_unasked((work as u128 * missing as u128 / self.price.max(1) as u128) as u64)
     }
 
     /// One round of the ephemeron pass: an entry of a weak collection keeps its value alive only
